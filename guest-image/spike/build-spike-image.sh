@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${1:-${REPO_ROOT}/.build/guest}"
-IMAGE_TAG="gulugulu-cage/spike-guest-builder:0.1"
+IMAGE_TAG="gulugulu-cage/spike-guest-builder:0.2"
 
 echo "==> [guest-image] Building Debian Trixie arm64 micro-VM artifacts..."
 docker build --platform linux/arm64 -t "${IMAGE_TAG}" "${SCRIPT_DIR}"

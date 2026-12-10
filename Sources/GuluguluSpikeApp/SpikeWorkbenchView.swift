@@ -34,10 +34,18 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     @Published var hostMemory: HostMemorySample?
     @Published var guestStatus: GuestStatusResponse?
     @Published var balloonSliderMB: Double
+    @Published var cagesReady: Bool = false
+    @Published var killSwitchA: Bool = false
+    @Published var killSwitchB: Bool = false
+    @Published var cageALastProbe: String = "—"
+    @Published var cageBLastProbe: String = "—"
     @Published var statusBanner: String = "Idle"
     @Published var isBusy: Bool = false
 
     private let vsockClient = VsockControlClient()
+    private let proxyMux = CageProxyMultiplexer()
+    private let mockProxyA = LocalMockSocksServer(identity: .indiaProxyA)
+    private let mockProxyB = LocalMockSocksServer(identity: .usProxyB)
     private var pollTask: Task<Void, Never>?
 
     init(repoRoot: URL) {
@@ -53,8 +61,28 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         Task {
             defer { isBusy = false }
             do {
+                let portA = try mockProxyA.start()
+                let portB = try mockProxyB.start()
+
+                let vm = try vmManager.buildVirtualMachine()
                 let t0 = try await vmManager.start()
-                guard let vm = vmManager.virtualMachine else { return }
+                try proxyMux.attach(
+                    bindings: [
+                        CageProxyBinding(
+                            cageID: "cage-a",
+                            vsockPort: CageProxyMultiplexer.defaultCageAVsockPort,
+                            gatewayDNSIPv4: "198.18.0.1",
+                            upstream: try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portA)")
+                        ),
+                        CageProxyBinding(
+                            cageID: "cage-b",
+                            vsockPort: CageProxyMultiplexer.defaultCageBVsockPort,
+                            gatewayDNSIPv4: "198.18.0.5",
+                            upstream: try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portB)")
+                        )
+                    ],
+                    to: vm
+                )
                 let ready = try await vsockClient.waitUntilReady(on: vm, bootStart: t0)
                 self.coldBootSeconds = ready.coldBootSeconds
                 self.lastPingRttMs = ready.handshakeRttMs
@@ -71,6 +99,85 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                 startTelemetryLoop()
             } catch {
                 self.statusBanner = "Start failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setupDualCages() {
+        guard let vm = vmManager.virtualMachine, !isBusy else { return }
+        isBusy = true
+        statusBanner = "Initializing dual netns (netns-a IN / netns-b US)..."
+        Task {
+            defer { isBusy = false }
+            do {
+                _ = try await vsockClient.setupCages(on: vm)
+                cagesReady = true
+                killSwitchA = false
+                killSwitchB = false
+                statusBanner = "Dual netns ready (netns-a -> vsock:5101 IN, netns-b -> vsock:5102 US)"
+                probeBothCages()
+            } catch {
+                statusBanner = "Setup cages failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func toggleKillSwitchA() {
+        let next = !killSwitchA
+        do {
+            try proxyMux.setKillSwitch(engaged: next, forCage: "cage-a")
+            killSwitchA = next
+            statusBanner = next ? "Kill Switch A ENGAGED (netns-a physically severed)" : "Kill Switch A disengaged"
+            probeBothCages()
+        } catch {
+            statusBanner = "Kill Switch A error: \(error.localizedDescription)"
+        }
+    }
+
+    func toggleKillSwitchB() {
+        let next = !killSwitchB
+        do {
+            try proxyMux.setKillSwitch(engaged: next, forCage: "cage-b")
+            killSwitchB = next
+            statusBanner = next ? "Kill Switch B ENGAGED (netns-b physically severed)" : "Kill Switch B disengaged"
+            probeBothCages()
+        } catch {
+            statusBanner = "Kill Switch B error: \(error.localizedDescription)"
+        }
+    }
+
+    func probeBothCages() {
+        guard let vm = vmManager.virtualMachine, cagesReady else { return }
+        Task { @MainActor in
+            let taskA = Task { @MainActor in
+                try await vsockClient.execInCage(
+                    netns: "netns-a",
+                    argv: ["curl", "-fsS", "--max-time", "2", "http://whoami.cage.test/json"],
+                    timeoutSeconds: 3.0,
+                    on: vm
+                ).value
+            }
+            let taskB = Task { @MainActor in
+                try await vsockClient.execInCage(
+                    netns: "netns-b",
+                    argv: ["curl", "-fsS", "--max-time", "2", "http://whoami.cage.test/json"],
+                    timeoutSeconds: 3.0,
+                    on: vm
+                ).value
+            }
+            if let a = try? await taskA.value {
+                if a.exit_code == 0 {
+                    cageALastProbe = "OK (\((a.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))"
+                } else {
+                    cageALastProbe = String(format: "SEVERED rc=%d (%.1fms)", a.exit_code ?? -1, a.elapsed_ms ?? 0)
+                }
+            }
+            if let b = try? await taskB.value {
+                if b.exit_code == 0 {
+                    cageBLastProbe = "OK (\((b.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))"
+                } else {
+                    cageBLastProbe = String(format: "SEVERED rc=%d (%.1fms)", b.exit_code ?? -1, b.elapsed_ms ?? 0)
+                }
             }
         }
     }
@@ -115,6 +222,10 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     func stopEngine() {
         pollTask?.cancel()
         pollTask = nil
+        proxyMux.detachAll()
+        mockProxyA.stop()
+        mockProxyB.stop()
+        cagesReady = false
         Task {
             if let vm = vmManager.virtualMachine {
                 await vsockClient.requestGuestShutdown(on: vm)
@@ -174,13 +285,13 @@ public struct SpikeWorkbenchView: View {
                     .frame(minWidth: 300, idealWidth: 360, maxWidth: 480)
             }
         }
-        .frame(minWidth: 980, minHeight: 600)
+        .frame(minWidth: 1020, minHeight: 640)
     }
 
     private var hudBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Text("Gulugulu Spike 0.1")
+                Text("Gulugulu Spike 0.2")
                     .font(.headline)
 
                 Text("NICs: \(viewModel.vmManager.configuredNetworkDeviceCount) (Zero-NAT)")
@@ -228,20 +339,47 @@ public struct SpikeWorkbenchView: View {
             }
 
             HStack(spacing: 12) {
-                Text("Balloon Target: \(Int(viewModel.balloonSliderMB)) MB")
+                Button("Init Dual netns") { viewModel.setupDualCages() }
+                    .disabled(viewModel.isBusy || viewModel.vmManager.stateDescription != "running")
+
+                Button("Probe A & B") { viewModel.probeBothCages() }
+                    .disabled(!viewModel.cagesReady)
+
+                Button(viewModel.killSwitchA ? "Resume Proxy A (IN)" : "Kill Switch A (IN)") {
+                    viewModel.toggleKillSwitchA()
+                }
+                .disabled(!viewModel.cagesReady)
+
+                Button(viewModel.killSwitchB ? "Resume Proxy B (US)" : "Kill Switch B (US)") {
+                    viewModel.toggleKillSwitchB()
+                }
+                .disabled(!viewModel.cagesReady)
+
+                Divider().frame(height: 16)
+
+                Text("Balloon: \(Int(viewModel.balloonSliderMB)) MB")
                     .font(.caption.monospaced())
-                    .frame(width: 170, alignment: .leading)
+                    .frame(width: 125, alignment: .leading)
 
                 Slider(
                     value: $viewModel.balloonSliderMB,
                     in: 160...Double(viewModel.vmManager.config.memorySizeMB),
                     step: 10
                 )
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 180)
 
-                Button("Apply Balloon") { viewModel.applyBalloonTarget() }
+                Button("Apply") { viewModel.applyBalloonTarget() }
                     .disabled(viewModel.vmManager.stateDescription != "running")
+            }
 
+            HStack(spacing: 16) {
+                Text("Cage A (IN): \(viewModel.cageALastProbe)")
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                Text("Cage B (US): \(viewModel.cageBLastProbe)")
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                Spacer()
                 Text(viewModel.statusBanner)
                     .font(.caption)
                     .foregroundStyle(.secondary)

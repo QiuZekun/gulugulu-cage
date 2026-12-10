@@ -17,7 +17,7 @@ public struct EngineVMConfiguration: Sendable {
         cpuCount: Int = 2,
         memorySizeMB: UInt64 = 512,
         enableGraphics: Bool = true,
-        kernelCommandLine: String = "init=/sbin/spike-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable=1"
+        kernelCommandLine: String = "init=/sbin/spike-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
     ) {
         self.kernelURL = kernelURL
         self.initrdURL = initrdURL
