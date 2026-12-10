@@ -28,7 +28,7 @@
 
 > **交付价值**：做完这一阶段，**你当天就可以把真实的印度/美国 Google 账号安全登进去日常刷 `gemini.google.com` 稳定养号了**，多开内存比 Claude-Cage 省 75%！
 
-- [ ] **Step 1.1：构建极简可复现的 `gulugulu-engine` 基础系统镜像脚本**
+- [x] **Step 1.1：构建极简可复现的 `gulugulu-engine` 基础系统镜像脚本**
   - 在 `guest-image/` 下编写自动化构建脚本，裁剪精简版 Debian Minimal `arm64`（剔除所有冗余后台服务），预装轻量 Wayland 合成器、Chromium、中文字体、`fcitx5-pinyin` 中文输入法及基础运行库，使用 `zstd` 压缩控制在 ~350-450MB。
   - **验收标准**：脚本可一键产出标准引擎镜像，冷启动至 Wayland 就绪耗时 < 4 秒。
 
