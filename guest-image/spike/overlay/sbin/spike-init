@@ -11,7 +11,7 @@ mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
-mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=32m
+mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=128m
 mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
 mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
 

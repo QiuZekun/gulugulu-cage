@@ -18,7 +18,7 @@
   - 在该测试底座内创建 `netns-a`（绑定代理 A）与 `netns-b`（绑定代理 B），流量经 `tun` + `vsock` 转发至宿主机用户态代理通道，Root Namespace 保持零公网路由。
   - **验收标准**：`netns-a` 与 `netns-b` 同时请求 `ifconfig.me` 与 DNS 检测接口，分别精准显示各自代理的国家 IP 与远端 DNS；拔掉代理 A 后，`netns-a` 瞬间 100% 断网，绝不回退宿主机英国宽带 IP，且丝毫不影响 `netns-b` 正常上网。
 
-- [ ] **Step 0.3：验证「`VZVirtualMachineView` 高清 Chromium + 多工作区 0.1s 瞬切」PoC**
+- [x] **Step 0.3：验证「`VZVirtualMachineView` 高清 Chromium + 多工作区 0.1s 瞬切」PoC**
   - 在底座内跑起极简无边框 Wayland 合成器，分别在 `netns-a` 和 `netns-b`（外加各自独立的 `mntns` 挂载不同 `/etc/localtime` 时区）里各拉起一个 Chromium 打开 `gemini.google.com` 与 `browserleaks.com`。
   - **验收标准**：SwiftUI 窗口拖拽缩放时 Chromium 自动适配 Retina 高清分辨率、60fps 滚动顺畅；通过 `vsock` 发指令在两个工作区之间切换耗时 < 100ms，且两边浏览器检测到的时区、IP、WebRTC、Geolocation 封禁状态 100% 符合预期。
 
