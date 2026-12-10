@@ -1,0 +1,34 @@
+#!/bin/sh
+# Gulugulu Cage Spike - Minimal PID 1 init (replaces systemd for fast cold boot & low RAM)
+set -eu
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys  || mount -t sysfs sysfs /sys
+mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev
+
+mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp
+mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
+mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
+mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=32m
+mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
+
+hostname gulugulu-spike || true
+
+# Explicitly load required loadable modules (=m in Debian 6.12 linux-image-arm64)
+modprobe -a virtio_balloon vmw_vsock_virtio_transport virtio_gpu tun || true
+
+# Lock down AF_VSOCK cross-namespace isolation (Linux 6.12+)
+if [ -w /proc/sys/net/vsock/ns_mode ]; then
+    printf 'local' > /proc/sys/net/vsock/ns_mode
+fi
+
+# Bring up loopback only (VM is configured with zero external/NAT NICs)
+ip link set lo up || true
+
+echo "[spike-init] kernel=$(uname -r) ready; launching spike-agent on vsock:5000"
+
+# Replace shell with spike-agent as PID 1 so idle userland has only 1 process
+exec /usr/local/bin/spike-agent --pid1

@@ -10,7 +10,7 @@
 >
 > **技术落地设计文档**：详见 [docs/SPIKE.md](./SPIKE.md)（含本机免 Xcode 构建签名流水线、Debian 6.12 `arm64` 极简底座裁剪、双 `netns` + 内置双 Mock / 真实代理验证架构及 `< 100ms` Wayland 瞬切方案）。
 
-- [ ] **Step 0.1：初始化 Swift 6 + SwiftUI 最小宿主工程与虚拟化签名**
+- [x] **Step 0.1：初始化 Swift 6 + SwiftUI 最小宿主工程与虚拟化签名**
   - 建立 macOS 14.0+ (`arm64`) 工程，配好 `com.apple.security.virtualization` Entitlements 与 `Makefile` 本地一键自签名构建脚本。
   - **验收标准**：成功拉起一个不带默认 NAT 网卡的最小 `linux_arm64` 测试内核，开启 `VZVirtioTraditionalMemoryBalloonDeviceConfiguration`，确认宿主机空载新增内存稳定在 ~200MB 左右。
 

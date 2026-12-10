@@ -1,0 +1,281 @@
+import Foundation
+@preconcurrency import Virtualization
+
+public struct EngineVMConfiguration: Sendable {
+    public var kernelURL: URL
+    public var initrdURL: URL
+    public var rootfsURL: URL
+    public var cpuCount: Int
+    public var memorySizeMB: UInt64
+    public var enableGraphics: Bool
+    public var kernelCommandLine: String
+
+    public init(
+        kernelURL: URL,
+        initrdURL: URL,
+        rootfsURL: URL,
+        cpuCount: Int = 2,
+        memorySizeMB: UInt64 = 512,
+        enableGraphics: Bool = true,
+        kernelCommandLine: String = "init=/sbin/spike-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable=1"
+    ) {
+        self.kernelURL = kernelURL
+        self.initrdURL = initrdURL
+        self.rootfsURL = rootfsURL
+        self.cpuCount = cpuCount
+        self.memorySizeMB = memorySizeMB
+        self.enableGraphics = enableGraphics
+        self.kernelCommandLine = kernelCommandLine
+    }
+
+    public static func defaultGuestArtifacts(baseDirectory: URL) -> EngineVMConfiguration {
+        let guestDir = baseDirectory.appendingPathComponent(".build/guest", isDirectory: true)
+        return EngineVMConfiguration(
+            kernelURL: guestDir.appendingPathComponent("vmlinuz"),
+            initrdURL: guestDir.appendingPathComponent("initrd.img"),
+            rootfsURL: guestDir.appendingPathComponent("rootfs.ext4")
+        )
+    }
+}
+
+public enum EngineVMError: Error, LocalizedError {
+    case virtualizationUnsupported
+    case missingArtifact(String)
+    case vmNotInitialized
+    case missingBalloonDevice
+
+    public var errorDescription: String? {
+        switch self {
+        case .virtualizationUnsupported:
+            return "VZVirtualMachine.isSupported is false on this host"
+        case .missingArtifact(let path):
+            return "Missing guest image artifact at \(path) (run `make build-guest` first)"
+        case .vmNotInitialized:
+            return "VZVirtualMachine has not been initialized"
+        case .missingBalloonDevice:
+            return "VZVirtioTraditionalMemoryBalloonDevice is not attached"
+        }
+    }
+}
+
+/// Manages the shared Linux micro-VM lifecycle, strict zero-NAT hardware posture,
+/// serial console log capture, and Virtio traditional memory balloon target control.
+@MainActor
+public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
+    @Published public private(set) var virtualMachine: VZVirtualMachine?
+    @Published public private(set) var stateDescription: String = "stopped"
+    @Published public private(set) var configuredNetworkDeviceCount: Int = 0
+    @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
+    @Published public private(set) var consoleLines: [String] = []
+
+    public let config: EngineVMConfiguration
+
+    private var consoleOutputReadPipe: Pipe?
+    private var consoleInputWritePipe: Pipe?
+    private var bootInstant: ContinuousClock.Instant?
+
+    public init(config: EngineVMConfiguration) {
+        self.config = config
+        self.targetBalloonMemoryMB = config.memorySizeMB
+        super.init()
+    }
+
+    public func buildVirtualMachine() throws -> VZVirtualMachine {
+        guard VZVirtualMachine.isSupported else {
+            throw EngineVMError.virtualizationUnsupported
+        }
+
+        for url in [config.kernelURL, config.initrdURL, config.rootfsURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw EngineVMError.missingArtifact(url.path)
+            }
+        }
+
+        let vzConfig = VZVirtualMachineConfiguration()
+        vzConfig.cpuCount = max(
+            VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+            min(config.cpuCount, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        )
+
+        let requestedBytes = config.memorySizeMB * 1024 * 1024
+        vzConfig.memorySize = max(
+            VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+            min(requestedBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+        )
+
+        let bootLoader = VZLinuxBootLoader(kernelURL: config.kernelURL)
+        bootLoader.initialRamdiskURL = config.initrdURL
+        bootLoader.commandLine = config.kernelCommandLine
+        vzConfig.bootLoader = bootLoader
+
+        // Core security baseline: ZERO network devices (no NAT, no bridged NIC)
+        vzConfig.networkDevices = []
+        self.configuredNetworkDeviceCount = vzConfig.networkDevices.count
+
+        // Serial console capture pipe (hvc0)
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        self.consoleOutputReadPipe = outPipe
+        self.consoleInputWritePipe = inPipe
+
+        let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serialPort.attachment = VZFileHandleSerialPortAttachment(
+            fileHandleForReading: inPipe.fileHandleForReading,
+            fileHandleForWriting: outPipe.fileHandleForWriting
+        )
+        vzConfig.serialPorts = [serialPort]
+        installConsoleReader(pipe: outPipe)
+
+        // Virtio block rootfs (/dev/vda)
+        let diskAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: config.rootfsURL,
+            readOnly: false
+        )
+        let blockDevice = VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
+        vzConfig.storageDevices = [blockDevice]
+
+        // Virtio socket bus (sole host <-> guest communication channel)
+        vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+
+        // Virtio entropy for fast kernel & TLS RNG initialization
+        vzConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+
+        // Virtio traditional memory balloon for dynamic host RAM reclamation
+        vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // Optional Virtio-GPU + input peripherals (used in GUI & Step 0.3 modes)
+        if config.enableGraphics {
+            let gpu = VZVirtioGraphicsDeviceConfiguration()
+            gpu.scanouts = [
+                VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1920, heightInPixels: 1200)
+            ]
+            vzConfig.graphicsDevices = [gpu]
+            vzConfig.keyboards = [VZUSBKeyboardConfiguration()]
+            vzConfig.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+        }
+
+        try vzConfig.validate()
+
+        let vm = VZVirtualMachine(configuration: vzConfig, queue: .main)
+        vm.delegate = self
+        self.virtualMachine = vm
+        self.targetBalloonMemoryMB = vzConfig.memorySize / (1024 * 1024)
+        self.stateDescription = "ready"
+        return vm
+    }
+
+    @discardableResult
+    public func start() async throws -> ContinuousClock.Instant {
+        let vm: VZVirtualMachine
+        if let existing = self.virtualMachine {
+            vm = existing
+        } else {
+            vm = try buildVirtualMachine()
+        }
+
+        let startInstant = ContinuousClock.now
+        self.bootInstant = startInstant
+        self.stateDescription = "starting"
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            vm.start { result in
+                continuation.resume(with: result)
+            }
+        }
+
+        self.stateDescription = "running"
+        return startInstant
+    }
+
+    public func setBalloonTargetMemory(megabytes: UInt64) throws {
+        guard let vm = self.virtualMachine else {
+            throw EngineVMError.vmNotInitialized
+        }
+        guard let balloon = vm.memoryBalloonDevices
+            .compactMap({ $0 as? VZVirtioTraditionalMemoryBalloonDevice })
+            .first
+        else {
+            throw EngineVMError.missingBalloonDevice
+        }
+
+        let clampedMB = max(128, min(megabytes, config.memorySizeMB))
+        balloon.targetVirtualMachineMemorySize = clampedMB * 1024 * 1024
+        self.targetBalloonMemoryMB = clampedMB
+    }
+
+    public func currentBalloonTargetMemoryMB() -> UInt64? {
+        guard let vm = self.virtualMachine,
+              let balloon = vm.memoryBalloonDevices
+                .compactMap({ $0 as? VZVirtioTraditionalMemoryBalloonDevice })
+                .first
+        else {
+            return nil
+        }
+        return balloon.targetVirtualMachineMemorySize / (1024 * 1024)
+    }
+
+    public func stop() async {
+        guard let vm = self.virtualMachine else { return }
+        if vm.state == .running || vm.state == .starting {
+            if vm.canRequestStop {
+                _ = try? vm.requestStop()
+            }
+            if vm.canStop {
+                try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    vm.stop { error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume(returning: ())
+                        }
+                    }
+                }
+            }
+        }
+        cleanupPipes()
+        self.stateDescription = "stopped"
+    }
+
+    private func cleanupPipes() {
+        consoleOutputReadPipe?.fileHandleForReading.readabilityHandler = nil
+        consoleOutputReadPipe = nil
+        consoleInputWritePipe = nil
+    }
+
+    private func installConsoleReader(pipe: Pipe) {
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else {
+                return
+            }
+            let lines = chunk
+                .split(whereSeparator: \.isNewline)
+                .map { String($0) }
+                .filter { !$0.isEmpty }
+            guard !lines.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.consoleLines.append(contentsOf: lines)
+                if self.consoleLines.count > 200 {
+                    self.consoleLines.removeFirst(self.consoleLines.count - 200)
+                }
+            }
+        }
+    }
+
+    // MARK: - VZVirtualMachineDelegate
+
+    nonisolated public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        Task { @MainActor [weak self] in
+            self?.cleanupPipes()
+            self?.stateDescription = "stopped"
+        }
+    }
+
+    nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: any Error) {
+        Task { @MainActor [weak self] in
+            self?.cleanupPipes()
+            self?.stateDescription = "error: \(error.localizedDescription)"
+        }
+    }
+}
