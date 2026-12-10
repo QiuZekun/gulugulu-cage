@@ -16,12 +16,14 @@ struct HeadlessVerifyOptions: Sendable {
     var checkpointDir: URL? = nil
     var reportJSONPath: URL? = nil
 
-    // Step 0.2 options
+    // Step 0.2 / 0.3 options
     var liveMode: Bool = false
     var cageAProxyURL: String? = nil
     var cageBProxyURL: String? = nil
     var remoteDNSHost: String = "8.8.8.8"
     var requestsPerCage: Int = 20
+    var switchIterations: Int = 20
+    var explicitMemoryFlag: Bool = false
 
     static func parse(arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment) -> HeadlessVerifyOptions {
         var cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
@@ -49,6 +51,7 @@ struct HeadlessVerifyOptions: Sendable {
                 idx += 1
             case "--memory-mb" where idx + 1 < arguments.count:
                 opts.memoryMB = UInt64(arguments[idx + 1]) ?? opts.memoryMB
+                opts.explicitMemoryFlag = true
                 idx += 1
             case "--idle-balloon-mb" where idx + 1 < arguments.count:
                 opts.idleBalloonMB = UInt64(arguments[idx + 1])
@@ -82,6 +85,9 @@ struct HeadlessVerifyOptions: Sendable {
                 idx += 1
             case "--requests-per-cage" where idx + 1 < arguments.count:
                 opts.requestsPerCage = max(1, Int(arguments[idx + 1]) ?? opts.requestsPerCage)
+                idx += 1
+            case "--switch-iterations" where idx + 1 < arguments.count:
+                opts.switchIterations = max(2, Int(arguments[idx + 1]) ?? opts.switchIterations)
                 idx += 1
             default:
                 break
@@ -149,6 +155,52 @@ struct Step02VerificationReport: Codable, Sendable {
     let killSwitchCageAFailures: [GuestCageExecResponse]
     let killSwitchCageBSurvivors: [CageHTTPProbeRecord]
     let upstreamOutageCageAFailures: [GuestCageExecResponse]
+    let gatewayMetrics: [CageGatewayMetrics]
+    let mockProxyAMetrics: LocalMockProxyMetrics?
+    let mockProxyBMetrics: LocalMockProxyMetrics?
+}
+
+struct WorkspaceSwitchSample: Codable, Sendable {
+    let index: Int
+    let target: String
+    let endToEndRttMs: Double
+    let guestSwitchMs: Double
+    let ipcConnectCount: Int
+    let ipcRequestCount: Int
+}
+
+struct WorkspaceSwitchStats: Codable, Sendable {
+    let count: Int
+    let minRttMs: Double
+    let medianRttMs: Double
+    let p95RttMs: Double
+    let p99RttMs: Double
+    let maxRttMs: Double
+    let medianGuestSwitchMs: Double
+}
+
+struct Step03VerificationReport: Codable, Sendable {
+    let mode: String
+    let pid: Int32
+    let vmServicePID: Int32?
+    let configuredMemoryMB: UInt64
+    let configuredNetworkDevices: Int
+    let coldBootReadySeconds: Double
+    let guestKernel: String
+    let launchGUI: GuestLaunchGUICagesResponse
+    let scale1xCheck: GuestDisplayScaleResponse
+    let scale2xCheck: GuestDisplayScaleResponse
+    let switchSamples: [WorkspaceSwitchSample]
+    let switchStats: WorkspaceSwitchStats
+    let guiProbe: GuestGUIProbeResponse
+    let dnsProbeCageA: GuestCageExecResponse
+    let dnsProbeCageB: GuestCageExecResponse
+    let liveExitProbeCageA: GuestCageExecResponse?
+    let liveExitProbeCageB: GuestCageExecResponse?
+    let dualChromiumHostMemory: HostMemorySample
+    let dualChromiumGuestMemInfoKB: GuestMemInfoKB
+    let balloonTargetAfterShrinkMB: UInt64
+    let postBalloonGuestMemInfoKB: GuestMemInfoKB
     let gatewayMetrics: [CageGatewayMetrics]
     let mockProxyAMetrics: LocalMockProxyMetrics?
     let mockProxyBMetrics: LocalMockProxyMetrics?
@@ -730,6 +782,303 @@ enum HeadlessStep02Verifier {
     }
 }
 
+@MainActor
+enum HeadlessStep03Verifier {
+    static func run(options: HeadlessVerifyOptions) async -> Int32 {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let modeLabel = options.liveMode ? "live" : "mock"
+        let configuredMemMB: UInt64 = options.explicitMemoryFlag ? options.memoryMB : 2048
+        print("==> [GuluguluSpikeApp] Headless Step 0.3 verification (mode=\(modeLabel), RAM=\(configuredMemMB)MB, PID=\(pid))")
+        fflush(stdout)
+
+        var vmConfig = EngineVMConfiguration.defaultGUIGuestArtifacts(
+            baseDirectory: options.repoRoot,
+            memorySizeMB: configuredMemMB
+        )
+        if options.verboseBoot {
+            vmConfig.kernelCommandLine = "init=/sbin/spike-init console=hvc0 earlycon root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 loglevel=7 ipv6.disable_ipv6=1"
+        }
+
+        let manager = EngineVMManager(config: vmConfig)
+        let vsock = VsockControlClient()
+        let proxyMux = CageProxyMultiplexer()
+
+        var mockServerA: LocalMockSocksServer?
+        var mockServerB: LocalMockSocksServer?
+
+        defer {
+            vsock.closePersistentConnections()
+            mockServerA?.stop()
+            mockServerB?.stop()
+        }
+
+        do {
+            let endpointA: UpstreamProxyEndpoint
+            let endpointB: UpstreamProxyEndpoint
+
+            if options.liveMode {
+                guard let rawA = options.cageAProxyURL, !rawA.isEmpty,
+                      let rawB = options.cageBProxyURL, !rawB.isEmpty
+                else {
+                    fputs("FAIL: --live mode requires CAGE_A_PROXY and CAGE_B_PROXY (or --cage-a-proxy / --cage-b-proxy)\n", stderr)
+                    return 2
+                }
+                endpointA = try UpstreamProxyEndpoint.parse(rawA)
+                endpointB = try UpstreamProxyEndpoint.parse(rawB)
+            } else {
+                let srvA = LocalMockSocksServer(identity: .indiaProxyA)
+                let srvB = LocalMockSocksServer(identity: .usProxyB)
+                let portA = try srvA.start()
+                let portB = try srvB.start()
+                mockServerA = srvA
+                mockServerB = srvB
+                endpointA = try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portA)")
+                endpointB = try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portB)")
+                print("==> [MockProxies] MockProxy-A (IN) on 127.0.0.1:\(portA) | MockProxy-B (US) on 127.0.0.1:\(portB)")
+                fflush(stdout)
+            }
+
+            let vm = try manager.buildVirtualMachine()
+            guard manager.configuredNetworkDeviceCount == 0 else {
+                fputs("FAIL: expected 0 VZ network devices, found \(manager.configuredNetworkDeviceCount)\n", stderr)
+                return 2
+            }
+
+            let t0 = try await manager.start()
+
+            try proxyMux.attach(
+                bindings: [
+                    CageProxyBinding(
+                        cageID: "cage-a",
+                        vsockPort: CageProxyMultiplexer.defaultCageAVsockPort,
+                        gatewayDNSIPv4: "198.18.0.1",
+                        remoteDNSHost: options.remoteDNSHost,
+                        remoteDNSPort: 53,
+                        upstream: endpointA
+                    ),
+                    CageProxyBinding(
+                        cageID: "cage-b",
+                        vsockPort: CageProxyMultiplexer.defaultCageBVsockPort,
+                        gatewayDNSIPv4: "198.18.0.5",
+                        remoteDNSHost: options.remoteDNSHost,
+                        remoteDNSPort: 53,
+                        upstream: endpointB
+                    )
+                ],
+                to: vm
+            )
+
+            let ready = try await vsock.waitUntilReady(on: vm, bootStart: t0, timeoutSeconds: 10.0)
+            print(
+                String(
+                    format: "==> [Boot] vsock:5000 ready in %.3fs (kernel=%@, dev_dri=%@)",
+                    ready.coldBootSeconds,
+                    ready.status.kernel,
+                    String(ready.status.dev_dri)
+                )
+            )
+            fflush(stdout)
+
+            // 1. Launch seatd + borderless Sway + wp-security-context-v1 + 5-NS Dual Sandboxed Chromiums
+            print("==> [GUI] Launching seatd + Sway + 5-Namespace Dual Chromium (cage uid=1000, USER_NS sandbox)...")
+            fflush(stdout)
+            let launchRes = try await vsock.launchGUICages(
+                scale: 2.0,
+                live: options.liveMode,
+                initialWorkspace: "cage-a",
+                timeoutSeconds: options.liveMode ? 45.0 : 30.0,
+                on: vm
+            )
+            print(
+                String(
+                    format: "==> [GUI] Dual Chromium mapped in %.1f ms (sway_pid=%d, seatd_pid=%d, active=%@)",
+                    launchRes.launch_elapsed_ms ?? 0.0,
+                    launchRes.sway_pid ?? -1,
+                    launchRes.seatd_pid ?? -1,
+                    launchRes.active_workspace ?? "?"
+                )
+            )
+            fflush(stdout)
+
+            // Allow initial page script (inspect.cage.test or live sites) a brief beat to settle
+            try await Task.sleep(for: .milliseconds(options.liveMode ? 2500 : 600))
+
+            // 2. Verify dynamic Retina scale synchronization (1.0x <-> 2.0x)
+            let scale1x = try await vsock.setDisplayScale(1.0, on: vm)
+            let scale2x = try await vsock.setDisplayScale(2.0, on: vm)
+
+            // 3. Execute 20 consecutive cage-a <-> cage-b workspace switches over persistent vsock + i3-ipc
+            let switchCount = options.switchIterations
+            try await vsock.warmFastControlChannel(on: vm)
+            var samples: [WorkspaceSwitchSample] = []
+            samples.reserveCapacity(switchCount)
+
+            for idx in 0..<switchCount {
+                let target = (idx % 2 == 0) ? "cage-b" : "cage-a"
+                let timed = try await vsock.switchWorkspace(to: target, on: vm)
+                samples.append(
+                    WorkspaceSwitchSample(
+                        index: idx + 1,
+                        target: target,
+                        endToEndRttMs: timed.rttMilliseconds,
+                        guestSwitchMs: timed.value.guest_switch_ms ?? 0.0,
+                        ipcConnectCount: timed.value.ipc_connect_count ?? 0,
+                        ipcRequestCount: timed.value.ipc_request_count ?? 0
+                    )
+                )
+            }
+
+            let stats = computeSwitchStats(samples: samples)
+            print(
+                String(
+                    format: "==> [Switch x%d] End-to-End RTT: min=%.2fms, median=%.2fms, P95=%.2fms, P99=%.2fms, max=%.2fms (Guest Sway median=%.2fms)",
+                    stats.count,
+                    stats.minRttMs,
+                    stats.medianRttMs,
+                    stats.p95RttMs,
+                    stats.p99RttMs,
+                    stats.maxRttMs,
+                    stats.medianGuestSwitchMs
+                )
+            )
+            fflush(stdout)
+
+            // 4. Deep audit of 5 namespaces, non-root USER_NS sandbox, Wayland security-context, Sway windows & live Chromium CDP/policies
+            print("==> [Audit] Probing 5-Namespace inodes, Wayland security-context, V8 Intl/Language & chrome://policy...")
+            fflush(stdout)
+            let guiProbe = try await vsock.probeGUICages(live: options.liveMode, on: vm)
+
+            let dnsArgv: [String] = options.liveMode
+                ? ["dig", "+short", "+time=5", "+tries=1", "TXT", "o-o.myaddr.l.google.com"]
+                : ["dig", "+short", "+time=2", "+tries=1", "TXT", "pop.dns.cage.test"]
+            let dnsProbeA = try await vsock.execInCage(netns: "netns-a", argv: dnsArgv, timeoutSeconds: 8.0, on: vm).value
+            let dnsProbeB = try await vsock.execInCage(netns: "netns-b", argv: dnsArgv, timeoutSeconds: 8.0, on: vm).value
+
+            var liveExitA: GuestCageExecResponse? = nil
+            var liveExitB: GuestCageExecResponse? = nil
+            if options.liveMode {
+                liveExitA = try await vsock.execInCage(
+                    netns: "netns-a",
+                    argv: ["curl", "-fsS", "--max-time", "10", "https://ipinfo.io/json"],
+                    timeoutSeconds: 12.0,
+                    on: vm
+                ).value
+                liveExitB = try await vsock.execInCage(
+                    netns: "netns-b",
+                    argv: ["curl", "-fsS", "--max-time", "10", "https://ipinfo.io/json"],
+                    timeoutSeconds: 12.0,
+                    on: vm
+                ).value
+            }
+
+            // 5. Sample active dual-Chromium Host phys_footprint & Guest /proc/meminfo
+            let activeGuestStatus = try await vsock.ping(on: vm).value
+            let activeHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
+            print(
+                String(
+                    format: "==> [Footprint] Dual-Chromium Host phys_footprint=%.2f MB (App=%.2f MB + VZ[pid=%d]=%.2f MB) | Guest MemUsed=%.1f / %.0f MB",
+                    activeHostMem.totalPhysFootprintMB,
+                    activeHostMem.appPhysFootprintMB,
+                    activeHostMem.vmServicePID ?? -1,
+                    activeHostMem.vmServicePhysFootprintMB,
+                    activeGuestStatus.meminfo_kb.memUsedMB,
+                    activeGuestStatus.meminfo_kb.memTotalMB
+                )
+            )
+            fflush(stdout)
+
+            try await CheckpointSync.sync(name: "1_gui_verified", dir: options.checkpointDir)
+
+            // 6. Verify Virtio-Balloon dynamic reclamation in 2048MB GUI mode
+            let usedGuestMB = UInt64(ceil(activeGuestStatus.meminfo_kb.memUsedMB))
+            let balloonTarget = min(configuredMemMB, max(512, usedGuestMB + 256))
+            try manager.setBalloonTargetMemory(megabytes: balloonTarget)
+            try await Task.sleep(for: .milliseconds(500))
+            let postBalloonGuest = try await vsock.ping(on: vm).value
+
+            let report = Step03VerificationReport(
+                mode: modeLabel,
+                pid: pid,
+                vmServicePID: activeHostMem.vmServicePID,
+                configuredMemoryMB: configuredMemMB,
+                configuredNetworkDevices: manager.configuredNetworkDeviceCount,
+                coldBootReadySeconds: ready.coldBootSeconds,
+                guestKernel: ready.status.kernel,
+                launchGUI: launchRes,
+                scale1xCheck: scale1x,
+                scale2xCheck: scale2x,
+                switchSamples: samples,
+                switchStats: stats,
+                guiProbe: guiProbe,
+                dnsProbeCageA: dnsProbeA,
+                dnsProbeCageB: dnsProbeB,
+                liveExitProbeCageA: liveExitA,
+                liveExitProbeCageB: liveExitB,
+                dualChromiumHostMemory: activeHostMem,
+                dualChromiumGuestMemInfoKB: activeGuestStatus.meminfo_kb,
+                balloonTargetAfterShrinkMB: balloonTarget,
+                postBalloonGuestMemInfoKB: postBalloonGuest.meminfo_kb,
+                gatewayMetrics: proxyMux.allMetrics(),
+                mockProxyAMetrics: mockServerA?.metrics(),
+                mockProxyBMetrics: mockServerB?.metrics()
+            )
+
+            if let reportURL = options.reportJSONPath {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(report)
+                try FileManager.default.createDirectory(
+                    at: reportURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: reportURL, options: .atomic)
+            }
+
+            proxyMux.detachAll()
+            await vsock.requestGuestShutdown(on: vm)
+            try? await Task.sleep(for: .milliseconds(150))
+            await manager.stop()
+            return 0
+        } catch {
+            fputs("FAIL: \(error.localizedDescription)\n", stderr)
+            if !manager.consoleLines.isEmpty {
+                fputs("--- Guest Console Output ---\n", stderr)
+                for line in manager.consoleLines {
+                    fputs("\(line)\n", stderr)
+                }
+            }
+            proxyMux.detachAll()
+            await manager.stop()
+            return 1
+        }
+    }
+
+    private static func percentile(_ sorted: [Double], p: Double) -> Double {
+        guard !sorted.isEmpty else { return 0.0 }
+        if sorted.count == 1 { return sorted[0] }
+        let rank = (p / 100.0) * Double(sorted.count - 1)
+        let lo = Int(floor(rank))
+        let hi = Int(ceil(rank))
+        if lo == hi { return sorted[lo] }
+        let weight = rank - Double(lo)
+        return sorted[lo] * (1.0 - weight) + sorted[hi] * weight
+    }
+
+    private static func computeSwitchStats(samples: [WorkspaceSwitchSample]) -> WorkspaceSwitchStats {
+        let rtts = samples.map(\.endToEndRttMs).sorted()
+        let guestTimes = samples.map(\.guestSwitchMs).sorted()
+        return WorkspaceSwitchStats(
+            count: samples.count,
+            minRttMs: rtts.first ?? 0.0,
+            medianRttMs: percentile(rtts, p: 50.0),
+            p95RttMs: percentile(rtts, p: 95.0),
+            p99RttMs: percentile(rtts, p: 99.0),
+            maxRttMs: rtts.last ?? 0.0,
+            medianGuestSwitchMs: percentile(guestTimes, p: 50.0)
+        )
+    }
+}
+
 struct GuluguluSpikeGUIApp: App {
     private let repoRoot: URL
 
@@ -739,7 +1088,7 @@ struct GuluguluSpikeGUIApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Gulugulu Cage - Spike 0.2") {
+        WindowGroup("Gulugulu Cage - Spike 0.3") {
             SpikeWorkbenchView(repoRoot: repoRoot)
         }
     }
@@ -748,7 +1097,14 @@ struct GuluguluSpikeGUIApp: App {
 @main
 enum SpikeAppEntrypoint {
     static func main() {
-        if CommandLine.arguments.contains("--headless-verify-0.2") {
+        if CommandLine.arguments.contains("--headless-verify-0.3") {
+            let options = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
+            Task { @MainActor in
+                let code = await HeadlessStep03Verifier.run(options: options)
+                Darwin.exit(code)
+            }
+            dispatchMain()
+        } else if CommandLine.arguments.contains("--headless-verify-0.2") {
             let options = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
             Task { @MainActor in
                 let code = await HeadlessStep02Verifier.run(options: options)

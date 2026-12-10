@@ -426,9 +426,38 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         }
         guard !reqBuf.isEmpty else { return }
 
+        let rawReq = String(bytes: reqBuf, encoding: .isoLatin1) ?? ""
+        let firstLine = rawReq.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let reqParts = firstLine.split(separator: " ")
+        let rawPath = reqParts.count >= 2 ? String(reqParts[1]) : "/json"
+        let cleanPath = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+
+        if cleanPath == "/favicon.ico" {
+            let header =
+                "HTTP/1.1 204 No Content\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            _ = Self.writeAll(fd: fd, bytes: Array(header.utf8))
+            return
+        }
+
         lock.lock()
         httpIdentityResponses += 1
         lock.unlock()
+
+        if cleanPath == "/" || cleanPath == "/inspect" || cleanPath == "/index.html" {
+            let htmlData = Data(buildSelfTestHTML().utf8)
+            let header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n" +
+                "Content-Length: \(htmlData.count)\r\n\r\n"
+            var out = Array(header.utf8)
+            out.append(contentsOf: htmlData)
+            _ = Self.writeAll(fd: fd, bytes: out)
+            return
+        }
 
         let payload = HTTPIdentityPayload(
             cage_route: identity.cage_route,
@@ -442,6 +471,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         let header =
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/json\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n" +
             "Content-Length: \(bodyData.count)\r\n\r\n"
@@ -449,6 +479,215 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         var out = Array(header.utf8)
         out.append(contentsOf: bodyData)
         _ = Self.writeAll(fd: fd, bytes: out)
+    }
+
+    private func buildSelfTestHTML() -> String {
+        let flag = identity.country == "IN" ? "🇮🇳" : (identity.country == "US" ? "🇺🇸" : "🌐")
+        let accent = identity.country == "IN" ? "#ff9933" : "#3b82f6"
+        let regionTitle = identity.country == "IN"
+            ? "Cage A — India Locked Environment (孟买锁区笼)"
+            : "Cage B — United States Locked Environment (美西锁区笼)"
+
+        return """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1" />
+          <title>\(flag) Gulugulu Cage Self-Test (\(identity.country))</title>
+          <style>
+            :root { color-scheme: dark; }
+            * { box-sizing: border-box; }
+            body {
+              margin: 0;
+              padding: 24px 28px 64px;
+              font-family: -apple-system, BlinkMacSystemFont, "Liberation Sans", "Noto Sans CJK SC", sans-serif;
+              background: #0d1117;
+              color: #e6edf3;
+              line-height: 1.5;
+            }
+            .banner {
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              padding: 18px 22px;
+              border-radius: 14px;
+              background: linear-gradient(135deg, rgba(255,255,255,0.06), rgba(255,255,255,0.02));
+              border: 1px solid \(accent);
+              margin-bottom: 20px;
+            }
+            .banner h1 { margin: 0; font-size: 21px; font-weight: 700; }
+            .subtitle { color: #8b949e; font-size: 13px; margin-top: 4px; }
+            .pill {
+              padding: 6px 14px;
+              border-radius: 999px;
+              font-weight: 700;
+              font-size: 13px;
+              background: rgba(46, 160, 67, 0.2);
+              color: #3fb950;
+              border: 1px solid rgba(63, 185, 80, 0.45);
+            }
+            .grid {
+              display: grid;
+              grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+              gap: 14px;
+            }
+            .card {
+              padding: 16px 18px;
+              border-radius: 12px;
+              background: #161b22;
+              border: 1px solid #30363d;
+            }
+            .label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #8b949e; }
+            .val {
+              margin-top: 6px;
+              font-family: ui-monospace, "Liberation Mono", monospace;
+              font-size: 15px;
+              font-weight: 600;
+              color: #f0f6fc;
+              word-break: break-all;
+            }
+            .ok { color: #3fb950; }
+            pre {
+              margin-top: 18px;
+              padding: 14px 16px;
+              border-radius: 10px;
+              background: #010409;
+              border: 1px solid #30363d;
+              font-size: 12.5px;
+              overflow-x: auto;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="banner">
+            <div>
+              <h1>\(flag) \(regionTitle)</h1>
+              <div class="subtitle">高清 Retina 与中文字体渲染自检 · 五重 Linux Namespace + Wayland wp-security-context-v1 硬隔离</div>
+            </div>
+            <div class="pill" id="overall-badge">LOCKED · \(identity.country)</div>
+          </div>
+
+          <div class="grid">
+            <div class="card">
+              <div class="label">Proxy Exit IP &amp; Country</div>
+              <div class="val ok" id="val-ip">\(identity.ip) (\(identity.country) · \(identity.cage_route))</div>
+            </div>
+            <div class="card">
+              <div class="label">Remote TCP-DNS POP</div>
+              <div class="val ok" id="val-dns">\(identity.dns_pop) (UDP:53 → TCP:53)</div>
+            </div>
+            <div class="card">
+              <div class="label">JS Intl TimeZone (/etc/localtime)</div>
+              <div class="val" id="val-tz">detecting...</div>
+            </div>
+            <div class="card">
+              <div class="label">navigator.language / languages</div>
+              <div class="val" id="val-lang">detecting...</div>
+            </div>
+            <div class="card">
+              <div class="label">HTML5 Geolocation Policy</div>
+              <div class="val" id="val-geo">checking...</div>
+            </div>
+            <div class="card">
+              <div class="label">WebRTC Non-Proxied UDP Policy</div>
+              <div class="val" id="val-webrtc">checking...</div>
+            </div>
+          </div>
+
+          <pre id="probe-json">Running in-browser isolation self-test...</pre>
+
+          <script>
+            (async () => {
+              const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+              const localClock = new Date().toString();
+              const lang = navigator.language;
+              const langs = Array.from(navigator.languages || []);
+
+              document.getElementById("val-tz").textContent = tz + " (" + localClock.split(" GMT")[0] + ")";
+              document.getElementById("val-lang").textContent = lang + " [" + langs.join(", ") + "]";
+
+              let geoPerm = "unknown";
+              try {
+                const p = await navigator.permissions.query({ name: "geolocation" });
+                geoPerm = p.state;
+              } catch (e) {
+                geoPerm = "error";
+              }
+              const geoCode = await new Promise((resolve) => {
+                if (!navigator.geolocation) return resolve(-1);
+                const t = setTimeout(() => resolve(3), 1200);
+                navigator.geolocation.getCurrentPosition(
+                  () => { clearTimeout(t); resolve(0); },
+                  (err) => { clearTimeout(t); resolve(err.code); },
+                  { timeout: 1000, maximumAge: 0 }
+                );
+              });
+              const geoEl = document.getElementById("val-geo");
+              geoEl.textContent = (geoPerm === "denied" || geoCode === 1)
+                ? "DENIED (perm=" + geoPerm + ", code=" + geoCode + ")"
+                : "UNEXPECTED (perm=" + geoPerm + ", code=" + geoCode + ")";
+              if (geoPerm === "denied") geoEl.classList.add("ok");
+
+              const candidates = await new Promise((resolve) => {
+                const list = [];
+                const ipv4Re = /\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b/;
+                try {
+                  const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:8.8.8.8:3478" }] });
+                  pc.createDataChannel("check");
+                  const finish = () => { try { pc.close(); } catch (_) {} resolve(list); };
+                  const t = setTimeout(finish, 700);
+                  pc.onicecandidate = (ev) => {
+                    if (ev.candidate && ev.candidate.candidate) {
+                      const c = ev.candidate.candidate;
+                      const parts = c.trim().split(/\\s+/);
+                      const addr = parts.length > 4 ? parts[4] : "";
+                      const isMdns = addr.endsWith(".local") && !ipv4Re.test(addr) && !addr.includes(":");
+                      if (!isMdns) list.push(c);
+                    } else if (!ev.candidate) { clearTimeout(t); finish(); }
+                  };
+                  pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => { clearTimeout(t); finish(); });
+                } catch (e) {
+                  resolve([]);
+                }
+              });
+              const rtcEl = document.getElementById("val-webrtc");
+              rtcEl.textContent = candidates.length === 0
+                ? "LOCKED (0 leaked IP / STUN candidates · disable_non_proxied_udp)"
+                : "LEAKED: " + candidates.join(" | ");
+              if (candidates.length === 0) rtcEl.classList.add("ok");
+
+              let whoami = {
+                cage_route: "\(identity.cage_route)",
+                country: "\(identity.country)",
+                ip: "\(identity.ip)",
+                dns_pop: "\(identity.dns_pop)"
+              };
+              try {
+                const r = await fetch("/json", { cache: "no-store" });
+                whoami = await r.json();
+              } catch (_) {}
+
+              const report = {
+                cage_route: whoami.cage_route,
+                country: whoami.country,
+                ip: whoami.ip,
+                dns_pop: whoami.dns_pop,
+                timezone: tz,
+                language: lang,
+                languages: langs,
+                geolocation_permission: geoPerm,
+                geolocation_error_code: geoCode,
+                webrtc_candidates: candidates,
+                device_pixel_ratio: window.devicePixelRatio
+              };
+              window.__GULUGULU_PROBE__ = report;
+              document.getElementById("probe-json").textContent = JSON.stringify(report, null, 2);
+            })();
+          </script>
+        </body>
+        </html>
+        """
     }
 
     private static func parseQuestionEnd(in packet: [UInt8], offset: Int) -> Int? {

@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """
-Gulugulu Cage Spike - Guest vsock control & netns orchestration daemon (Python 3 stdlib only).
+Gulugulu Cage Spike - Guest vsock control, netns routing & 5-namespace Wayland GUI orchestrator
+(Python 3 stdlib only; zero external runtime dependencies).
 
 Listens on AF_VSOCK port 5000 and serves newline-delimited JSON-RPC commands for:
 - Step 0.1: readiness, /proc/meminfo & NIC telemetry, page touch/release for Balloon testing, shutdown
 - Step 0.2: dual netns (netns-a / netns-b) setup, cross-netns tun_fd hosting via hev-socks5-tunnel,
   Root->Vsock dedicated per-cage SOCKS5 bridges (CID=2:5101 / CID=2:5102), per-cage nftables
   non-proxy UDP / QUIC instant rejection, seccomp AF_VSOCK lockdown inside cages, and verification probes.
+- Step 0.3: lazy seatd + borderless Sway startup, persistent UNIX Domain Socket binary i3-ipc client
+  (zero swaymsg forks, <5ms workspace switching), dynamic Retina display scale sync, per-cage
+  Wayland wp-security-context-v1 restricted sockets, 5-namespace (netns + mntns + utsns + pidns + ipcns)
+  non-root (cage uid=1000) Chromium launch with native CONFIG_USER_NS=y sandbox, and deep CDP/namespace probes.
 """
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import errno
 import gc
+import hashlib
 import json
 import mmap
 import os
+import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from typing import Any
 
 VSOCK_CONTROL_PORT = 5000
@@ -30,6 +41,9 @@ VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
 VMADDR_CID_HOST = getattr(socket, "VMADDR_CID_HOST", 2)
 AF_VSOCK_NUM = getattr(socket, "AF_VSOCK", 40)
 LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC
+
+CAGE_UID = 1000
+CAGE_GID = 1000
 
 # Linux aarch64 seccomp-bpf constants
 PR_SET_NO_NEW_PRIVS = 38
@@ -39,6 +53,19 @@ AUDIT_ARCH_AARCH64 = 0xC00000B7
 NR_SOCKET_AARCH64 = 198
 SECCOMP_RET_ALLOW = 0x7FFF0000
 SECCOMP_RET_ERRNO_EPERM = 0x00050000 | errno.EPERM
+
+# Sway / i3 binary IPC framing constants
+I3_IPC_MAGIC = b"i3-ipc"
+I3_IPC_HEADER = struct.Struct("<6sII")
+IPC_COMMAND = 0
+IPC_GET_WORKSPACES = 1
+IPC_GET_OUTPUTS = 3
+IPC_GET_TREE = 4
+IPC_GET_VERSION = 7
+
+SWAY_RUNTIME_DIR = "/run/sway"
+SWAY_IPC_SOCK = f"{SWAY_RUNTIME_DIR}/sway-ipc.sock"
+SEATD_SOCK = "/run/seatd.sock"
 
 REQUIRED_MODULES = [
     "virtio_balloon",
@@ -57,10 +84,39 @@ NFT_MODULES = [
     "nf_reject_ipv4",
 ]
 
+GUI_MODULES = [
+    "virtio_gpu",
+    "evdev",
+    "virtio_input",
+    "xhci_pci",
+    "xhci_hcd",
+    "usbhid",
+    "hid_generic",
+]
+
+PRIVILEGED_WAYLAND_GLOBALS = {
+    "wp_security_context_manager_v1",
+    "zwlr_screencopy_manager_v1",
+    "zwlr_foreign_toplevel_manager_v1",
+    "zwlr_data_control_manager_v1",
+    "zwlr_virtual_pointer_manager_v1",
+    "zwp_virtual_keyboard_manager_v1",
+    "zwlr_output_power_manager_v1",
+    "zwlr_output_manager_v1",
+    "ext_session_lock_manager_v1",
+}
+
 DEFAULT_CAGES: list[dict[str, Any]] = [
     {
         "cage_id": "cage-a",
         "netns": "netns-a",
+        "workspace": "cage-a",
+        "app_id": "chromium-cage-a",
+        "hostname": "cage-in",
+        "timezone": "Asia/Kolkata",
+        "lang": "en-IN",
+        "accept_lang": "en-IN,en",
+        "cdp_port": 9222,
         "temp_tun": "tun-cage-a",
         "tun_ipv4": "198.18.0.2",
         "tun_cidr": "198.18.0.2/30",
@@ -71,6 +127,13 @@ DEFAULT_CAGES: list[dict[str, Any]] = [
     {
         "cage_id": "cage-b",
         "netns": "netns-b",
+        "workspace": "cage-b",
+        "app_id": "chromium-cage-b",
+        "hostname": "cage-us",
+        "timezone": "America/Los_Angeles",
+        "lang": "en-US",
+        "accept_lang": "en-US,en",
+        "cdp_port": 9222,
         "temp_tun": "tun-cage-b",
         "tun_ipv4": "198.18.0.6",
         "tun_cidr": "198.18.0.6/30",
@@ -88,8 +151,20 @@ _active_short_subprocs = 0
 
 _cage_lock = threading.Lock()
 _cage_bridges: dict[str, "RootToVsockBridge"] = {}
-_cage_tunnels: dict[str, subprocess.Popen[bytes]] = {}
+_cage_tunnels: dict[str, subprocess.Popen[Any]] = {}
 _cages_initialized = False
+
+_gui_lock = threading.Lock()
+_udevd_started = False
+_seatd_proc: subprocess.Popen[Any] | None = None
+_sway_proc: subprocess.Popen[Any] | None = None
+_root_wayland_sock: str | None = None
+_pending_display_scale: float = 2.0
+_active_workspace: str = "cage-a"
+_cage_secctx_procs: dict[str, subprocess.Popen[Any]] = {}
+_cage_browser_procs: dict[str, subprocess.Popen[Any]] = {}
+_cage_machine_ids: dict[str, str] = {}
+_cage_launch_urls: dict[str, list[str]] = {}
 
 
 class _SockFilter(ctypes.Structure):
@@ -109,7 +184,7 @@ class _SockFprog(ctypes.Structure):
 
 
 def install_cage_seccomp_denying_vsock() -> None:
-    """Blocks socket(AF_VSOCK, ...) inside a cage process so no cage can directly reach Host CID=2."""
+    """Blocks socket(AF_VSOCK, ...) inside a cage process tree (compatible with Chromium USER_NS sandbox)."""
     filters = (_SockFilter * 8)(
         _SockFilter(0x20, 0, 0, 4),  # ld arch
         _SockFilter(0x15, 0, 4, AUDIT_ARCH_AARCH64),  # jeq AARCH64 else ALLOW
@@ -136,6 +211,7 @@ def run_cmd(
     timeout_s: float = 10.0,
     check: bool = True,
     preexec_fn: Any = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     global _active_short_subprocs
     with _subproc_lock:
@@ -147,6 +223,7 @@ def run_cmd(
             text=True,
             timeout=timeout_s,
             preexec_fn=preexec_fn,
+            env=env,
             check=False,
         )
     finally:
@@ -160,15 +237,30 @@ def run_cmd(
     return proc
 
 
+def _tracked_long_running_popens() -> list[subprocess.Popen[Any]]:
+    procs: list[subprocess.Popen[Any]] = []
+    procs.extend(_cage_tunnels.values())
+    procs.extend(_cage_secctx_procs.values())
+    procs.extend(_cage_browser_procs.values())
+    if _seatd_proc is not None:
+        procs.append(_seatd_proc)
+    if _sway_proc is not None:
+        procs.append(_sway_proc)
+    return procs
+
+
 def pid1_orphan_reaper_loop() -> None:
-    """Reaps reparented orphan zombies on PID 1 without racing active subprocess.run() waits."""
+    """Reaps reparented orphan zombies on PID 1 without racing tracked Popens or short subprocess.run()."""
     while True:
         time.sleep(1.0)
         with _subproc_lock:
             if _active_short_subprocs > 0:
                 continue
-            for popen in list(_cage_tunnels.values()):
-                popen.poll()
+            for popen in _tracked_long_running_popens():
+                try:
+                    popen.poll()
+                except Exception:
+                    pass
             while True:
                 try:
                     pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -191,6 +283,82 @@ def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
             return None
         buf.extend(chunk)
     return bytes(buf)
+
+
+class SwayIPCClient:
+    """
+    Persistent UNIX Domain Socket binary i3-ipc client to $SWAYSOCK.
+    Zero process forks (never invokes `swaymsg`), achieving sub-millisecond to ~2ms workspace switches.
+    """
+
+    def __init__(self, sock_path: str = SWAY_IPC_SOCK) -> None:
+        self.sock_path = sock_path
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self.connect_count = 0
+        self.request_count = 0
+
+    def _ensure_connected_locked(self) -> socket.socket:
+        if self._sock is not None:
+            return self._sock
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(self.sock_path)
+        self._sock = s
+        self.connect_count += 1
+        return s
+
+    def close(self) -> None:
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+    def request(self, msg_type: int, payload: str = "") -> Any:
+        payload_bytes = payload.encode("utf-8")
+        frame = I3_IPC_HEADER.pack(I3_IPC_MAGIC, len(payload_bytes), msg_type) + payload_bytes
+
+        with self._lock:
+            last_err: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    sock = self._ensure_connected_locked()
+                    sock.sendall(frame)
+                    hdr = _recv_exact(sock, I3_IPC_HEADER.size)
+                    if hdr is None or len(hdr) != I3_IPC_HEADER.size:
+                        raise ConnectionError("EOF reading i3-ipc response header")
+                    magic, body_len, _resp_type = I3_IPC_HEADER.unpack(hdr)
+                    if magic != I3_IPC_MAGIC:
+                        raise RuntimeError(f"Invalid i3-ipc magic: {magic!r}")
+                    body = _recv_exact(sock, body_len) if body_len > 0 else b"{}"
+                    if body is None or len(body) != body_len:
+                        raise ConnectionError("EOF reading i3-ipc response body")
+                    self.request_count += 1
+                    return json.loads(body.decode("utf-8"))
+                except Exception as exc:
+                    last_err = exc
+                    if self._sock is not None:
+                        try:
+                            self._sock.close()
+                        except OSError:
+                            pass
+                        self._sock = None
+            raise RuntimeError(f"Sway IPC request(type={msg_type}, payload={payload!r}) failed: {last_err}")
+
+    def run_command(self, command_str: str) -> list[dict[str, Any]]:
+        res = self.request(IPC_COMMAND, command_str)
+        if not isinstance(res, list):
+            raise RuntimeError(f"Unexpected Sway IPC_COMMAND reply: {res!r}")
+        for item in res:
+            if not item.get("success", False):
+                raise RuntimeError(f"Sway command {command_str!r} rejected: {item}")
+        return res
+
+
+_sway_ipc = SwayIPCClient()
 
 
 def _read_socks5_addr(sock: socket.socket, atyp: int) -> bytes | None:
@@ -299,7 +467,6 @@ class RootToVsockBridge:
                 return
             greet_bytes = greet_hdr + methods
 
-            # Attempt dedicated AF_VSOCK tunnel to Host CageProxyMultiplexer port
             host_ready = False
             try:
                 vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
@@ -371,12 +538,6 @@ class RootToVsockBridge:
 
     @staticmethod
     def _reject_under_kill_switch(client: socket.socket) -> None:
-        """
-        Host Kill Switch severed or rejected AF_VSOCK for this cage:
-        - TCP CONNECT (0x01) gets instant SOCKS5 failure -> lwIP emits TCP RST (<5ms).
-        - hev FWD_UDP (0x05) DNS query gets instant local RFC 1035 SERVFAIL (0 packets leaked)
-          so getaddrinfo/curl/dig inside the cage fails in <15ms without waiting on UDP timeouts.
-        """
         try:
             client.settimeout(0.25)
             client.sendall(b"\x05\x00")
@@ -500,8 +661,49 @@ def drop_caches() -> None:
         pass
 
 
+def _terminate_popen(proc: subprocess.Popen[Any] | None, timeout_s: float = 1.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            proc.terminate()
+        proc.wait(timeout=timeout_s)
+    except Exception:
+        try:
+            try:
+                pgid = os.getpgid(proc.pid)
+                if pgid == proc.pid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                proc.kill()
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
+def shutdown_gui_and_cages() -> None:
+    _sway_ipc.close()
+    for proc in list(_cage_browser_procs.values()):
+        _terminate_popen(proc, timeout_s=1.0)
+    _cage_browser_procs.clear()
+    for proc in list(_cage_secctx_procs.values()):
+        _terminate_popen(proc, timeout_s=0.5)
+    _cage_secctx_procs.clear()
+    _terminate_popen(_sway_proc, timeout_s=1.0)
+    _terminate_popen(_seatd_proc, timeout_s=0.5)
+
+
 def poweroff_system() -> None:
     try:
+        shutdown_gui_and_cages()
         os.sync()
         libc = ctypes.CDLL("libc.so.6")
         libc.reboot(ctypes.c_int(LINUX_REBOOT_CMD_POWER_OFF))
@@ -570,16 +772,8 @@ def setup_cages() -> dict[str, Any]:
         os.makedirs("/run/cages", exist_ok=True)
         os.makedirs("/etc/netns", exist_ok=True)
 
-        # Clean up any prior tunnel instances / netns if setup_cages is re-invoked
         for cid, popen in list(_cage_tunnels.items()):
-            try:
-                popen.terminate()
-                popen.wait(timeout=1.0)
-            except Exception:
-                try:
-                    popen.kill()
-                except Exception:
-                    pass
+            _terminate_popen(popen, timeout_s=1.0)
             _cage_tunnels.pop(cid, None)
 
         cage_statuses: list[dict[str, Any]] = []
@@ -597,13 +791,11 @@ def setup_cages() -> dict[str, Any]:
             cage_dir = f"/run/cages/{cage_id}"
             os.makedirs(cage_dir, exist_ok=True)
 
-            # 1. Start dedicated Root->Vsock bridge for this cage
             if cage_id not in _cage_bridges:
                 bridge = RootToVsockBridge(cage_id, bridge_port, vsock_port)
                 bridge.start()
                 _cage_bridges[cage_id] = bridge
 
-            # 2. Recreate isolated netns & per-netns resolv.conf pointing to tun gateway
             run_cmd(["ip", "netns", "del", netns], check=False)
             run_cmd(["ip", "link", "del", temp_tun], check=False)
             run_cmd(["ip", "netns", "add", netns])
@@ -613,7 +805,6 @@ def setup_cages() -> dict[str, Any]:
             with open(f"{ns_etc}/resolv.conf", "w", encoding="utf-8") as rf:
                 rf.write(f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n")
 
-            # 3. Launch hev-socks5-tunnel in Root Namespace so it holds tun_fd while isolated from netns
             hev_conf_path = f"{cage_dir}/hev.yml"
             hev_log_path = f"{cage_dir}/hev.log"
             with open(hev_conf_path, "w", encoding="utf-8") as hf:
@@ -626,7 +817,6 @@ def setup_cages() -> dict[str, Any]:
             )
             _cage_tunnels[cage_id] = hev_proc
 
-            # Wait for temp_tun to appear AND come UP in Root Namespace before moving it into netns
             deadline = time.monotonic() + 3.0
             while True:
                 flags_path = f"/sys/class/net/{temp_tun}/flags"
@@ -634,7 +824,7 @@ def setup_cages() -> dict[str, Any]:
                     try:
                         with open(flags_path, "r", encoding="utf-8") as ff:
                             flags_val = int(ff.read().strip(), 16)
-                        if (flags_val & 0x1) != 0:  # IFF_UP set by hev_tunnel_set_state(1)
+                        if (flags_val & 0x1) != 0:
                             break
                     except (OSError, ValueError):
                         pass
@@ -652,7 +842,6 @@ def setup_cages() -> dict[str, Any]:
                     raise RuntimeError(f"timed out waiting for {temp_tun} interface UP")
                 time.sleep(0.01)
 
-            # 4. Move tun device into netns, rename to tun0, configure /30 + default route
             run_cmd(["ip", "link", "set", temp_tun, "netns", netns])
             run_cmd(["ip", "-n", netns, "link", "set", "lo", "up"])
             run_cmd(["ip", "-n", netns, "link", "set", temp_tun, "name", "tun0"])
@@ -663,7 +852,6 @@ def setup_cages() -> dict[str, Any]:
                 ["ip", "-n", netns, "route", "replace", "default", "via", gateway_ipv4, "dev", "tun0"]
             )
 
-            # 5. Apply strict per-cage nftables firewall (instant ICMP reject on QUIC/non-DNS UDP)
             nft_conf_path = f"{cage_dir}/nftables.conf"
             with open(nft_conf_path, "w", encoding="utf-8") as nf:
                 nf.write(build_cage_nftables_conf(gateway_ipv4))
@@ -711,6 +899,1299 @@ def setup_cages() -> dict[str, Any]:
         }
 
 
+# ======================================================================
+# Step 0.3: Lazy Wayland Compositor (udevd + seatd + Sway) & 5-NS Cages
+# ======================================================================
+
+
+def _write_sysctl_if_present(path: str, value: str) -> None:
+    if os.path.exists(path):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(value)
+        except OSError:
+            pass
+
+
+def _format_scale(scale: float) -> tuple[float, str]:
+    clamped = max(1.0, min(4.0, float(scale)))
+    if abs(clamped - round(clamped)) < 1e-3:
+        iv = int(round(clamped))
+        return float(iv), str(iv)
+    rounded = round(clamped, 2)
+    return rounded, f"{rounded:.2f}"
+
+
+def _summarize_sway_outputs() -> list[dict[str, Any]]:
+    raw_outputs = _sway_ipc.request(IPC_GET_OUTPUTS)
+    summaries: list[dict[str, Any]] = []
+    if not isinstance(raw_outputs, list):
+        return summaries
+    for out in raw_outputs:
+        rect = out.get("rect") or {}
+        mode = out.get("current_mode") or {}
+        summaries.append(
+            {
+                "name": str(out.get("name", "")),
+                "active": bool(out.get("active", False)),
+                "scale": float(out.get("scale", 1.0) or 1.0),
+                "logical_width": int(rect.get("width", 0)),
+                "logical_height": int(rect.get("height", 0)),
+                "pixel_width": int(mode.get("width", 0)),
+                "pixel_height": int(mode.get("height", 0)),
+            }
+        )
+    return summaries
+
+
+def _apply_display_scale_locked(scale: float) -> dict[str, Any]:
+    global _pending_display_scale
+    norm_scale, scale_str = _format_scale(scale)
+    _pending_display_scale = norm_scale
+
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        return {
+            "ok": True,
+            "applied": False,
+            "scale": norm_scale,
+            "outputs": [],
+        }
+
+    outputs_before = _summarize_sway_outputs()
+    target_names = [o["name"] for o in outputs_before if o.get("name")] or ["Virtual-1"]
+    for name in target_names:
+        _sway_ipc.run_command(f"output {name} scale {scale_str}")
+
+    outputs_after = _summarize_sway_outputs()
+    return {
+        "ok": True,
+        "applied": True,
+        "scale": norm_scale,
+        "outputs": outputs_after,
+    }
+
+
+def set_display_scale(scale: float) -> dict[str, Any]:
+    with _gui_lock:
+        return _apply_display_scale_locked(scale)
+
+
+def _ensure_gui_stack_locked(initial_scale: float | None = None) -> None:
+    global _udevd_started, _seatd_proc, _sway_proc, _root_wayland_sock, _pending_display_scale
+
+    if initial_scale is not None:
+        _pending_display_scale, _ = _format_scale(initial_scale)
+
+    # 1. Load DRM & USB/Virtio input modules lazily (keeps Step 0.1 cold-boot footprint untouched)
+    run_cmd(["modprobe", "-a", *GUI_MODULES], check=False)
+
+    # 2. Ensure unprivileged user namespaces are enabled for cage (uid=1000) native Chromium sandbox
+    _write_sysctl_if_present("/proc/sys/kernel/unprivileged_userns_clone", "1\n")
+    _write_sysctl_if_present("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "0\n")
+
+    # 3. Wait for /dev/dri/card0 (virtio_gpu scanout)
+    deadline_dri = time.monotonic() + 3.0
+    while not os.path.exists("/dev/dri/card0"):
+        if time.monotonic() >= deadline_dri:
+            raise RuntimeError(
+                "/dev/dri/card0 missing after modprobe virtio_gpu (ensure VM enableGraphics=true)"
+            )
+        time.sleep(0.02)
+
+    # 4. Start systemd-udevd so libinput discovers keyboard/pointer and wlroots receives DRM HOTPLUG=1 resize events
+    if not _udevd_started:
+        udevd_bin = (
+            "/lib/systemd/systemd-udevd"
+            if os.path.exists("/lib/systemd/systemd-udevd")
+            else "/usr/lib/systemd/systemd-udevd"
+        )
+        if os.path.exists(udevd_bin):
+            run_cmd([udevd_bin, "--daemon"], check=False)
+            run_cmd(["udevadm", "trigger", "--type=subsystems", "--action=add"], check=False)
+            run_cmd(["udevadm", "trigger", "--type=devices", "--action=add"], check=False)
+            run_cmd(["udevadm", "settle", "--timeout=3"], check=False)
+        _udevd_started = True
+
+    # 5. Start seatd
+    if _seatd_proc is None or _seatd_proc.poll() is not None:
+        try:
+            os.unlink(SEATD_SOCK)
+        except OSError:
+            pass
+        seatd_bin = shutil.which("seatd") or "/usr/sbin/seatd"
+        _seatd_proc = subprocess.Popen(
+            [seatd_bin, "-u", "root", "-g", "root", "-l", "error"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline_seat = time.monotonic() + 3.0
+        while not os.path.exists(SEATD_SOCK):
+            if _seatd_proc.poll() is not None:
+                raise RuntimeError(f"seatd exited prematurely (rc={_seatd_proc.returncode})")
+            if time.monotonic() >= deadline_seat:
+                raise RuntimeError("timed out waiting for /run/seatd.sock")
+            time.sleep(0.01)
+
+    # 6. Start borderless Sway compositor in root-only /run/sway (inaccessible to uid=1000 & cages)
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        _sway_ipc.close()
+        os.makedirs(SWAY_RUNTIME_DIR, exist_ok=True)
+        os.chown(SWAY_RUNTIME_DIR, 0, 0)
+        os.chmod(SWAY_RUNTIME_DIR, 0o700)
+        for entry in os.listdir(SWAY_RUNTIME_DIR):
+            if entry.startswith("wayland-") or entry.startswith("sway-ipc"):
+                try:
+                    os.unlink(f"{SWAY_RUNTIME_DIR}/{entry}")
+                except OSError:
+                    pass
+
+        sway_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "XDG_RUNTIME_DIR": SWAY_RUNTIME_DIR,
+            "SEATD_SOCK": SEATD_SOCK,
+            "LIBSEAT_BACKEND": "seatd",
+            "SWAYSOCK": SWAY_IPC_SOCK,
+            "WLR_RENDERER": "pixman",
+            "WLR_NO_HARDWARE_CURSORS": "1",
+        }
+        sway_log = open(f"{SWAY_RUNTIME_DIR}/sway.log", "wb")
+        _sway_proc = subprocess.Popen(
+            ["/usr/bin/sway", "-c", "/etc/sway/config"],
+            stdout=sway_log,
+            stderr=subprocess.STDOUT,
+            env=sway_env,
+        )
+        sway_log.close()
+
+        deadline_sway = time.monotonic() + 6.0
+        detected_wl: str | None = None
+        while True:
+            if _sway_proc.poll() is not None:
+                log_tail = ""
+                try:
+                    with open(f"{SWAY_RUNTIME_DIR}/sway.log", "r", encoding="utf-8", errors="replace") as lf:
+                        log_tail = lf.read()[-1500:]
+                except OSError:
+                    pass
+                raise RuntimeError(f"sway exited early (rc={_sway_proc.returncode}): {log_tail}")
+
+            if os.path.exists(SWAY_IPC_SOCK):
+                for entry in sorted(os.listdir(SWAY_RUNTIME_DIR)):
+                    if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                        detected_wl = f"{SWAY_RUNTIME_DIR}/{entry}"
+                        break
+                if detected_wl:
+                    break
+
+            if time.monotonic() >= deadline_sway:
+                raise RuntimeError("timed out waiting for Sway IPC & Wayland sockets")
+            time.sleep(0.02)
+
+        _root_wayland_sock = detected_wl
+        # Establish persistent UNIX Domain Socket connection to $SWAYSOCK
+        _ = _sway_ipc.request(IPC_GET_VERSION)
+
+    _apply_display_scale_locked(_pending_display_scale)
+
+
+def _ensure_cage_persistent_state(spec: dict[str, Any]) -> tuple[str, str, str]:
+    """
+    Prepares /var/lib/cages/<cage_id>/{home,machine-id,timezone} and pre-seeds Chromium
+    Default/Preferences so navigator.language / Accept-Language match the target region on first boot.
+    """
+    cage_id = spec["cage_id"]
+    timezone = spec["timezone"]
+    accept_lang = spec["accept_lang"]
+
+    base_dir = f"/var/lib/cages/{cage_id}"
+    home_dir = f"{base_dir}/home"
+    os.makedirs(home_dir, exist_ok=True)
+    os.chown(home_dir, CAGE_UID, CAGE_GID)
+    os.chmod(home_dir, 0o700)
+
+    machine_id_path = f"{base_dir}/machine-id"
+    machine_id = ""
+    if os.path.exists(machine_id_path):
+        try:
+            with open(machine_id_path, "r", encoding="utf-8") as mf:
+                candidate = mf.read().strip()
+            if len(candidate) == 32 and all(c in "0123456789abcdef" for c in candidate):
+                machine_id = candidate
+        except OSError:
+            pass
+    if not machine_id:
+        machine_id = os.urandom(16).hex()
+        with open(machine_id_path, "w", encoding="utf-8") as mf:
+            mf.write(machine_id + "\n")
+        os.chmod(machine_id_path, 0o444)
+
+    timezone_path = f"{base_dir}/timezone"
+    with open(timezone_path, "w", encoding="utf-8") as tf:
+        tf.write(timezone + "\n")
+    os.chmod(timezone_path, 0o644)
+
+    # Pre-seed Chromium profile Preferences with regional accept_languages & clean window startup
+    chromium_dir = f"{home_dir}/.config/chromium"
+    default_prof = f"{chromium_dir}/Default"
+    os.makedirs(default_prof, exist_ok=True)
+    prefs_path = f"{default_prof}/Preferences"
+    prefs: dict[str, Any] = {}
+    if os.path.exists(prefs_path):
+        try:
+            with open(prefs_path, "r", encoding="utf-8") as pf:
+                loaded = json.load(pf)
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except Exception:
+            prefs = {}
+
+    intl_obj = prefs.get("intl") if isinstance(prefs.get("intl"), dict) else {}
+    intl_obj["accept_languages"] = accept_lang
+    intl_obj["selected_languages"] = accept_lang
+    prefs["intl"] = intl_obj
+
+    browser_obj = prefs.get("browser") if isinstance(prefs.get("browser"), dict) else {}
+    browser_obj["has_seen_welcome_page"] = True
+    browser_obj["check_default_browser"] = False
+    prefs["browser"] = browser_obj
+
+    profile_obj = prefs.get("profile") if isinstance(prefs.get("profile"), dict) else {}
+    profile_obj["exit_type"] = "Normal"
+    profile_obj["exited_cleanly"] = True
+    prefs["profile"] = profile_obj
+
+    with open(prefs_path, "w", encoding="utf-8") as pf:
+        json.dump(prefs, pf, separators=(",", ":"))
+
+    # Remove stale SingletonLock symlinks in case of prior container restart
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            os.unlink(f"{chromium_dir}/{lock_name}")
+        except OSError:
+            pass
+
+    for root_dir, dirs, files in os.walk(f"{home_dir}/.config"):
+        os.chown(root_dir, CAGE_UID, CAGE_GID)
+        for d in dirs:
+            os.chown(os.path.join(root_dir, d), CAGE_UID, CAGE_GID)
+        for fn in files:
+            os.chown(os.path.join(root_dir, fn), CAGE_UID, CAGE_GID)
+
+    _cage_machine_ids[cage_id] = machine_id
+    return home_dir, machine_id_path, timezone_path
+
+
+def _start_cage_wayland_secctx_locked(spec: dict[str, Any]) -> str:
+    """Creates a wp-security-context-v1 restricted Wayland socket at /run/cages/<id>/xdg/wayland-0."""
+    assert _root_wayland_sock is not None
+    cage_id = spec["cage_id"]
+
+    old_proc = _cage_secctx_procs.pop(cage_id, None)
+    _terminate_popen(old_proc, timeout_s=0.5)
+
+    xdg_dir = f"/run/cages/{cage_id}/xdg"
+    os.makedirs(xdg_dir, exist_ok=True)
+    os.chown(xdg_dir, CAGE_UID, CAGE_GID)
+    os.chmod(xdg_dir, 0o700)
+    cage_wl_sock = f"{xdg_dir}/wayland-0"
+
+    proc = subprocess.Popen(
+        [
+            "/usr/local/bin/cage-wl-secctx",
+            _root_wayland_sock,
+            cage_wl_sock,
+            f"io.gulugulu.cage.{cage_id}",
+            cage_id,
+            str(CAGE_UID),
+            str(CAGE_GID),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ready_line = proc.stdout.readline().strip() if proc.stdout else ""
+    if ready_line != "READY":
+        err_out = proc.stderr.read().strip() if proc.stderr else ""
+        _terminate_popen(proc, timeout_s=0.2)
+        raise RuntimeError(f"cage-wl-secctx failed for {cage_id}: {err_out or ready_line}")
+
+    _cage_secctx_procs[cage_id] = proc
+    return xdg_dir
+
+
+def run_cage_init_entrypoint(raw_payload: str) -> None:
+    """
+    Executed as PID 1 inside the cage's newly created 5 namespaces:
+      ip netns exec <netns> unshare --mount --uts --ipc --pid --fork spike-agent --cage-init <json>
+
+    1. Makes `/` mount-private and mounts fresh `/proc` for this `pidns`;
+    2. Bind-mounts `/etc/localtime`, `/etc/timezone`, `/etc/machine-id`, `/home/cage`, and
+       restricted `wp-security-context-v1` Wayland runtime dir `/run/user/1000`;
+    3. Mounts isolated `/tmp` (128MB tmpfs) and `/dev/shm` (384MB >= 256MB tmpfs);
+    4. Masks privileged `/run/sway`, `/run/cages`, `/var/lib/cages`, `/run/netns`, `/run/seatd.sock`;
+    5. Sets `utsns` hostname (`cage-in` / `cage-us`);
+    6. Drops privileges to `cage (uid=1000, gid=1000)`, installs `AF_VSOCK` seccomp-bpf filter,
+       and execs Chromium with native `CONFIG_USER_NS=y` sandbox enabled (no `--no-sandbox`!).
+    """
+    cfg = json.loads(raw_payload)
+    timezone: str = cfg["timezone"]
+    hostname: str = cfg["hostname"]
+    home_src: str = cfg["home_src"]
+    machine_id_src: str = cfg["machine_id_src"]
+    timezone_src: str = cfg["timezone_src"]
+    xdg_src: str = cfg["xdg_src"]
+    app_id: str = cfg["app_id"]
+    lang: str = cfg["lang"]
+    accept_lang: str = cfg["accept_lang"]
+    cdp_port: int = int(cfg["cdp_port"])
+    urls: list[str] = list(cfg["urls"])
+
+    def _must_mount(args: list[str]) -> None:
+        rc = subprocess.call(["/bin/mount", *args])
+        if rc != 0:
+            raise RuntimeError(f"mount {args!r} failed with rc={rc}")
+
+    # 1. Isolate mount propagation & remount /proc for this pidns
+    _must_mount(["--make-rprivate", "/"])
+    _must_mount(["-t", "proc", "proc", "/proc", "-o", "nosuid,nodev,noexec"])
+
+    # 2. Per-cage timezone & machine-id bind mounts (targets are regular files on rootfs)
+    zoneinfo_path = f"/usr/share/zoneinfo/{timezone}"
+    _must_mount(["--bind", zoneinfo_path, "/etc/localtime"])
+    _must_mount(["--bind", timezone_src, "/etc/timezone"])
+    _must_mount(["--bind", machine_id_src, "/etc/machine-id"])
+
+    # 3. Per-cage /tmp and >=256MB /dev/shm (384MB for zero-copy Wayland shm & Chromium renderers)
+    _must_mount(["-t", "tmpfs", "tmpfs", "/tmp", "-o", "mode=1777,size=128m,nosuid,nodev"])
+    _must_mount(["-t", "tmpfs", "tmpfs", "/dev/shm", "-o", "mode=1777,size=384m,nosuid,nodev"])
+
+    # 4. Per-cage /home/cage and restricted Wayland security-context socket dir (/run/user/1000)
+    os.makedirs("/home/cage", exist_ok=True)
+    _must_mount(["--bind", home_src, "/home/cage"])
+
+    os.makedirs("/run/user/1000", exist_ok=True)
+    _must_mount(["--bind", xdg_src, "/run/user/1000"])
+
+    # 5. Hide privileged Root & sibling runtime directories inside this mntns
+    for secret_dir in ("/run/sway", "/run/cages", "/var/lib/cages", "/run/netns"):
+        if os.path.isdir(secret_dir):
+            _must_mount(["-t", "tmpfs", "tmpfs", secret_dir, "-o", "mode=0000,size=4k,nosuid,nodev,noexec"])
+    if os.path.exists(SEATD_SOCK):
+        subprocess.call(["/bin/mount", "--bind", "/dev/null", SEATD_SOCK])
+
+    # 6. Set isolated UTS hostname
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    host_bytes = hostname.encode("utf-8")
+    if libc.sethostname(host_bytes, len(host_bytes)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"sethostname({hostname!r}) failed: {os.strerror(err)}")
+
+    # 7. Drop privileges to non-root user cage (uid=1000, gid=1000)
+    os.setgroups([CAGE_GID])
+    os.setresgid(CAGE_GID, CAGE_GID, CAGE_GID)
+    os.setresuid(CAGE_UID, CAGE_UID, CAGE_UID)
+    os.chdir("/home/cage")
+
+    # 8. Install seccomp-bpf filter denying socket(AF_VSOCK, ...) inside the cage
+    install_cage_seccomp_denying_vsock()
+
+    # 9. Clean environment: notice we deliberately omit TZ so glibc/ICU/V8 MUST read /etc/localtime!
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/cage",
+        "USER": "cage",
+        "LOGNAME": "cage",
+        "SHELL": "/bin/sh",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "XDG_SESSION_TYPE": "wayland",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+        "LANGUAGE": accept_lang.replace("-", "_").replace(",", ":"),
+    }
+
+    chromium_argv = [
+        "/usr/lib/chromium/chromium",
+        "--ozone-platform=wayland",
+        f"--class={app_id}",
+        "--user-data-dir=/home/cage/.config/chromium",
+        f"--lang={lang}",
+        f"--accept-lang={accept_lang}",
+        "--disable-quic",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--password-store=basic",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-features=Translate,MediaRouter",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-debugging-port={cdp_port}",
+        *urls,
+    ]
+
+    # Act as lightweight PID 1 init inside this cage's pidns so Chromium runs as PID 2
+    # (proper signal forwarding and orphan zombie reaping inside the isolated pidns).
+    child = subprocess.Popen(chromium_argv, env=env)
+
+    def _forward_stop(signum: int, _frame: Any) -> None:
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _forward_stop)
+    signal.signal(signal.SIGINT, _forward_stop)
+
+    exit_status = 0
+    while True:
+        try:
+            waited_pid, raw_status = os.waitpid(-1, 0)
+            if waited_pid == child.pid:
+                exit_status = os.waitstatus_to_exitcode(raw_status)
+                break
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            break
+    os._exit(exit_status)
+
+
+def _walk_sway_windows(node: dict[str, Any], current_ws: str | None = None) -> list[dict[str, Any]]:
+    ws_name = current_ws
+    if node.get("type") == "workspace":
+        ws_name = node.get("name")
+
+    found: list[dict[str, Any]] = []
+    app_id = node.get("app_id")
+    if app_id:
+        rect = node.get("rect") or {}
+        found.append(
+            {
+                "id": node.get("id"),
+                "name": node.get("name"),
+                "app_id": str(app_id),
+                "pid": node.get("pid"),
+                "workspace": ws_name,
+                "border": node.get("border"),
+                "focused": bool(node.get("focused", False)),
+                "width": int(rect.get("width", 0)),
+                "height": int(rect.get("height", 0)),
+            }
+        )
+
+    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+        if isinstance(child, dict):
+            found.extend(_walk_sway_windows(child, ws_name))
+    return found
+
+
+def _find_cage_main_chromium_pid(app_id: str) -> int | None:
+    """Locates the cage's main Chromium browser process by matching its unique Wayland --class=<app_id>."""
+    target_flag = f"--class={app_id}"
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                    args = [a.decode("utf-8", "replace") for a in cf.read().split(b"\x00") if a]
+                if (
+                    args
+                    and "/usr/lib/chromium/chromium" in args[0]
+                    and target_flag in args
+                    and not any(a.startswith("--type=") for a in args)
+                ):
+                    return pid
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def _query_cdp_targets_in_netns(netns: str, cdp_port: int) -> list[dict[str, Any]]:
+    probe_py = (
+        "import json, urllib.request\n"
+        f"with urllib.request.urlopen('http://127.0.0.1:{cdp_port}/json', timeout=1.5) as r:\n"
+        "    print(r.read().decode('utf-8'))\n"
+    )
+    proc = run_cmd(
+        ["ip", "netns", "exec", netns, "python3", "-c", probe_py],
+        timeout_s=3.0,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        parsed = json.loads(proc.stdout)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def launch_gui_cages(
+    *,
+    scale: float | None = None,
+    live: bool = False,
+    urls: list[str] | None = None,
+    initial_workspace: str = "cage-a",
+    wait_timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    global _active_workspace
+    t0 = time.monotonic()
+
+    if not _cages_initialized:
+        setup_cages()
+
+    target_urls = list(urls) if urls else (
+        ["https://browserleaks.com/javascript", "https://gemini.google.com"]
+        if live
+        else ["http://inspect.cage.test/"]
+    )
+
+    with _gui_lock:
+        _ensure_gui_stack_locked(initial_scale=scale)
+
+        # Terminate any previous browser instances before clean (re)launch
+        for cid, old_proc in list(_cage_browser_procs.items()):
+            _terminate_popen(old_proc, timeout_s=1.0)
+            _cage_browser_procs.pop(cid, None)
+
+        # Ensure workspace assignment rules are registered in Sway
+        for spec in DEFAULT_CAGES:
+            app_id = spec["app_id"]
+            ws = spec["workspace"]
+            _sway_ipc.run_command(f'assign [app_id="^{app_id}$"] workspace {ws}')
+
+        # Focus initial workspace before launching so user sees initial_workspace immediately
+        _sway_ipc.run_command(f"workspace {initial_workspace}")
+        _active_workspace = initial_workspace
+
+        for spec in DEFAULT_CAGES:
+            cage_id = spec["cage_id"]
+            netns = spec["netns"]
+            home_src, machine_id_src, timezone_src = _ensure_cage_persistent_state(spec)
+            xdg_src = _start_cage_wayland_secctx_locked(spec)
+            _cage_launch_urls[cage_id] = target_urls
+
+            init_payload = json.dumps(
+                {
+                    "cage_id": cage_id,
+                    "timezone": spec["timezone"],
+                    "hostname": spec["hostname"],
+                    "home_src": home_src,
+                    "machine_id_src": machine_id_src,
+                    "timezone_src": timezone_src,
+                    "xdg_src": xdg_src,
+                    "app_id": spec["app_id"],
+                    "lang": spec["lang"],
+                    "accept_lang": spec["accept_lang"],
+                    "cdp_port": spec["cdp_port"],
+                    "urls": target_urls,
+                }
+            )
+
+            log_path = f"/run/cages/{cage_id}/chromium.log"
+            log_file = open(log_path, "wb")
+            browser_popen = subprocess.Popen(
+                [
+                    "ip",
+                    "netns",
+                    "exec",
+                    netns,
+                    "unshare",
+                    "--mount",
+                    "--uts",
+                    "--ipc",
+                    "--pid",
+                    "--fork",
+                    "/usr/local/bin/spike-agent",
+                    "--cage-init",
+                    init_payload,
+                ],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            log_file.close()
+            _cage_browser_procs[cage_id] = browser_popen
+
+        # Wait until BOTH cages have mapped their Wayland window on their assigned workspace AND CDP responds
+        deadline = time.monotonic() + wait_timeout_s
+        mapped_by_app: dict[str, dict[str, Any]] = {}
+        cdp_ready: set[str] = set()
+
+        while time.monotonic() < deadline:
+            for spec in DEFAULT_CAGES:
+                cid = spec["cage_id"]
+                proc = _cage_browser_procs[cid]
+                if proc.poll() is not None:
+                    err_tail = ""
+                    try:
+                        with open(f"/run/cages/{cid}/chromium.log", "r", encoding="utf-8", errors="replace") as lf:
+                            err_tail = lf.read()[-1500:]
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"Chromium for {cid} exited early (rc={proc.returncode}): {err_tail}"
+                    )
+
+            tree = _sway_ipc.request(IPC_GET_TREE)
+            windows = _walk_sway_windows(tree) if isinstance(tree, dict) else []
+            mapped_by_app = {w["app_id"]: w for w in windows}
+
+            for spec in DEFAULT_CAGES:
+                cid = spec["cage_id"]
+                if cid not in cdp_ready:
+                    targets = _query_cdp_targets_in_netns(spec["netns"], int(spec["cdp_port"]))
+                    if any(t.get("type") == "page" for t in targets):
+                        cdp_ready.add(cid)
+
+            if all(spec["app_id"] in mapped_by_app for spec in DEFAULT_CAGES) and len(cdp_ready) == len(DEFAULT_CAGES):
+                break
+            time.sleep(0.1)
+
+        # Ensure initial workspace is active after both windows map
+        _sway_ipc.run_command(f"workspace {initial_workspace}")
+        _active_workspace = initial_workspace
+
+        cage_summaries: list[dict[str, Any]] = []
+        for spec in DEFAULT_CAGES:
+            cid = spec["cage_id"]
+            app_id = spec["app_id"]
+            launcher_proc = _cage_browser_procs[cid]
+            b_pid = _find_cage_main_chromium_pid(app_id)
+            win = mapped_by_app.get(app_id)
+            cage_summaries.append(
+                {
+                    "cage_id": cid,
+                    "netns": spec["netns"],
+                    "workspace": spec["workspace"],
+                    "actual_workspace": win.get("workspace") if win else None,
+                    "app_id": app_id,
+                    "hostname": spec["hostname"],
+                    "timezone": spec["timezone"],
+                    "lang": spec["lang"],
+                    "accept_lang": spec["accept_lang"],
+                    "machine_id": _cage_machine_ids.get(cid, ""),
+                    "launcher_pid": launcher_proc.pid,
+                    "browser_pid": b_pid,
+                    "window_mapped": win is not None,
+                    "cdp_ready": cid in cdp_ready,
+                    "wayland_security_context": cid in _cage_secctx_procs
+                    and _cage_secctx_procs[cid].poll() is None,
+                    "urls": target_urls,
+                }
+            )
+
+        missing_windows = [c["cage_id"] for c in cage_summaries if not c["window_mapped"] or not c["cdp_ready"]]
+        if missing_windows:
+            raise RuntimeError(f"Timed out waiting for Chromium Wayland windows/CDP: {missing_windows}")
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "launch_elapsed_ms": elapsed_ms,
+            "active_workspace": _active_workspace,
+            "display_scale": _pending_display_scale,
+            "seatd_pid": _seatd_proc.pid if _seatd_proc else None,
+            "sway_pid": _sway_proc.pid if _sway_proc else None,
+            "ipc_connect_count": _sway_ipc.connect_count,
+            "ipc_request_count": _sway_ipc.request_count,
+            "outputs": _summarize_sway_outputs(),
+            "cages": cage_summaries,
+        }
+
+
+def switch_workspace(target: str) -> dict[str, Any]:
+    """
+    Ultra-low-latency workspace switch over persistent Sway UNIX IPC socket (zero fork/exec).
+    """
+    global _active_workspace
+    if not target or any(ch.isspace() or ch in ";\"'" for ch in target):
+        raise ValueError(f"Invalid workspace name: {target!r}")
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        raise RuntimeError("Sway compositor is not running (call launch_gui_cages first)")
+
+    t0_ns = time.monotonic_ns()
+    _sway_ipc.run_command(f"workspace {target}")
+    guest_switch_ms = (time.monotonic_ns() - t0_ns) / 1_000_000.0
+    _active_workspace = target
+
+    return {
+        "ok": True,
+        "target": target,
+        "active_workspace": _active_workspace,
+        "guest_switch_ms": round(guest_switch_ms, 3),
+        "ipc_connect_count": _sway_ipc.connect_count,
+        "ipc_request_count": _sway_ipc.request_count,
+    }
+
+
+def _read_ns_inodes(pid: int) -> dict[str, str]:
+    inodes: dict[str, str] = {}
+    for ns_name in ("net", "mnt", "uts", "pid", "ipc", "user"):
+        try:
+            inodes[ns_name] = os.readlink(f"/proc/{pid}/ns/{ns_name}")
+        except OSError:
+            inodes[ns_name] = ""
+    return inodes
+
+
+def _inspect_browser_proc_security(browser_pid: int) -> dict[str, Any]:
+    uid_real = -1
+    gid_real = -1
+    no_new_privs = -1
+    seccomp_mode = -1
+    with open(f"/proc/{browser_pid}/status", "r", encoding="utf-8") as sf:
+        for line in sf:
+            if line.startswith("Uid:"):
+                uid_real = int(line.split()[1])
+            elif line.startswith("Gid:"):
+                gid_real = int(line.split()[1])
+            elif line.startswith("NoNewPrivs:"):
+                no_new_privs = int(line.split()[1])
+            elif line.startswith("Seccomp:"):
+                seccomp_mode = int(line.split()[1])
+
+    with open(f"/proc/{browser_pid}/cmdline", "rb") as cf:
+        argv = [arg.decode("utf-8", "replace") for arg in cf.read().split(b"\x00") if arg]
+
+    browser_pidns = os.readlink(f"/proc/{browser_pid}/ns/pid")
+    browser_userns = os.readlink(f"/proc/{browser_pid}/ns/user")
+    sandboxed_renderers = 0
+    userns_isolated_children = 0
+
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        try:
+            if os.readlink(f"/proc/{p}/ns/pid") != browser_pidns and p != browser_pid:
+                # Renderer processes created by Chromium's USER_NS+PID_NS sandbox live in nested child pidns/userns!
+                pass
+            with open(f"/proc/{p}/cmdline", "rb") as cf:
+                c_raw = cf.read().decode("utf-8", "replace")
+            if "/usr/lib/chromium/chromium" not in c_raw:
+                continue
+            # Check if this process is inside the same mntns or descendant of browser_pid
+            if "--type=renderer" in c_raw or "--type=utility" in c_raw:
+                p_userns = os.readlink(f"/proc/{p}/ns/user")
+                if p_userns != browser_userns:
+                    userns_isolated_children += 1
+                sandboxed_renderers += 1
+        except OSError:
+            continue
+
+    return {
+        "uid": uid_real,
+        "gid": gid_real,
+        "no_new_privs": no_new_privs,
+        "seccomp_mode": seccomp_mode,
+        "no_sandbox_flag_present": any(a == "--no-sandbox" for a in argv),
+        "wayland_flag_present": "--ozone-platform=wayland" in argv,
+        "disable_quic_flag_present": "--disable-quic" in argv,
+        "sandboxed_child_count": sandboxed_renderers,
+        "userns_isolated_child_count": userns_isolated_children,
+    }
+
+
+def _probe_inside_cage_namespaces(browser_pid: int, cage_id: str, sibling_cage_id: str) -> dict[str, Any]:
+    """
+    Enters the exact 5 namespaces (net + mnt + uts + ipc + pid) of `browser_pid`
+    and audits OS/filesystem/PID/Wayland security-context isolation from the inside.
+    """
+    inside_py = f"""
+import hashlib, json, os, socket, subprocess
+
+out = {{}}
+out["hostname"] = socket.gethostname()
+
+with open("/etc/machine-id", "r", encoding="utf-8") as f:
+    out["machine_id"] = f.read().strip()
+
+with open("/etc/timezone", "r", encoding="utf-8") as f:
+    out["etc_timezone"] = f.read().strip()
+
+with open("/etc/localtime", "rb") as f:
+    out["localtime_sha256"] = hashlib.sha256(f.read()).hexdigest()
+
+st_shm = os.statvfs("/dev/shm")
+out["dev_shm_size_mb"] = round((st_shm.f_blocks * st_shm.f_frsize) / (1024 * 1024), 1)
+
+# Write per-cage canary files in /tmp and /home/cage and check sibling canaries are absent
+with open("/tmp/canary_{cage_id}", "w", encoding="utf-8") as f:
+    f.write("{cage_id}")
+with open("/home/cage/.canary_{cage_id}", "w", encoding="utf-8") as f:
+    f.write("{cage_id}")
+
+out["sibling_tmp_visible"] = os.path.exists("/tmp/canary_{sibling_cage_id}")
+out["sibling_home_visible"] = os.path.exists("/home/cage/.canary_{sibling_cage_id}")
+out["root_sway_sock_visible"] = os.path.exists("/run/sway/sway-ipc.sock")
+
+# Inspect visible processes inside this pidns (exclude this transient probe script PID itself)
+self_pid = os.getpid()
+visible_cmds = []
+for entry in sorted(os.listdir("/proc")):
+    if not entry.isdigit():
+        continue
+    if int(entry) == self_pid:
+        continue
+    try:
+        with open(f"/proc/{{entry}}/cmdline", "rb") as cf:
+            raw = cf.read().replace(b"\\x00", b" ").decode("utf-8", "replace").strip()
+        if raw:
+            visible_cmds.append(f"{{entry}}:{{raw}}")
+    except OSError:
+        pass
+out["pidns_proc_count"] = len(visible_cmds)
+out["root_spike_agent_visible"] = any("--pid1" in c for c in visible_cmds)
+out["sibling_chromium_visible"] = any("chromium-{sibling_cage_id}" in c for c in visible_cmds)
+
+# Verify managed Chromium policy file inside mntns
+with open("/etc/chromium/policies/managed/spike_lock.json", "r", encoding="utf-8") as pf:
+    out["managed_policy_file"] = json.load(pf)
+
+# Enumerate Wayland globals visible to uid=1000 on /run/user/1000/wayland-0
+wl_proc = subprocess.run(
+    ["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
+     "/usr/local/bin/cage-wl-secctx", "--list-globals", "/run/user/1000/wayland-0"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+out["wayland_globals"] = [ln.strip() for ln in wl_proc.stdout.splitlines() if ln.strip()]
+print(json.dumps(out))
+"""
+    proc = run_cmd(
+        [
+            "nsenter",
+            "-t",
+            str(browser_pid),
+            "-m",
+            "-u",
+            "-i",
+            "-n",
+            "-p",
+            "python3",
+            "-c",
+            inside_py,
+        ],
+        timeout_s=8.0,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _probe_chromium_cdp_in_netns(netns: str, cdp_port: int, live: bool) -> dict[str, Any]:
+    """
+    Connects to Chromium's DevTools WebSocket on the cage's isolated 127.0.0.1:9222 loopback
+    using pure Python stdlib RFC 6455 frames to evaluate real V8 JS & chrome://policy state.
+    """
+    cdp_script = f"""
+import base64, json, os, socket, struct, time, urllib.parse, urllib.request
+
+PORT = {cdp_port}
+LIVE = {1 if live else 0}
+
+def ws_connect(ws_url: str) -> socket.socket:
+    u = urllib.parse.urlparse(ws_url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or PORT
+    path = u.path + (("?" + u.query) if u.query else "")
+    s = socket.create_connection((host, port), timeout=5.0)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        f"GET {{path}} HTTP/1.1\\r\\n"
+        f"Host: {{host}}:{{port}}\\r\\n"
+        "Upgrade: websocket\\r\\n"
+        "Connection: Upgrade\\r\\n"
+        f"Sec-WebSocket-Key: {{key}}\\r\\n"
+        "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+    )
+    s.sendall(req.encode("ascii"))
+    buf = b""
+    while b"\\r\\n\\r\\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise RuntimeError("EOF during WebSocket upgrade")
+        buf += chunk
+    if b" 101 " not in buf.split(b"\\r\\n", 1)[0]:
+        raise RuntimeError(f"WebSocket upgrade rejected: {{buf[:200]!r}}")
+    return s
+
+def ws_send_json(s: socket.socket, obj: dict) -> None:
+    payload = json.dumps(obj).encode("utf-8")
+    mask = os.urandom(4)
+    n = len(payload)
+    hdr = bytearray([0x81])
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack("!Q", n))
+    hdr.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    s.sendall(bytes(hdr) + masked)
+
+def recv_exact(s: socket.socket, count: int) -> bytes:
+    out = bytearray()
+    while len(out) < count:
+        chunk = s.recv(count - len(out))
+        if not chunk:
+            raise RuntimeError("EOF on WebSocket stream")
+        out.extend(chunk)
+    return bytes(out)
+
+def ws_recv_json(s: socket.socket) -> dict:
+    while True:
+        b0, b1 = recv_exact(s, 2)
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", recv_exact(s, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", recv_exact(s, 8))[0]
+        mask_key = recv_exact(s, 4) if masked else b""
+        data = recv_exact(s, length) if length > 0 else b""
+        if masked:
+            data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+        if opcode == 0x8:
+            raise RuntimeError("WebSocket closed by peer")
+        if opcode == 0x9:
+            # Respond to ping with masked pong
+            pong_mask = os.urandom(4)
+            s.sendall(bytes([0x8A, 0x80 | len(data)]) + pong_mask + bytes(b ^ pong_mask[i & 3] for i, b in enumerate(data)))
+            continue
+        if opcode == 0x1:
+            return json.loads(data.decode("utf-8"))
+
+def cdp_eval(ws_url: str, expression: str) -> object:
+    s = ws_connect(ws_url)
+    try:
+        ws_send_json(s, {{
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {{
+                "expression": expression,
+                "awaitPromise": True,
+                "returnByValue": True,
+            }},
+        }})
+        while True:
+            msg = ws_recv_json(s)
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error: {{msg['error']}}")
+                res = msg.get("result", {{}})
+                if "exceptionDetails" in res:
+                    raise RuntimeError(f"JS exception: {{res['exceptionDetails']}}")
+                return res.get("result", {{}}).get("value")
+    finally:
+        s.close()
+
+with urllib.request.urlopen(f"http://127.0.0.1:{{PORT}}/json", timeout=3.0) as r:
+    targets = json.loads(r.read().decode("utf-8"))
+
+pages = [t for t in targets if t.get("type") == "page" and not str(t.get("url", "")).startswith("chrome://")]
+if not pages:
+    pages = [t for t in targets if t.get("type") == "page"]
+if not pages:
+    raise RuntimeError(f"No Chromium page target available: {{targets}}")
+
+# Wait briefly if page is still about:blank
+main_page = pages[0]
+ws_url = main_page["webSocketDebuggerUrl"]
+
+js_probe_expr = '''(async () => {{
+  const LIVE = {'true' if live else 'false'};
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const lang = navigator.language;
+  const langs = Array.from(navigator.languages || []);
+
+  let geoPermState = "unknown";
+  try {{
+    const perm = await navigator.permissions.query({{ name: "geolocation" }});
+    geoPermState = perm.state;
+  }} catch (e) {{
+    geoPermState = "error:" + String(e);
+  }}
+
+  const geoPositionCode = await new Promise((resolve) => {{
+    if (!navigator.geolocation) return resolve(-1);
+    const timer = setTimeout(() => resolve(3), 1500);
+    navigator.geolocation.getCurrentPosition(
+      () => {{ clearTimeout(timer); resolve(0); }},
+      (err) => {{ clearTimeout(timer); resolve(err.code); }},
+      {{ timeout: 1200, maximumAge: 0 }}
+    );
+  }});
+
+  // Test WebRTC non-proxied UDP candidate gathering (including STUN probe; filter RFC 8828 .local mDNS UUIDs)
+  const webrtcLeakedCandidates = await new Promise((resolve) => {{
+    const leaked = [];
+    const ipv4Re = /\\b(?:\\d{{1,3}}\\.){{3}}\\d{{1,3}}\\b/;
+    try {{
+      const pc = new RTCPeerConnection({{ iceServers: [{{ urls: "stun:8.8.8.8:3478" }}] }});
+      pc.createDataChannel("probe");
+      const done = () => {{
+        try {{ pc.close(); }} catch (_) {{}}
+        resolve(leaked);
+      }};
+      const timer = setTimeout(done, 800);
+      pc.onicecandidate = (ev) => {{
+        if (ev.candidate && ev.candidate.candidate) {{
+          const c = ev.candidate.candidate;
+          const parts = c.trim().split(/\\s+/);
+          const addr = parts.length > 4 ? parts[4] : "";
+          const candType = parts.length > 7 ? parts[7] : "";
+          const isMdnsUuid = addr.endsWith(".local") && !ipv4Re.test(addr) && !addr.includes(":");
+          if (!isMdnsUuid || candType === "srflx" || candType === "prflx") {{
+            leaked.push(c);
+          }}
+        }} else if (!ev.candidate) {{
+          clearTimeout(timer);
+          done();
+        }}
+      }};
+      pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {{ clearTimeout(timer); done(); }});
+    }} catch (e) {{
+      resolve([]);
+    }}
+  }});
+
+  let exitIdentity = window.__GULUGULU_PROBE__ || null;
+  if (!LIVE) {{
+    try {{
+      const resp = await fetch("http://whoami.cage.test/json", {{ cache: "no-store" }});
+      exitIdentity = await resp.json();
+    }} catch (e) {{
+      exitIdentity = {{ error: String(e) }};
+    }}
+  }}
+
+  const navEntries = performance.getEntriesByType("navigation");
+  const nextHopProtocol = (navEntries && navEntries.length > 0) ? navEntries[0].nextHopProtocol : "";
+
+  return {{
+    href: location.href,
+    title: document.title,
+    timezone: tz,
+    language: lang,
+    languages: langs,
+    geolocation_permission_state: geoPermState,
+    geolocation_error_code: geoPositionCode,
+    webrtc_candidates: webrtcLeakedCandidates,
+    next_hop_protocol: nextHopProtocol,
+    exit_identity: exitIdentity,
+  }};
+}})()'''
+
+page_probe = cdp_eval(ws_url, js_probe_expr)
+
+# Also inspect chrome://policy directly inside Chromium via Browser-level CDP Target.createTarget
+with urllib.request.urlopen(f"http://127.0.0.1:{{PORT}}/json/version", timeout=3.0) as vr:
+    browser_ws_url = json.loads(vr.read().decode("utf-8"))["webSocketDebuggerUrl"]
+
+bsock = ws_connect(browser_ws_url)
+policy_tid = ""
+policy_text = ""
+try:
+    ws_send_json(bsock, {{
+        "id": 10,
+        "method": "Target.createTarget",
+        "params": {{"url": "chrome://policy"}},
+    }})
+    while True:
+        bmsg = ws_recv_json(bsock)
+        if bmsg.get("id") == 10:
+            policy_tid = bmsg.get("result", {{}}).get("targetId", "")
+            break
+
+    policy_ws = ""
+    for _ in range(20):
+        with urllib.request.urlopen(f"http://127.0.0.1:{{PORT}}/json", timeout=2.0) as tr:
+            all_t = json.loads(tr.read().decode("utf-8"))
+        matched = [t for t in all_t if t.get("id") == policy_tid and t.get("webSocketDebuggerUrl")]
+        if matched:
+            policy_ws = matched[0]["webSocketDebuggerUrl"]
+            break
+        time.sleep(0.05)
+
+    if policy_ws:
+        policy_expr = '''(async () => {{
+          const collectText = (root) => {{
+            let acc = "";
+            const walk = (node) => {{
+              if (!node) return;
+              if (node.nodeType === Node.TEXT_NODE) {{
+                const t = node.textContent.trim();
+                if (t) acc += t + " ";
+              }}
+              if (node.shadowRoot) walk(node.shadowRoot);
+              if (node.childNodes) {{
+                for (const c of node.childNodes) walk(c);
+              }}
+            }};
+            walk(root);
+            return acc;
+          }};
+
+          for (let i = 0; i < 30; i++) {{
+            const txt = collectText(document.documentElement);
+            if (txt.includes("DefaultGeolocationSetting") && txt.includes("WebRtcIPHandlingPolicy")) {{
+              return txt;
+            }}
+            await new Promise((r) => setTimeout(r, 80));
+          }}
+          return collectText(document.documentElement);
+        }})()'''
+        policy_text = str(cdp_eval(policy_ws, policy_expr) or "")
+finally:
+    if policy_tid:
+        try:
+            ws_send_json(bsock, {{
+                "id": 11,
+                "method": "Target.closeTarget",
+                "params": {{"targetId": policy_tid}},
+            }})
+            ws_recv_json(bsock)
+        except Exception:
+            pass
+    bsock.close()
+
+out = {{
+    "open_pages": [{{"url": p.get("url", ""), "title": p.get("title", "")}} for p in pages],
+    "page_probe": page_probe,
+    "chrome_policy_loaded": {{
+        "DefaultGeolocationSetting": "DefaultGeolocationSetting" in policy_text and "2" in policy_text,
+        "WebRtcIPHandlingPolicy": "WebRtcIPHandlingPolicy" in policy_text and "disable_non_proxied_udp" in policy_text,
+        "DnsOverHttpsMode": "DnsOverHttpsMode" in policy_text and "off" in policy_text,
+        "QuicAllowed": "QuicAllowed" in policy_text and "false" in policy_text,
+    }},
+}}
+print(json.dumps(out))
+"""
+    proc = run_cmd(
+        ["ip", "netns", "exec", netns, "python3", "-c", cdp_script],
+        timeout_s=15.0,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def probe_gui_cages(live: bool = False) -> dict[str, Any]:
+    """
+    Comprehensive Step 0.3 audit across Sway, Wayland wp-security-context-v1,
+    all 5 Linux namespaces, non-root USER_NS Chromium sandbox, and live V8/CDP browser state.
+    """
+    with _gui_lock:
+        if _sway_proc is None or _sway_proc.poll() is not None:
+            raise RuntimeError("Sway compositor is not running")
+        assert _root_wayland_sock is not None
+
+        outputs = _summarize_sway_outputs()
+        workspaces = _sway_ipc.request(IPC_GET_WORKSPACES)
+        tree = _sway_ipc.request(IPC_GET_TREE)
+        windows = _walk_sway_windows(tree) if isinstance(tree, dict) else []
+        windows_by_app = {w["app_id"]: w for w in windows}
+        root_wl_path = _root_wayland_sock
+
+    root_wl_proc = run_cmd(
+        ["/usr/local/bin/cage-wl-secctx", "--list-globals", root_wl_path],
+        timeout_s=3.0,
+        check=True,
+    )
+    root_globals = [ln.strip() for ln in root_wl_proc.stdout.splitlines() if ln.strip()]
+    root_priv_globals = sorted(set(root_globals) & PRIVILEGED_WAYLAND_GLOBALS)
+    root_ns = _read_ns_inodes(1)
+
+    # First ensure canary files exist in both cages before checking cross-visibility
+    browser_pids: dict[str, int] = {}
+    for spec in DEFAULT_CAGES:
+        cid = spec["cage_id"]
+        popen = _cage_browser_procs.get(cid)
+        if popen is None or popen.poll() is not None:
+            raise RuntimeError(f"Chromium launcher for {cid} is not running")
+        b_pid = _find_cage_main_chromium_pid(spec["app_id"])
+        if b_pid is None:
+            raise RuntimeError(f"Could not locate main Chromium PID for {cid}")
+        browser_pids[cid] = b_pid
+        run_cmd(
+            [
+                "nsenter",
+                "-t",
+                str(b_pid),
+                "-m",
+                "python3",
+                "-c",
+                (
+                    f"open('/tmp/canary_{cid}','w').write('{cid}');"
+                    f"open('/home/cage/.canary_{cid}','w').write('{cid}')"
+                ),
+            ],
+            timeout_s=3.0,
+            check=True,
+        )
+
+    cage_reports: list[dict[str, Any]] = []
+    for spec in DEFAULT_CAGES:
+        cid = spec["cage_id"]
+        sibling_id = "cage-b" if cid == "cage-a" else "cage-a"
+        b_pid = browser_pids[cid]
+        expected_zone_sha = hashlib.sha256(
+            open(f"/usr/share/zoneinfo/{spec['timezone']}", "rb").read()
+        ).hexdigest()
+
+        ns_inodes = _read_ns_inodes(b_pid)
+        proc_sec = _inspect_browser_proc_security(b_pid)
+        inside_ns = _probe_inside_cage_namespaces(b_pid, cid, sibling_id)
+        cdp_info = _probe_chromium_cdp_in_netns(spec["netns"], int(spec["cdp_port"]), live)
+        win = windows_by_app.get(spec["app_id"])
+
+        cage_priv_leaked = sorted(set(inside_ns.get("wayland_globals", [])) & PRIVILEGED_WAYLAND_GLOBALS)
+        inside_ns["expected_localtime_sha256"] = expected_zone_sha
+        inside_ns["localtime_matches_zoneinfo"] = (
+            inside_ns.get("localtime_sha256") == expected_zone_sha
+        )
+        inside_ns["leaked_privileged_wayland_globals"] = cage_priv_leaked
+
+        cage_reports.append(
+            {
+                "cage_id": cid,
+                "netns": spec["netns"],
+                "expected_workspace": spec["workspace"],
+                "expected_hostname": spec["hostname"],
+                "expected_timezone": spec["timezone"],
+                "expected_lang": spec["lang"],
+                "browser_pid": b_pid,
+                "namespaces": ns_inodes,
+                "process_security": proc_sec,
+                "inside_namespace": inside_ns,
+                "sway_window": win,
+                "cdp": cdp_info,
+            }
+        )
+
+    return {
+        "ok": True,
+        "active_workspace": _active_workspace,
+        "ipc_connect_count": _sway_ipc.connect_count,
+        "ipc_request_count": _sway_ipc.request_count,
+        "root_namespaces": root_ns,
+        "root_privileged_wayland_globals": root_priv_globals,
+        "sway_outputs": outputs,
+        "sway_workspaces": workspaces,
+        "cages": cage_reports,
+    }
+
+
 def probe_root_zero_network(targets: list[str]) -> dict[str, Any]:
     root_ifaces = sorted(os.listdir("/sys/class/net"))
     root_routes = [
@@ -745,7 +2226,8 @@ def probe_root_zero_network(targets: list[str]) -> dict[str, Any]:
                     {
                         "target": target,
                         "proto": proto_name,
-                        "unreachable": err_no in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL),
+                        "unreachable": err_no
+                        in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL),
                         "errno_code": err_no,
                         "error": os.strerror(err_no) if err_no > 0 else str(exc),
                     }
@@ -834,7 +2316,6 @@ finally:
             err_txt = srv_proc.stderr.read() if srv_proc.stderr else ""
             return {"ok": False, "error": f"listener_failed_to_start:{err_txt}"}
 
-        # 1. Probe from sibling netns (must be ECONNREFUSED)
         cross_proc = run_cmd(
             ["ip", "netns", "exec", probe_netns, "python3", "-c", probe_script],
             check=True,
@@ -842,18 +2323,16 @@ finally:
         )
         cross_res = json.loads(cross_proc.stdout.strip())
 
-        # 2. Probe from Root Namespace (must also be ECONNREFUSED)
         root_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         root_sock.settimeout(0.5)
         try:
             root_sock.connect(("127.0.0.1", port))
             root_refused = False
         except OSError as exc:
-            root_refused = (exc.errno == errno.ECONNREFUSED)
+            root_refused = exc.errno == errno.ECONNREFUSED
         finally:
             root_sock.close()
 
-        # 3. Probe from same netns (must succeed and consume the waiting accept())
         same_proc = run_cmd(
             ["ip", "netns", "exec", listen_netns, "python3", "-c", probe_script],
             check=True,
@@ -968,6 +2447,10 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         return payload, should_shutdown
 
     try:
+        if cmd == "switch_workspace":
+            target = str(req["target"])
+            return reply(switch_workspace(target))
+
         if cmd in ("ping", "status"):
             uname = os.uname()
             try:
@@ -1031,6 +2514,31 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
         if cmd == "setup_cages":
             return reply(setup_cages())
+
+        if cmd == "set_display_scale":
+            scale = float(req.get("scale", 2.0))
+            return reply(set_display_scale(scale))
+
+        if cmd == "launch_gui_cages":
+            scale_val = float(req["scale"]) if "scale" in req and req["scale"] is not None else None
+            live_val = bool(req.get("live", False))
+            raw_urls = req.get("urls")
+            urls_val = [str(u) for u in raw_urls] if isinstance(raw_urls, list) and raw_urls else None
+            initial_ws = str(req.get("initial_workspace", "cage-a"))
+            wait_timeout = float(req.get("timeout_s", 25.0))
+            return reply(
+                launch_gui_cages(
+                    scale=scale_val,
+                    live=live_val,
+                    urls=urls_val,
+                    initial_workspace=initial_ws,
+                    wait_timeout_s=wait_timeout,
+                )
+            )
+
+        if cmd == "probe_gui_cages":
+            live_val = bool(req.get("live", False))
+            return reply(probe_gui_cages(live=live_val))
 
         if cmd == "root_net_probe":
             targets = list(req.get("targets", ["1.1.1.1:80", "8.8.8.8:53", "198.18.100.10:80"]))
@@ -1107,10 +2615,12 @@ def bind_vsock_server() -> socket.socket:
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--cage-init":
+        run_cage_init_entrypoint(sys.argv[2])
+        return
+
     is_pid1 = "--pid1" in sys.argv or os.getpid() == 1
     if is_pid1:
-        import signal
-
         signal.signal(signal.SIGTERM, lambda *_: poweroff_system())
         signal.signal(signal.SIGINT, lambda *_: poweroff_system())
         threading.Thread(target=pid1_orphan_reaper_loop, daemon=True).start()

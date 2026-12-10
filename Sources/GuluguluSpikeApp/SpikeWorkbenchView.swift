@@ -5,24 +5,85 @@ import SwiftUI
 @preconcurrency import Virtualization
 
 @MainActor
+final class RetinaAwareVirtualMachineView: VZVirtualMachineView {
+    var onBackingScaleChange: ((Double) -> Void)?
+    private var lastReportedScale: Double = 0.0
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.didChangeScreenNotification,
+            object: nil
+        )
+        if let win = window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWindowScreenChange(_:)),
+                name: NSWindow.didChangeScreenNotification,
+                object: win
+            )
+            reportCurrentScaleIfNeeded()
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        reportCurrentScaleIfNeeded()
+    }
+
+    @objc private func handleWindowScreenChange(_ notification: Notification) {
+        reportCurrentScaleIfNeeded()
+    }
+
+    private func reportCurrentScaleIfNeeded() {
+        let rawScale = window?.screen?.backingScaleFactor
+            ?? window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        let scale = Double(max(1.0, rawScale))
+        if abs(scale - lastReportedScale) > 0.01 {
+            lastReportedScale = scale
+            onBackingScaleChange?(scale)
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+}
+
+@MainActor
 public struct VirtualMachineContainerView: NSViewRepresentable {
     public let virtualMachine: VZVirtualMachine?
+    public var onBackingScaleChange: ((Double) -> Void)?
 
-    public init(virtualMachine: VZVirtualMachine?) {
+    public init(
+        virtualMachine: VZVirtualMachine?,
+        onBackingScaleChange: ((Double) -> Void)? = nil
+    ) {
         self.virtualMachine = virtualMachine
+        self.onBackingScaleChange = onBackingScaleChange
     }
 
     public func makeNSView(context: Context) -> VZVirtualMachineView {
-        let view = VZVirtualMachineView()
+        let view = RetinaAwareVirtualMachineView()
         view.capturesSystemKeys = true
         view.automaticallyReconfiguresDisplay = true
+        view.onBackingScaleChange = onBackingScaleChange
         view.virtualMachine = virtualMachine
         return view
     }
 
     public func updateNSView(_ nsView: VZVirtualMachineView, context: Context) {
+        if let retinaView = nsView as? RetinaAwareVirtualMachineView {
+            retinaView.onBackingScaleChange = onBackingScaleChange
+        }
         if nsView.virtualMachine !== virtualMachine {
             nsView.virtualMachine = virtualMachine
+            if virtualMachine != nil {
+                nsView.window?.makeFirstResponder(nsView)
+            }
         }
     }
 }
@@ -124,6 +185,15 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     @Published var guestStatus: GuestStatusResponse?
     @Published var balloonSliderMB: Double
     @Published var cagesReady: Bool = false
+    @Published var guiCagesReady: Bool = false
+    @Published var isLaunchingGUI: Bool = false
+    @Published var activeWorkspace: String = "cage-a"
+    @Published var lastSwitchRttMs: Double? = nil
+    @Published var lastGuestSwitchMs: Double? = nil
+    @Published var switchCount: Int = 0
+    @Published var backingScaleFactor: Double
+    @Published var liveMode: Bool
+    @Published var showTelemetrySidebar: Bool = true
     @Published var killSwitchA: Bool = false
     @Published var killSwitchB: Bool = false
     @Published var isProbing: Bool = false
@@ -138,6 +208,9 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     private let proxyMux = CageProxyMultiplexer()
     private let mockProxyA = LocalMockSocksServer(identity: .indiaProxyA)
     private let mockProxyB = LocalMockSocksServer(identity: .usProxyB)
+    private let liveProxyAURL: String?
+    private let liveProxyBURL: String?
+    private let remoteDNSHost: String
     private var pollTask: Task<Void, Never>?
     private var pendingFollowupProbeReason: String?
 
@@ -149,9 +222,21 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     }()
 
     init(repoRoot: URL) {
-        let cfg = EngineVMConfiguration.defaultGuestArtifacts(baseDirectory: repoRoot)
+        let parsed = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
+        let hasLiveEnv = !(parsed.cageAProxyURL ?? "").isEmpty && !(parsed.cageBProxyURL ?? "").isEmpty
+        self.liveMode = parsed.liveMode || hasLiveEnv
+        self.liveProxyAURL = parsed.cageAProxyURL
+        self.liveProxyBURL = parsed.cageBProxyURL
+        self.remoteDNSHost = parsed.remoteDNSHost
+
+        let guiMemoryMB: UInt64 = CommandLine.arguments.contains("--memory-mb") ? parsed.memoryMB : 2048
+        let cfg = EngineVMConfiguration.defaultGUIGuestArtifacts(
+            baseDirectory: repoRoot,
+            memorySizeMB: guiMemoryMB
+        )
         self.vmManager = EngineVMManager(config: cfg)
         self.balloonSliderMB = Double(cfg.memorySizeMB)
+        self.backingScaleFactor = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
     }
 
     private func nowTimestamp() -> String {
@@ -163,15 +248,52 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         vmManager.appendConsoleLine("[\(ts)] \(message)")
     }
 
+    func handleBackingScaleChange(_ newScale: Double) {
+        let normalized = max(1.0, newScale)
+        let changed = abs(normalized - backingScaleFactor) > 0.01
+        backingScaleFactor = normalized
+        guard changed, let vm = vmManager.virtualMachine, vmManager.stateDescription == "running" else {
+            return
+        }
+        Task {
+            do {
+                let res = try await vsockClient.setDisplayScale(normalized, on: vm)
+                if res.applied == true {
+                    logTelemetry(String(format: "[Display] Synced NSScreen.backingScaleFactor -> Sway scale %.1fx", normalized))
+                }
+            } catch {
+                logTelemetry("[Display] Scale sync error: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func startEngine() {
         guard !isBusy else { return }
         isBusy = true
-        statusBanner = "Cold-booting Linux 6.12 arm64 micro-VM..."
+        statusBanner = "Cold-booting Linux 6.12 arm64 micro-VM (\(vmManager.config.memorySizeMB) MB max)..."
         Task {
             defer { isBusy = false }
             do {
-                let portA = try mockProxyA.start()
-                let portB = try mockProxyB.start()
+                let endpointA: UpstreamProxyEndpoint
+                let endpointB: UpstreamProxyEndpoint
+                let modeSummary: String
+
+                if liveMode {
+                    guard let rawA = liveProxyAURL, !rawA.isEmpty,
+                          let rawB = liveProxyBURL, !rawB.isEmpty
+                    else {
+                        throw CageProxyError.invalidProxyURL("LIVE mode requires CAGE_A_PROXY & CAGE_B_PROXY")
+                    }
+                    endpointA = try UpstreamProxyEndpoint.parse(rawA)
+                    endpointB = try UpstreamProxyEndpoint.parse(rawB)
+                    modeSummary = "LIVE (\(endpointA.redactedDescription) / \(endpointB.redactedDescription))"
+                } else {
+                    let portA = try mockProxyA.start()
+                    let portB = try mockProxyB.start()
+                    endpointA = try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portA)")
+                    endpointB = try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portB)")
+                    modeSummary = "MOCK (127.0.0.1:\(portA) IN / 127.0.0.1:\(portB) US)"
+                }
 
                 let vm = try vmManager.buildVirtualMachine()
                 let t0 = try await vmManager.start()
@@ -181,18 +303,21 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                             cageID: "cage-a",
                             vsockPort: CageProxyMultiplexer.defaultCageAVsockPort,
                             gatewayDNSIPv4: "198.18.0.1",
-                            upstream: try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portA)")
+                            remoteDNSHost: remoteDNSHost,
+                            upstream: endpointA
                         ),
                         CageProxyBinding(
                             cageID: "cage-b",
                             vsockPort: CageProxyMultiplexer.defaultCageBVsockPort,
                             gatewayDNSIPv4: "198.18.0.5",
-                            upstream: try UpstreamProxyEndpoint.parse("socks5://127.0.0.1:\(portB)")
+                            remoteDNSHost: remoteDNSHost,
+                            upstream: endpointB
                         )
                     ],
                     to: vm
                 )
                 let ready = try await vsockClient.waitUntilReady(on: vm, bootStart: t0)
+                _ = try? await vsockClient.setDisplayScale(backingScaleFactor, on: vm)
                 self.coldBootSeconds = ready.coldBootSeconds
                 self.lastPingRttMs = ready.handshakeRttMs
                 self.guestStatus = ready.status
@@ -206,7 +331,7 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                     ready.status.net_ifaces.joined(separator: ",")
                 )
                 self.statusBanner = readyMsg
-                self.logTelemetry("[Engine] \(readyMsg); MockProxy-A=127.0.0.1:\(portA), MockProxy-B=127.0.0.1:\(portB)")
+                self.logTelemetry("[Engine] \(readyMsg); Proxies=\(modeSummary)")
                 startTelemetryLoop()
             } catch {
                 self.statusBanner = "Start failed: \(error.localizedDescription)"
@@ -232,6 +357,81 @@ final class SpikeWorkbenchViewModel: ObservableObject {
             } catch {
                 statusBanner = "Setup cages failed: \(error.localizedDescription)"
                 logTelemetry("[NetNS] Setup cages failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func launchDualChromium() {
+        guard let vm = vmManager.virtualMachine, !isBusy, !isLaunchingGUI else { return }
+        isBusy = true
+        isLaunchingGUI = true
+        let modeDesc = liveMode ? "browserleaks.com + gemini.google.com" : "offline inspect.cage.test"
+        statusBanner = "Launching seatd + Sway + 5-NS Dual Chromium (\(modeDesc))..."
+        Task {
+            defer {
+                isBusy = false
+                isLaunchingGUI = false
+            }
+            do {
+                let res = try await vsockClient.launchGUICages(
+                    scale: backingScaleFactor,
+                    live: liveMode,
+                    initialWorkspace: "cage-a",
+                    timeoutSeconds: 30.0,
+                    on: vm
+                )
+                cagesReady = true
+                guiCagesReady = true
+                activeWorkspace = res.active_workspace ?? "cage-a"
+                killSwitchA = false
+                killSwitchB = false
+                let elapsed = res.launch_elapsed_ms ?? 0.0
+                let msg = String(
+                    format: "Dual Chromium ready in %.0fms (scale %.1fx, active=%@)",
+                    elapsed,
+                    res.display_scale ?? backingScaleFactor,
+                    activeWorkspace
+                )
+                statusBanner = msg
+                logTelemetry("[GUI] \(msg)")
+                if let cages = res.cages {
+                    for c in cages {
+                        logTelemetry(
+                            "[GUI] \(c.cage_id): ws=\(c.actual_workspace ?? c.workspace) host=\(c.hostname) tz=\(c.timezone) lang=\(c.lang) pid=\(c.browser_pid ?? -1) wl_secctx=\(c.wayland_security_context)"
+                        )
+                    }
+                }
+                refreshTelemetryOnce()
+                probeBothCages(reason: "gui-ready")
+            } catch {
+                statusBanner = "Launch Dual Chromium failed: \(error.localizedDescription)"
+                logTelemetry("[GUI] Launch failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func switchToWorkspace(_ target: String) {
+        guard let vm = vmManager.virtualMachine, guiCagesReady else { return }
+        Task { @MainActor in
+            do {
+                let timed = try await vsockClient.switchWorkspace(to: target, on: vm)
+                let guestMs = timed.value.guest_switch_ms ?? 0.0
+                self.activeWorkspace = timed.value.active_workspace ?? target
+                self.lastSwitchRttMs = timed.rttMilliseconds
+                self.lastGuestSwitchMs = guestMs
+                self.switchCount += 1
+                let label = (target == "cage-a") ? "🇮🇳 Cage A (IN)" : "🇺🇸 Cage B (US)"
+                let summary = String(
+                    format: "Switched -> %@ in %.2f ms (Guest Sway IPC: %.2f ms)",
+                    label,
+                    timed.rttMilliseconds,
+                    guestMs
+                )
+                self.statusBanner = summary
+                self.logTelemetry("[Switch #\(self.switchCount)] \(summary)")
+            } catch {
+                self.statusBanner = "Switch failed: \(error.localizedDescription)"
+                self.logTelemetry("[Switch] Failed to switch to \(target): \(error.localizedDescription)")
             }
         }
     }
@@ -285,6 +485,10 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         activeProbeSequence = seq
         statusBanner = "Probing #\(seq) across netns-a & netns-b (\(startTS))..."
 
+        let probeURL = liveMode ? "https://ipinfo.io/json" : "http://whoami.cage.test/json"
+        let maxTime = liveMode ? "8" : "2"
+        let rpcTimeout = liveMode ? 10.0 : 3.0
+
         Task { @MainActor in
             defer {
                 isProbing = false
@@ -297,16 +501,16 @@ final class SpikeWorkbenchViewModel: ObservableObject {
             let taskA = Task { @MainActor in
                 try await vsockClient.execInCage(
                     netns: "netns-a",
-                    argv: ["curl", "-fsS", "--max-time", "2", "http://whoami.cage.test/json"],
-                    timeoutSeconds: 3.0,
+                    argv: ["curl", "-fsS", "--max-time", maxTime, probeURL],
+                    timeoutSeconds: rpcTimeout,
                     on: vm
                 ).value
             }
             let taskB = Task { @MainActor in
                 try await vsockClient.execInCage(
                     netns: "netns-b",
-                    argv: ["curl", "-fsS", "--max-time", "2", "http://whoami.cage.test/json"],
-                    timeoutSeconds: 3.0,
+                    argv: ["curl", "-fsS", "--max-time", maxTime, probeURL],
+                    timeoutSeconds: rpcTimeout,
                     on: vm
                 ).value
             }
@@ -398,10 +602,16 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     func stopEngine() {
         pollTask?.cancel()
         pollTask = nil
+        vsockClient.closePersistentConnections()
         proxyMux.detachAll()
         mockProxyA.stop()
         mockProxyB.stop()
         cagesReady = false
+        guiCagesReady = false
+        isLaunchingGUI = false
+        lastSwitchRttMs = nil
+        lastGuestSwitchMs = nil
+        switchCount = 0
         isProbing = false
         activeProbeSequence = nil
         cageAProbe = nil
@@ -460,19 +670,28 @@ public struct SpikeWorkbenchView: View {
             hudBar
             Divider()
             HSplitView {
-                VirtualMachineContainerView(virtualMachine: viewModel.vmManager.virtualMachine)
-                    .frame(minWidth: 640, minHeight: 420)
-                consolePanel
-                    .frame(minWidth: 320, idealWidth: 380, maxWidth: 520)
+                VirtualMachineContainerView(
+                    virtualMachine: viewModel.vmManager.virtualMachine,
+                    onBackingScaleChange: { scale in
+                        viewModel.handleBackingScaleChange(scale)
+                    }
+                )
+                .frame(minWidth: 720, minHeight: 460)
+
+                if viewModel.showTelemetrySidebar {
+                    consolePanel
+                        .frame(minWidth: 300, idealWidth: 360, maxWidth: 500)
+                }
             }
         }
-        .frame(minWidth: 1060, minHeight: 680)
+        .frame(minWidth: 1120, minHeight: 740)
     }
 
     private var hudBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Text("Gulugulu Spike 0.2")
+            // Row 1: Engine status, memory footprint & lifecycle controls
+            HStack(spacing: 10) {
+                Text("Gulugulu Spike 0.3")
                     .font(.headline)
 
                 Text("NICs: \(viewModel.vmManager.configuredNetworkDeviceCount) (Zero-NAT)")
@@ -482,21 +701,27 @@ public struct SpikeWorkbenchView: View {
                     .background(Color.green.opacity(0.18))
                     .clipShape(Capsule())
 
+                Text(String(format: "Scale: %.0fx", viewModel.backingScaleFactor))
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.15))
+                    .clipShape(Capsule())
+
                 if let boot = viewModel.coldBootSeconds {
-                    Text(String(format: "Cold Boot: %.2fs", boot))
+                    Text(String(format: "Boot: %.2fs", boot))
                         .font(.caption.monospaced())
                 }
 
                 if let mem = viewModel.hostMemory {
                     Text(String(format: "Host phys_footprint: %.1f MB", mem.totalPhysFootprintMB))
                         .font(.caption.monospaced())
-                        .foregroundStyle(.primary)
                 }
 
                 if let guest = viewModel.guestStatus {
                     Text(
                         String(
-                            format: "Guest Used: %.1f / %.0f MB",
+                            format: "Guest: %.0f / %.0f MB",
                             guest.meminfo_kb.memUsedMB,
                             guest.meminfo_kb.memTotalMB
                         )
@@ -515,10 +740,74 @@ public struct SpikeWorkbenchView: View {
                 Button("Release RAM") { viewModel.releaseGuestMemory() }
                     .disabled(viewModel.vmManager.stateDescription != "running")
 
+                Button(viewModel.showTelemetrySidebar ? "Hide Log" : "Show Log") {
+                    viewModel.showTelemetrySidebar.toggle()
+                }
+
                 Button("Stop") { viewModel.stopEngine() }
                     .disabled(viewModel.vmManager.stateDescription != "running")
             }
 
+            // Row 2: Step 0.3 Dual Chromium Launch & <100ms Workspace Instant-Switch Bar
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.launchDualChromium()
+                } label: {
+                    HStack(spacing: 6) {
+                        if viewModel.isLaunchingGUI {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Launching Chromium...")
+                        } else {
+                            Text("Launch Dual Chromium")
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isBusy || viewModel.vmManager.stateDescription != "running")
+
+                workspaceButton(
+                    title: "🇮🇳 Cage A (IN)",
+                    workspace: "cage-a",
+                    accentColor: .orange
+                )
+
+                workspaceButton(
+                    title: "🇺🇸 Cage B (US)",
+                    workspace: "cage-b",
+                    accentColor: .blue
+                )
+
+                if viewModel.guiCagesReady {
+                    let activeLabel = viewModel.activeWorkspace == "cage-a" ? "🇮🇳 cage-a (Asia/Kolkata)" : "🇺🇸 cage-b (America/LA)"
+                    Text("Active: \(activeLabel)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(Capsule())
+                }
+
+                if let rtt = viewModel.lastSwitchRttMs {
+                    let guestPart = viewModel.lastGuestSwitchMs.map { String(format: " · Sway %.2f ms", $0) } ?? ""
+                    let ok = rtt < 100.0
+                    Text(String(format: "Switch RTT: %.2f ms%@", rtt, guestPart))
+                        .font(.caption.monospaced().weight(.bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background((ok ? Color.green : Color.red).opacity(0.18))
+                        .foregroundStyle(ok ? Color.green : Color.red)
+                        .clipShape(Capsule())
+                }
+
+                Spacer()
+
+                Text(viewModel.liveMode ? "LIVE PROXY MODE" : "OFFLINE SELF-TEST MODE")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            // Row 3: Step 0.2 NetNS Probes, Physical Kill Switches & Virtio-Balloon Slider
             HStack(spacing: 12) {
                 Button("Init Dual netns") { viewModel.setupDualCages() }
                     .disabled(viewModel.isBusy || viewModel.vmManager.stateDescription != "running")
@@ -554,14 +843,14 @@ public struct SpikeWorkbenchView: View {
 
                 Text("Balloon: \(Int(viewModel.balloonSliderMB)) MB")
                     .font(.caption.monospaced())
-                    .frame(width: 125, alignment: .leading)
+                    .frame(width: 130, alignment: .leading)
 
                 Slider(
                     value: $viewModel.balloonSliderMB,
-                    in: 160...Double(viewModel.vmManager.config.memorySizeMB),
-                    step: 10
+                    in: 200...Double(viewModel.vmManager.config.memorySizeMB),
+                    step: 32
                 )
-                .frame(maxWidth: 180)
+                .frame(maxWidth: 170)
 
                 Button("Apply") { viewModel.applyBalloonTarget() }
                     .disabled(viewModel.vmManager.stateDescription != "running")
@@ -577,7 +866,8 @@ public struct SpikeWorkbenchView: View {
 
             HStack(alignment: .top, spacing: 12) {
                 CageProbeCardView(
-                    title: "Cage A (IN · netns-a · vsock:5101)",
+                    title: "Cage A (IN · netns-a · Asia/Kolkata · en-IN · vsock:5101)",
+                    isActiveWorkspace: viewModel.guiCagesReady && viewModel.activeWorkspace == "cage-a",
                     cagesReady: viewModel.cagesReady,
                     isProbing: viewModel.isProbing,
                     killSwitchEngaged: viewModel.killSwitchA,
@@ -585,7 +875,8 @@ public struct SpikeWorkbenchView: View {
                     onCopy: { viewModel.copyToPasteboard($0) }
                 )
                 CageProbeCardView(
-                    title: "Cage B (US · netns-b · vsock:5102)",
+                    title: "Cage B (US · netns-b · America/Los_Angeles · en-US · vsock:5102)",
+                    isActiveWorkspace: viewModel.guiCagesReady && viewModel.activeWorkspace == "cage-b",
                     cagesReady: viewModel.cagesReady,
                     isProbing: viewModel.isProbing,
                     killSwitchEngaged: viewModel.killSwitchB,
@@ -596,6 +887,28 @@ public struct SpikeWorkbenchView: View {
         }
         .padding(12)
         .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private func workspaceButton(
+        title: String,
+        workspace: String,
+        accentColor: Color
+    ) -> some View {
+        let isSelected = viewModel.guiCagesReady && viewModel.activeWorkspace == workspace
+        Button {
+            viewModel.switchToWorkspace(workspace)
+        } label: {
+            Text(title)
+                .fontWeight(isSelected ? .bold : .regular)
+        }
+        .tint(isSelected ? accentColor : nil)
+        .buttonStyle(.bordered)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected ? accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .disabled(!viewModel.guiCagesReady)
     }
 
     private var consolePanel: some View {
@@ -632,6 +945,7 @@ public struct SpikeWorkbenchView: View {
 
 private struct CageProbeCardView: View {
     let title: String
+    let isActiveWorkspace: Bool
     let cagesReady: Bool
     let isProbing: Bool
     let killSwitchEngaged: Bool
@@ -663,7 +977,10 @@ private struct CageProbeCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(badgeColor.opacity(0.35), lineWidth: 1)
+                .stroke(
+                    isActiveWorkspace ? Color.accentColor : badgeColor.opacity(0.35),
+                    lineWidth: isActiveWorkspace ? 1.8 : 1
+                )
         )
         .help(snapshot?.rawOutput ?? title)
     }
@@ -678,8 +995,19 @@ private struct CageProbeCardView: View {
                 .foregroundStyle(badgeColor)
                 .clipShape(Capsule())
 
+            if isActiveWorkspace {
+                Text("ACTIVE VIEW")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.18))
+                    .foregroundStyle(Color.accentColor)
+                    .clipShape(Capsule())
+            }
+
             Text(title)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
 
             Spacer()
 
@@ -719,8 +1047,8 @@ private struct CageProbeCardView: View {
             }
         } else {
             let placeholder = cagesReady
-                ? "Ready — click Probe A & B to inspect exit identity"
-                : "Waiting for Init Dual netns..."
+                ? "Ready — click Probe A & B or Launch Dual Chromium"
+                : "Waiting for Launch Dual Chromium or Init Dual netns..."
             Text(placeholder)
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -8,10 +8,13 @@ GUEST_ARTIFACTS := $(GUEST_DIR)/vmlinuz $(GUEST_DIR)/initrd.img $(GUEST_DIR)/roo
 GUEST_SOURCES := \
 	guest-image/spike/Dockerfile \
 	guest-image/spike/build-spike-image.sh \
+	guest-image/spike/src/cage-wl-secctx.c \
 	guest-image/spike/overlay/sbin/spike-init \
-	guest-image/spike/overlay/usr/local/bin/spike-agent
+	guest-image/spike/overlay/usr/local/bin/spike-agent \
+	guest-image/spike/overlay/etc/sway/config \
+	guest-image/spike/overlay/etc/chromium/policies/managed/spike_lock.json
 
-.PHONY: all build-guest ensure-guest build-app sign run run-spike verify-0.1 verify-0.2 clean clean-all
+.PHONY: all build-guest ensure-guest build-app sign run run-spike verify-0.1 verify-0.2 verify-0.3 clean clean-all
 
 all: ensure-guest build-app
 
@@ -37,7 +40,7 @@ sign:
 	codesign --verify --strict $(APP_BUNDLE)
 
 run: ensure-guest build-app
-	$(APP_BIN) --repo-root "$(CURDIR)"
+	$(APP_BIN) --repo-root "$(CURDIR)" $(RUN_ARGS)
 
 run-spike: run
 
@@ -45,7 +48,10 @@ verify-0.1: ensure-guest build-app
 	./scripts/verify-step-0.1.sh
 
 verify-0.2: ensure-guest build-app
-	./scripts/verify-step-0.2.sh
+	./scripts/verify-step-0.2.sh $(VERIFY_ARGS)
+
+verify-0.3: ensure-guest build-app
+	./scripts/verify-step-0.3.sh $(VERIFY_ARGS)
 
 clean:
 	rm -rf $(APP_BUNDLE)

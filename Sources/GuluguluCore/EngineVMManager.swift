@@ -28,12 +28,30 @@ public struct EngineVMConfiguration: Sendable {
         self.kernelCommandLine = kernelCommandLine
     }
 
-    public static func defaultGuestArtifacts(baseDirectory: URL) -> EngineVMConfiguration {
+    public static func defaultGuestArtifacts(
+        baseDirectory: URL,
+        memorySizeMB: UInt64 = 512,
+        enableGraphics: Bool = true
+    ) -> EngineVMConfiguration {
         let guestDir = baseDirectory.appendingPathComponent(".build/guest", isDirectory: true)
         return EngineVMConfiguration(
             kernelURL: guestDir.appendingPathComponent("vmlinuz"),
             initrdURL: guestDir.appendingPathComponent("initrd.img"),
-            rootfsURL: guestDir.appendingPathComponent("rootfs.ext4")
+            rootfsURL: guestDir.appendingPathComponent("rootfs.ext4"),
+            memorySizeMB: memorySizeMB,
+            enableGraphics: enableGraphics
+        )
+    }
+
+    /// Default configuration for Step 0.3 / GUI dual-Chromium mode (2048 MB ceiling + Virtio-Balloon).
+    public static func defaultGUIGuestArtifacts(
+        baseDirectory: URL,
+        memorySizeMB: UInt64 = 2048
+    ) -> EngineVMConfiguration {
+        defaultGuestArtifacts(
+            baseDirectory: baseDirectory,
+            memorySizeMB: memorySizeMB,
+            enableGraphics: true
         )
     }
 }
@@ -240,6 +258,7 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
             }
         }
         cleanupPipes()
+        self.virtualMachine = nil
         self.stateDescription = "stopped"
     }
 

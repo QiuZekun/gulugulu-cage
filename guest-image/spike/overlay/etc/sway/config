@@ -1,0 +1,23 @@
+# Gulugulu Cage Spike 0.3 - Borderless Fullscreen Wayland Compositor Config
+# Zero top/bottom bar, zero window borders, zero gaps: 100% viewport goes to Chromium.
+
+xwayland disable
+
+default_border none
+default_floating_border none
+titlebar_border_thickness 0
+titlebar_padding 0 0
+gaps inner 0
+gaps outer 0
+hide_edge_borders both
+focus_follows_mouse yes
+
+# Clean dark canvas prior to first browser paint + Retina HiDPI default scale
+output * bg #0f1117 solid_color
+output Virtual-1 scale 2
+
+# Deterministically bind each isolated cage's Chromium window(s) to its dedicated workspace
+assign [app_id="^chromium-cage-a$"] workspace cage-a
+assign [app_id="^chromium-cage-b$"] workspace cage-b
+for_window [app_id="^chromium-cage-a$"] border none
+for_window [app_id="^chromium-cage-b$"] border none
