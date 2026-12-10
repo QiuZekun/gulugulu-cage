@@ -7,6 +7,8 @@
 ## 阶段零：核心技术拆雷探路（Spike / PoC —— 优先消灭最大不确定性）
 
 > **阶段目标**：不写任何复杂业务 UI，用最简原型验证全项目最关键的 3 个硬指标：**「单底座空载内存真的只有 ~200MB 吗？」**、**「双 Namespace 绑不同代理真的 100% 零泄漏且互不干扰吗？」**、**「`VZVirtualMachineView` 跑 Chromium 刷 Gemini 网页版手感真的丝滑吗？」**
+>
+> **技术落地设计文档**：详见 [docs/SPIKE.md](./SPIKE.md)（含本机免 Xcode 构建签名流水线、Debian 6.12 `arm64` 极简底座裁剪、双 `netns` + 内置双 Mock / 真实代理验证架构及 `< 100ms` Wayland 瞬切方案）。
 
 - [ ] **Step 0.1：初始化 Swift 6 + SwiftUI 最小宿主工程与虚拟化签名**
   - 建立 macOS 14.0+ (`arm64`) 工程，配好 `com.apple.security.virtualization` Entitlements 与 `Makefile` 本地一键自签名构建脚本。
