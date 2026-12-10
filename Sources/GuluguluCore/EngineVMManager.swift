@@ -17,7 +17,7 @@ public struct EngineVMConfiguration: Sendable {
         cpuCount: Int = 2,
         memorySizeMB: UInt64 = 512,
         enableGraphics: Bool = true,
-        kernelCommandLine: String = "init=/sbin/spike-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable=1"
+        kernelCommandLine: String = "init=/sbin/spike-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
     ) {
         self.kernelURL = kernelURL
         self.initrdURL = initrdURL
@@ -214,6 +214,13 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         return balloon.targetVirtualMachineMemorySize / (1024 * 1024)
     }
 
+    public func appendConsoleLine(_ line: String) {
+        consoleLines.append(line)
+        if consoleLines.count > 500 {
+            consoleLines.removeFirst(consoleLines.count - 500)
+        }
+    }
+
     public func stop() async {
         guard let vm = self.virtualMachine else { return }
         if vm.state == .running || vm.state == .starting {
@@ -256,8 +263,8 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.consoleLines.append(contentsOf: lines)
-                if self.consoleLines.count > 200 {
-                    self.consoleLines.removeFirst(self.consoleLines.count - 200)
+                if self.consoleLines.count > 500 {
+                    self.consoleLines.removeFirst(self.consoleLines.count - 500)
                 }
             }
         }

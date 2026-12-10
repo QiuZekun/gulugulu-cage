@@ -1,29 +1,44 @@
 #!/usr/bin/env python3
 """
-Gulugulu Cage Spike - Guest vsock control daemon (Python 3 stdlib only).
+Gulugulu Cage Spike - Guest vsock control & netns orchestration daemon (Python 3 stdlib only).
 
-Listens on AF_VSOCK port 5000 and serves newline-delimited JSON-RPC commands
-for Step 0.1 readiness, telemetry (/proc/meminfo, modules, NIC audit),
-controlled page allocation/release (for Balloon reclamation testing), and shutdown.
+Listens on AF_VSOCK port 5000 and serves newline-delimited JSON-RPC commands for:
+- Step 0.1: readiness, /proc/meminfo & NIC telemetry, page touch/release for Balloon testing, shutdown
+- Step 0.2: dual netns (netns-a / netns-b) setup, cross-netns tun_fd hosting via hev-socks5-tunnel,
+  Root->Vsock dedicated per-cage SOCKS5 bridges (CID=2:5101 / CID=2:5102), per-cage nftables
+  non-proxy UDP / QUIC instant rejection, seccomp AF_VSOCK lockdown inside cages, and verification probes.
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import gc
 import json
 import mmap
 import os
-import signal
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
 from typing import Any
 
-VSOCK_PORT = 5000
+VSOCK_CONTROL_PORT = 5000
 VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
+VMADDR_CID_HOST = getattr(socket, "VMADDR_CID_HOST", 2)
+AF_VSOCK_NUM = getattr(socket, "AF_VSOCK", 40)
 LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC
+
+# Linux aarch64 seccomp-bpf constants
+PR_SET_NO_NEW_PRIVS = 38
+PR_SET_SECCOMP = 22
+SECCOMP_MODE_FILTER = 2
+AUDIT_ARCH_AARCH64 = 0xC00000B7
+NR_SOCKET_AARCH64 = 198
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_ERRNO_EPERM = 0x00050000 | errno.EPERM
 
 REQUIRED_MODULES = [
     "virtio_balloon",
@@ -32,20 +47,376 @@ REQUIRED_MODULES = [
     "tun",
 ]
 
+NFT_MODULES = [
+    "nf_tables",
+    "nf_conntrack",
+    "nft_ct",
+    "nft_reject",
+    "nft_reject_inet",
+    "nft_reject_ipv4",
+    "nf_reject_ipv4",
+]
+
+DEFAULT_CAGES: list[dict[str, Any]] = [
+    {
+        "cage_id": "cage-a",
+        "netns": "netns-a",
+        "temp_tun": "tun-cage-a",
+        "tun_ipv4": "198.18.0.2",
+        "tun_cidr": "198.18.0.2/30",
+        "gateway_ipv4": "198.18.0.1",
+        "bridge_port": 10801,
+        "vsock_port": 5101,
+    },
+    {
+        "cage_id": "cage-b",
+        "netns": "netns-b",
+        "temp_tun": "tun-cage-b",
+        "tun_ipv4": "198.18.0.6",
+        "tun_cidr": "198.18.0.6/30",
+        "gateway_ipv4": "198.18.0.5",
+        "bridge_port": 10802,
+        "vsock_port": 5102,
+    },
+]
+
 _mem_lock = threading.Lock()
 _held_buffers: list[mmap.mmap] = []
 
+_subproc_lock = threading.Lock()
+_active_short_subprocs = 0
 
-def _reap_children(signum: int, frame: Any) -> None:
+_cage_lock = threading.Lock()
+_cage_bridges: dict[str, "RootToVsockBridge"] = {}
+_cage_tunnels: dict[str, subprocess.Popen[bytes]] = {}
+_cages_initialized = False
+
+
+class _SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint16),
+        ("jt", ctypes.c_uint8),
+        ("jf", ctypes.c_uint8),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_uint16),
+        ("filter", ctypes.POINTER(_SockFilter)),
+    ]
+
+
+def install_cage_seccomp_denying_vsock() -> None:
+    """Blocks socket(AF_VSOCK, ...) inside a cage process so no cage can directly reach Host CID=2."""
+    filters = (_SockFilter * 8)(
+        _SockFilter(0x20, 0, 0, 4),  # ld arch
+        _SockFilter(0x15, 0, 4, AUDIT_ARCH_AARCH64),  # jeq AARCH64 else ALLOW
+        _SockFilter(0x20, 0, 0, 0),  # ld syscall nr
+        _SockFilter(0x15, 0, 2, NR_SOCKET_AARCH64),  # jeq __NR_socket else ALLOW
+        _SockFilter(0x20, 0, 0, 16),  # ld args[0] (domain)
+        _SockFilter(0x15, 1, 0, AF_VSOCK_NUM),  # jeq AF_VSOCK -> ERRNO(EPERM)
+        _SockFilter(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        _SockFilter(0x06, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+    )
+    prog = _SockFprog(8, ctypes.cast(filters, ctypes.POINTER(_SockFilter)))
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
+    if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    timeout_s: float = 10.0,
+    check: bool = True,
+    preexec_fn: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    global _active_short_subprocs
+    with _subproc_lock:
+        _active_short_subprocs += 1
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            preexec_fn=preexec_fn,
+            check=False,
+        )
+    finally:
+        with _subproc_lock:
+            _active_short_subprocs -= 1
+
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"command {argv!r} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc
+
+
+def pid1_orphan_reaper_loop() -> None:
+    """Reaps reparented orphan zombies on PID 1 without racing active subprocess.run() waits."""
     while True:
+        time.sleep(1.0)
+        with _subproc_lock:
+            if _active_short_subprocs > 0:
+                continue
+            for popen in list(_cage_tunnels.values()):
+                popen.poll()
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    if pid == 0:
+                        break
+                except ChildProcessError:
+                    break
+                except OSError:
+                    break
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < count:
         try:
-            pid, _ = os.waitpid(-1, os.WNOHANG)
-            if pid == 0:
-                break
-        except ChildProcessError:
-            break
+            chunk = sock.recv(count - len(buf))
         except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_socks5_addr(sock: socket.socket, atyp: int) -> bytes | None:
+    if atyp == 0x01:
+        rest = _recv_exact(sock, 6)
+        return (bytes([atyp]) + rest) if rest else None
+    if atyp == 0x04:
+        rest = _recv_exact(sock, 18)
+        return (bytes([atyp]) + rest) if rest else None
+    if atyp == 0x03:
+        ln = _recv_exact(sock, 1)
+        if not ln:
+            return None
+        rest = _recv_exact(sock, ln[0] + 2)
+        return (bytes([atyp]) + ln + rest) if rest else None
+    return None
+
+
+def _parse_dns_question_end(packet: bytes, offset: int = 12) -> int | None:
+    idx = offset
+    n = len(packet)
+    while idx < n:
+        ln = packet[idx]
+        if ln == 0:
+            idx += 1
             break
+        if (ln & 0xC0) == 0xC0:
+            idx += 2
+            break
+        idx += 1 + ln
+    if idx + 4 > n:
+        return None
+    return idx + 4
+
+
+def _build_servfail_dns(query: bytes) -> bytes | None:
+    if len(query) < 16:
+        return None
+    q_end = _parse_dns_question_end(query, 12)
+    if q_end is None:
+        return None
+    resp = bytearray(query[:q_end])
+    resp[2] = 0x80 | (query[2] & 0x79)
+    resp[3] = 0x82  # RA=1, RCODE=2 (SERVFAIL)
+    resp[4:12] = b"\x00\x01\x00\x00\x00\x00\x00\x00"  # QDCOUNT=1, AN/NS/AR=0
+    return bytes(resp)
+
+
+class RootToVsockBridge:
+    """
+    Dedicated Root-Namespace bridge binding 127.0.0.1:<bridge_port> -> AF_VSOCK (CID=2:<vsock_port>).
+
+    Only reachable inside Root Namespace (`hev-socks5-tunnel`); completely unreachable from
+    `netns-a` or `netns-b` because each cage has its own isolated loopback interface and
+    seccomp filter blocking `AF_VSOCK`.
+    """
+
+    def __init__(self, cage_id: str, bridge_port: int, vsock_port: int) -> None:
+        self.cage_id = cage_id
+        self.bridge_port = bridge_port
+        self.vsock_port = vsock_port
+        self._srv: socket.socket | None = None
+        self._running = False
+
+    def start(self) -> None:
+        if self._running:
+            return
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.bridge_port))
+        srv.listen(128)
+        self._srv = srv
+        self._running = True
+        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._srv is not None:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+            self._srv = None
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        while self._running:
+            try:
+                client, _ = srv.accept()
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+            except OSError:
+                if not self._running:
+                    break
+                time.sleep(0.01)
+
+    def _handle_client(self, client: socket.socket) -> None:
+        vsock: socket.socket | None = None
+        try:
+            client.settimeout(5.0)
+            greet_hdr = _recv_exact(client, 2)
+            if not greet_hdr or greet_hdr[0] != 0x05:
+                return
+            nmethods = greet_hdr[1]
+            methods = _recv_exact(client, nmethods) if nmethods > 0 else b""
+            if methods is None:
+                return
+            greet_bytes = greet_hdr + methods
+
+            # Attempt dedicated AF_VSOCK tunnel to Host CageProxyMultiplexer port
+            host_ready = False
+            try:
+                vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+                vsock.settimeout(2.0)
+                vsock.connect((VMADDR_CID_HOST, self.vsock_port))
+                vsock.sendall(greet_bytes)
+                host_reply = _recv_exact(vsock, 2)
+                if host_reply and len(host_reply) == 2 and host_reply[0] == 0x05:
+                    client.sendall(host_reply)
+                    host_ready = True
+                else:
+                    print(
+                        f"[Bridge {self.cage_id}] vsock:{self.vsock_port} empty/bad greet reply: {host_reply!r}",
+                        flush=True,
+                    )
+            except OSError as exc:
+                print(
+                    f"[Bridge {self.cage_id}] vsock:{self.vsock_port} connect/io error: {exc!r}",
+                    flush=True,
+                )
+                host_ready = False
+
+            if not host_ready:
+                if vsock is not None:
+                    try:
+                        vsock.close()
+                    except OSError:
+                        pass
+                    vsock = None
+                self._reject_under_kill_switch(client)
+                return
+
+            assert vsock is not None
+            client.settimeout(None)
+            vsock.settimeout(None)
+
+            done_evt = threading.Event()
+
+            def _pump(src: socket.socket, dst: socket.socket) -> None:
+                try:
+                    while True:
+                        data = src.recv(32768)
+                        if not data:
+                            break
+                        dst.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    done_evt.set()
+
+            t = threading.Thread(target=_pump, args=(client, vsock), daemon=True)
+            t.start()
+            _pump(vsock, client)
+            done_evt.wait(timeout=1.0)
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            if vsock is not None:
+                try:
+                    vsock.close()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _reject_under_kill_switch(client: socket.socket) -> None:
+        """
+        Host Kill Switch severed or rejected AF_VSOCK for this cage:
+        - TCP CONNECT (0x01) gets instant SOCKS5 failure -> lwIP emits TCP RST (<5ms).
+        - hev FWD_UDP (0x05) DNS query gets instant local RFC 1035 SERVFAIL (0 packets leaked)
+          so getaddrinfo/curl/dig inside the cage fails in <15ms without waiting on UDP timeouts.
+        """
+        try:
+            client.settimeout(0.25)
+            client.sendall(b"\x05\x00")
+            req_head = _recv_exact(client, 4)
+            if not req_head or req_head[0] != 0x05:
+                return
+            cmd = req_head[1]
+            atyp = req_head[3]
+            if _read_socks5_addr(client, atyp) is None:
+                return
+            if cmd == 0x05:
+                client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                for frame_idx in range(8):
+                    client.settimeout(0.25 if frame_idx == 0 else 0.04)
+                    prefix = _recv_exact(client, 3)
+                    if not prefix:
+                        break
+                    dat_len = (prefix[0] << 8) | prefix[1]
+                    hdr_len = prefix[2]
+                    addr_len = hdr_len - 3
+                    if addr_len < 4 or dat_len < 12 or dat_len > 4096:
+                        break
+                    raw_addr = _recv_exact(client, addr_len)
+                    payload = _recv_exact(client, dat_len)
+                    if not raw_addr or not payload:
+                        break
+                    port = (raw_addr[-2] << 8) | raw_addr[-1]
+                    if port == 53:
+                        servfail = _build_servfail_dns(payload)
+                        if servfail:
+                            frame = (
+                                struct.pack("!HB", len(servfail), 3 + len(raw_addr))
+                                + raw_addr
+                                + servfail
+                            )
+                            client.sendall(frame)
+            else:
+                client.sendall(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+        except OSError:
+            pass
 
 
 def read_meminfo_kb() -> dict[str, int]:
@@ -139,6 +510,454 @@ def poweroff_system() -> None:
         os._exit(0)
 
 
+def build_cage_nftables_conf(gateway_ipv4: str) -> str:
+    return f"""flush ruleset
+
+table inet cage_guard {{
+    chain input {{
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        iifname "tun0" ip protocol icmp accept
+    }}
+
+    chain forward {{
+        type filter hook forward priority 0; policy drop;
+    }}
+
+    chain output {{
+        type filter hook output priority 0; policy drop;
+        oifname "lo" accept
+        meta nfproto ipv6 reject with icmpx type no-route
+        oifname "tun0" ip protocol tcp accept
+        oifname "tun0" ip daddr {gateway_ipv4} udp dport 53 accept
+        ip protocol udp reject with icmpx type port-unreachable
+        reject with icmpx type admin-prohibited
+    }}
+}}
+"""
+
+
+def build_hev_tunnel_conf(temp_tun: str, bridge_port: int, log_path: str) -> str:
+    return f"""tunnel:
+  name: {temp_tun}
+  mtu: 1500
+  multi-queue: false
+  icmp: 'reply'
+
+socks5:
+  port: {bridge_port}
+  address: 127.0.0.1
+  udp: 'tcp'
+  pipeline: false
+
+misc:
+  task-stack-size: 86016
+  connect-timeout: 5000
+  tcp-read-write-timeout: 120000
+  udp-new-timeout: 5000
+  udp-read-write-timeout: 30000
+  log-file: {log_path}
+  log-level: warn
+"""
+
+
+def setup_cages() -> dict[str, Any]:
+    global _cages_initialized
+    with _cage_lock:
+        # Lazily load nftables modules so Step 0.1 idle memory footprint stays untouched
+        run_cmd(["modprobe", "-a", *NFT_MODULES], check=False)
+        os.makedirs("/run/cages", exist_ok=True)
+        os.makedirs("/etc/netns", exist_ok=True)
+
+        # Clean up any prior tunnel instances / netns if setup_cages is re-invoked
+        for cid, popen in list(_cage_tunnels.items()):
+            try:
+                popen.terminate()
+                popen.wait(timeout=1.0)
+            except Exception:
+                try:
+                    popen.kill()
+                except Exception:
+                    pass
+            _cage_tunnels.pop(cid, None)
+
+        cage_statuses: list[dict[str, Any]] = []
+
+        for spec in DEFAULT_CAGES:
+            cage_id = spec["cage_id"]
+            netns = spec["netns"]
+            temp_tun = spec["temp_tun"]
+            tun_cidr = spec["tun_cidr"]
+            tun_ipv4 = spec["tun_ipv4"]
+            gateway_ipv4 = spec["gateway_ipv4"]
+            bridge_port = int(spec["bridge_port"])
+            vsock_port = int(spec["vsock_port"])
+
+            cage_dir = f"/run/cages/{cage_id}"
+            os.makedirs(cage_dir, exist_ok=True)
+
+            # 1. Start dedicated Root->Vsock bridge for this cage
+            if cage_id not in _cage_bridges:
+                bridge = RootToVsockBridge(cage_id, bridge_port, vsock_port)
+                bridge.start()
+                _cage_bridges[cage_id] = bridge
+
+            # 2. Recreate isolated netns & per-netns resolv.conf pointing to tun gateway
+            run_cmd(["ip", "netns", "del", netns], check=False)
+            run_cmd(["ip", "link", "del", temp_tun], check=False)
+            run_cmd(["ip", "netns", "add", netns])
+
+            ns_etc = f"/etc/netns/{netns}"
+            os.makedirs(ns_etc, exist_ok=True)
+            with open(f"{ns_etc}/resolv.conf", "w", encoding="utf-8") as rf:
+                rf.write(f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n")
+
+            # 3. Launch hev-socks5-tunnel in Root Namespace so it holds tun_fd while isolated from netns
+            hev_conf_path = f"{cage_dir}/hev.yml"
+            hev_log_path = f"{cage_dir}/hev.log"
+            with open(hev_conf_path, "w", encoding="utf-8") as hf:
+                hf.write(build_hev_tunnel_conf(temp_tun, bridge_port, hev_log_path))
+
+            hev_proc = subprocess.Popen(
+                ["/usr/local/bin/hev-socks5-tunnel", hev_conf_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _cage_tunnels[cage_id] = hev_proc
+
+            # Wait for temp_tun to appear AND come UP in Root Namespace before moving it into netns
+            deadline = time.monotonic() + 3.0
+            while True:
+                flags_path = f"/sys/class/net/{temp_tun}/flags"
+                if os.path.exists(flags_path):
+                    try:
+                        with open(flags_path, "r", encoding="utf-8") as ff:
+                            flags_val = int(ff.read().strip(), 16)
+                        if (flags_val & 0x1) != 0:  # IFF_UP set by hev_tunnel_set_state(1)
+                            break
+                    except (OSError, ValueError):
+                        pass
+                if hev_proc.poll() is not None:
+                    err_txt = ""
+                    try:
+                        with open(hev_log_path, "r", encoding="utf-8", errors="replace") as lf:
+                            err_txt = lf.read()
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"hev-socks5-tunnel for {cage_id} exited early: {err_txt}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"timed out waiting for {temp_tun} interface UP")
+                time.sleep(0.01)
+
+            # 4. Move tun device into netns, rename to tun0, configure /30 + default route
+            run_cmd(["ip", "link", "set", temp_tun, "netns", netns])
+            run_cmd(["ip", "-n", netns, "link", "set", "lo", "up"])
+            run_cmd(["ip", "-n", netns, "link", "set", temp_tun, "name", "tun0"])
+            run_cmd(["ip", "-n", netns, "link", "set", "tun0", "mtu", "1500"])
+            run_cmd(["ip", "-n", netns, "addr", "add", tun_cidr, "dev", "tun0"])
+            run_cmd(["ip", "-n", netns, "link", "set", "tun0", "up"])
+            run_cmd(
+                ["ip", "-n", netns, "route", "replace", "default", "via", gateway_ipv4, "dev", "tun0"]
+            )
+
+            # 5. Apply strict per-cage nftables firewall (instant ICMP reject on QUIC/non-DNS UDP)
+            nft_conf_path = f"{cage_dir}/nftables.conf"
+            with open(nft_conf_path, "w", encoding="utf-8") as nf:
+                nf.write(build_cage_nftables_conf(gateway_ipv4))
+            run_cmd(["ip", "netns", "exec", netns, "nft", "-f", nft_conf_path])
+
+            ifaces_out = run_cmd(["ip", "-n", netns, "-o", "link", "show"]).stdout
+            ifaces = [
+                line.split(":", 2)[1].strip().split("@")[0]
+                for line in ifaces_out.splitlines()
+                if ":" in line
+            ]
+            routes = [
+                line.strip()
+                for line in run_cmd(["ip", "-n", netns, "route", "show"]).stdout.splitlines()
+                if line.strip()
+            ]
+            nft_ruleset = run_cmd(["ip", "netns", "exec", netns, "nft", "list", "ruleset"]).stdout
+
+            cage_statuses.append(
+                {
+                    "cage_id": cage_id,
+                    "netns": netns,
+                    "tun_ipv4": tun_ipv4,
+                    "gateway_ipv4": gateway_ipv4,
+                    "vsock_port": vsock_port,
+                    "tunnel_pid": hev_proc.pid,
+                    "ifaces": sorted(ifaces),
+                    "routes": routes,
+                    "nft_loaded": "table inet cage_guard" in nft_ruleset,
+                }
+            )
+
+        _cages_initialized = True
+        root_ifaces = sorted(os.listdir("/sys/class/net"))
+        root_routes = [
+            line.strip()
+            for line in run_cmd(["ip", "route", "show"]).stdout.splitlines()
+            if line.strip()
+        ]
+        return {
+            "ok": True,
+            "root_ifaces": root_ifaces,
+            "root_routes": root_routes,
+            "cages": cage_statuses,
+        }
+
+
+def probe_root_zero_network(targets: list[str]) -> dict[str, Any]:
+    root_ifaces = sorted(os.listdir("/sys/class/net"))
+    root_routes = [
+        line.strip()
+        for line in run_cmd(["ip", "route", "show"], check=False).stdout.splitlines()
+        if line.strip()
+    ]
+    probes: list[dict[str, Any]] = []
+
+    for target in targets:
+        host, port_str = target.rsplit(":", 1)
+        port = int(port_str)
+        for proto_name, sock_type in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
+            s = socket.socket(socket.AF_INET, sock_type)
+            s.settimeout(0.5)
+            try:
+                s.connect((host, port))
+                if sock_type == socket.SOCK_DGRAM:
+                    s.send(b"\x00")
+                probes.append(
+                    {
+                        "target": target,
+                        "proto": proto_name,
+                        "unreachable": False,
+                        "errno_code": 0,
+                        "error": "unexpectedly_connected",
+                    }
+                )
+            except OSError as exc:
+                err_no = exc.errno or -1
+                probes.append(
+                    {
+                        "target": target,
+                        "proto": proto_name,
+                        "unreachable": err_no in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL),
+                        "errno_code": err_no,
+                        "error": os.strerror(err_no) if err_no > 0 else str(exc),
+                    }
+                )
+            finally:
+                s.close()
+
+    return {
+        "ok": True,
+        "root_ifaces": root_ifaces,
+        "root_routes": root_routes,
+        "probes": probes,
+    }
+
+
+def exec_in_cage(netns: str, argv: list[str], timeout_s: float) -> dict[str, Any]:
+    if not argv:
+        return {"ok": False, "error": "empty_argv"}
+    t0 = time.monotonic()
+    try:
+        proc = run_cmd(
+            ["ip", "netns", "exec", netns, *argv],
+            timeout_s=timeout_s,
+            check=False,
+            preexec_fn=install_cage_seccomp_denying_vsock,
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            "ok": True,
+            "netns": netns,
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "elapsed_ms": round(elapsed_ms, 2),
+        }
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            "ok": True,
+            "netns": netns,
+            "exit_code": 124,
+            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            "stderr": f"timeout_after_{timeout_s}s",
+            "elapsed_ms": round(elapsed_ms, 2),
+        }
+
+
+def probe_loopback_isolation(listen_netns: str, probe_netns: str, port: int) -> dict[str, Any]:
+    listener_script = f"""
+import socket, sys
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", {port}))
+srv.listen(4)
+print("LISTENING", flush=True)
+srv.settimeout(5.0)
+conn, _ = srv.accept()
+conn.sendall(b"OAUTH_CALLBACK_ONLY_IN_{listen_netns}\\n")
+conn.close()
+srv.close()
+"""
+    probe_script = f"""
+import errno, json, os, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(("127.0.0.1", {port}))
+    data = s.recv(128).decode("utf-8", "replace").strip()
+    print(json.dumps({{"connected": True, "payload": data, "errno": 0, "error": ""}}))
+except OSError as e:
+    code = e.errno or -1
+    print(json.dumps({{"connected": False, "payload": "", "errno": code, "error": os.strerror(code) if code > 0 else str(e)}}))
+finally:
+    s.close()
+"""
+    srv_proc = subprocess.Popen(
+        ["ip", "netns", "exec", listen_netns, "python3", "-c", listener_script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=install_cage_seccomp_denying_vsock,
+    )
+    try:
+        ready_line = srv_proc.stdout.readline().strip() if srv_proc.stdout else ""
+        if ready_line != "LISTENING":
+            err_txt = srv_proc.stderr.read() if srv_proc.stderr else ""
+            return {"ok": False, "error": f"listener_failed_to_start:{err_txt}"}
+
+        # 1. Probe from sibling netns (must be ECONNREFUSED)
+        cross_proc = run_cmd(
+            ["ip", "netns", "exec", probe_netns, "python3", "-c", probe_script],
+            check=True,
+            preexec_fn=install_cage_seccomp_denying_vsock,
+        )
+        cross_res = json.loads(cross_proc.stdout.strip())
+
+        # 2. Probe from Root Namespace (must also be ECONNREFUSED)
+        root_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        root_sock.settimeout(0.5)
+        try:
+            root_sock.connect(("127.0.0.1", port))
+            root_refused = False
+        except OSError as exc:
+            root_refused = (exc.errno == errno.ECONNREFUSED)
+        finally:
+            root_sock.close()
+
+        # 3. Probe from same netns (must succeed and consume the waiting accept())
+        same_proc = run_cmd(
+            ["ip", "netns", "exec", listen_netns, "python3", "-c", probe_script],
+            check=True,
+            preexec_fn=install_cage_seccomp_denying_vsock,
+        )
+        same_res = json.loads(same_proc.stdout.strip())
+        srv_proc.wait(timeout=2.0)
+
+        return {
+            "ok": True,
+            "port": port,
+            "same_ns_reachable": bool(
+                same_res["connected"]
+                and same_res["payload"] == f"OAUTH_CALLBACK_ONLY_IN_{listen_netns}"
+            ),
+            "cross_ns_refused": bool(
+                (not cross_res["connected"]) and cross_res["errno"] == errno.ECONNREFUSED
+            ),
+            "cross_ns_errno": int(cross_res["errno"]),
+            "cross_ns_error": str(cross_res["error"]),
+            "root_ns_refused": root_refused,
+        }
+    finally:
+        if srv_proc.poll() is None:
+            srv_proc.kill()
+            srv_proc.wait(timeout=1.0)
+
+
+def probe_cage_security(netns: str) -> dict[str, Any]:
+    script = """
+import errno, json, os, socket, time
+
+out = {}
+
+# 1. Direct AF_VSOCK creation/connect must be blocked inside cage
+AF_VSOCK_NUM = getattr(socket, "AF_VSOCK", 40)
+try:
+    sv = socket.socket(AF_VSOCK_NUM, socket.SOCK_STREAM)
+    sv.settimeout(0.3)
+    sv.connect((2, 5102))
+    sv.close()
+    out["vsock_blocked"] = False
+    out["vsock_error"] = "unexpectedly_connected"
+except OSError as e:
+    out["vsock_blocked"] = True
+    out["vsock_error"] = f"errno={e.errno}:{os.strerror(e.errno) if e.errno else e}"
+
+# 2. Outbound QUIC UDP:443 must be rejected immediately via nftables icmpx port-unreachable (<50ms)
+t0 = time.monotonic()
+su = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+su.settimeout(0.5)
+try:
+    su.connect(("198.18.100.10", 443))
+    su.send(b"QUIC_PROBE")
+    su.recv(64)
+    out["quic_udp_443_rejected_immediately"] = False
+    out["quic_udp_443_error"] = "unexpected_udp_reply"
+except OSError as e:
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    out["quic_udp_443_elapsed_ms"] = round(dt_ms, 2)
+    out["quic_udp_443_rejected_immediately"] = (e.errno in (errno.ECONNREFUSED, errno.EPERM, errno.EACCES)) and dt_ms < 50.0
+    out["quic_udp_443_error"] = f"errno={e.errno}:{os.strerror(e.errno) if e.errno else e}"
+finally:
+    su.close()
+out.setdefault("quic_udp_443_elapsed_ms", round((time.monotonic() - t0) * 1000.0, 2))
+
+# 3. Outbound WebRTC STUN UDP:3478 must also be rejected immediately
+ts = time.monotonic()
+st = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+st.settimeout(0.5)
+try:
+    st.connect(("8.8.8.8", 3478))
+    st.send(b"STUN_PROBE")
+    st.recv(64)
+    out["stun_udp_rejected_immediately"] = False
+except OSError as e:
+    dt_ms = (time.monotonic() - ts) * 1000.0
+    out["stun_udp_rejected_immediately"] = (e.errno in (errno.ECONNREFUSED, errno.EPERM, errno.EACCES)) and dt_ms < 50.0
+finally:
+    st.close()
+
+# 4. IPv6 disabled
+try:
+    s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s6.settimeout(0.3)
+    s6.connect(("2606:4700:4700::1111", 443))
+    s6.close()
+    out["ipv6_blocked"] = False
+except OSError:
+    out["ipv6_blocked"] = True
+
+print(json.dumps(out))
+"""
+    proc = run_cmd(
+        ["ip", "netns", "exec", netns, "python3", "-c", script],
+        check=True,
+        preexec_fn=install_cage_seccomp_denying_vsock,
+    )
+    parsed = json.loads(proc.stdout.strip())
+    parsed["ok"] = True
+    parsed["netns"] = netns
+    return parsed
+
+
 def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     cmd = req.get("cmd", "")
     req_id = req.get("id")
@@ -148,72 +967,97 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             payload["id"] = req_id
         return payload, should_shutdown
 
-    if cmd in ("ping", "status"):
-        uname = os.uname()
-        try:
-            ifaces = sorted(os.listdir("/sys/class/net"))
-        except OSError:
-            ifaces = []
-        return reply(
-            {
-                "ok": True,
-                "pong": True,
-                "kernel": uname.release,
-                "arch": uname.machine,
-                "uptime_s": read_uptime_s(),
-                "vsock_ns_mode": read_vsock_ns_mode(),
-                "net_ifaces": ifaces,
-                "modules": read_loaded_modules(),
-                "dev_vsock": os.path.exists("/dev/vsock"),
-                "dev_dri": os.path.exists("/dev/dri/card0"),
-                "user_procs": count_userland_procs(),
-                "meminfo_kb": read_meminfo_kb(),
-            }
-        )
+    try:
+        if cmd in ("ping", "status"):
+            uname = os.uname()
+            try:
+                ifaces = sorted(os.listdir("/sys/class/net"))
+            except OSError:
+                ifaces = []
+            return reply(
+                {
+                    "ok": True,
+                    "pong": True,
+                    "kernel": uname.release,
+                    "arch": uname.machine,
+                    "uptime_s": read_uptime_s(),
+                    "vsock_ns_mode": read_vsock_ns_mode(),
+                    "net_ifaces": ifaces,
+                    "modules": read_loaded_modules(),
+                    "dev_vsock": os.path.exists("/dev/vsock"),
+                    "dev_dri": os.path.exists("/dev/dri/card0"),
+                    "user_procs": count_userland_procs(),
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
 
-    if cmd == "mem_touch":
-        mb = int(req.get("mb", 64))
-        byte_len = max(1, mb) * 1024 * 1024
-        buf = mmap.mmap(-1, byte_len, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        # Fault every 4KB guest page so host physical pages are committed
-        for offset in range(0, byte_len, 4096):
-            buf[offset] = 0xA5
-        with _mem_lock:
-            _held_buffers.append(buf)
-            held_mb = sum(len(b) for b in _held_buffers) // (1024 * 1024)
-        return reply(
-            {
-                "ok": True,
-                "touched_mb": mb,
-                "held_mb": held_mb,
-                "meminfo_kb": read_meminfo_kb(),
-            }
-        )
+        if cmd == "mem_touch":
+            mb = int(req.get("mb", 64))
+            byte_len = max(1, mb) * 1024 * 1024
+            buf = mmap.mmap(-1, byte_len, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            for offset in range(0, byte_len, 4096):
+                buf[offset] = 0xA5
+            with _mem_lock:
+                _held_buffers.append(buf)
+                held_mb = sum(len(b) for b in _held_buffers) // (1024 * 1024)
+            return reply(
+                {
+                    "ok": True,
+                    "touched_mb": mb,
+                    "held_mb": held_mb,
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
 
-    if cmd == "mem_release":
-        with _mem_lock:
-            released_bytes = sum(len(b) for b in _held_buffers)
-            while _held_buffers:
-                b = _held_buffers.pop()
-                b.close()
-        gc.collect()
-        drop_caches()
-        return reply(
-            {
-                "ok": True,
-                "released_mb": released_bytes // (1024 * 1024),
-                "meminfo_kb": read_meminfo_kb(),
-            }
-        )
+        if cmd == "mem_release":
+            with _mem_lock:
+                released_bytes = sum(len(b) for b in _held_buffers)
+                while _held_buffers:
+                    b = _held_buffers.pop()
+                    b.close()
+            gc.collect()
+            drop_caches()
+            return reply(
+                {
+                    "ok": True,
+                    "released_mb": released_bytes // (1024 * 1024),
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
 
-    if cmd == "drop_caches":
-        drop_caches()
-        return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
+        if cmd == "drop_caches":
+            drop_caches()
+            return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
 
-    if cmd == "shutdown":
-        return reply({"ok": True, "shutting_down": True}, should_shutdown=True)
+        if cmd == "setup_cages":
+            return reply(setup_cages())
 
-    return reply({"ok": False, "error": f"unknown_cmd:{cmd}"})
+        if cmd == "root_net_probe":
+            targets = list(req.get("targets", ["1.1.1.1:80", "8.8.8.8:53", "198.18.100.10:80"]))
+            return reply(probe_root_zero_network(targets))
+
+        if cmd == "cage_exec":
+            netns = str(req["netns"])
+            argv = [str(x) for x in req.get("argv", [])]
+            timeout_s = float(req.get("timeout_s", 8.0))
+            return reply(exec_in_cage(netns, argv, timeout_s))
+
+        if cmd == "loopback_isolation_probe":
+            listen_ns = str(req.get("listen_netns", "netns-a"))
+            probe_ns = str(req.get("probe_netns", "netns-b"))
+            port = int(req.get("port", 8910))
+            return reply(probe_loopback_isolation(listen_ns, probe_ns, port))
+
+        if cmd == "cage_security_probe":
+            netns = str(req.get("netns", "netns-a"))
+            return reply(probe_cage_security(netns))
+
+        if cmd == "shutdown":
+            return reply({"ok": True, "shutting_down": True}, should_shutdown=True)
+
+        return reply({"ok": False, "error": f"unknown_cmd:{cmd}"})
+    except Exception as exc:
+        return reply({"ok": False, "error": f"{type(exc).__name__}:{exc}"})
 
 
 def serve_client(conn: socket.socket) -> None:
@@ -253,25 +1097,27 @@ def bind_vsock_server() -> socket.socket:
         try:
             srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind((VMADDR_CID_ANY, VSOCK_PORT))
-            srv.listen(16)
+            srv.bind((VMADDR_CID_ANY, VSOCK_CONTROL_PORT))
+            srv.listen(32)
             return srv
         except OSError as exc:
             last_err = exc
             time.sleep(0.01)
-    raise RuntimeError(f"failed to bind AF_VSOCK port {VSOCK_PORT}: {last_err}")
+    raise RuntimeError(f"failed to bind AF_VSOCK port {VSOCK_CONTROL_PORT}: {last_err}")
 
 
 def main() -> None:
     is_pid1 = "--pid1" in sys.argv or os.getpid() == 1
     if is_pid1:
-        signal.signal(signal.SIGCHLD, _reap_children)
+        import signal
+
         signal.signal(signal.SIGTERM, lambda *_: poweroff_system())
         signal.signal(signal.SIGINT, lambda *_: poweroff_system())
+        threading.Thread(target=pid1_orphan_reaper_loop, daemon=True).start()
 
     srv = bind_vsock_server()
     print(
-        f"[spike-agent] listening on AF_VSOCK port {VSOCK_PORT} (uptime={read_uptime_s():.3f}s)",
+        f"[spike-agent] listening on AF_VSOCK port {VSOCK_CONTROL_PORT} (uptime={read_uptime_s():.3f}s)",
         flush=True,
     )
 

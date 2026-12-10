@@ -5,15 +5,20 @@ APP_BUNDLE := .build/GuluguluSpike.app
 APP_BIN := $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
 GUEST_DIR := .build/guest
 GUEST_ARTIFACTS := $(GUEST_DIR)/vmlinuz $(GUEST_DIR)/initrd.img $(GUEST_DIR)/rootfs.ext4
+GUEST_SOURCES := \
+	guest-image/spike/Dockerfile \
+	guest-image/spike/build-spike-image.sh \
+	guest-image/spike/overlay/sbin/spike-init \
+	guest-image/spike/overlay/usr/local/bin/spike-agent
 
-.PHONY: all build-guest ensure-guest build-app sign run run-spike verify-0.1 clean clean-all
+.PHONY: all build-guest ensure-guest build-app sign run run-spike verify-0.1 verify-0.2 clean clean-all
 
 all: ensure-guest build-app
 
 build-guest:
 	./guest-image/spike/build-spike-image.sh $(GUEST_DIR)
 
-$(GUEST_DIR)/vmlinuz $(GUEST_DIR)/initrd.img $(GUEST_DIR)/rootfs.ext4:
+$(GUEST_ARTIFACTS): $(GUEST_SOURCES)
 	./guest-image/spike/build-spike-image.sh $(GUEST_DIR)
 
 ensure-guest: $(GUEST_ARTIFACTS)
@@ -38,6 +43,9 @@ run-spike: run
 
 verify-0.1: ensure-guest build-app
 	./scripts/verify-step-0.1.sh
+
+verify-0.2: ensure-guest build-app
+	./scripts/verify-step-0.2.sh
 
 clean:
 	rm -rf $(APP_BUNDLE)

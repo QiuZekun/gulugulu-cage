@@ -40,6 +40,75 @@ public struct GuestMemoryActionResponse: Sendable, Codable, Equatable {
     public let meminfo_kb: GuestMemInfoKB
 }
 
+public struct GuestCageNetStatus: Sendable, Codable, Equatable {
+    public let cage_id: String
+    public let netns: String
+    public let tun_ipv4: String
+    public let gateway_ipv4: String
+    public let vsock_port: Int
+    public let tunnel_pid: Int
+    public let ifaces: [String]
+    public let routes: [String]
+    public let nft_loaded: Bool
+}
+
+public struct GuestSetupCagesResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let root_ifaces: [String]?
+    public let root_routes: [String]?
+    public let cages: [GuestCageNetStatus]?
+}
+
+public struct GuestSocketProbeItem: Sendable, Codable, Equatable {
+    public let target: String
+    public let proto: String
+    public let unreachable: Bool
+    public let errno_code: Int
+    public let error: String
+}
+
+public struct GuestRootNetProbeResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let root_ifaces: [String]
+    public let root_routes: [String]
+    public let probes: [GuestSocketProbeItem]
+}
+
+public struct GuestCageExecResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let netns: String?
+    public let exit_code: Int?
+    public let stdout: String?
+    public let stderr: String?
+    public let elapsed_ms: Double?
+}
+
+public struct GuestLoopbackIsolationResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let port: Int?
+    public let same_ns_reachable: Bool?
+    public let cross_ns_refused: Bool?
+    public let cross_ns_errno: Int?
+    public let cross_ns_error: String?
+    public let root_ns_refused: Bool?
+}
+
+public struct GuestCageSecurityProbeResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let netns: String?
+    public let vsock_blocked: Bool?
+    public let vsock_error: String?
+    public let quic_udp_443_rejected_immediately: Bool?
+    public let quic_udp_443_elapsed_ms: Double?
+    public let quic_udp_443_error: String?
+    public let stun_udp_rejected_immediately: Bool?
+    public let ipv6_blocked: Bool?
+}
+
 public struct VsockTimedResult<Value: Sendable>: Sendable {
     public let value: Value
     public let rttMilliseconds: Double
@@ -159,6 +228,84 @@ public final class VsockControlClient {
     public func requestGuestShutdown(on vm: VZVirtualMachine) async {
         struct ShutdownAck: Decodable, Sendable { let ok: Bool }
         _ = try? await request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
+    }
+
+    public func setupCages(on vm: VZVirtualMachine) async throws -> GuestSetupCagesResponse {
+        let res = try await request(["cmd": "setup_cages"], on: vm, as: GuestSetupCagesResponse.self).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "setup_cages failed")
+        }
+        return res
+    }
+
+    public func probeRootZeroNetwork(
+        targets: [String] = ["1.1.1.1:80", "8.8.8.8:53", "198.18.100.10:80"],
+        on vm: VZVirtualMachine
+    ) async throws -> GuestRootNetProbeResponse {
+        try await request(
+            ["cmd": "root_net_probe", "targets": targets],
+            on: vm,
+            as: GuestRootNetProbeResponse.self
+        ).value
+    }
+
+    public func execInCage(
+        netns: String,
+        argv: [String],
+        timeoutSeconds: Double = 8.0,
+        on vm: VZVirtualMachine
+    ) async throws -> VsockTimedResult<GuestCageExecResponse> {
+        let res = try await request(
+            [
+                "cmd": "cage_exec",
+                "netns": netns,
+                "argv": argv,
+                "timeout_s": timeoutSeconds
+            ],
+            on: vm,
+            as: GuestCageExecResponse.self
+        )
+        if !res.value.ok, let err = res.value.error {
+            throw VsockControlError.guestError(err)
+        }
+        return res
+    }
+
+    public func probeLoopbackIsolation(
+        listenNetns: String = "netns-a",
+        probeNetns: String = "netns-b",
+        port: Int = 8910,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestLoopbackIsolationResponse {
+        let res = try await request(
+            [
+                "cmd": "loopback_isolation_probe",
+                "listen_netns": listenNetns,
+                "probe_netns": probeNetns,
+                "port": port
+            ],
+            on: vm,
+            as: GuestLoopbackIsolationResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "loopback_isolation_probe failed")
+        }
+        return res
+    }
+
+    public func probeCageSecurityBoundaries(
+        netns: String,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageSecurityProbeResponse {
+        let res = try await request(
+            ["cmd": "cage_security_probe", "netns": netns],
+            on: vm,
+            as: GuestCageSecurityProbeResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_security_probe failed")
+        }
+        return res
     }
 
     /// Polls `vsock:5000` right after VM cold start until `spike-agent` answers `ping`.

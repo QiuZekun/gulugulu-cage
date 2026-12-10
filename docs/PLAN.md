@@ -14,7 +14,7 @@
   - 建立 macOS 14.0+ (`arm64`) 工程，配好 `com.apple.security.virtualization` Entitlements 与 `Makefile` 本地一键自签名构建脚本。
   - **验收标准**：成功拉起一个不带默认 NAT 网卡的最小 `linux_arm64` 测试内核，开启 `VZVirtioTraditionalMemoryBalloonDeviceConfiguration`，确认宿主机空载新增内存稳定在 ~200MB 左右。
 
-- [ ] **Step 0.2：验证「单底座内双 `netns` 独立代理 + 物理级 Kill Switch」PoC**
+- [x] **Step 0.2：验证「单底座内双 `netns` 独立代理 + 物理级 Kill Switch」PoC**
   - 在该测试底座内创建 `netns-a`（绑定代理 A）与 `netns-b`（绑定代理 B），流量经 `tun` + `vsock` 转发至宿主机用户态代理通道，Root Namespace 保持零公网路由。
   - **验收标准**：`netns-a` 与 `netns-b` 同时请求 `ifconfig.me` 与 DNS 检测接口，分别精准显示各自代理的国家 IP 与远端 DNS；拔掉代理 A 后，`netns-a` 瞬间 100% 断网，绝不回退宿主机英国宽带 IP，且丝毫不影响 `netns-b` 正常上网。
 
