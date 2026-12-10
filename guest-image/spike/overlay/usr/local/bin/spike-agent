@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""
+Gulugulu Cage Spike - Guest vsock control daemon (Python 3 stdlib only).
+
+Listens on AF_VSOCK port 5000 and serves newline-delimited JSON-RPC commands
+for Step 0.1 readiness, telemetry (/proc/meminfo, modules, NIC audit),
+controlled page allocation/release (for Balloon reclamation testing), and shutdown.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import json
+import mmap
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from typing import Any
+
+VSOCK_PORT = 5000
+VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
+LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC
+
+REQUIRED_MODULES = [
+    "virtio_balloon",
+    "vmw_vsock_virtio_transport",
+    "virtio_gpu",
+    "tun",
+]
+
+_mem_lock = threading.Lock()
+_held_buffers: list[mmap.mmap] = []
+
+
+def _reap_children(signum: int, frame: Any) -> None:
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                break
+        except ChildProcessError:
+            break
+        except OSError:
+            break
+
+
+def read_meminfo_kb() -> dict[str, int]:
+    info: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(":")
+                    if key in (
+                        "MemTotal",
+                        "MemFree",
+                        "MemAvailable",
+                        "Buffers",
+                        "Cached",
+                        "Slab",
+                        "AnonPages",
+                    ):
+                        info[key] = int(parts[1])
+    except OSError:
+        pass
+    total = info.get("MemTotal", 0)
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    info["MemUsed"] = max(0, total - avail)
+    return info
+
+
+def read_uptime_s() -> float:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def read_vsock_ns_mode() -> str:
+    try:
+        with open("/proc/sys/net/vsock/ns_mode", "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return "unavailable"
+
+
+def read_loaded_modules() -> list[str]:
+    loaded: set[str] = set()
+    try:
+        with open("/proc/modules", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if parts:
+                    loaded.add(parts[0])
+    except OSError:
+        pass
+    return [m for m in REQUIRED_MODULES if m in loaded]
+
+
+def count_userland_procs() -> int:
+    count = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    if f.read(1):
+                        count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return count
+
+
+def drop_caches() -> None:
+    try:
+        os.sync()
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as f:
+            f.write("3\n")
+    except OSError:
+        pass
+
+
+def poweroff_system() -> None:
+    try:
+        os.sync()
+        libc = ctypes.CDLL("libc.so.6")
+        libc.reboot(ctypes.c_int(LINUX_REBOOT_CMD_POWER_OFF))
+    except Exception as exc:
+        print(f"[spike-agent] reboot syscall failed: {exc}", flush=True)
+        os._exit(0)
+
+
+def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    cmd = req.get("cmd", "")
+    req_id = req.get("id")
+
+    def reply(payload: dict[str, Any], should_shutdown: bool = False) -> tuple[dict[str, Any], bool]:
+        if req_id is not None:
+            payload["id"] = req_id
+        return payload, should_shutdown
+
+    if cmd in ("ping", "status"):
+        uname = os.uname()
+        try:
+            ifaces = sorted(os.listdir("/sys/class/net"))
+        except OSError:
+            ifaces = []
+        return reply(
+            {
+                "ok": True,
+                "pong": True,
+                "kernel": uname.release,
+                "arch": uname.machine,
+                "uptime_s": read_uptime_s(),
+                "vsock_ns_mode": read_vsock_ns_mode(),
+                "net_ifaces": ifaces,
+                "modules": read_loaded_modules(),
+                "dev_vsock": os.path.exists("/dev/vsock"),
+                "dev_dri": os.path.exists("/dev/dri/card0"),
+                "user_procs": count_userland_procs(),
+                "meminfo_kb": read_meminfo_kb(),
+            }
+        )
+
+    if cmd == "mem_touch":
+        mb = int(req.get("mb", 64))
+        byte_len = max(1, mb) * 1024 * 1024
+        buf = mmap.mmap(-1, byte_len, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        # Fault every 4KB guest page so host physical pages are committed
+        for offset in range(0, byte_len, 4096):
+            buf[offset] = 0xA5
+        with _mem_lock:
+            _held_buffers.append(buf)
+            held_mb = sum(len(b) for b in _held_buffers) // (1024 * 1024)
+        return reply(
+            {
+                "ok": True,
+                "touched_mb": mb,
+                "held_mb": held_mb,
+                "meminfo_kb": read_meminfo_kb(),
+            }
+        )
+
+    if cmd == "mem_release":
+        with _mem_lock:
+            released_bytes = sum(len(b) for b in _held_buffers)
+            while _held_buffers:
+                b = _held_buffers.pop()
+                b.close()
+        gc.collect()
+        drop_caches()
+        return reply(
+            {
+                "ok": True,
+                "released_mb": released_bytes // (1024 * 1024),
+                "meminfo_kb": read_meminfo_kb(),
+            }
+        )
+
+    if cmd == "drop_caches":
+        drop_caches()
+        return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
+
+    if cmd == "shutdown":
+        return reply({"ok": True, "shutting_down": True}, should_shutdown=True)
+
+    return reply({"ok": False, "error": f"unknown_cmd:{cmd}"})
+
+
+def serve_client(conn: socket.socket) -> None:
+    should_shutdown = False
+    try:
+        reader = conn.makefile("r", encoding="utf-8", errors="replace")
+        for line in reader:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                resp = {"ok": False, "error": f"invalid_json:{exc}"}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                continue
+
+            resp, should_shutdown = handle_command(req)
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            if should_shutdown:
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if should_shutdown:
+            time.sleep(0.05)
+            poweroff_system()
+
+
+def bind_vsock_server() -> socket.socket:
+    last_err: Exception | None = None
+    for _ in range(100):
+        try:
+            srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((VMADDR_CID_ANY, VSOCK_PORT))
+            srv.listen(16)
+            return srv
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.01)
+    raise RuntimeError(f"failed to bind AF_VSOCK port {VSOCK_PORT}: {last_err}")
+
+
+def main() -> None:
+    is_pid1 = "--pid1" in sys.argv or os.getpid() == 1
+    if is_pid1:
+        signal.signal(signal.SIGCHLD, _reap_children)
+        signal.signal(signal.SIGTERM, lambda *_: poweroff_system())
+        signal.signal(signal.SIGINT, lambda *_: poweroff_system())
+
+    srv = bind_vsock_server()
+    print(
+        f"[spike-agent] listening on AF_VSOCK port {VSOCK_PORT} (uptime={read_uptime_s():.3f}s)",
+        flush=True,
+    )
+
+    while True:
+        try:
+            conn, _addr = srv.accept()
+            t = threading.Thread(target=serve_client, args=(conn,), daemon=True)
+            t.start()
+        except InterruptedError:
+            continue
+        except Exception as exc:
+            print(f"[spike-agent] accept error: {exc}", flush=True)
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()
