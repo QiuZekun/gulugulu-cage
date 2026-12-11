@@ -2,6 +2,11 @@ import Foundation
 @preconcurrency import Virtualization
 
 public struct EngineVMConfiguration: Sendable {
+    public static let defaultEngineCPUCount: Int = 4
+    public static let defaultEngineMemorySizeMB: UInt64 = 4096
+    public static let defaultEngineKernelCommandLine: String =
+        "init=/sbin/engine-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
+
     public var kernelURL: URL
     public var initrdURL: URL
     public var rootfsURL: URL
@@ -26,6 +31,35 @@ public struct EngineVMConfiguration: Sendable {
         self.memorySizeMB = memorySizeMB
         self.enableGraphics = enableGraphics
         self.kernelCommandLine = kernelCommandLine
+    }
+
+    /// Clamps requested vCPU count to the host's active logical core count and Virtualization.framework bounds.
+    public static func clampedHostCPUCount(_ requested: Int = defaultEngineCPUCount) -> Int {
+        let hostCores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        let upperBound = min(hostCores, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        let lowerBound = VZVirtualMachineConfiguration.minimumAllowedCPUCount
+        return max(lowerBound, min(requested, upperBound))
+    }
+
+    /// Formal v0.1+ `gulugulu-engine` configuration (`.build/engine`, default 4 vCPUs clamped to host,
+    /// 4096 MB physical ceiling paired with Virtio-Balloon dynamic reclamation, Virtio-GPU enabled).
+    public static func defaultEngine(
+        baseDirectory: URL,
+        engineDirectory: URL? = nil,
+        cpuCount: Int = defaultEngineCPUCount,
+        memorySizeMB: UInt64 = defaultEngineMemorySizeMB,
+        enableGraphics: Bool = true
+    ) -> EngineVMConfiguration {
+        let dir = engineDirectory ?? baseDirectory.appendingPathComponent(".build/engine", isDirectory: true)
+        return EngineVMConfiguration(
+            kernelURL: dir.appendingPathComponent("vmlinuz"),
+            initrdURL: dir.appendingPathComponent("initrd.img"),
+            rootfsURL: dir.appendingPathComponent("rootfs.ext4"),
+            cpuCount: clampedHostCPUCount(cpuCount),
+            memorySizeMB: memorySizeMB,
+            enableGraphics: enableGraphics,
+            kernelCommandLine: defaultEngineKernelCommandLine
+        )
     }
 
     public static func defaultGuestArtifacts(
@@ -61,17 +95,21 @@ public enum EngineVMError: Error, LocalizedError {
     case missingArtifact(String)
     case vmNotInitialized
     case missingBalloonDevice
+    case missingGraphicsDisplay
 
     public var errorDescription: String? {
         switch self {
         case .virtualizationUnsupported:
             return "VZVirtualMachine.isSupported is false on this host"
         case .missingArtifact(let path):
-            return "Missing guest image artifact at \(path) (run `make build-guest` first)"
+            let hint = path.contains("/engine/") ? "make build-engine" : "make build-guest"
+            return "Missing guest image artifact at \(path) (run `\(hint)` first)"
         case .vmNotInitialized:
             return "VZVirtualMachine has not been initialized"
         case .missingBalloonDevice:
             return "VZVirtioTraditionalMemoryBalloonDevice is not attached"
+        case .missingGraphicsDisplay:
+            return "VZVirtioGraphicsDevice primary display scanout is not attached"
         }
     }
 }
@@ -82,6 +120,8 @@ public enum EngineVMError: Error, LocalizedError {
 public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
     @Published public private(set) var virtualMachine: VZVirtualMachine?
     @Published public private(set) var stateDescription: String = "stopped"
+    @Published public private(set) var configuredCPUCount: Int = 0
+    @Published public private(set) var configuredMemorySizeMB: UInt64 = 0
     @Published public private(set) var configuredNetworkDeviceCount: Int = 0
     @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
     @Published public private(set) var consoleLines: [String] = []
@@ -110,16 +150,15 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         }
 
         let vzConfig = VZVirtualMachineConfiguration()
-        vzConfig.cpuCount = max(
-            VZVirtualMachineConfiguration.minimumAllowedCPUCount,
-            min(config.cpuCount, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
-        )
+        vzConfig.cpuCount = EngineVMConfiguration.clampedHostCPUCount(config.cpuCount)
+        self.configuredCPUCount = vzConfig.cpuCount
 
         let requestedBytes = config.memorySizeMB * 1024 * 1024
         vzConfig.memorySize = max(
             VZVirtualMachineConfiguration.minimumAllowedMemorySize,
             min(requestedBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
         )
+        self.configuredMemorySizeMB = vzConfig.memorySize / (1024 * 1024)
 
         let bootLoader = VZLinuxBootLoader(kernelURL: config.kernelURL)
         bootLoader.initialRamdiskURL = config.initrdURL
@@ -216,9 +255,19 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
             throw EngineVMError.missingBalloonDevice
         }
 
-        let clampedMB = max(128, min(megabytes, config.memorySizeMB))
+        let clampedMB = max(128, min(megabytes, configuredMemorySizeMB > 0 ? configuredMemorySizeMB : config.memorySizeMB))
         balloon.targetVirtualMachineMemorySize = clampedMB * 1024 * 1024
         self.targetBalloonMemoryMB = clampedMB
+    }
+
+    public func reconfigurePrimaryDisplay(widthInPixels: Int, heightInPixels: Int) throws {
+        guard let vm = self.virtualMachine else {
+            throw EngineVMError.vmNotInitialized
+        }
+        guard let display = vm.graphicsDevices.first?.displays.first else {
+            throw EngineVMError.missingGraphicsDisplay
+        }
+        try display.reconfigure(sizeInPixels: CGSize(width: widthInPixels, height: heightInPixels))
     }
 
     public func currentBalloonTargetMemoryMB() -> UInt64? {

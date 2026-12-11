@@ -33,6 +33,7 @@ playground.xcworkspace
 
 # Guest image & local app bundle artifacts
 *.ext4
+*.tar.zst
 vmlinuz*
 initrd*
 *.app

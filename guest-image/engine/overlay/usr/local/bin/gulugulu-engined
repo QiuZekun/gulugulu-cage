@@ -1,0 +1,1075 @@
+#!/usr/bin/env python3
+"""
+Gulugulu Engine v0.1 - Formal Micro-VM Bootstrap & Control Daemon (`gulugulu-engined`).
+
+Runs as minimal systemd-free PID 1 inside `gulugulu-engine`:
+1. Immediately binds AF_VSOCK port 5000 for host JSON-RPC control & telemetry;
+2. Concurrently brings up `systemd-udevd` + `seatd` + borderless `sway 1.10` Wayland
+   compositor (`xwayland disable`, `wp-security-context-v1`, dynamic `Virtual-1` scanout)
+   whenever Virtio-GPU (`/dev/dri/card0`) is attached, achieving <4s cold boot to Wayland ready;
+3. Serves health, memory/Balloon test hooks, display scale/output sync, component readiness
+   audits (Step 1.1), and establishes the persistent Sway IPC foundation for Step 1.2-1.5.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import glob
+import grp
+import json
+import mmap
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+VSOCK_CONTROL_PORT = 5000
+VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
+LINUX_REBOOT_CMD_POWER_OFF = 0x4321FEDC
+
+CAGE_USER = "cage"
+CAGE_UID = 1000
+CAGE_GID = 1000
+
+I3_IPC_MAGIC = b"i3-ipc"
+I3_IPC_HEADER = struct.Struct("<6sII")
+IPC_COMMAND = 0
+IPC_GET_WORKSPACES = 1
+IPC_GET_OUTPUTS = 3
+IPC_GET_VERSION = 7
+
+SWAY_RUNTIME_DIR = "/run/sway"
+SWAY_IPC_SOCK = f"{SWAY_RUNTIME_DIR}/sway-ipc.sock"
+SEATD_SOCK = "/run/seatd.sock"
+
+CORE_BOOT_MODULES = [
+    "virtio_balloon",
+    "vmw_vsock_virtio_transport",
+    "virtio_gpu",
+    "tun",
+]
+
+MANDATORY_ENGINE_MODULES = [
+    "virtio_balloon",
+    "vmw_vsock_virtio_transport",
+    "virtio_gpu",
+    "tun",
+    "virtio_blk",
+    "evdev",
+    "virtio_input",
+    "xhci_pci",
+    "xhci_hcd",
+    "usbhid",
+    "hid_generic",
+    "nf_tables",
+    "nf_conntrack",
+    "nft_ct",
+    "nft_reject",
+    "nft_reject_inet",
+    "nft_reject_ipv4",
+    "nf_reject_ipv4",
+]
+
+_mem_lock = threading.Lock()
+_held_buffers: list[mmap.mmap] = []
+
+_subproc_lock = threading.Lock()
+_active_short_subprocs = 0
+
+_gui_lock = threading.Lock()
+_wayland_ready_event = threading.Event()
+_wayland_init_done_event = threading.Event()
+_wayland_error: str | None = None
+_wayland_ready_uptime_s: float | None = None
+_udevd_started = False
+_seatd_proc: subprocess.Popen[Any] | None = None
+_sway_proc: subprocess.Popen[Any] | None = None
+_root_wayland_sock: str | None = None
+_sway_version_str: str | None = None
+_pending_display_scale: float = 2.0
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    timeout_s: float = 10.0,
+    check: bool = True,
+    preexec_fn: Any = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    global _active_short_subprocs
+    with _subproc_lock:
+        _active_short_subprocs += 1
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            preexec_fn=preexec_fn,
+            env=env,
+            check=False,
+        )
+    finally:
+        with _subproc_lock:
+            _active_short_subprocs -= 1
+
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"command {argv!r} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc
+
+
+def _tracked_long_running_popens() -> list[subprocess.Popen[Any]]:
+    procs: list[subprocess.Popen[Any]] = []
+    if _seatd_proc is not None:
+        procs.append(_seatd_proc)
+    if _sway_proc is not None:
+        procs.append(_sway_proc)
+    return procs
+
+
+def pid1_orphan_reaper_loop() -> None:
+    """Reaps reparented orphan zombies on PID 1 without racing active subprocess calls."""
+    while True:
+        time.sleep(1.0)
+        with _subproc_lock:
+            if _active_short_subprocs > 0:
+                continue
+            for popen in _tracked_long_running_popens():
+                try:
+                    popen.poll()
+                except Exception:
+                    pass
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    if pid == 0:
+                        break
+                except (ChildProcessError, OSError):
+                    break
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < count:
+        try:
+            chunk = sock.recv(count - len(buf))
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class SwayIPCClient:
+    """Persistent UNIX Domain Socket binary i3-ipc client to $SWAYSOCK."""
+
+    def __init__(self, sock_path: str = SWAY_IPC_SOCK) -> None:
+        self.sock_path = sock_path
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self.connect_count = 0
+        self.request_count = 0
+
+    def _ensure_connected_locked(self) -> socket.socket:
+        if self._sock is not None:
+            return self._sock
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(self.sock_path)
+        self._sock = s
+        self.connect_count += 1
+        return s
+
+    def close(self) -> None:
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+    def request(self, msg_type: int, payload: str = "") -> Any:
+        payload_bytes = payload.encode("utf-8")
+        frame = I3_IPC_HEADER.pack(I3_IPC_MAGIC, len(payload_bytes), msg_type) + payload_bytes
+
+        with self._lock:
+            last_err: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    sock = self._ensure_connected_locked()
+                    sock.sendall(frame)
+                    hdr = _recv_exact(sock, I3_IPC_HEADER.size)
+                    if hdr is None or len(hdr) != I3_IPC_HEADER.size:
+                        raise ConnectionError("EOF reading i3-ipc response header")
+                    magic, body_len, _resp_type = I3_IPC_HEADER.unpack(hdr)
+                    if magic != I3_IPC_MAGIC:
+                        raise RuntimeError(f"Invalid i3-ipc magic: {magic!r}")
+                    body = _recv_exact(sock, body_len) if body_len > 0 else b"{}"
+                    if body is None or len(body) != body_len:
+                        raise ConnectionError("EOF reading i3-ipc response body")
+                    self.request_count += 1
+                    return json.loads(body.decode("utf-8"))
+                except Exception as exc:
+                    last_err = exc
+                    if self._sock is not None:
+                        try:
+                            self._sock.close()
+                        except OSError:
+                            pass
+                        self._sock = None
+            raise RuntimeError(f"Sway IPC request(type={msg_type}, payload={payload!r}) failed: {last_err}")
+
+    def run_command(self, command_str: str) -> list[dict[str, Any]]:
+        res = self.request(IPC_COMMAND, command_str)
+        if not isinstance(res, list):
+            raise RuntimeError(f"Unexpected Sway IPC_COMMAND reply: {res!r}")
+        for item in res:
+            if not item.get("success", False):
+                raise RuntimeError(f"Sway command {command_str!r} rejected: {item}")
+        return res
+
+
+_sway_ipc = SwayIPCClient()
+
+
+def read_meminfo_kb() -> dict[str, int]:
+    info: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(":")
+                    if key in (
+                        "MemTotal",
+                        "MemFree",
+                        "MemAvailable",
+                        "Buffers",
+                        "Cached",
+                        "Slab",
+                        "AnonPages",
+                    ):
+                        info[key] = int(parts[1])
+    except OSError:
+        pass
+    total = info.get("MemTotal", 0)
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    info["MemUsed"] = max(0, total - avail)
+    return info
+
+
+def read_uptime_s() -> float:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def read_vsock_ns_mode() -> str:
+    try:
+        with open("/proc/sys/net/vsock/ns_mode", "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return "unavailable"
+
+
+def read_loaded_modules() -> list[str]:
+    loaded: set[str] = set()
+    try:
+        with open("/proc/modules", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if parts:
+                    loaded.add(parts[0])
+    except OSError:
+        pass
+    return [m for m in CORE_BOOT_MODULES if m in loaded]
+
+
+def count_userland_procs() -> int:
+    count = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    if f.read(1):
+                        count += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return count
+
+
+def drop_caches() -> None:
+    try:
+        os.sync()
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as f:
+            f.write("3\n")
+    except OSError:
+        pass
+
+
+def _format_scale(scale: float) -> tuple[float, str]:
+    clamped = max(1.0, min(4.0, float(scale)))
+    if abs(clamped - round(clamped)) < 1e-3:
+        iv = int(round(clamped))
+        return float(iv), str(iv)
+    rounded = round(clamped, 2)
+    return rounded, f"{rounded:.2f}"
+
+
+def _summarize_sway_outputs() -> list[dict[str, Any]]:
+    raw_outputs = _sway_ipc.request(IPC_GET_OUTPUTS)
+    summaries: list[dict[str, Any]] = []
+    if not isinstance(raw_outputs, list):
+        return summaries
+    for out in raw_outputs:
+        rect = out.get("rect") or {}
+        mode = out.get("current_mode") or {}
+        summaries.append(
+            {
+                "name": str(out.get("name", "")),
+                "active": bool(out.get("active", False)),
+                "scale": float(out.get("scale", 1.0) or 1.0),
+                "logical_width": int(rect.get("width", 0)),
+                "logical_height": int(rect.get("height", 0)),
+                "pixel_width": int(mode.get("width", 0)),
+                "pixel_height": int(mode.get("height", 0)),
+            }
+        )
+    return summaries
+
+
+def _apply_display_scale_locked(scale: float) -> dict[str, Any]:
+    global _pending_display_scale
+    norm_scale, scale_str = _format_scale(scale)
+    _pending_display_scale = norm_scale
+
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        return {
+            "ok": True,
+            "applied": False,
+            "scale": norm_scale,
+            "outputs": [],
+        }
+
+    outputs_before = _summarize_sway_outputs()
+    target_names = [o["name"] for o in outputs_before if o.get("name")] or ["Virtual-1"]
+    for name in target_names:
+        _sway_ipc.run_command(f"output {name} scale {scale_str}")
+
+    outputs_after = _summarize_sway_outputs()
+    return {
+        "ok": True,
+        "applied": True,
+        "scale": norm_scale,
+        "outputs": outputs_after,
+    }
+
+
+def set_display_scale(scale: float) -> dict[str, Any]:
+    with _gui_lock:
+        return _apply_display_scale_locked(scale)
+
+
+def _start_wayland_stack_locked() -> None:
+    global _udevd_started, _seatd_proc, _sway_proc, _root_wayland_sock, _sway_version_str, _wayland_ready_uptime_s
+
+    # 1. Check whether Virtio-GPU (/dev/dri/card0) is attached to this VM
+    deadline_dri = time.monotonic() + 1.0
+    while not os.path.exists("/dev/dri/card0"):
+        if time.monotonic() >= deadline_dri:
+            return
+        time.sleep(0.01)
+
+    # 2. Start systemd-udevd so libinput discovers keyboard/pointer and DRM HOTPLUG=1 resize rules fire
+    if not _udevd_started:
+        udevd_bin = (
+            "/lib/systemd/systemd-udevd"
+            if os.path.exists("/lib/systemd/systemd-udevd")
+            else "/usr/lib/systemd/systemd-udevd"
+        )
+        if os.path.exists(udevd_bin):
+            run_cmd([udevd_bin, "--daemon"], check=False)
+            run_cmd(["udevadm", "trigger", "--type=subsystems", "--action=add"], check=False)
+            run_cmd(["udevadm", "trigger", "--type=devices", "--action=add"], check=False)
+            run_cmd(["udevadm", "settle", "--timeout=1"], check=False)
+        _udevd_started = True
+
+    # 3. Start seatd
+    if _seatd_proc is None or _seatd_proc.poll() is not None:
+        try:
+            os.unlink(SEATD_SOCK)
+        except OSError:
+            pass
+        seatd_bin = shutil.which("seatd") or "/usr/sbin/seatd"
+        _seatd_proc = subprocess.Popen(
+            [seatd_bin, "-u", "root", "-g", "root", "-l", "error"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline_seat = time.monotonic() + 2.5
+        while not os.path.exists(SEATD_SOCK):
+            if _seatd_proc.poll() is not None:
+                raise RuntimeError(f"seatd exited prematurely (rc={_seatd_proc.returncode})")
+            if time.monotonic() >= deadline_seat:
+                raise RuntimeError("timed out waiting for /run/seatd.sock")
+            time.sleep(0.01)
+
+    # 4. Start borderless Sway compositor in root-only /run/sway (0700, hidden from cages)
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        _sway_ipc.close()
+        os.makedirs(SWAY_RUNTIME_DIR, exist_ok=True)
+        os.chown(SWAY_RUNTIME_DIR, 0, 0)
+        os.chmod(SWAY_RUNTIME_DIR, 0o700)
+        for entry in os.listdir(SWAY_RUNTIME_DIR):
+            if entry.startswith("wayland-") or entry.startswith("sway-ipc"):
+                try:
+                    os.unlink(f"{SWAY_RUNTIME_DIR}/{entry}")
+                except OSError:
+                    pass
+
+        sway_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "XDG_RUNTIME_DIR": SWAY_RUNTIME_DIR,
+            "SEATD_SOCK": SEATD_SOCK,
+            "LIBSEAT_BACKEND": "seatd",
+            "SWAYSOCK": SWAY_IPC_SOCK,
+            "WLR_RENDERER": "pixman",
+            "WLR_NO_HARDWARE_CURSORS": "1",
+        }
+        sway_log = open(f"{SWAY_RUNTIME_DIR}/sway.log", "wb")
+        _sway_proc = subprocess.Popen(
+            ["/usr/bin/sway", "-c", "/etc/sway/config"],
+            stdout=sway_log,
+            stderr=subprocess.STDOUT,
+            env=sway_env,
+        )
+        sway_log.close()
+
+        deadline_sway = time.monotonic() + 5.0
+        detected_wl: str | None = None
+        while True:
+            if _sway_proc.poll() is not None:
+                log_tail = ""
+                try:
+                    with open(f"{SWAY_RUNTIME_DIR}/sway.log", "r", encoding="utf-8", errors="replace") as lf:
+                        log_tail = lf.read()[-1500:]
+                except OSError:
+                    pass
+                raise RuntimeError(f"sway exited early (rc={_sway_proc.returncode}): {log_tail}")
+
+            if os.path.exists(SWAY_IPC_SOCK):
+                for entry in sorted(os.listdir(SWAY_RUNTIME_DIR)):
+                    if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                        detected_wl = f"{SWAY_RUNTIME_DIR}/{entry}"
+                        break
+                if detected_wl:
+                    break
+
+            if time.monotonic() >= deadline_sway:
+                raise RuntimeError("timed out waiting for Sway IPC & Wayland sockets")
+            time.sleep(0.01)
+
+        _root_wayland_sock = detected_wl
+        ver_info = _sway_ipc.request(IPC_GET_VERSION)
+        if isinstance(ver_info, dict):
+            _sway_version_str = str(ver_info.get("human_readable") or ver_info.get("major", ""))
+
+    _apply_display_scale_locked(_pending_display_scale)
+    _wayland_ready_uptime_s = read_uptime_s()
+    _wayland_ready_event.set()
+    print(
+        f"[gulugulu-engined] Wayland ready (sway={_sway_version_str}, sock={_root_wayland_sock}, uptime={_wayland_ready_uptime_s:.3f}s)",
+        flush=True,
+    )
+
+
+def _autostart_wayland_worker() -> None:
+    global _wayland_error
+    try:
+        with _gui_lock:
+            _start_wayland_stack_locked()
+    except Exception as exc:
+        _wayland_error = f"{type(exc).__name__}:{exc}"
+        print(f"[gulugulu-engined] Wayland autostart error: {_wayland_error}", flush=True)
+    finally:
+        _wayland_init_done_event.set()
+
+
+def wait_wayland_ready(timeout_s: float = 6.0) -> dict[str, Any]:
+    deadline = time.monotonic() + max(0.2, timeout_s)
+    while not _wayland_init_done_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        _wayland_init_done_event.wait(timeout=min(0.05, remaining))
+
+    if _wayland_error:
+        return {"ok": False, "wayland_ready": False, "error": _wayland_error}
+
+    if not _wayland_ready_event.is_set():
+        if not os.path.exists("/dev/dri/card0"):
+            return {
+                "ok": False,
+                "wayland_ready": False,
+                "error": "Virtio-GPU (/dev/dri/card0) not attached",
+            }
+        return {
+            "ok": False,
+            "wayland_ready": False,
+            "error": "Timed out waiting for Sway Wayland compositor readiness",
+        }
+
+    with _gui_lock:
+        ver_obj = _sway_ipc.request(IPC_GET_VERSION)
+        outputs = _summarize_sway_outputs()
+        wl_sock = _root_wayland_sock or ""
+
+    has_secctx = False
+    if wl_sock and os.path.exists(wl_sock):
+        globals_proc = run_cmd(
+            ["/usr/local/bin/cage-wl-secctx", "--list-globals", wl_sock],
+            timeout_s=3.0,
+            check=False,
+        )
+        if globals_proc.returncode == 0:
+            globals_set = {ln.strip() for ln in globals_proc.stdout.splitlines() if ln.strip()}
+            has_secctx = "wp_security_context_manager_v1" in globals_set
+
+    sway_ver = (
+        str(ver_obj.get("human_readable") or _sway_version_str or "")
+        if isinstance(ver_obj, dict)
+        else (_sway_version_str or "")
+    )
+
+    return {
+        "ok": True,
+        "wayland_ready": True,
+        "sway_version": sway_ver,
+        "wayland_socket": wl_sock,
+        "sway_ipc_socket": SWAY_IPC_SOCK,
+        "wp_security_context_v1": has_secctx,
+        "seatd_pid": _seatd_proc.pid if _seatd_proc and _seatd_proc.poll() is None else None,
+        "sway_pid": _sway_proc.pid if _sway_proc and _sway_proc.poll() is None else None,
+        "wayland_ready_uptime_s": _wayland_ready_uptime_s,
+        "outputs": outputs,
+    }
+
+
+NETLINK_KOBJECT_UEVENT = 15
+_drm_hotplug_wake = threading.Event()
+
+
+def _probe_preferred_virtual_mode() -> tuple[str, int, int] | None:
+    """Forces DRM connector status probe (`detect`) so virtio_gpu updates `modes`, then returns (name, w, h)."""
+    for status_path in sorted(glob.glob("/sys/class/drm/card*-Virtual-*/status")):
+        try:
+            with open(status_path, "w", encoding="utf-8") as sf:
+                sf.write("detect\n")
+        except OSError:
+            pass
+
+    for modes_path in sorted(glob.glob("/sys/class/drm/card*-Virtual-*/modes")):
+        conn_name = os.path.basename(os.path.dirname(modes_path))
+        out_name = conn_name.split("-", 1)[1] if "-" in conn_name else "Virtual-1"
+        try:
+            with open(modes_path, "r", encoding="utf-8") as mf:
+                first_line = mf.readline().strip()
+        except OSError:
+            continue
+        m = re.match(r"^(\d+)x(\d+)$", first_line)
+        if m:
+            return out_name, int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _sync_virtual_output_mode_locked() -> dict[str, Any]:
+    if _sway_proc is None or _sway_proc.poll() is not None:
+        return {"ok": False, "error": "sway_not_running", "outputs": []}
+
+    pref = _probe_preferred_virtual_mode()
+    outputs = _summarize_sway_outputs()
+    if pref is None:
+        return {"ok": True, "synced": False, "reason": "no_drm_virtual_modes", "outputs": outputs}
+
+    out_name, pref_w, pref_h = pref
+    cur = next((o for o in outputs if o.get("name") == out_name), None)
+    if cur and cur.get("pixel_width") == pref_w and cur.get("pixel_height") == pref_h:
+        return {
+            "ok": True,
+            "synced": True,
+            "already_matched": True,
+            "preferred": f"{pref_w}x{pref_h}",
+            "outputs": outputs,
+        }
+
+    raw_outputs = _sway_ipc.request(IPC_GET_OUTPUTS)
+    raw_modes: list[dict[str, Any]] = []
+    if isinstance(raw_outputs, list):
+        for ro in raw_outputs:
+            if ro.get("name") == out_name and isinstance(ro.get("modes"), list):
+                raw_modes = ro["modes"]
+                break
+
+    mode_in_edid = any(
+        int(m.get("width", 0)) == pref_w and int(m.get("height", 0)) == pref_h
+        for m in raw_modes
+    )
+    if mode_in_edid:
+        mode_cmd = f"output {out_name} mode {pref_w}x{pref_h}"
+    else:
+        # Sway silently falls back to old preferred mode if non-EDID WxH is passed without `--custom`;
+        # `--custom` registers a dynamic DRM CVT mode on Virtual-1 for arbitrary host window aspect ratios.
+        mode_cmd = f"output {out_name} mode --custom {pref_w}x{pref_h}"
+
+    cmd_res = _sway_ipc.request(IPC_COMMAND, mode_cmd)
+    outputs_after = _summarize_sway_outputs()
+    return {
+        "ok": True,
+        "synced": True,
+        "preferred": f"{pref_w}x{pref_h}",
+        "mode_cmd": mode_cmd,
+        "cmd_res": cmd_res,
+        "outputs": outputs_after,
+    }
+
+
+def _drm_hotplug_applier_loop() -> None:
+    while True:
+        _drm_hotplug_wake.wait()
+        # Coalesce rapid window-drag resize bursts (30ms debounce)
+        time.sleep(0.03)
+        _drm_hotplug_wake.clear()
+        if not _wayland_ready_event.is_set():
+            continue
+        try:
+            with _gui_lock:
+                _sync_virtual_output_mode_locked()
+        except Exception as exc:
+            print(f"[gulugulu-engined] DRM hotplug sync warning: {exc}", flush=True)
+
+
+def _drm_netlink_uevent_listener_loop() -> None:
+    """Zero-fork AF_NETLINK kernel uevent listener for Virtio-GPU DRM HOTPLUG=1 resize events."""
+    af_netlink = getattr(socket, "AF_NETLINK", 16)
+    try:
+        nl = socket.socket(af_netlink, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
+        nl.bind((0, 1))
+    except OSError as exc:
+        print(f"[gulugulu-engined] AF_NETLINK listener unavailable: {exc}", flush=True)
+        return
+
+    while True:
+        try:
+            pkt = nl.recv(8192)
+            if b"SUBSYSTEM=drm" in pkt and b"HOTPLUG=1" in pkt:
+                _drm_hotplug_wake.set()
+        except OSError:
+            time.sleep(0.05)
+
+
+def sync_display_mode() -> dict[str, Any]:
+    with _gui_lock:
+        return _sync_virtual_output_mode_locked()
+
+
+def _drop_to_cage_user() -> None:
+    os.setgroups([CAGE_GID])
+    os.setresgid(CAGE_GID, CAGE_GID, CAGE_GID)
+    os.setresuid(CAGE_UID, CAGE_UID, CAGE_UID)
+
+
+def audit_engine_components() -> dict[str, Any]:
+    """Verifies every Step 1.1 runtime component inside the live `gulugulu-engine` VM."""
+    kver = os.uname().release
+    page_size = int(os.sysconf("SC_PAGE_SIZE"))
+
+    cage_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/cage",
+        "USER": CAGE_USER,
+        "LOGNAME": CAGE_USER,
+    }
+    chromium_proc = run_cmd(
+        ["/usr/bin/chromium", "--version"],
+        timeout_s=8.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    chromium_ver = chromium_proc.stdout.strip()
+
+    fcitx5_proc = run_cmd(["/usr/bin/fcitx5", "--version"], timeout_s=5.0, check=False)
+    fcitx5_ver = (fcitx5_proc.stdout or fcitx5_proc.stderr).strip()
+
+    pinyin_lib = "/usr/lib/aarch64-linux-gnu/fcitx5/libpinyin.so"
+    wayland_im_lib = "/usr/lib/aarch64-linux-gnu/fcitx5/libwaylandim.so"
+    pinyin_im_conf = "/usr/share/fcitx5/inputmethod/pinyin.conf"
+    pinyin_addon_conf = "/usr/share/fcitx5/addon/pinyin.conf"
+    ime_env_script = "/etc/profile.d/gulugulu-wayland-ime.sh"
+    cage_fcitx_profile = "/home/cage/.config/fcitx5/profile"
+
+    ime_env_configured = False
+    if os.path.isfile(ime_env_script):
+        try:
+            txt = open(ime_env_script, "r", encoding="utf-8").read()
+            ime_env_configured = (
+                'GTK_IM_MODULE="fcitx"' in txt and 'XMODIFIERS="@im=fcitx"' in txt
+            )
+        except OSError:
+            ime_env_configured = False
+
+    pinyin_profile_seeded = False
+    if os.path.isfile(cage_fcitx_profile):
+        try:
+            ptxt = open(cage_fcitx_profile, "r", encoding="utf-8").read()
+            pinyin_profile_seeded = "Name=pinyin" in ptxt
+        except OSError:
+            pinyin_profile_seeded = False
+
+    zh_fonts_proc = run_cmd(["/usr/bin/fc-list", ":lang=zh", "family"], timeout_s=5.0, check=False)
+    zh_families = sorted(
+        {
+            fam.strip()
+            for line in zh_fonts_proc.stdout.splitlines()
+            for fam in line.split(",")
+            if fam.strip()
+        }
+    )
+
+    all_fonts_proc = run_cmd(["/usr/bin/fc-list", ":", "family"], timeout_s=5.0, check=False)
+    liberation_present = "Liberation Sans" in all_fonts_proc.stdout
+    serif_cjk_pruned = not bool(glob.glob("/usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc"))
+
+    binaries = {
+        "hev_socks5_tunnel": "/usr/local/bin/hev-socks5-tunnel",
+        "nft": shutil.which("nft") or "/usr/sbin/nft",
+        "cage_wl_secctx": "/usr/local/bin/cage-wl-secctx",
+        "ip": shutil.which("ip") or "/usr/sbin/ip",
+        "unshare": shutil.which("unshare") or "/usr/bin/unshare",
+        "curl": shutil.which("curl") or "/usr/bin/curl",
+        "seatd": shutil.which("seatd") or "/usr/sbin/seatd",
+        "sway": shutil.which("sway") or "/usr/bin/sway",
+        "fcitx5": shutil.which("fcitx5") or "/usr/bin/fcitx5",
+        "chromium": shutil.which("chromium") or "/usr/bin/chromium",
+    }
+    executables_ok = {
+        key: bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+        for key, path in binaries.items()
+    }
+
+    nft_proc = run_cmd([binaries["nft"], "--version"], timeout_s=4.0, check=False)
+    hev_proc = run_cmd([binaries["hev_socks5_tunnel"], "--version"], timeout_s=4.0, check=False)
+    sway_proc = run_cmd([binaries["sway"], "--version"], timeout_s=4.0, check=False)
+
+    cage_user_ok = False
+    try:
+        pw = pwd.getpwnam(CAGE_USER)
+        gr = grp.getgrnam(CAGE_USER)
+        st_home = os.stat("/home/cage")
+        cage_user_ok = (
+            pw.pw_uid == CAGE_UID
+            and pw.pw_gid == CAGE_GID
+            and gr.gr_gid == CAGE_GID
+            and st_home.st_uid == CAGE_UID
+            and st_home.st_gid == CAGE_GID
+        )
+    except (KeyError, OSError):
+        cage_user_ok = False
+
+    regular_bind_targets = all(
+        os.path.isfile(p) and not os.path.islink(p)
+        for p in ("/etc/localtime", "/etc/timezone", "/etc/machine-id")
+    )
+
+    missing_modules: list[str] = []
+    for mod in MANDATORY_ENGINE_MODULES:
+        res = run_cmd(["/usr/sbin/modinfo", "-k", kver, mod], timeout_s=4.0, check=False)
+        if res.returncode != 0:
+            missing_modules.append(mod)
+
+    unpriv_userns_check = run_cmd(
+        ["/usr/bin/unshare", "--user", "--map-root-user", "/bin/true"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+
+    sway_cfg_text = ""
+    try:
+        sway_cfg_text = open("/etc/sway/config", "r", encoding="utf-8").read()
+    except OSError:
+        pass
+    xwayland_disabled = "xwayland disable" in sway_cfg_text
+
+    pid1_comm = ""
+    try:
+        pid1_comm = open("/proc/1/comm", "r", encoding="utf-8").read().strip()
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "kernel_release": kver,
+        "page_size_bytes": page_size,
+        "pid1_comm": pid1_comm,
+        "systemd_absent_as_pid1": pid1_comm != "systemd",
+        "compiler_toolchain_absent": shutil.which("gcc") is None,
+        "chromium_version": chromium_ver,
+        "fcitx5_version": fcitx5_ver,
+        "fcitx5_pinyin_ready": all(
+            os.path.isfile(p)
+            for p in (pinyin_lib, wayland_im_lib, pinyin_im_conf, pinyin_addon_conf)
+        )
+        and ime_env_configured
+        and pinyin_profile_seeded,
+        "ime_env_configured": ime_env_configured,
+        "pinyin_profile_seeded": pinyin_profile_seeded,
+        "zh_font_count": len(zh_families),
+        "zh_font_families": zh_families[:10],
+        "liberation_fonts_present": liberation_present,
+        "noto_serif_cjk_pruned": serif_cjk_pruned,
+        "executables": executables_ok,
+        "nft_version": nft_proc.stdout.strip(),
+        "hev_version": (hev_proc.stdout or hev_proc.stderr).strip().splitlines()[0]
+        if (hev_proc.stdout or hev_proc.stderr).strip()
+        else "",
+        "sway_version": sway_proc.stdout.strip(),
+        "xwayland_disabled": xwayland_disabled,
+        "cage_user_ready": cage_user_ok,
+        "cage_unprivileged_userns_ok": unpriv_userns_check.returncode == 0,
+        "bind_mount_targets_regular": regular_bind_targets,
+        "mandatory_modules_checked": len(MANDATORY_ENGINE_MODULES),
+        "missing_modules": missing_modules,
+    }
+
+
+def _terminate_popen(proc: subprocess.Popen[Any] | None, timeout_s: float = 1.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout_s)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
+def poweroff_system() -> None:
+    try:
+        _sway_ipc.close()
+        _terminate_popen(_sway_proc, timeout_s=1.0)
+        _terminate_popen(_seatd_proc, timeout_s=0.5)
+        os.sync()
+        libc = ctypes.CDLL("libc.so.6")
+        libc.reboot(ctypes.c_int(LINUX_REBOOT_CMD_POWER_OFF))
+    except Exception as exc:
+        print(f"[gulugulu-engined] reboot syscall failed: {exc}", flush=True)
+        os._exit(0)
+
+
+def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    cmd = req.get("cmd", "")
+    req_id = req.get("id")
+
+    def reply(payload: dict[str, Any], should_shutdown: bool = False) -> tuple[dict[str, Any], bool]:
+        if req_id is not None:
+            payload["id"] = req_id
+        return payload, should_shutdown
+
+    try:
+        if cmd in ("ping", "status"):
+            uname = os.uname()
+            try:
+                ifaces = sorted(os.listdir("/sys/class/net"))
+            except OSError:
+                ifaces = []
+            return reply(
+                {
+                    "ok": True,
+                    "pong": True,
+                    "kernel": uname.release,
+                    "arch": uname.machine,
+                    "uptime_s": read_uptime_s(),
+                    "vsock_ns_mode": read_vsock_ns_mode(),
+                    "net_ifaces": ifaces,
+                    "modules": read_loaded_modules(),
+                    "dev_vsock": os.path.exists("/dev/vsock"),
+                    "dev_dri": os.path.exists("/dev/dri/card0"),
+                    "wayland_ready": _wayland_ready_event.is_set(),
+                    "user_procs": count_userland_procs(),
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
+
+        if cmd == "wait_wayland_ready":
+            timeout_s = float(req.get("timeout_s", 6.0))
+            return reply(wait_wayland_ready(timeout_s=timeout_s))
+
+        if cmd == "get_display_outputs":
+            with _gui_lock:
+                outputs = (
+                    _summarize_sway_outputs()
+                    if (_sway_proc is not None and _sway_proc.poll() is None)
+                    else []
+                )
+            return reply({"ok": True, "outputs": outputs})
+
+        if cmd == "set_display_scale":
+            scale = float(req.get("scale", 2.0))
+            return reply(set_display_scale(scale))
+
+        if cmd == "sync_display_mode":
+            return reply(sync_display_mode())
+
+        if cmd == "audit_engine_components":
+            return reply(audit_engine_components())
+
+        if cmd == "mem_touch":
+            mb = int(req.get("mb", 64))
+            byte_len = max(1, mb) * 1024 * 1024
+            buf = mmap.mmap(-1, byte_len, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            page_step = max(4096, int(os.sysconf("SC_PAGE_SIZE")))
+            for offset in range(0, byte_len, page_step):
+                buf[offset] = 0xA5
+            with _mem_lock:
+                _held_buffers.append(buf)
+                held_mb = sum(len(b) for b in _held_buffers) // (1024 * 1024)
+            return reply(
+                {
+                    "ok": True,
+                    "touched_mb": mb,
+                    "held_mb": held_mb,
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
+
+        if cmd == "mem_release":
+            with _mem_lock:
+                released_bytes = sum(len(b) for b in _held_buffers)
+                while _held_buffers:
+                    b = _held_buffers.pop()
+                    b.close()
+            gc.collect()
+            drop_caches()
+            return reply(
+                {
+                    "ok": True,
+                    "released_mb": released_bytes // (1024 * 1024),
+                    "meminfo_kb": read_meminfo_kb(),
+                }
+            )
+
+        if cmd == "drop_caches":
+            drop_caches()
+            return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
+
+        if cmd == "shutdown":
+            return reply({"ok": True, "shutting_down": True}, should_shutdown=True)
+
+        return reply({"ok": False, "error": f"unknown_cmd:{cmd}"})
+    except Exception as exc:
+        return reply({"ok": False, "error": f"{type(exc).__name__}:{exc}"})
+
+
+def serve_client(conn: socket.socket) -> None:
+    should_shutdown = False
+    try:
+        reader = conn.makefile("r", encoding="utf-8", errors="replace")
+        for line in reader:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                resp = {"ok": False, "error": f"invalid_json:{exc}"}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                continue
+
+            resp, should_shutdown = handle_command(req)
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            if should_shutdown:
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if should_shutdown:
+            time.sleep(0.05)
+            poweroff_system()
+
+
+def bind_vsock_server() -> socket.socket:
+    last_err: Exception | None = None
+    for _ in range(100):
+        try:
+            srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((VMADDR_CID_ANY, VSOCK_CONTROL_PORT))
+            srv.listen(64)
+            return srv
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.01)
+    raise RuntimeError(f"failed to bind AF_VSOCK port {VSOCK_CONTROL_PORT}: {last_err}")
+
+
+def main() -> None:
+    is_pid1 = "--pid1" in sys.argv or os.getpid() == 1
+    if is_pid1:
+        signal.signal(signal.SIGTERM, lambda *_: poweroff_system())
+        signal.signal(signal.SIGINT, lambda *_: poweroff_system())
+        threading.Thread(target=pid1_orphan_reaper_loop, daemon=True).start()
+
+    srv = bind_vsock_server()
+    print(
+        f"[gulugulu-engined] listening on AF_VSOCK port {VSOCK_CONTROL_PORT} (uptime={read_uptime_s():.3f}s)",
+        flush=True,
+    )
+
+    # Start Wayland compositor stack & zero-fork DRM HOTPLUG=1 dynamic resize listener
+    threading.Thread(target=_drm_hotplug_applier_loop, daemon=True).start()
+    threading.Thread(target=_drm_netlink_uevent_listener_loop, daemon=True).start()
+    threading.Thread(target=_autostart_wayland_worker, daemon=True).start()
+
+    while True:
+        try:
+            conn, _addr = srv.accept()
+            threading.Thread(target=serve_client, args=(conn,), daemon=True).start()
+        except InterruptedError:
+            continue
+        except Exception as exc:
+            print(f"[gulugulu-engined] accept error: {exc}", flush=True)
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()

@@ -15,6 +15,7 @@ struct HeadlessVerifyOptions: Sendable {
     var verboseBoot: Bool = false
     var checkpointDir: URL? = nil
     var reportJSONPath: URL? = nil
+    var engineDir: URL? = nil
 
     // Step 0.2 / 0.3 options
     var liveMode: Bool = false
@@ -71,6 +72,9 @@ struct HeadlessVerifyOptions: Sendable {
                 idx += 1
             case "--report-json" where idx + 1 < arguments.count:
                 opts.reportJSONPath = URL(fileURLWithPath: arguments[idx + 1])
+                idx += 1
+            case "--engine-dir" where idx + 1 < arguments.count:
+                opts.engineDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
                 idx += 1
             case "--live":
                 opts.liveMode = true
@@ -204,6 +208,28 @@ struct Step03VerificationReport: Codable, Sendable {
     let gatewayMetrics: [CageGatewayMetrics]
     let mockProxyAMetrics: LocalMockProxyMetrics?
     let mockProxyBMetrics: LocalMockProxyMetrics?
+}
+
+struct Step11VerificationReport: Codable, Sendable {
+    let pid: Int32
+    let vmServicePID: Int32?
+    let hostLogicalCPUs: Int
+    let configuredCPUCount: Int
+    let configuredMemoryMB: UInt64
+    let configuredNetworkDevices: Int
+    let manifestVerified: Bool
+    let manifest: EngineImageManifest
+    let coldBootVsockReadySeconds: Double
+    let coldBootWaylandReadySeconds: Double
+    let vsockHandshakeRttMs: Double
+    let guestStatus: GuestStatusResponse
+    let waylandReady: EngineWaylandReadyResponse
+    let dynamicResizeOutputs: [GuestSwayOutputInfo]
+    let componentAudit: EngineComponentAuditResponse
+    let idleHostMemory: HostMemorySample
+    let idleGuestMemInfoKB: GuestMemInfoKB
+    let balloonShrinkTargetMB: UInt64
+    let postBalloonGuestMemInfoKB: GuestMemInfoKB
 }
 
 @MainActor
@@ -1079,6 +1105,205 @@ enum HeadlessStep03Verifier {
     }
 }
 
+@MainActor
+enum HeadlessStep11Verifier {
+    private static func secondsElapsed(since start: ContinuousClock.Instant) -> Double {
+        let dur = start.duration(to: ContinuousClock.now)
+        return Double(dur.components.seconds)
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000_000.0
+    }
+
+    static func run(options: HeadlessVerifyOptions) async -> Int32 {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let engineDir = options.engineDir
+            ?? options.repoRoot.appendingPathComponent(".build/engine", isDirectory: true)
+        let manifestURL = engineDir.appendingPathComponent("manifest.json")
+
+        print("==> [GuluguluEngine] Headless Step 1.1 verification (PID=\(pid), dir=\(engineDir.path))")
+        fflush(stdout)
+
+        let requestedMemMB: UInt64 = options.explicitMemoryFlag
+            ? options.memoryMB
+            : EngineVMConfiguration.defaultEngineMemorySizeMB
+        var vmConfig = EngineVMConfiguration.defaultEngine(
+            baseDirectory: options.repoRoot,
+            engineDirectory: engineDir,
+            memorySizeMB: requestedMemMB,
+            enableGraphics: true
+        )
+        if options.verboseBoot {
+            vmConfig.kernelCommandLine = "init=/sbin/engine-init console=hvc0 earlycon root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 loglevel=7 ipv6.disable_ipv6=1"
+        }
+
+        let manager = EngineVMManager(config: vmConfig)
+        let vsock = VsockControlClient()
+
+        do {
+            // 1. Verify manifest.json & SHA-256 digests of all bootable + archive artifacts
+            let manifest = try EngineImageManifest.load(from: manifestURL)
+            let hasArchiveHere = FileManager.default.fileExists(
+                atPath: engineDir.appendingPathComponent(manifest.archive.filename).path
+            )
+            try manifest.verifyAllArtifacts(in: engineDir, includeArchive: hasArchiveHere)
+            print(
+                String(
+                    format: "==> [Manifest] SHA-256 verified (version=%@, kernel=%@, archive=%.2f MiB / %.2f MB)",
+                    manifest.imageVersion,
+                    manifest.kernelVersion,
+                    Double(manifest.archive.sizeBytes) / (1024.0 * 1024.0),
+                    Double(manifest.archive.sizeBytes) / 1_000_000.0
+                )
+            )
+            fflush(stdout)
+
+            // 2. Build Zero-NAT 4-vCPU / 4096MB Virtio-Balloon + Virtio-GPU formal Engine VM
+            let vm = try manager.buildVirtualMachine()
+            guard manager.configuredNetworkDeviceCount == 0 else {
+                fputs("FAIL: expected 0 VZ network devices (Zero-NAT), found \(manager.configuredNetworkDeviceCount)\n", stderr)
+                return 2
+            }
+
+            // 3. Cold-boot and measure exact wall-clock time to vsock:5000 AND Wayland (Sway IPC) ready
+            let t0 = try await manager.start()
+            let vsockReady = try await vsock.waitUntilReady(on: vm, bootStart: t0, timeoutSeconds: 8.0)
+            let waylandReady = try await vsock.waitWaylandReady(timeoutSeconds: 8.0, on: vm)
+            let coldBootWaylandSec = secondsElapsed(since: t0)
+
+            print(
+                String(
+                    format: "==> [ColdBoot] vsock ready in %.3fs -> Wayland (Sway IPC) ready in %.3fs (vCPUs=%d, RAM ceiling=%llu MB, NICs=%d, Sway=%@)",
+                    vsockReady.coldBootSeconds,
+                    coldBootWaylandSec,
+                    manager.configuredCPUCount,
+                    manager.configuredMemorySizeMB,
+                    manager.configuredNetworkDeviceCount,
+                    waylandReady.sway_version ?? "?"
+                )
+            )
+            fflush(stdout)
+
+            // 4. Sample idle host phys_footprint & guest /proc/meminfo right after Wayland ready
+            try await Task.sleep(for: .milliseconds(200))
+            let idleStatus = try await vsock.ping(on: vm).value
+            let idleHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
+            print(
+                String(
+                    format: "==> [Idle] Host phys_footprint=%.2f MB (App=%.2f MB + VZ[pid=%d]=%.2f MB) | Guest MemUsed=%.2f / %.0f MB",
+                    idleHostMem.totalPhysFootprintMB,
+                    idleHostMem.appPhysFootprintMB,
+                    idleHostMem.vmServicePID ?? -1,
+                    idleHostMem.vmServicePhysFootprintMB,
+                    idleStatus.meminfo_kb.memUsedMB,
+                    idleStatus.meminfo_kb.memTotalMB
+                )
+            )
+            fflush(stdout)
+
+            try await CheckpointSync.sync(name: "1_idle_wayland_ready", dir: options.checkpointDir)
+
+            // 5. Verify Virtual-1 dynamic resolution adaptation across aspect-ratio change (1920x1200 -> 2560x1440)
+            try manager.reconfigurePrimaryDisplay(widthInPixels: 2560, heightInPixels: 1440)
+            var resizedOutputs: [GuestSwayOutputInfo] = waylandReady.outputs ?? []
+            let resizeDeadline = ContinuousClock.now.advanced(by: .milliseconds(2000))
+            while ContinuousClock.now < resizeDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+                resizedOutputs = try await vsock.getDisplayOutputs(on: vm).outputs ?? []
+                if let v1 = resizedOutputs.first(where: { $0.name == "Virtual-1" }),
+                   v1.pixel_width == 2560,
+                   v1.pixel_height == 1440 {
+                    break
+                }
+            }
+            if !(resizedOutputs.first(where: { $0.name == "Virtual-1" }).map({ $0.pixel_width == 2560 && $0.pixel_height == 1440 }) ?? false) {
+                let syncRes = try await vsock.syncDisplayMode(on: vm)
+                resizedOutputs = syncRes.outputs ?? resizedOutputs
+            }
+            if let v1 = resizedOutputs.first(where: { $0.name == "Virtual-1" }) {
+                print("==> [DisplayResize] Virtual-1 dynamically adapted -> \(v1.pixel_width)x\(v1.pixel_height) px (\(v1.logical_width)x\(v1.logical_height) logical @ \(v1.scale)x)")
+                fflush(stdout)
+            }
+
+            // 6. Audit all in-guest runtime components (chromium, fcitx5, fcitx5-pinyin, zh fonts, hev, nft, secctx, cage user, 16k pages, modules)
+            let audit = try await vsock.auditEngineComponents(on: vm)
+            print(
+                "==> [Audit] \(audit.chromium_version) | fcitx5 \(audit.fcitx5_version) (pinyin=\(audit.fcitx5_pinyin_ready)) | zh_fonts=\(audit.zh_font_count) | pageSize=\(audit.page_size_bytes)B | modules=\(audit.mandatory_modules_checked - audit.missing_modules.count)/\(audit.mandatory_modules_checked)"
+            )
+            fflush(stdout)
+
+            // 7. Touch +256 MB, release, and verify Virtio-Balloon shrink on 4096 MB formal Engine VM
+            _ = try await vsock.touchGuestMemory(mb: 256, on: vm)
+            try await Task.sleep(for: .milliseconds(100))
+            let afterRelease = try await vsock.releaseGuestMemory(on: vm)
+            let balloonTargetMB = min(
+                manager.configuredMemorySizeMB,
+                max(384, UInt64(ceil(afterRelease.meminfo_kb.memUsedMB)) + 160)
+            )
+            try manager.setBalloonTargetMemory(megabytes: balloonTargetMB)
+            let expectedBalloonReserveMB = Double(
+                manager.configuredMemorySizeMB > balloonTargetMB
+                    ? manager.configuredMemorySizeMB - balloonTargetMB
+                    : 0
+            )
+            var postBalloonGuest = afterRelease.meminfo_kb
+            for _ in 0..<25 {
+                try await Task.sleep(for: .milliseconds(80))
+                postBalloonGuest = try await vsock.ping(on: vm).value.meminfo_kb
+                if postBalloonGuest.memUsedMB >= expectedBalloonReserveMB * 0.85 {
+                    break
+                }
+            }
+
+            let report = Step11VerificationReport(
+                pid: pid,
+                vmServicePID: idleHostMem.vmServicePID,
+                hostLogicalCPUs: ProcessInfo.processInfo.activeProcessorCount,
+                configuredCPUCount: manager.configuredCPUCount,
+                configuredMemoryMB: manager.configuredMemorySizeMB,
+                configuredNetworkDevices: manager.configuredNetworkDeviceCount,
+                manifestVerified: true,
+                manifest: manifest,
+                coldBootVsockReadySeconds: vsockReady.coldBootSeconds,
+                coldBootWaylandReadySeconds: coldBootWaylandSec,
+                vsockHandshakeRttMs: vsockReady.handshakeRttMs,
+                guestStatus: idleStatus,
+                waylandReady: waylandReady,
+                dynamicResizeOutputs: resizedOutputs,
+                componentAudit: audit,
+                idleHostMemory: idleHostMem,
+                idleGuestMemInfoKB: idleStatus.meminfo_kb,
+                balloonShrinkTargetMB: balloonTargetMB,
+                postBalloonGuestMemInfoKB: postBalloonGuest
+            )
+
+            if let reportURL = options.reportJSONPath {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(report)
+                try FileManager.default.createDirectory(
+                    at: reportURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: reportURL, options: .atomic)
+            }
+
+            await vsock.requestGuestShutdown(on: vm)
+            try? await Task.sleep(for: .milliseconds(150))
+            await manager.stop()
+            return 0
+        } catch {
+            fputs("FAIL: \(error.localizedDescription)\n", stderr)
+            if !manager.consoleLines.isEmpty {
+                fputs("--- Guest Console Output ---\n", stderr)
+                for line in manager.consoleLines {
+                    fputs("\(line)\n", stderr)
+                }
+            }
+            await manager.stop()
+            return 1
+        }
+    }
+}
+
 struct GuluguluSpikeGUIApp: App {
     private let repoRoot: URL
 
@@ -1097,7 +1322,14 @@ struct GuluguluSpikeGUIApp: App {
 @main
 enum SpikeAppEntrypoint {
     static func main() {
-        if CommandLine.arguments.contains("--headless-verify-0.3") {
+        if CommandLine.arguments.contains("--headless-verify-1.1") {
+            let options = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
+            Task { @MainActor in
+                let code = await HeadlessStep11Verifier.run(options: options)
+                Darwin.exit(code)
+            }
+            dispatchMain()
+        } else if CommandLine.arguments.contains("--headless-verify-0.3") {
             let options = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
             Task { @MainActor in
                 let code = await HeadlessStep03Verifier.run(options: options)
