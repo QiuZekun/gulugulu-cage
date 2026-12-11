@@ -1,0 +1,407 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+export interface BindGatewayParams {
+  cage_id: string;
+  upstream_proxy?: string;
+  mock_region?: 'IN' | 'US';
+  netns?: string;
+  remote_dns_host?: string;
+  remote_dns_port?: number;
+  preferred_local_port?: number;
+  kill_switch_engaged?: boolean;
+}
+
+export interface CageGatewayEndpointInfo {
+  cage_id: string;
+  netns: string;
+  local_proxy_host: string;
+  local_proxy_port: number;
+  socks5_proxy_url: string;
+  socks5h_proxy_url: string;
+  http_proxy_url: string;
+  vsock_port: number;
+  vsock_attached: boolean;
+  gateway_dns_ipv4: string;
+  tun_ipv4: string;
+  tun_cidr: string;
+  bridge_port: number;
+  remote_dns_host: string;
+  remote_dns_port: number;
+  upstream_proxy: string;
+  kill_switch_engaged: boolean;
+}
+
+export interface CageKillSwitchResult {
+  cage_id: string;
+  kill_switch_engaged: boolean;
+  severed_local_sessions: number;
+  severed_vsock_sessions: number;
+  sever_elapsed_ms: number;
+  metrics?: Record<string, unknown>;
+}
+
+export interface EngineStatusSnapshot {
+  daemon_pid: number;
+  socket_path: string;
+  engine_dir: string;
+  vm_state: string;
+  vm_running: boolean;
+  cages: Array<Record<string, unknown>>;
+  mock_proxies: {
+    enabled: boolean;
+    cage_a_proxy_url?: string;
+    cage_b_proxy_url?: string;
+  };
+}
+
+export interface EngineHostClientOptions {
+  binaryPath: string;
+  engineDir: string;
+  liveMode: boolean;
+  socketPath?: string;
+}
+
+interface PendingRpc {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export class EngineHostClient {
+  private readonly options: EngineHostClientOptions;
+  private readonly runtimeDir: string;
+  public readonly socketPath: string;
+
+  private daemonProc: ChildProcess | null = null;
+  private daemonStderrLog: string[] = [];
+  private rpcSocket: net.Socket | null = null;
+  private readBuffer = '';
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRpc>();
+  private stopping = false;
+  public daemonPid: number | null = null;
+  public socketModeOctal: string | null = null;
+
+  constructor(options: EngineHostClientOptions) {
+    this.options = options;
+    const shortTag = crypto.randomBytes(3).toString('hex');
+    if (options.socketPath) {
+      this.socketPath = options.socketPath;
+      this.runtimeDir = path.dirname(options.socketPath);
+    } else {
+      // Keep Unix Domain Socket path well under macOS 104-byte sun_path limit.
+      this.runtimeDir = path.join('/tmp', `gulu-${process.pid}-${shortTag}`);
+      this.socketPath = path.join(this.runtimeDir, 'engine.sock');
+    }
+  }
+
+  public async start(): Promise<EngineStatusSnapshot> {
+    if (!fs.existsSync(this.options.binaryPath)) {
+      throw new Error(
+        `gulugulu-engine-host binary not found at ${this.options.binaryPath}. Run 'make build-engine-host' first.`
+      );
+    }
+
+    fs.mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(this.runtimeDir, 0o700);
+    if (fs.existsSync(this.socketPath)) {
+      fs.rmSync(this.socketPath, { force: true });
+    }
+
+    const args = ['--socket', this.socketPath, '--engine-dir', this.options.engineDir];
+    if (!this.options.liveMode) {
+      args.push('--mock-proxies');
+    }
+
+    this.stopping = false;
+    this.daemonStderrLog = [];
+    const child = spawn(this.options.binaryPath, args, {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    this.daemonProc = child;
+    this.daemonPid = child.pid ?? null;
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      this.appendLog(chunk);
+    });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      this.appendLog(chunk);
+    });
+
+    let earlyExitError: Error | null = null;
+    child.once('exit', (code, signal) => {
+      if (!this.stopping) {
+        earlyExitError = new Error(
+          `gulugulu-engine-host exited unexpectedly (code=${code}, signal=${signal}):\n${this.getRecentLogs()}`
+        );
+      }
+    });
+
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (earlyExitError) {
+        throw earlyExitError;
+      }
+      if (fs.existsSync(this.socketPath)) {
+        const st = fs.lstatSync(this.socketPath);
+        if (st.isSocket()) {
+          const perm = st.mode & 0o777;
+          this.socketModeOctal = `0${perm.toString(8)}`;
+          if (perm !== 0o600) {
+            throw new Error(
+              `Security violation: expected ${this.socketPath} permissions 0600, got ${this.socketModeOctal}`
+            );
+          }
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    if (!this.socketModeOctal) {
+      throw new Error(
+        `Timed out waiting for gulugulu-engine-host Unix Domain Socket at ${this.socketPath}:\n${this.getRecentLogs()}`
+      );
+    }
+
+    await this.connectSocket();
+    const status = await this.getStatus(false);
+    this.daemonPid = status.daemon_pid ?? this.daemonPid;
+    return status;
+  }
+
+  private appendLog(chunk: string): void {
+    for (const line of chunk.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) {
+        this.daemonStderrLog.push(trimmed);
+        if (this.daemonStderrLog.length > 80) {
+          this.daemonStderrLog.shift();
+        }
+      }
+    }
+  }
+
+  public getRecentLogs(): string {
+    return this.daemonStderrLog.join('\n');
+  }
+
+  private async connectSocket(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ path: this.socketPath });
+      sock.setEncoding('utf8');
+
+      const onConnectError = (err: Error) => {
+        sock.destroy();
+        reject(new Error(`Failed connecting to ${this.socketPath}: ${err.message}`));
+      };
+
+      sock.once('error', onConnectError);
+      sock.once('connect', () => {
+        sock.removeListener('error', onConnectError);
+        this.rpcSocket = sock;
+        this.installSocketHandlers(sock);
+        resolve();
+      });
+    });
+  }
+
+  private installSocketHandlers(sock: net.Socket): void {
+    sock.on('data', (chunk: string) => {
+      this.readBuffer += chunk;
+      let newlineIdx: number;
+      while ((newlineIdx = this.readBuffer.indexOf('\n')) !== -1) {
+        const rawLine = this.readBuffer.slice(0, newlineIdx).trim();
+        this.readBuffer = this.readBuffer.slice(newlineIdx + 1);
+        if (!rawLine) {
+          continue;
+        }
+        this.handleResponseLine(rawLine);
+      }
+    });
+
+    sock.on('error', (err: Error) => {
+      if (!this.stopping) {
+        this.rejectAllPending(new Error(`Unix socket error: ${err.message}`));
+      }
+    });
+
+    sock.on('close', () => {
+      if (!this.stopping) {
+        this.rejectAllPending(new Error('gulugulu-engine-host Unix socket closed unexpectedly'));
+      }
+    });
+  }
+
+  private handleResponseLine(rawLine: string): void {
+    let parsed: {
+      id?: number;
+      ok?: boolean;
+      result?: unknown;
+      error?: { code?: number; message?: string };
+    };
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch (err) {
+      return;
+    }
+
+    if (typeof parsed.id !== 'number') {
+      return;
+    }
+    const entry = this.pending.get(parsed.id);
+    if (!entry) {
+      return;
+    }
+    this.pending.delete(parsed.id);
+    clearTimeout(entry.timer);
+
+    if (parsed.ok) {
+      entry.resolve(parsed.result);
+    } else {
+      const code = parsed.error?.code ?? -32000;
+      const msg = parsed.error?.message ?? 'Unknown JSON-RPC error';
+      entry.reject(new Error(`RPC '${entry.method}' failed (${code}): ${msg}`));
+    }
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
+  }
+
+  public async call<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 15000
+  ): Promise<T> {
+    const sock = this.rpcSocket;
+    if (!sock || sock.destroyed) {
+      throw new Error(`EngineHostClient socket is not connected (calling '${method}')`);
+    }
+
+    const reqId = this.nextId++;
+    const payload =
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: reqId,
+        method,
+        params
+      }) + '\n';
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        reject(new Error(`RPC '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(reqId, {
+        method,
+        resolve: (val) => resolve(val as T),
+        reject,
+        timer
+      });
+
+      sock.write(payload, 'utf8', (writeErr) => {
+        if (writeErr) {
+          clearTimeout(timer);
+          this.pending.delete(reqId);
+          reject(new Error(`Failed writing RPC '${method}': ${writeErr.message}`));
+        }
+      });
+    });
+  }
+
+  public async getStatus(includeGuestPing = false): Promise<EngineStatusSnapshot> {
+    return this.call<EngineStatusSnapshot>('engine.status', {
+      include_guest_ping: includeGuestPing
+    });
+  }
+
+  public async bindGateway(params: BindGatewayParams): Promise<CageGatewayEndpointInfo> {
+    return this.call<CageGatewayEndpointInfo>(
+      'cage.bind_gateway',
+      params as unknown as Record<string, unknown>
+    );
+  }
+
+  public async unbindGateway(cageId: string): Promise<{ cage_id: string; unbound: boolean }> {
+    return this.call('cage.unbind_gateway', { cage_id: cageId });
+  }
+
+  public async setKillSwitch(cageId: string, engaged: boolean): Promise<CageKillSwitchResult> {
+    return this.call<CageKillSwitchResult>('cage.set_kill_switch', {
+      cage_id: cageId,
+      engaged
+    });
+  }
+
+  public async stop(): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }> {
+    this.stopping = true;
+    this.rejectAllPending(new Error('EngineHostClient shutting down'));
+
+    if (this.rpcSocket) {
+      try {
+        this.rpcSocket.end();
+        this.rpcSocket.destroy();
+      } catch {
+        // Ignore socket teardown errors
+      }
+      this.rpcSocket = null;
+    }
+
+    const child = this.daemonProc;
+    this.daemonProc = null;
+
+    let result: { exitCode: number | null; signal: NodeJS.Signals | null } = {
+      exitCode: 0,
+      signal: null
+    };
+
+    if (child && child.exitCode === null && child.signalCode === null) {
+      result = await new Promise((resolve) => {
+        const forceKillTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore
+          }
+        }, 4000);
+
+        child.once('exit', (code, signal) => {
+          clearTimeout(forceKillTimer);
+          resolve({ exitCode: code, signal });
+        });
+
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          clearTimeout(forceKillTimer);
+          resolve({ exitCode: child.exitCode, signal: child.signalCode });
+        }
+      });
+    } else if (child) {
+      result = { exitCode: child.exitCode, signal: child.signalCode };
+    }
+
+    try {
+      if (!this.options.socketPath && fs.existsSync(this.runtimeDir)) {
+        fs.rmSync(this.runtimeDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore temp dir cleanup errors
+    }
+
+    return result;
+  }
+}

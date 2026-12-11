@@ -67,3 +67,9 @@ fastlane/report.xml
 fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
+
+# Electron desktop workbench
+desktop/node_modules/
+desktop/dist/
+desktop/.vite/
+*.tsbuildinfo
