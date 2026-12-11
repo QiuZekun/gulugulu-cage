@@ -445,6 +445,25 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         httpIdentityResponses += 1
         lock.unlock()
 
+        if cleanPath == "/stream" {
+            let header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/x-ndjson\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: keep-alive\r\n\r\n"
+            guard Self.writeAll(fd: fd, bytes: Array(header.utf8)) else {
+                return
+            }
+            for seq in 0..<300 {
+                let chunk = "{\"seq\":\(seq),\"status\":\"streaming\",\"cage_route\":\"\(identity.cage_route)\",\"country\":\"\(identity.country)\",\"ip\":\"\(identity.ip)\",\"dns_pop\":\"\(identity.dns_pop)\"}\n"
+                if !Self.writeAll(fd: fd, bytes: Array(chunk.utf8)) {
+                    return
+                }
+                usleep(100_000) // 100ms heartbeat up to 30s until client or Kill Switch closes stream
+            }
+            return
+        }
+
         if cleanPath == "/" || cleanPath == "/inspect" || cleanPath == "/index.html" {
             let htmlData = Data(buildSelfTestHTML().utf8)
             let header =

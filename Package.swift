@@ -14,6 +14,10 @@ let package = Package(
         .executable(
             name: "GuluguluSpikeApp",
             targets: ["GuluguluSpikeApp"]
+        ),
+        .executable(
+            name: "gulugulu-engine-host",
+            targets: ["GuluguluEngineHost"]
         )
     ],
     targets: [
@@ -29,6 +33,13 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("Virtualization")
+            ]
+        ),
+        .executableTarget(
+            name: "GuluguluEngineHost",
+            dependencies: ["GuluguluCore"],
+            linkerSettings: [
                 .linkedFramework("Virtualization")
             ]
         )

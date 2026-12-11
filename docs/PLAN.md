@@ -42,7 +42,7 @@
   - 修复 `Makefile` 与校验脚本中的引擎镜像缓存判定逻辑：改为基于 `manifest.json`（校验源码摘要与产物 `SHA-256` 完整性）判断缓存有效性，而非依赖容易因 `git checkout` 失真的文件 `mtime`（`-nt` / Make 时间戳比较）触发不必要重编。
   - **验收标准**：`gulugulu-engine-arm64.tar.zst` 体积从 ~402MB 暴瘦至 **~80–120MB**；无头微内核冷启动至 `vsock` RPC 就绪耗时 **< 1.5s**，宿主机空载 `phys_footprint` 稳定在 **~200MB**；重复执行 `make verify-1.1` 在 `manifest.json` 校验通过时秒级命中缓存不重编。
 
-- [ ] **Step 1.2：实现宿主机统一代理网关（`CageProxyMultiplexer` 双端同源）与 Swift 引擎守护进程 Unix Socket RPC 服务**
+- [x] **Step 1.2：实现宿主机统一代理网关（`CageProxyMultiplexer` 双端同源）与 Swift 引擎守护进程 Unix Socket RPC 服务**
   - 升级 Swift `GuluguluCore` 并封装常驻守护进程 `gulugulu-engine-host`：在宿主机通过本地 Unix Domain Socket 提供 JSON-RPC 控制服务（底座生命周期、内存气球状态、笼子网络网关编排）。
   - 扩展 `CageProxyMultiplexer` 为 **Web + CLI 双端统一零泄漏网关**：为每个激活笼子同时暴露**宿主机 `127.0.0.1:<port>` 本地代理网关端口**（供 Electron `WebContentsView` 绑定）与**专属 `vsock` 代理端口**（供 Linux `netns` 内 `hev-socks5-tunnel` 接入），100% 共享同一上游代理隧道、远端 TCP DNS 与物理级 Kill Switch（无任何直连回退分支）。
   - **验收标准**：同一笼子的宿主机本地代理端口与 Linux `netns` 并发请求均 100% 命中同一上游出口 IP 与远端 DNS；触发该笼 Kill Switch 或断开上游代理后，本地代理端口与 `netns` 双端在 < 100ms 内同步 100% 物理断网，0 直连漏包，且不影响其他笼子。
