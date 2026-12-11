@@ -20,6 +20,7 @@ let package = Package(
         .target(
             name: "GuluguluCore",
             linkerSettings: [
+                .linkedFramework("Carbon"),
                 .linkedFramework("Virtualization")
             ]
         ),
@@ -28,6 +29,7 @@ let package = Package(
             dependencies: ["GuluguluCore"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Virtualization")
             ]

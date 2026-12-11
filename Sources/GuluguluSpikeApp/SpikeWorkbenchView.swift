@@ -37,6 +37,12 @@ final class RetinaAwareVirtualMachineView: VZVirtualMachineView {
             self.keyDown(with: event)
             return true
         }
+        // Also support physical Option+Space (`Alt+space`) as an in-window IME toggle shortcut
+        // without AppKit inserting a non-breaking space or menu equivalent.
+        if mods.contains(.option), !mods.contains(.command), event.keyCode == 49 {
+            self.keyDown(with: event)
+            return true
+        }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -262,11 +268,15 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     @Published var activeProbeSequence: Int? = nil
     @Published var cageAProbe: CageProbeSnapshot? = nil
     @Published var cageBProbe: CageProbeSnapshot? = nil
+    @Published var guestIMEActive: Bool = false
+    @Published var guestIMEName: String = "keyboard-us"
+    @Published var hostInputSource: HostKeyboardInputSourceSnapshot
     @Published var statusBanner: String = "Idle"
     @Published var isBusy: Bool = false
 
     private let vsockClient = VsockControlClient()
     private let proxyMux = CageProxyMultiplexer()
+    private let inputSourceMonitor = HostInputSourceMonitor()
     private let mockProxyA = LocalMockSocksServer(identity: .indiaProxyA)
     private let mockProxyB = LocalMockSocksServer(identity: .usProxyB)
     private let liveProxyAURL: String?
@@ -316,6 +326,69 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         self.vmManager = EngineVMManager(config: cfg)
         self.balloonSliderMB = Double(cfg.memorySizeMB)
         self.backingScaleFactor = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+        self.hostInputSource = HostInputSourceMonitor.currentSnapshot()
+
+        self.inputSourceMonitor.onInputSourceChanged = { [weak self] snapshot in
+            self?.handleHostInputSourceChange(snapshot)
+        }
+        _ = self.inputSourceMonitor.startMonitoring()
+    }
+
+    private func applyGuestIMESnapshot(_ resp: EngineIMEStatusResponse) {
+        let isActive = resp.ime_active
+            ?? (resp.remote_state == 2 || resp.active_im_name == "pinyin" || (resp.remote_state == 0 && (resp.desired_ime_active ?? false)))
+        self.guestIMEActive = isActive
+        if !resp.active_im_name.isEmpty {
+            self.guestIMEName = resp.active_im_name
+        } else {
+            self.guestIMEName = isActive ? "pinyin" : "keyboard-us"
+        }
+    }
+
+    private func handleHostInputSourceChange(_ snapshot: HostKeyboardInputSourceSnapshot) {
+        self.hostInputSource = snapshot
+        guard engineMode,
+              let vm = vmManager.virtualMachine,
+              vmManager.stateDescription == "running"
+        else {
+            return
+        }
+        let shouldEnableChinese = snapshot.isChineseIME
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let resp = try await self.vsockClient.setIMEState(active: shouldEnableChinese, on: vm)
+                self.applyGuestIMESnapshot(resp)
+                let targetDesc = shouldEnableChinese ? "中 · fcitx5-pinyin" : "EN · keyboard-us"
+                self.statusBanner = "IME synced with macOS (\(snapshot.localizedName)) -> \(targetDesc)"
+                self.logTelemetry("[IME Sync] macOS input source '\(snapshot.inputSourceID)' (\(snapshot.localizedName)) -> Guest \(targetDesc)")
+            } catch {
+                self.logTelemetry("[IME Sync] Failed to sync IME: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func toggleGuestIMEFromHUD() {
+        guard engineMode,
+              let vm = vmManager.virtualMachine,
+              vmManager.stateDescription == "running"
+        else {
+            return
+        }
+        let targetActive = !guestIMEActive
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let resp = try await self.vsockClient.setIMEState(active: targetActive, on: vm)
+                self.applyGuestIMESnapshot(resp)
+                let label = self.guestIMEActive ? "中 · fcitx5-pinyin" : "EN · keyboard-us"
+                self.statusBanner = "Guest IME switched -> \(label)"
+                self.logTelemetry("[IME] Manual HUD toggle -> \(label)")
+            } catch {
+                self.statusBanner = "IME toggle failed: \(error.localizedDescription)"
+                self.logTelemetry("[IME] Toggle failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     func handleAppear() {
@@ -514,6 +587,15 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                     }
                 }
                 refreshTelemetryOnce()
+                if engineMode {
+                    let currentHostIS = HostInputSourceMonitor.currentSnapshot()
+                    self.hostInputSource = currentHostIS
+                    if let imeResp = try? await vsockClient.setIMEState(active: currentHostIS.isChineseIME, on: vm) {
+                        self.applyGuestIMESnapshot(imeResp)
+                        let imeLabel = self.guestIMEActive ? "中 · fcitx5-pinyin" : "EN · keyboard-us"
+                        self.logTelemetry("[IME Sync] Initial macOS '\(currentHostIS.localizedName)' -> Guest \(imeLabel)")
+                    }
+                }
                 probeBothCages(reason: "gui-ready")
             } catch {
                 statusBanner = "Launch Dual Chromium failed: \(error.localizedDescription)"
@@ -728,6 +810,8 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         activeProbeSequence = nil
         cageAProbe = nil
         cageBProbe = nil
+        guestIMEActive = false
+        guestIMEName = "keyboard-us"
         Task {
             if let vm = vmManager.virtualMachine {
                 await vsockClient.requestGuestShutdown(on: vm)
@@ -761,6 +845,12 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                 if let ping = try? await self.vsockClient.ping(on: vm) {
                     self.guestStatus = ping.value
                     self.lastPingRttMs = ping.rttMilliseconds
+                }
+                if self.engineMode, self.guiCagesReady,
+                   let ime = try? await self.vsockClient.getIMEStatus(ensureStarted: false, on: vm) {
+                    if ime.remote_state == 1 || ime.remote_state == 2 {
+                        self.applyGuestIMESnapshot(ime)
+                    }
                 }
                 self.hostMemory = try? MemoryFootprintProbe.sampleEngineFootprint(
                     rootfsURL: self.vmManager.config.rootfsURL
@@ -895,6 +985,29 @@ public struct SpikeWorkbenchView: View {
                     workspace: "cage-b",
                     accentColor: .blue
                 )
+
+                if viewModel.engineMode {
+                    Button {
+                        viewModel.toggleGuestIMEFromHUD()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(viewModel.guestIMEActive ? "IME: 中 · 拼音" : "IME: EN")
+                                .font(.caption.monospaced().weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background((viewModel.guestIMEActive ? Color.purple : Color.secondary).opacity(0.18))
+                        .foregroundStyle(viewModel.guestIMEActive ? Color.purple : Color.primary)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(viewModel.guestIMEActive ? Color.purple : Color.secondary.opacity(0.4), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.vmManager.stateDescription != "running")
+                    .help("自动同步 macOS 顶栏输入法 (\(viewModel.hostInputSource.localizedName))，也可点击直接切换笼内 fcitx5 中/英 (备用热键: Option+Space / 左 Shift)")
+                }
 
                 if viewModel.guiCagesReady {
                     let activeLabel = viewModel.activeWorkspace == "cage-a" ? "🇮🇳 cage-a (Asia/Kolkata)" : "🇺🇸 cage-b (America/LA)"

@@ -188,6 +188,7 @@ _dbus_proc: subprocess.Popen[Any] | None = None
 _fcitx5_proc: subprocess.Popen[Any] | None = None
 _fcitx5_ready_event = threading.Event()
 _fcitx5_error: str | None = None
+_desired_ime_active: bool = False
 _root_wayland_sock: str | None = None
 _sway_version_str: str | None = None
 _pending_display_scale: float = 2.0
@@ -793,12 +794,13 @@ def _start_fcitx5_daemon_locked() -> None:
                     raise RuntimeError("timed out waiting for /run/sway/fcitx-dbus.sock")
                 time.sleep(0.01)
 
-        # 2. Ensure /root/.config/fcitx5 has the tuned profile/config/classicui.conf
+        # 2. Always sync /root/.config/fcitx5 from /etc/skel/.config/fcitx5 so updated
+        #    trigger keys (Super+space, Control+space, Alt+space, Shift_L) take effect across restarts
         os.makedirs("/root/.config/fcitx5/conf", exist_ok=True)
         for rel in ("profile", "config", "conf/classicui.conf"):
             src = f"/etc/skel/.config/fcitx5/{rel}"
             dst = f"/root/.config/fcitx5/{rel}"
-            if os.path.isfile(src) and not os.path.isfile(dst):
+            if os.path.isfile(src):
                 shutil.copyfile(src, dst)
 
         # 3. Launch fcitx5 bound to Sway's Wayland socket (keep foreground under Popen for clean tracking)
@@ -909,10 +911,98 @@ def get_ime_status(ensure_started: bool = True) -> dict[str, Any]:
         "classicui_wayland_loaded": "Created classicui for wayland display" in fcitx_log_txt,
         "pinyin_configured": "Name=pinyin" in profile_txt,
         "ctrl_space_trigger_configured": ("Super+space" in cfg_txt and "Control+space" in cfg_txt),
+        "alt_space_trigger_configured": "Alt+space" in cfg_txt,
+        "shift_l_trigger_configured": "Shift_L" in cfg_txt,
         "share_input_state_isolated": "ShareInputState=No" in cfg_txt,
         "cjk_font_configured": "Noto Sans CJK SC" in ui_txt,
+        "desired_ime_active": _desired_ime_active,
         "error": _fcitx5_error,
     }
+
+
+def _ensure_wayland_seat_keyboard_focus() -> None:
+    """
+    Ensures Sway's Wayland seat has an active keyboard capability and focused surface
+    so `fcitx5-remote -o/-c/-t` has a valid `InputContext` even right after VM boot before
+    any physical key has been pressed.
+    """
+    with _gui_lock:
+        if _sway_proc is None or _sway_proc.poll() is not None or not _root_wayland_sock:
+            return
+        wl_name = os.path.basename(_root_wayland_sock)
+        active_ws = _active_workspace
+        try:
+            _sway_ipc.run_command(f"workspace {active_ws}")
+        except Exception:
+            pass
+
+    wtype_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": SWAY_RUNTIME_DIR,
+        "WAYLAND_DISPLAY": wl_name,
+    }
+    # Shift_R is NOT in AltTriggerKeys (only Shift_L is), so tapping Shift_R wakes
+    # seat0 keyboard focus cleanly without accidentally toggling fcitx5!
+    run_cmd(["/usr/bin/wtype", "-k", "Shift_R"], timeout_s=1.5, check=False, env=wtype_env)
+
+
+def set_ime_state(action: str | None = None, active: bool | None = None) -> dict[str, Any]:
+    """
+    Programmatically switches or toggles Guest `fcitx5` IME over vsock (`fcitx5-remote -o/-c/-t`).
+
+    Bridges macOS Host input source changes (where macOS intercepts `Ctrl+Space` / `CapsLock`
+    to switch its own menu-bar input source without forwarding `Ctrl+Space` to USB HID) directly
+    into Guest Wayland `fcitx5-pinyin`!
+    """
+    global _desired_ime_active
+
+    with _gui_lock:
+        if _wayland_ready_event.is_set() and not _fcitx5_ready_event.is_set():
+            _start_fcitx5_daemon_locked()
+
+    env = _fcitx5_env()
+    cur_state_proc = run_cmd(["/usr/bin/fcitx5-remote"], timeout_s=2.0, check=False, env=env)
+    try:
+        cur_state = int((cur_state_proc.stdout or "").strip())
+    except ValueError:
+        cur_state = 0
+
+    if cur_state == 0:
+        _ensure_wayland_seat_keyboard_focus()
+        time.sleep(0.04)
+
+    norm_action = (action or "").strip().lower()
+    if norm_action == "toggle":
+        target_flag = "-t"
+        # Predict desired state based on current state (2 == active pinyin -> False, else True)
+        _desired_ime_active = (cur_state != 2)
+    elif active is True or norm_action in ("on", "open", "active", "pinyin", "zh", "true"):
+        target_flag = "-o"
+        _desired_ime_active = True
+    elif active is False or norm_action in ("off", "close", "inactive", "en", "us", "false"):
+        target_flag = "-c"
+        _desired_ime_active = False
+    else:
+        raise ValueError(f"set_ime_state requires active: bool or action='toggle' (got action={action!r}, active={active!r})")
+
+    if target_flag == "-o":
+        run_cmd(["/usr/bin/fcitx5-remote", "-o"], timeout_s=2.0, check=False, env=env)
+        run_cmd(["/usr/bin/fcitx5-remote", "-s", "pinyin"], timeout_s=2.0, check=False, env=env)
+    elif target_flag == "-c":
+        run_cmd(["/usr/bin/fcitx5-remote", "-c"], timeout_s=2.0, check=False, env=env)
+    else:
+        run_cmd(["/usr/bin/fcitx5-remote", "-t"], timeout_s=2.0, check=False, env=env)
+
+    status = get_ime_status(ensure_started=False)
+    # If no browser text input has focus yet (`remote_state == 0`), reflect `_desired_ime_active`
+    # so the host HUD knows the requested state and `switch_workspace` can re-apply it when focused.
+    status["applied_flag"] = target_flag
+    status["ime_active"] = (
+        status.get("remote_state") == 2
+        or status.get("active_im_name") == "pinyin"
+        or (status.get("remote_state") == 0 and _desired_ime_active)
+    )
+    return status
 
 
 def _start_wayland_stack_locked(initial_scale: float | None = None) -> None:
@@ -1918,6 +2008,21 @@ def switch_workspace(target: str) -> dict[str, Any]:
     guest_switch_ms = (time.monotonic_ns() - t0_ns) / 1_000_000.0
     _active_workspace = target
 
+    # Keep per-window (`ShareInputState=No`) IME state aligned with Host's desired input source
+    # asynchronously without adding latency to the <2ms workspace switch hot path.
+    if _fcitx5_ready_event.is_set():
+        desired = _desired_ime_active
+
+        def _sync_ws_ime() -> None:
+            env = _fcitx5_env()
+            if desired:
+                run_cmd(["/usr/bin/fcitx5-remote", "-o"], timeout_s=1.0, check=False, env=env)
+                run_cmd(["/usr/bin/fcitx5-remote", "-s", "pinyin"], timeout_s=1.0, check=False, env=env)
+            else:
+                run_cmd(["/usr/bin/fcitx5-remote", "-c"], timeout_s=1.0, check=False, env=env)
+
+        threading.Thread(target=_sync_ws_ime, daemon=True).start()
+
     return {
         "ok": True,
         "target": target,
@@ -2558,6 +2663,55 @@ print(json.dumps({{
         _cdp_eval_in_netns(netns_a, cdp_port, "document.getElementById('gulugulu-input').value") or ""
     )
 
+    # Step 3D: Test Host -> Guest `set_ime_state` vsock RPC (root fix for macOS intercepting Ctrl+Space)
+    #          AND fallback `Alt+Space` (`Option+Space`) trigger key!
+    _cdp_eval_in_netns(
+        netns_a,
+        cdp_port,
+        "(() => { const t = document.getElementById('gulugulu-input'); t.value = ''; t.focus(); return true; })()",
+    )
+    rpc_ime_on = set_ime_state(active=True)
+    _inject_uinput_mac_combo(
+        [
+            ["text", "zhongwen "],             # Without pressing any hotkey in Guest, Pinyin commits "中文"!
+            ["sleep", 0.25],
+        ]
+    )
+    rpc_chinese_val = str(
+        _cdp_eval_in_netns(netns_a, cdp_port, "document.getElementById('gulugulu-input').value") or ""
+    )
+
+    rpc_ime_off = set_ime_state(active=False)
+    _inject_uinput_mac_combo(
+        [
+            ["text", "abc"],                   # Now plain English "abc" appends -> "中文abc"
+            ["sleep", 0.15],
+        ]
+    )
+    rpc_after_off_val = str(
+        _cdp_eval_in_netns(netns_a, cdp_port, "document.getElementById('gulugulu-input').value") or ""
+    )
+
+    # Test `set_ime_state(action="toggle")` (used by HUD `[IME: 中 / EN]` capsule button)
+    rpc_ime_toggled_on = set_ime_state(action="toggle")
+    rpc_ime_toggled_off = set_ime_state(action="toggle")
+
+    # Also verify `Option+Space` (`ALT_L + SPACE` -> `Alt+space`) fallback trigger key works inside Guest
+    _inject_uinput_mac_combo(
+        [
+            ["combo", ["ALT_L"], "SPACE"],     # Physical Mac Option+Space -> toggles fcitx5 pinyin ON!
+            ["sleep", 0.20],
+        ]
+    )
+    ime_after_alt_space_on = get_ime_status(ensure_started=False)
+    _inject_uinput_mac_combo(
+        [
+            ["combo", ["ALT_L"], "SPACE"],     # Physical Mac Option+Space -> toggles back to keyboard-us!
+            ["sleep", 0.20],
+        ]
+    )
+    ime_after_alt_space_off = get_ime_status(ensure_started=False)
+
     # 4. Measure smooth scroll & requestAnimationFrame rendering throughput + CJK glyph rendering check
     perf_probe_js = """(async () => {
       const box = document.getElementById('scroll-box');
@@ -2669,6 +2823,22 @@ print(json.dumps({{
             "after_ctrl_space_english_toggle": after_english_toggle_val,
             "english_appended_cleanly": after_english_toggle_val.endswith("ok") and "你好" in after_english_toggle_val,
             "composition_events": composition_events[:12],
+            "rpc_set_ime_on_active": bool(rpc_ime_on.get("ime_active")) and rpc_ime_on.get("active_im_name") == "pinyin",
+            "rpc_chinese_committed_text": rpc_chinese_val,
+            "rpc_contains_zhongwen_hanzi": "中文" in rpc_chinese_val,
+            "rpc_set_ime_off_inactive": (not bool(rpc_ime_off.get("ime_active"))) and rpc_ime_off.get("active_im_name") == "keyboard-us",
+            "rpc_after_off_text": rpc_after_off_val,
+            "rpc_english_appended_cleanly": rpc_after_off_val.endswith("abc") and "中文" in rpc_after_off_val,
+            "rpc_toggle_cycle_ok": (
+                bool(rpc_ime_toggled_on.get("ime_active"))
+                and rpc_ime_toggled_on.get("active_im_name") == "pinyin"
+                and (not bool(rpc_ime_toggled_off.get("ime_active")))
+                and rpc_ime_toggled_off.get("active_im_name") == "keyboard-us"
+            ),
+            "alt_space_fallback_ok": (
+                ime_after_alt_space_on.get("active_im_name") == "pinyin"
+                and ime_after_alt_space_off.get("active_im_name") == "keyboard-us"
+            ),
         },
         "mac_shortcuts_e2e": {
             "xkb_swap_configured": "ctrl:swap_lwin_lctl,ctrl:swap_rwin_rctl" in sway_cfg_txt,
@@ -3054,6 +3224,11 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
         if cmd == "get_ime_status":
             return reply(get_ime_status(ensure_started=bool(req.get("ensure_started", True))))
+
+        if cmd == "set_ime_state":
+            act = str(req["action"]) if "action" in req and req["action"] is not None else None
+            active_val = bool(req["active"]) if "active" in req and req["active"] is not None else None
+            return reply(set_ime_state(action=act, active=active_val))
 
         if cmd == "get_display_outputs":
             with _gui_lock:

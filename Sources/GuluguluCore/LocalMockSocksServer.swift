@@ -598,11 +598,11 @@ public final class LocalMockSocksServer: @unchecked Sendable {
           <pre id="probe-json">Running in-browser isolation self-test...</pre>
 
           <div class="card" style="margin-top: 16px;">
-            <div class="label">Step 1.2 Interactive Playground — 中文拼音输入 (Ctrl+Space) &amp; Mac 快捷键 (Cmd+C/V/X/A/Z/T/W/L/F)</div>
+            <div class="label">Step 1.2 Interactive Playground — 中文拼音输入 (自动同步 macOS 顶栏输入法 / 点击顶部 [IME: 中/EN] / Option+Space / 左 Shift) &amp; Mac 快捷键 (Cmd+C/V/X/A/Z/T/W/L/F)</div>
             <textarea
               id="playground-input"
               rows="3"
-              placeholder="点击此处按 Ctrl+Space 切换中文拼音输入，测试 Cmd+A/C/V/X/Z 复制粘贴撤销、Cmd+T 新标签页、Cmd+W 关标签页..."
+              placeholder="点击此处：当 macOS 切到中文输入法（或点击窗口顶部 [IME: 中/EN]、按 Option+Space / 左 Shift）即可直接输入拼音出中文候选词；测试 Cmd+A/C/V/X/Z、Cmd+T/W..."
               style="margin-top: 10px; width: 100%; border-radius: 8px; border: 1px solid #30363d; background: #010409; color: #f0f6fc; padding: 10px 12px; font-size: 15px; font-family: -apple-system, 'Liberation Sans', 'Noto Sans CJK SC', sans-serif;"
             ></textarea>
           </div>

@@ -318,8 +318,13 @@ public struct EngineIMEStatusResponse: Sendable, Codable, Equatable {
     public let classicui_wayland_loaded: Bool
     public let pinyin_configured: Bool
     public let ctrl_space_trigger_configured: Bool
+    public let alt_space_trigger_configured: Bool?
+    public let shift_l_trigger_configured: Bool?
     public let share_input_state_isolated: Bool
     public let cjk_font_configured: Bool
+    public let desired_ime_active: Bool?
+    public let applied_flag: String?
+    public let ime_active: Bool?
 }
 
 public struct Step12ManagedBookmarkEntry: Sendable, Codable, Equatable {
@@ -383,6 +388,14 @@ public struct Step12IMEEndToEndAudit: Sendable, Codable, Equatable {
     public let after_ctrl_space_english_toggle: String
     public let english_appended_cleanly: Bool
     public let composition_events: [String]
+    public let rpc_set_ime_on_active: Bool?
+    public let rpc_chinese_committed_text: String?
+    public let rpc_contains_zhongwen_hanzi: Bool?
+    public let rpc_set_ime_off_inactive: Bool?
+    public let rpc_after_off_text: String?
+    public let rpc_english_appended_cleanly: Bool?
+    public let rpc_toggle_cycle_ok: Bool?
+    public let alt_space_fallback_ok: Bool?
 }
 
 public struct Step12SwayKeyboardInfo: Sendable, Codable, Equatable {
@@ -894,6 +907,29 @@ public final class VsockControlClient {
         ).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "get_ime_status failed")
+        }
+        return res
+    }
+
+    public func setIMEState(
+        active: Bool? = nil,
+        action: String? = nil,
+        on vm: VZVirtualMachine
+    ) async throws -> EngineIMEStatusResponse {
+        var payload: [String: Any] = ["cmd": "set_ime_state"]
+        if let active {
+            payload["active"] = active
+        }
+        if let action {
+            payload["action"] = action
+        }
+        let res = try await request(
+            payload,
+            on: vm,
+            as: EngineIMEStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "set_ime_state failed")
         }
         return res
     }

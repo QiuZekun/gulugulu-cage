@@ -265,12 +265,34 @@ if not ime_init.get("fcitx5_running") or not ime_init.get("remote_check_ok"):
     errors.append(f"fcitx5 daemon or fcitx5-remote not ready: {ime_init}")
 if not ime_init.get("waylandim_loaded") or not ime_init.get("pinyin_configured") or not ime_init.get("cjk_font_configured"):
     errors.append(f"fcitx5 Wayland frontend / pinyin / CJK font config incomplete: {ime_init}")
+if not ime_init.get("alt_space_trigger_configured") or not ime_init.get("shift_l_trigger_configured"):
+    errors.append(f"fcitx5 fallback trigger keys (Alt+space / Shift_L) missing: {ime_init}")
 if ime_pin.get("active_im_name") != "pinyin" or int(ime_pin.get("remote_state", 0)) != 2:
     errors.append(f"Ctrl+Space did not activate fcitx5 pinyin engine: {ime_pin}")
 if not ime_e2e.get("contains_nihao_hanzi"):
     errors.append(f"Pinyin 'nihao ' did not commit Chinese '你好' into Chromium textarea: {ime_e2e}")
 if ime_back.get("active_im_name") != "keyboard-us" or not ime_e2e.get("english_appended_cleanly"):
     errors.append(f"Second Ctrl+Space did not toggle cleanly back to English input: ime={ime_back}, e2e={ime_e2e}")
+
+# 3B. Host -> Guest `set_ime_state` vsock RPC + Chinese typing E2E + Carbon TIS InputSource sync + Alt+Space fallback
+if not ime_e2e.get("rpc_set_ime_on_active") or not ime_e2e.get("rpc_contains_zhongwen_hanzi"):
+    errors.append(f"set_ime_state(active=True) RPC failed to activate pinyin & commit '中文': {ime_e2e}")
+if not ime_e2e.get("rpc_set_ime_off_inactive") or not ime_e2e.get("rpc_english_appended_cleanly"):
+    errors.append(f"set_ime_state(active=False) RPC failed to switch back to keyboard-us & append 'abc': {ime_e2e}")
+if not ime_e2e.get("rpc_toggle_cycle_ok"):
+    errors.append(f"set_ime_state(action='toggle') cycle failed: {ime_e2e}")
+if not ime_e2e.get("alt_space_fallback_ok"):
+    errors.append(f"Option+Space (Alt+space) fallback trigger key failed to toggle fcitx5: {ime_e2e}")
+
+host_ime = rep.get("hostIMESyncAudit") or {}
+if not host_ime.get("classificationChecksOK"):
+    errors.append(f"Host Carbon TIS Chinese/English input source classifier failed: {host_ime}")
+if (host_ime.get("hostVsockSetIMEOn") or {}).get("active_im_name") != "pinyin":
+    errors.append(f"Swift Host vsock.setIMEState(active: true) did not switch Guest to pinyin: {host_ime}")
+if (host_ime.get("hostVsockSetIMEOff") or {}).get("active_im_name") != "keyboard-us":
+    errors.append(f"Swift Host vsock.setIMEState(active: false) did not switch Guest to keyboard-us: {host_ime}")
+if (host_ime.get("hostVsockToggleIME") or {}).get("active_im_name") != "pinyin":
+    errors.append(f"Swift Host vsock.setIMEState(action: 'toggle') did not toggle Guest to pinyin: {host_ime}")
 
 # 4. Mac Command Shortcuts E2E (`SUPER_L` -> Sway XKB `Control` -> Chromium)
 mac = s12["mac_shortcuts_e2e"]
@@ -324,6 +346,8 @@ print(f"  chrome://policy Lock  : Geo=2(Block) | WebRTC=disable_non_proxied_udp 
 print(f"  Managed Bookmarks (4) : BookmarkBarEnabled=true -> {list(bm_map.keys())}")
 print(f"  Wayland fcitx5-pinyin : pid={ime_init.get('fcitx5_pid')} | Ctrl+Space -> {ime_pin.get('active_im_name')}(state={ime_pin.get('remote_state')}) -> typed 'nihao ' => '{ime_e2e.get('chinese_committed_text')}'")
 print(f"                          2nd Ctrl+Space -> {ime_back.get('active_im_name')}(state={ime_back.get('remote_state')}) -> typed 'ok' => '{ime_e2e.get('after_ctrl_space_english_toggle')}'")
+host_is = (host_ime.get("currentHostInputSource") or {})
+print(f"  Host<->Guest IME Sync : macOS TIS='{host_is.get('inputSourceID')}' (zh={host_is.get('isChineseIME')}) | set_ime_state(on)->'zhongwen '=>'{ime_e2e.get('rpc_chinese_committed_text')}' -> (off)+'abc'=>'{ime_e2e.get('rpc_after_off_text')}' | Option+Space=OK")
 print(f"  Mac Cmd Shortcuts E2E : Cmd+A/X='{mac.get('after_cmd_a_cmd_x')}' -> 2x Cmd+V='{mac.get('after_double_cmd_v')}' -> Cmd+Z='{mac.get('after_cmd_z')}'")
 print(f"                          Cmd+T tabs {mac.get('baseline_tabs')}->{mac.get('tabs_after_cmd_t')} | Cmd+W tabs->{mac.get('tabs_after_cmd_w')} | Cmd+Q guard alive=(Sway={mac.get('sway_alive_after_cmd_q')}, Chromium={mac.get('chromium_alive_after_cmd_q')})")
 print(f"  Zero-Black-Bar Resize : 1920x1200 -> 2336x1320 px (Chromium window={rep['ultrawideWindowWidth']}x{rep['ultrawideWindowHeight']} == Virtual-1 {v1_uw.get('logical_width')}x{v1_uw.get('logical_height')} @ 2x, border=none)")

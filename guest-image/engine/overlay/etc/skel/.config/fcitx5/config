@@ -9,8 +9,9 @@ EnumerateSkipFirst=False
 [Hotkey/TriggerKeys]
 0=Super+space
 1=Control+space
-2=Zenkaku_Hankaku
-3=Hangul
+2=Alt+space
+3=Zenkaku_Hankaku
+4=Hangul
 
 [Hotkey/AltTriggerKeys]
 0=Shift_L
@@ -21,7 +22,7 @@ EnumerateSkipFirst=False
 
 [Hotkey/NextPage]
 0=Down
-1=equal
+2=equal
 
 [Hotkey/PrevCandidate]
 0=Shift+Tab

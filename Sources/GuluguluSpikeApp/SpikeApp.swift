@@ -238,6 +238,14 @@ struct Step11VerificationReport: Codable, Sendable {
     let postBalloonGuestMemInfoKB: GuestMemInfoKB
 }
 
+struct Step12HostIMESyncAudit: Codable, Sendable {
+    let currentHostInputSource: HostKeyboardInputSourceSnapshot
+    let classificationChecksOK: Bool
+    let hostVsockSetIMEOn: EngineIMEStatusResponse
+    let hostVsockSetIMEOff: EngineIMEStatusResponse
+    let hostVsockToggleIME: EngineIMEStatusResponse
+}
+
 struct Step12VerificationReport: Codable, Sendable {
     let mode: String
     let pid: Int32
@@ -252,6 +260,7 @@ struct Step12VerificationReport: Codable, Sendable {
     let coldBootWaylandReadySeconds: Double
     let launchGUI: GuestLaunchGUICagesResponse
     let step12Verify: EngineStep12VerifyResponse
+    let hostIMESyncAudit: Step12HostIMESyncAudit
     let ultrawideResizeOutputs: [GuestSwayOutputInfo]
     let ultrawideWindowWidth: Int
     let ultrawideWindowHeight: Int
@@ -1500,6 +1509,54 @@ enum HeadlessStep12Verifier {
             fflush(stdout)
             let step12Res = try await vsock.verifyStep12Runtime(live: options.liveMode, on: vm)
 
+            // 2B. Verify Host -> Guest Carbon TIS InputSource monitor & `vsock.setIMEState` RPC directly from Swift host
+            let hostMonitor = HostInputSourceMonitor()
+            let currentHostIS = hostMonitor.startMonitoring()
+            hostMonitor.stopMonitoring()
+            let classifyChecksOK = (
+                HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "com.apple.inputmethod.SCIM.ITABC",
+                    localizedName: "Pinyin - Simplified",
+                    languages: ["zh-Hans"]
+                ) == true
+                && HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "com.sogou.inputmethod.sogou.pinyin",
+                    localizedName: "搜狗拼音",
+                    languages: ["zh-Hans"]
+                ) == true
+                && HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "im.rime.inputmethod.Squirrel.Hans",
+                    localizedName: "鼠须管",
+                    languages: ["zh-Hans"]
+                ) == true
+                && HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "com.tencent.inputmethod.wetype.pinyin",
+                    localizedName: "微信输入法",
+                    languages: ["zh-Hans"]
+                ) == true
+                && HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "com.apple.keylayout.ABC",
+                    localizedName: "ABC",
+                    languages: ["en"]
+                ) == false
+                && HostKeyboardInputSourceSnapshot.classifyIsChineseIME(
+                    inputSourceID: "com.apple.keylayout.British",
+                    localizedName: "British",
+                    languages: ["en-GB"]
+                ) == false
+            )
+            let hostSetOn = try await vsock.setIMEState(active: true, on: vm)
+            let hostSetOff = try await vsock.setIMEState(active: false, on: vm)
+            let hostToggleOn = try await vsock.setIMEState(action: "toggle", on: vm)
+            _ = try await vsock.setIMEState(active: false, on: vm)
+            let hostIMESyncAudit = Step12HostIMESyncAudit(
+                currentHostInputSource: currentHostIS,
+                classificationChecksOK: classifyChecksOK,
+                hostVsockSetIMEOn: hostSetOn,
+                hostVsockSetIMEOff: hostSetOff,
+                hostVsockToggleIME: hostToggleOn
+            )
+
             // 3. Test arbitrary non-standard window aspect ratio resize (2336x1320 @ 2x -> 1168x660 logical;
             //    note: CVT horizontal timing granularity is 8 pixels, so host rounds width to 8*scale=16px boundary)
             //    and confirm Chromium fills 100% of Virtual-1 with zero left/right black bars!
@@ -1566,6 +1623,7 @@ enum HeadlessStep12Verifier {
                 coldBootWaylandReadySeconds: coldBootWaylandSec,
                 launchGUI: launchRes,
                 step12Verify: step12Res,
+                hostIMESyncAudit: hostIMESyncAudit,
                 ultrawideResizeOutputs: resizedOutputs,
                 ultrawideWindowWidth: winAfterResizeW,
                 ultrawideWindowHeight: winAfterResizeH,
