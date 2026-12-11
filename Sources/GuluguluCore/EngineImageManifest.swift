@@ -22,6 +22,19 @@ public struct EngineBootArtifactsManifest: Sendable, Codable, Equatable {
     public let rootfs: EngineArtifactDigest
 }
 
+public struct EngineComponentsManifest: Sendable, Codable, Equatable {
+    public let hevSocks5Tunnel: String
+    public let nftables: String
+    public let iproute2: String
+    public let utilLinux: String
+    public let tzdata: String
+    public let caCertificates: String
+    public let curl: String
+    public let python3: String
+    public let procps: String
+    public let kmod: String
+}
+
 public struct EngineInstalledPackageSize: Sendable, Codable, Equatable {
     public let package: String
     public let version: String
@@ -29,19 +42,21 @@ public struct EngineInstalledPackageSize: Sendable, Codable, Equatable {
 }
 
 /// Verification manifest (`manifest.json`) emitted by `guest-image/engine/build-engine-image.sh`
-/// and consumed by both Step 1.1 verification and the Step 4.1 Onboarding downloader.
+/// and consumed by `Makefile` (`ensure-engine`), Step 1.1 verification, and Step 4.1 Onboarding.
 public struct EngineImageManifest: Sendable, Codable, Equatable {
     public let schemaVersion: Int
     public let name: String
     public let imageVersion: String
+    public let headless: Bool
     public let architecture: String
     public let baseDistribution: String
     public let kernelVersion: String
     public let pageSizeBytes: Int
+    public let sourceDigest: String
     public let builtAtUTC: String
     public let archive: EngineArtifactDigest
     public let artifacts: EngineBootArtifactsManifest
-    public let components: [String: String]
+    public let components: EngineComponentsManifest
     public let topPackages: [EngineInstalledPackageSize]?
 
     public static func load(from manifestURL: URL) throws -> EngineImageManifest {
@@ -86,7 +101,73 @@ public struct EngineImageManifest: Sendable, Codable, Equatable {
         return (totalBytes, digestHex)
     }
 
+    /// Computes the canonical aggregate SHA-256 `sourceDigest` over all regular files inside
+    /// `guest-image/engine/`, matching `build-engine-image.sh` byte-for-byte.
+    public static func computeSourceDigest(in sourceDirectory: URL) throws -> String {
+        let fm = FileManager.default
+        let standardizedRoot = sourceDirectory.standardizedFileURL
+        let rootPrefix = standardizedRoot.path.hasSuffix("/")
+            ? standardizedRoot.path
+            : standardizedRoot.path + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: standardizedRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            throw EngineManifestVerificationError.missingFile(standardizedRoot.path)
+        }
+
+        var entries: [(relPath: String, sha256: String)] = []
+        for case let itemURL as URL in enumerator {
+            let name = itemURL.lastPathComponent
+            if name == "__pycache__" || name == ".git" {
+                enumerator.skipDescendants()
+                continue
+            }
+            if name == ".DS_Store" || name.hasSuffix(".pyc") {
+                continue
+            }
+            let values = try itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true || values.isRegularFile != true {
+                continue
+            }
+            let fullPath = itemURL.standardizedFileURL.path
+            guard fullPath.hasPrefix(rootPrefix) else { continue }
+            let relPath = String(fullPath.dropFirst(rootPrefix.count))
+            let (_, sha) = try computeFileDigest(at: itemURL)
+            entries.append((relPath: relPath, sha256: sha))
+        }
+
+        entries.sort { lhs, rhs in
+            lhs.relPath.utf8.lexicographicallyPrecedes(rhs.relPath.utf8)
+        }
+
+        var canonical = String()
+        for entry in entries {
+            canonical.append("\(entry.sha256)  \(entry.relPath)\n")
+        }
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func verifySourceDigest(in sourceDirectory: URL) throws {
+        guard headless else {
+            throw EngineManifestVerificationError.notHeadlessImage
+        }
+        let actual = try Self.computeSourceDigest(in: sourceDirectory)
+        if actual.lowercased() != sourceDigest.lowercased() {
+            throw EngineManifestVerificationError.sourceDigestMismatch(
+                expected: sourceDigest,
+                actual: actual
+            )
+        }
+    }
+
     public func verifyAllArtifacts(in directory: URL, includeArchive: Bool = true) throws {
+        guard headless else {
+            throw EngineManifestVerificationError.notHeadlessImage
+        }
         var entries: [EngineArtifactDigest] = [
             artifacts.vmlinuz,
             artifacts.initrd,
@@ -121,14 +202,20 @@ public struct EngineImageManifest: Sendable, Codable, Equatable {
 }
 
 public enum EngineManifestVerificationError: Error, LocalizedError {
+    case notHeadlessImage
     case missingFile(String)
+    case sourceDigestMismatch(expected: String, actual: String)
     case sizeMismatch(filename: String, expected: UInt64, actual: UInt64)
     case sha256Mismatch(filename: String, expected: String, actual: String)
 
     public var errorDescription: String? {
         switch self {
+        case .notHeadlessImage:
+            return "Engine manifest is not marked headless=true"
         case .missingFile(let path):
             return "Missing engine artifact at \(path)"
+        case .sourceDigestMismatch(let expected, let actual):
+            return "Engine sourceDigest mismatch: expected \(expected), got \(actual)"
         case .sizeMismatch(let filename, let expected, let actual):
             return "Size mismatch for \(filename): expected \(expected) bytes, got \(actual) bytes"
         case .sha256Mismatch(let filename, let expected, let actual):

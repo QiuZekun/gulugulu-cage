@@ -1,6 +1,0 @@
-{
-  "DefaultGeolocationSetting": 2,
-  "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
-  "DnsOverHttpsMode": "off",
-  "QuicAllowed": false
-}

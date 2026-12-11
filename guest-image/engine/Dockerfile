@@ -1,44 +1,16 @@
 # syntax=docker/dockerfile:1
-# Gulugulu Cage - Milestone 1 (v0.1) Step 1.1 Formal `gulugulu-engine` Image Pipeline
+# Gulugulu Cage - Milestone 1 (v0.1, PRD v1.3) Pure Headless `gulugulu-engine` CLI Image Pipeline
 #
-# Reproducible multi-stage Debian Trixie arm64 micro-VM image:
-# - Stage 1 (`secctx-builder`): compiles Wayland `wp-security-context-v1` socket isolator (`cage-wl-secctx`)
-#   with zero compiler toolchain carried into final rootfs.
-# - Stage 2 (`rootfs`): installs 16KB-page Linux 6.12 arm64 kernel (`linux-image-arm64-16k`), minimal
-#   systemd-free PID 1 runtime, `hev-socks5-tunnel`, `nftables`, `udev` + `seatd` + `sway 1.10`
-#   (XWayland disabled), `chromium` (non-root `cage` uid=1000 USER_NS sandbox), slim CJK Sans +
-#   Liberation fonts, and `fcitx5` + `fcitx5-pinyin` Wayland native Chinese IME stack.
-# - Stage 3 (`packager`): strips `/boot`, bare-metal DTBs, apt caches, docs/manpages/locales, and emits
-#   deterministic `vmlinuz`, `initrd.img`, `rootfs.ext4`, and package size metadata.
+# Reproducible multi-stage Debian Trixie arm64 headless micro-VM image:
+# - Stage 1 (`rootfs`): installs 16KB-page Linux 6.12 arm64 kernel (`linux-image-arm64-16k`, aligned
+#   with Apple Silicon pages for Virtio-Balloon reclamation), minimal systemd-free PID 1 (`engine-init`
+#   -> `gulugulu-engined`), static `hev-socks5-tunnel`, `nftables`, `iproute2`, `util-linux`, `tzdata`,
+#   `ca-certificates`, `curl`, `python3`, `procps`, `kmod`, and `mount` — with ZERO graphical, Wayland,
+#   browser, font, DBus, IME, or compiler packages.
+# - Stage 2 (`packager`): strips `/boot`, bare-metal DTBs, apt caches, docs/manpages/locales, and emits
+#   deterministic `vmlinuz`, `initrd.img`, `rootfs.ext4`, and package size metadata (~80-120 MB zstd).
 
-# Stage 1: Compile lightweight Wayland wp-security-context-v1 helper
-FROM debian:trixie-slim AS secctx-builder
-
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc \
-        libc6-dev \
-        libwayland-bin \
-        libwayland-dev \
-        wayland-protocols \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY src/cage-wl-secctx.c /tmp/cage-wl-secctx.c
-RUN wayland-scanner client-header \
-        /usr/share/wayland-protocols/staging/security-context/security-context-v1.xml \
-        /tmp/security-context-v1-client-protocol.h \
-    && wayland-scanner private-code \
-        /usr/share/wayland-protocols/staging/security-context/security-context-v1.xml \
-        /tmp/security-context-v1-protocol.c \
-    && gcc -O2 -Wall -Wextra -I/tmp \
-        /tmp/cage-wl-secctx.c \
-        /tmp/security-context-v1-protocol.c \
-        -o /usr/local/bin/cage-wl-secctx \
-        -lwayland-client \
-    && strip /usr/local/bin/cage-wl-secctx \
-    && chmod 0755 /usr/local/bin/cage-wl-secctx
-
-# Stage 2: Assemble minimal `gulugulu-engine` rootfs
+# Stage 1: Assemble minimal headless `gulugulu-engine` rootfs
 FROM debian:trixie-slim AS rootfs
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -47,7 +19,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         linux-image-arm64-16k \
         initramfs-tools \
         kmod \
-        udev \
         iproute2 \
         nftables \
         util-linux \
@@ -56,26 +27,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tzdata \
         ca-certificates \
         curl \
-        bind9-dnsutils \
         python3 \
-        seatd \
-        sway \
-        chromium \
-        fontconfig \
-        fonts-liberation2 \
-        fonts-noto-cjk \
-        fcitx5 \
-        fcitx5-pinyin \
-        fcitx5-frontend-gtk3 \
-        fcitx5-frontend-gtk4 \
-        dbus-daemon \
-    && rm -f /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc \
-    && fc-cache -f \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root `cage` user (uid=1000, gid=1000) and replace /etc/{localtime,timezone,machine-id}
-# symlinks with regular files so per-cage mntns bind-mounts work cleanly for glibc/ICU/V8
+# symlinks with regular files so per-cage mntns bind-mounts work cleanly for glibc/Python/Node/agy
 RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
     && (id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -d /home/cage -s /bin/sh cage) \
     && rm -f /etc/localtime /etc/timezone /etc/machine-id \
@@ -94,7 +51,8 @@ RUN curl -fsSL -o /usr/local/bin/hev-socks5-tunnel \
     && printf '%s  /usr/local/bin/hev-socks5-tunnel\n' "${HEV_SHA256}" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/hev-socks5-tunnel
 
-# Build lean initrd.img containing only Virtio & ext4 boot drivers for sub-second kernel boot
+# Prune bare-metal hardware driver trees (GPU/Media/Sound/Wi-Fi/100GbE/Infiniband/USB/HID/Bluetooth)
+# unused by headless Apple Virtualization.framework micro-VMs, then regenerate clean depmod & lean initrd.img
 RUN printf 'MODULES=list\nCOMPRESS=gzip\n' > /etc/initramfs-tools/initramfs.conf \
     && printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/noresume.conf \
     && printf '%s\n' \
@@ -106,65 +64,46 @@ RUN printf 'MODULES=list\nCOMPRESS=gzip\n' > /etc/initramfs-tools/initramfs.conf
         ext4 \
         > /etc/initramfs-tools/modules \
     && KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
+    && KMOD_DIR="/lib/modules/${KVER}/kernel" \
+    && rm -rf \
+        "${KMOD_DIR}/sound" \
+        "${KMOD_DIR}/drivers/media" \
+        "${KMOD_DIR}/drivers/gpu" \
+        "${KMOD_DIR}/drivers/iio" \
+        "${KMOD_DIR}/drivers/infiniband" \
+        "${KMOD_DIR}/drivers/bluetooth" \
+        "${KMOD_DIR}/drivers/staging" \
+        "${KMOD_DIR}/drivers/mmc" \
+        "${KMOD_DIR}/drivers/mtd" \
+        "${KMOD_DIR}/drivers/usb" \
+        "${KMOD_DIR}/drivers/hid" \
+        "${KMOD_DIR}/drivers/net/wireless" \
+        "${KMOD_DIR}/drivers/net/ethernet" \
+        "${KMOD_DIR}/drivers/net/usb" \
+        "${KMOD_DIR}/drivers/net/can" \
+        "${KMOD_DIR}/drivers/net/dsa" \
+        "${KMOD_DIR}/drivers/net/wwan" \
+        "${KMOD_DIR}/drivers/net/ieee802154" \
+        "${KMOD_DIR}/drivers/net/hamradio" \
+        "${KMOD_DIR}/drivers/net/fddi" \
     && depmod -a "${KVER}" \
     && mkinitramfs -o /tmp/initrd.img "${KVER}" \
     && cp "/boot/vmlinuz-${KVER}" /tmp/vmlinuz
 
-# Install Wayland security-context helper & engine overlays (PID 1 init, engined, Sway, IME, Chromium lock)
-COPY --from=secctx-builder /usr/local/bin/cage-wl-secctx /usr/local/bin/cage-wl-secctx
+# Install headless PID 1 init & vsock control daemon overlays
 COPY overlay/sbin/engine-init /sbin/engine-init
 COPY overlay/usr/local/bin/gulugulu-engined /usr/local/bin/gulugulu-engined
-COPY overlay/etc/profile.d/gulugulu-wayland-ime.sh /etc/profile.d/gulugulu-wayland-ime.sh
-COPY overlay/etc/sway/config /etc/sway/config
-COPY overlay/etc/skel/.config/fcitx5/profile /etc/skel/.config/fcitx5/profile
-COPY overlay/etc/skel/.config/fcitx5/config /etc/skel/.config/fcitx5/config
-COPY overlay/etc/chromium/policies/managed/gulugulu_lock.json /etc/chromium/policies/managed/gulugulu_lock.json
+RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined
 
-RUN chmod 0755 \
-        /usr/local/bin/cage-wl-secctx \
-        /sbin/engine-init \
-        /usr/local/bin/gulugulu-engined \
-    && chmod 0755 \
-        /etc/sway \
-        /etc/chromium \
-        /etc/chromium/policies \
-        /etc/chromium/policies/managed \
-        /etc/skel/.config \
-        /etc/skel/.config/fcitx5 \
-    && chmod 0644 \
-        /etc/profile.d/gulugulu-wayland-ime.sh \
-        /etc/sway/config \
-        /etc/skel/.config/fcitx5/profile \
-        /etc/skel/.config/fcitx5/config \
-        /etc/chromium/policies/managed/gulugulu_lock.json \
-    && mkdir -p /home/cage/.config/fcitx5 \
-    && cp /etc/skel/.config/fcitx5/profile /home/cage/.config/fcitx5/profile \
-    && cp /etc/skel/.config/fcitx5/config /home/cage/.config/fcitx5/config \
-    && chown -R 1000:1000 /home/cage/.config \
-    && printf '%s\n' \
-        'XDG_SESSION_TYPE=wayland' \
-        'GTK_IM_MODULE=fcitx' \
-        'QT_IM_MODULE=fcitx' \
-        'XMODIFIERS=@im=fcitx' \
-        'SDL_IM_MODULE=fcitx' \
-        'GLFW_IM_MODULE=ibus' \
-        > /etc/environment
-
-# Build-time validation of mandatory kernel modules, fonts, fcitx5-pinyin, and export build metadata
+# Build-time validation of mandatory headless kernel modules, zoneinfo presets, zero GUI/IME/compiler bloat,
+# and export build metadata
 ARG ENGINE_IMAGE_VERSION=0.1.0
 RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && for mod in \
         virtio_balloon \
         vmw_vsock_virtio_transport \
-        virtio_gpu \
         tun \
         virtio_blk \
-        evdev \
-        virtio_input \
-        xhci_pci \
-        xhci_hcd \
-        usbhid \
-        hid_generic \
         nf_tables \
         nf_conntrack \
         nft_ct \
@@ -174,17 +113,23 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
         nf_reject_ipv4; do \
         modinfo -k "${KVER}" "${mod}" >/dev/null || { echo "Missing kernel module: ${mod}" >&2; exit 1; }; \
     done \
-    && test -f /usr/lib/aarch64-linux-gnu/fcitx5/libpinyin.so \
-    && test -f /usr/lib/aarch64-linux-gnu/fcitx5/libwaylandim.so \
-    && test -f /usr/share/fcitx5/inputmethod/pinyin.conf \
-    && test -n "$(fc-list :lang=zh)" \
+    && test -f /usr/share/zoneinfo/Etc/UTC \
     && test -f /usr/share/zoneinfo/Asia/Kolkata \
     && test -f /usr/share/zoneinfo/America/Los_Angeles \
     && test -f /usr/share/zoneinfo/Asia/Tokyo \
     && test -f /usr/share/zoneinfo/Asia/Singapore \
     && test -f /usr/share/zoneinfo/Europe/Istanbul \
     && test -f /usr/share/zoneinfo/Asia/Taipei \
+    && test -f /etc/ssl/certs/ca-certificates.crt \
+    && ! command -v sway >/dev/null 2>&1 \
+    && ! command -v seatd >/dev/null 2>&1 \
+    && ! command -v chromium >/dev/null 2>&1 \
+    && ! command -v fcitx5 >/dev/null 2>&1 \
+    && ! command -v dbus-daemon >/dev/null 2>&1 \
+    && ! command -v wtype >/dev/null 2>&1 \
     && ! command -v gcc >/dev/null 2>&1 \
+    && ! test -e /usr/local/bin/cage-wl-secctx \
+    && ! dpkg -s systemd-sysv >/dev/null 2>&1 \
     && dpkg-query -W -f='${Installed-Size}\t${Package}\t${Version}\n' | sort -nr | head -n 15 > /tmp/top-packages.txt \
     && python3 - "${ENGINE_IMAGE_VERSION}" "${KVER}" "${HEV_VERSION}" <<'PY'
 import json, subprocess, sys
@@ -208,16 +153,20 @@ with open("/tmp/top-packages.txt", "r", encoding="utf-8") as f:
 
 meta = {
     "imageVersion": img_ver,
+    "headless": True,
     "kernelVersion": kver,
     "pageSizeBytes": 16384,
     "components": {
-        "chromium": pkg_ver("chromium"),
-        "sway": pkg_ver("sway"),
-        "seatd": pkg_ver("seatd"),
-        "fcitx5": pkg_ver("fcitx5"),
-        "fcitx5Pinyin": pkg_ver("fcitx5-pinyin"),
         "hevSocks5Tunnel": hev_ver,
         "nftables": pkg_ver("nftables"),
+        "iproute2": pkg_ver("iproute2"),
+        "utilLinux": pkg_ver("util-linux"),
+        "tzdata": pkg_ver("tzdata"),
+        "caCertificates": pkg_ver("ca-certificates"),
+        "curl": pkg_ver("curl"),
+        "python3": pkg_ver("python3"),
+        "procps": pkg_ver("procps"),
+        "kmod": pkg_ver("kmod"),
     },
     "topPackages": top_pkgs[:10],
 }
@@ -225,7 +174,7 @@ with open("/tmp/engine-meta.json", "w", encoding="utf-8") as out:
     json.dump(meta, out, indent=2)
 PY
 
-# Stage 3: Prune non-runtime files & assemble deterministic rootfs.ext4
+# Stage 2: Prune non-runtime files & assemble deterministic sparse rootfs.ext4
 FROM debian:trixie-slim AS packager
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -271,4 +220,4 @@ RUN mkdir -p /artifacts \
         -E lazy_itable_init=0,lazy_journal_init=0 \
         -d /target-rootfs \
         /artifacts/rootfs.ext4 \
-        1792M
+        512M

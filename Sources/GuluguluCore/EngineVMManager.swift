@@ -3,9 +3,9 @@ import Foundation
 
 public struct EngineVMConfiguration: Sendable {
     public static let defaultEngineCPUCount: Int = 4
-    public static let defaultEngineMemorySizeMB: UInt64 = 4096
+    public static let defaultEngineMemorySizeMB: UInt64 = 2048
     public static let defaultEngineKernelCommandLine: String =
-        "init=/sbin/engine-init console=hvc0 root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
+        "init=/sbin/engine-init console=hvc0 root=/dev/vda rw noresume swiotlb=512 init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
 
     public var kernelURL: URL
     public var initrdURL: URL
@@ -41,14 +41,15 @@ public struct EngineVMConfiguration: Sendable {
         return max(lowerBound, min(requested, upperBound))
     }
 
-    /// Formal v0.1+ `gulugulu-engine` configuration (`.build/engine`, default 4 vCPUs clamped to host,
-    /// 4096 MB physical ceiling paired with Virtio-Balloon dynamic reclamation, Virtio-GPU enabled).
+    /// Formal v0.1+ (PRD v1.3) pure headless `gulugulu-engine` configuration (`.build/engine`,
+    /// default 4 vCPUs clamped to host, 2048 MB physical ceiling paired with Virtio-Balloon dynamic
+    /// reclamation, Zero-NAT `networkDevices = []`, `enableGraphics = false` -> ~200 MB idle footprint).
     public static func defaultEngine(
         baseDirectory: URL,
         engineDirectory: URL? = nil,
         cpuCount: Int = defaultEngineCPUCount,
         memorySizeMB: UInt64 = defaultEngineMemorySizeMB,
-        enableGraphics: Bool = true
+        enableGraphics: Bool = false
     ) -> EngineVMConfiguration {
         let dir = engineDirectory ?? baseDirectory.appendingPathComponent(".build/engine", isDirectory: true)
         return EngineVMConfiguration(
@@ -123,6 +124,8 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
     @Published public private(set) var configuredCPUCount: Int = 0
     @Published public private(set) var configuredMemorySizeMB: UInt64 = 0
     @Published public private(set) var configuredNetworkDeviceCount: Int = 0
+    @Published public private(set) var configuredGraphicsDeviceCount: Int = 0
+    @Published public private(set) var configuredMemoryBalloonDeviceCount: Int = 0
     @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
     @Published public private(set) var consoleLines: [String] = []
 
@@ -199,8 +202,10 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
 
         // Virtio traditional memory balloon for dynamic host RAM reclamation
         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+        self.configuredMemoryBalloonDeviceCount = vzConfig.memoryBalloonDevices.count
 
-        // Optional Virtio-GPU + input peripherals (used in GUI & Step 0.3 modes)
+        // Headless by default in v1.3 (`enableGraphics = false`); optional Virtio-GPU + input peripherals
+        // are attached only for legacy Step 0.3 Spike GUI regression tests.
         if config.enableGraphics {
             let gpu = VZVirtioGraphicsDeviceConfiguration()
             gpu.scanouts = [
@@ -209,7 +214,12 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
             vzConfig.graphicsDevices = [gpu]
             vzConfig.keyboards = [VZUSBKeyboardConfiguration()]
             vzConfig.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+        } else {
+            vzConfig.graphicsDevices = []
+            vzConfig.keyboards = []
+            vzConfig.pointingDevices = []
         }
+        self.configuredGraphicsDeviceCount = vzConfig.graphicsDevices.count
 
         try vzConfig.validate()
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gulugulu Engine v0.1 - Minimal systemd-free PID 1 init
+# Gulugulu Engine v0.1 (PRD v1.3 Headless) - Minimal systemd-free PID 1 init
 set -eu
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -11,31 +11,24 @@ mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data/cages /var/lib/cages
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
-mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=128m
+mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=64m
 mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
 mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
 
 hostname gulugulu-engine || true
 
-# Load core Virtio, TUN, GPU & USB/HID input modules in a single batch
+# Load headless micro-VM core modules only (Balloon, AF_VSOCK transport, TUN)
 modprobe -a \
     virtio_balloon \
     vmw_vsock_virtio_transport \
-    virtio_gpu \
-    tun \
-    evdev \
-    virtio_input \
-    xhci_pci \
-    xhci_hcd \
-    usbhid \
-    hid_generic || true
+    tun || true
 
 # Lock down AF_VSOCK cross-namespace isolation (Linux 6.12+)
 if [ -w /proc/sys/net/vsock/ns_mode ]; then
     printf 'local' > /proc/sys/net/vsock/ns_mode
 fi
 
-# Enable unprivileged user namespaces for non-root cage (uid=1000) native Chromium sandbox
+# Allow unprivileged user namespaces for non-root cage (uid=1000) isolated CLI workloads
 if [ -w /proc/sys/kernel/unprivileged_userns_clone ]; then
     printf '1\n' > /proc/sys/kernel/unprivileged_userns_clone
 fi
@@ -46,7 +39,7 @@ fi
 # Bring up loopback only (Engine micro-VM runs with ZERO external/NAT NICs)
 ip link set lo up || true
 
-echo "[engine-init] kernel=$(uname -r) pagesize=$(getconf PAGESIZE) ready; starting gulugulu-engined"
+echo "[engine-init] headless kernel=$(uname -r) pagesize=$(getconf PAGESIZE) ready; starting gulugulu-engined"
 
 # Replace shell with gulugulu-engined as PID 1
 exec /usr/local/bin/gulugulu-engined --pid1
