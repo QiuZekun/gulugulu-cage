@@ -3,6 +3,46 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import type { PreflightFailureCode, PreflightResult } from '../shared/types';
+
+export interface PreflightProbeRpcParams {
+  cage_id: string;
+  expected_country: string;
+  upstream_proxy?: string;
+  probe_url?: string;
+  timeout_ms?: number;
+  enforce_kill_switch?: boolean;
+}
+
+interface RawPreflightProbeRpcResponse {
+  cage_id: string;
+  ok: boolean;
+  blocked: boolean;
+  code: 'OK' | PreflightFailureCode;
+  expected_country: string;
+  actual_country: string | null;
+  exit_ip: string | null;
+  city: string | null;
+  asn: string | null;
+  org: string | null;
+  dns_pop: string | null;
+  latency_ms: number | null;
+  probe_source: string | null;
+  redacted_proxy: string;
+  reason: string;
+  checked_at: string;
+}
+
+export interface LocalMockProxyMetricsSnapshot {
+  boundPort: number;
+  isRunning: boolean;
+  acceptedConnections: number;
+  httpIdentityResponses: number;
+  preflightJsonRequests: number;
+  targetPageRequests: number;
+  tcpDnsQueries: number;
+  rejectedNonTcpCommands: number;
+}
 
 export interface BindGatewayParams {
   cage_id: string;
@@ -55,6 +95,8 @@ export interface EngineStatusSnapshot {
     enabled: boolean;
     cage_a_proxy_url?: string;
     cage_b_proxy_url?: string;
+    proxy_a_metrics?: LocalMockProxyMetricsSnapshot;
+    proxy_b_metrics?: LocalMockProxyMetricsSnapshot;
   };
 }
 
@@ -326,6 +368,33 @@ export class EngineHostClient {
     return this.call<EngineStatusSnapshot>('engine.status', {
       include_guest_ping: includeGuestPing
     });
+  }
+
+  public async preflightProbe(params: PreflightProbeRpcParams): Promise<PreflightResult> {
+    const timeoutMs = (params.timeout_ms ?? 7000) + 8000;
+    const raw = await this.call<RawPreflightProbeRpcResponse>(
+      'cage.preflight_probe',
+      params as unknown as Record<string, unknown>,
+      timeoutMs
+    );
+    return {
+      cageId: raw.cage_id,
+      ok: Boolean(raw.ok),
+      blocked: Boolean(raw.blocked),
+      code: raw.code,
+      expectedCountry: raw.expected_country,
+      actualCountry: raw.actual_country ?? null,
+      exitIp: raw.exit_ip ?? null,
+      city: raw.city ?? null,
+      asn: raw.asn ?? null,
+      org: raw.org ?? null,
+      dnsPop: raw.dns_pop ?? null,
+      latencyMs: typeof raw.latency_ms === 'number' ? raw.latency_ms : null,
+      probeSource: raw.probe_source ?? null,
+      redactedProxy: raw.redacted_proxy ?? '',
+      reason: raw.reason ?? '',
+      checkedAt: raw.checked_at ?? new Date().toISOString()
+    };
   }
 
   public async bindGateway(params: BindGatewayParams): Promise<CageGatewayEndpointInfo> {

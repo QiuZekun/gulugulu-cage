@@ -5,19 +5,29 @@ import {
   type Session
 } from 'electron';
 import { performance } from 'node:perf_hooks';
+import { REGION_PRESETS } from '../shared/regionPresets';
 import {
-  CAGE_PRESETS,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
   type CageId,
+  type CageProfileDTO,
   type CageRegionPreset,
   type CageStateSnapshot,
+  type CreateCageProfileInput,
+  type DraftProxyProbeInput,
   type FindInPageState,
   type GateAuditRecord,
+  type PreflightResult,
+  type PreflightStatus,
   type TabSnapshot,
+  type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchStateSnapshot
 } from '../shared/types';
+import {
+  profileToRegionPreset,
+  type CageProfileStore
+} from './cageProfileStore';
 import type { CageGatewayEndpointInfo, EngineHostClient } from './engineHostClient';
 
 interface ManagedTab {
@@ -31,19 +41,24 @@ interface ManagedTab {
   gateAudit: GateAuditRecord;
 }
 
-interface ManagedCage {
+export interface ManagedCage {
   id: CageId;
+  profile: CageProfileDTO;
   preset: CageRegionPreset;
   partition: string;
   session: Session | null;
+  sessionHandlersInstalled: boolean;
   gateway: CageGatewayEndpointInfo | null;
   proxyRules: string;
   killSwitchEngaged: boolean;
   sessionLocked: boolean;
+  preflightStatus: PreflightStatus;
+  lastPreflight: PreflightResult | null;
+  preflightPassedAtMs: number;
   proxyBoundAtMs: number;
   sessionProxySetAtMs: number;
   geolocationDeniedHandlerAtMs: number;
-  lockPromise: Promise<void> | null;
+  activationPromise: Promise<PreflightResult> | null;
   tabs: ManagedTab[];
   activeTabId: string;
   lastObservedAcceptLanguage: string | null;
@@ -53,6 +68,7 @@ interface ManagedCage {
 export interface CageBrowserManagerOptions {
   mainWindow: BrowserWindow;
   engineClient: EngineHostClient;
+  profileStore: CageProfileStore;
   liveMode: boolean;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
 }
@@ -62,6 +78,7 @@ const ISOLATED_SHORTCUT_WORLD_ID = 999;
 export class CageBrowserManager {
   private readonly mainWindow: BrowserWindow;
   private readonly engineClient: EngineHostClient;
+  public readonly profileStore: CageProfileStore;
   public readonly liveMode: boolean;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
 
@@ -69,9 +86,11 @@ export class CageBrowserManager {
   public readonly chromeMajor: string;
   public readonly spoofedUserAgent: string;
 
-  private readonly cages: Record<CageId, ManagedCage>;
-  private activeCageId: CageId = 'cage-a';
+  private readonly cages = new Map<CageId, ManagedCage>();
+  private cageOrder: CageId[] = [];
+  private activeCageId: CageId = '';
   private mountedView: WebContentsView | null = null;
+  private modalOverlayOpen = false;
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
 
@@ -92,6 +111,7 @@ export class CageBrowserManager {
   constructor(options: CageBrowserManagerOptions) {
     this.mainWindow = options.mainWindow;
     this.engineClient = options.engineClient;
+    this.profileStore = options.profileStore;
     this.liveMode = options.liveMode;
     this.onStateChanged = options.onStateChanged;
 
@@ -99,10 +119,11 @@ export class CageBrowserManager {
     this.chromeMajor = this.chromeVersion.split('.')[0] || '136';
     this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
 
-    this.cages = {
-      'cage-a': this.createInitialCageEntry('cage-a'),
-      'cage-b': this.createInitialCageEntry('cage-b')
-    };
+    for (const profile of this.profileStore.listProfiles()) {
+      this.cages.set(profile.id, this.createManagedCageEntry(profile));
+      this.cageOrder.push(profile.id);
+    }
+    this.activeCageId = this.cageOrder[0] ?? '';
 
     // Keep WebContentsView pixel-aligned on every native macOS NSWindow resize tick.
     this.mainWindow.on('resize', () => {
@@ -110,20 +131,25 @@ export class CageBrowserManager {
     });
   }
 
-  private createInitialCageEntry(cageId: CageId): ManagedCage {
+  private createManagedCageEntry(profile: CageProfileDTO): ManagedCage {
     return {
-      id: cageId,
-      preset: CAGE_PRESETS[cageId],
-      partition: `persist:cage-${cageId}`,
+      id: profile.id,
+      profile,
+      preset: profileToRegionPreset(profile),
+      partition: `persist:cage-${profile.id}`,
       session: null,
+      sessionHandlersInstalled: false,
       gateway: null,
       proxyRules: '',
       killSwitchEngaged: false,
       sessionLocked: false,
+      preflightStatus: 'idle',
+      lastPreflight: null,
+      preflightPassedAtMs: 0,
       proxyBoundAtMs: 0,
       sessionProxySetAtMs: 0,
       geolocationDeniedHandlerAtMs: 0,
-      lockPromise: null,
+      activationPromise: null,
       tabs: [],
       activeTabId: '',
       lastObservedAcceptLanguage: null,
@@ -131,91 +157,258 @@ export class CageBrowserManager {
     };
   }
 
-  public getDefaultHomeUrl(): string {
-    return this.liveMode ? 'https://browserleaks.com/ip' : MOCK_INSPECT_URL;
+  public getDefaultHomeUrl(cageId?: CageId): string {
+    if (!this.liveMode) {
+      return MOCK_INSPECT_URL;
+    }
+    const cage = cageId ? this.cages.get(cageId) : this.cages.get(this.activeCageId);
+    if (cage?.profile.startUrl) {
+      return cage.profile.startUrl;
+    }
+    return 'https://browserleaks.com/ip';
+  }
+
+  private resolveInitialActivationUrl(profile: CageProfileDTO, explicitUrl?: string): string {
+    if (explicitUrl) {
+      return explicitUrl;
+    }
+    if (!this.liveMode) {
+      // In offline mock mode, external https URLs cannot resolve over offline mock SOCKS5;
+      // fall back to built-in self-test page unless user configured an offline whoami.cage.test URL.
+      if (profile.startUrl && profile.startUrl.includes('whoami.cage.test')) {
+        return profile.startUrl;
+      }
+      return MOCK_INSPECT_URL;
+    }
+    return profile.startUrl || 'https://gemini.google.com/app';
   }
 
   public async initializeAllCages(initialUrl?: string): Promise<void> {
-    const startUrl = initialUrl ?? this.getDefaultHomeUrl();
-    // Lock both cages and open an initial tab in each so switching is instantaneous (<1ms).
-    await Promise.all([
-      this.ensureCageSessionLocked('cage-a'),
-      this.ensureCageSessionLocked('cage-b')
-    ]);
-    await Promise.all([
-      this.createTab('cage-a', startUrl, true),
-      this.createTab('cage-b', startUrl, true)
-    ]);
+    const ids = [...this.cageOrder];
+    await Promise.all(ids.map((cid) => this.activateCage(cid, initialUrl)));
     this.mountActiveTabView();
     this.emitState();
   }
 
-  private resolveUpstreamProxyConfig(cageId: CageId): string {
-    if (!this.liveMode) {
-      return CAGE_PRESETS[cageId].defaultMockProxy;
+  /**
+   * Pre-flight Region Guard (Gate-before-Mount):
+   * 1. Probes exit IP, ISO-2 country, ASN/org, and RTT strictly through the cage's bound upstream proxy.
+   * 2. If unreachable, auth fails, or `actualCountry !== profile.countryCode`, IMMEDIATELY engages red-light
+   *    circuit breaker (`preflightStatus = 'blocked'`, `killSwitchEngaged = true`, 0 WebContentsView mounted,
+   *    0 target page requests).
+   * 3. Only when `actualCountry === profile.countryCode` passes does it bind/unlock the session gateway,
+   *    apply Step 1.3 Gate-before-Navigate CDP locks, and mount/navigate `WebContentsView`.
+   */
+  public async activateCage(cageId: CageId, targetUrl?: string): Promise<PreflightResult> {
+    const cage = this.requireCage(cageId);
+    if (cage.activationPromise) {
+      return cage.activationPromise;
     }
-    const envVar = cageId === 'cage-a' ? 'CAGE_A_PROXY' : 'CAGE_B_PROXY';
-    const raw = process.env[envVar]?.trim();
-    if (!raw) {
-      throw new Error(
-        `--live mode requires environment variable ${envVar} (e.g. socks5://user:pass@host:port or http://user:pass@host:port)`
-      );
+
+    cage.activationPromise = (async () => {
+      // Gate-before-Mount: detach any active view & sever any prior tabs before probing.
+      this.teardownCageTabs(cage);
+      cage.sessionLocked = false;
+      cage.preflightStatus = 'checking';
+      if (this.activeCageId === cageId) {
+        this.unmountCurrentView();
+      }
+      if (cage.session) {
+        await cage.session.closeAllConnections().catch(() => {});
+      }
+      this.emitState();
+
+      let upstreamProxy: string;
+      try {
+        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+      } catch (err) {
+        const failedResult: PreflightResult = {
+          cageId,
+          ok: false,
+          blocked: true,
+          code: 'INVALID_PROXY_CONFIG',
+          expectedCountry: cage.profile.countryCode,
+          actualCountry: null,
+          exitIp: null,
+          city: null,
+          asn: null,
+          org: null,
+          dnsPop: null,
+          latencyMs: null,
+          probeSource: null,
+          redactedProxy: cage.profile.redactedProxyUrl,
+          reason: err instanceof Error ? err.message : String(err),
+          checkedAt: new Date().toISOString()
+        };
+        await this.enforceCircuitBreakerBlock(cage, failedResult);
+        return failedResult;
+      }
+
+      const preflight = await this.engineClient.preflightProbe({
+        cage_id: cageId,
+        expected_country: cage.profile.countryCode,
+        upstream_proxy: upstreamProxy,
+        enforce_kill_switch: true
+      });
+
+      if (
+        preflight.blocked ||
+        !preflight.ok ||
+        preflight.actualCountry !== cage.profile.countryCode
+      ) {
+        const normalizedBlock: PreflightResult = {
+          ...preflight,
+          ok: false,
+          blocked: true,
+          code: preflight.code === 'OK' ? 'COUNTRY_MISMATCH' : preflight.code
+        };
+        await this.enforceCircuitBreakerBlock(cage, normalizedBlock);
+        return normalizedBlock;
+      }
+
+      // Pre-flight Region Guard PASSED! Record verified telemetry and proceed to Gate-before-Navigate.
+      cage.preflightStatus = 'passed';
+      cage.lastPreflight = preflight;
+      cage.preflightPassedAtMs = performance.now();
+
+      await this.lockCageSessionWithUpstream(cage, upstreamProxy);
+
+      if (cage.tabs.length === 0) {
+        const openUrl = this.resolveInitialActivationUrl(cage.profile, targetUrl);
+        await this.createTabInternal(cage, openUrl, true);
+      } else if (targetUrl) {
+        await this.navigateActiveTab(targetUrl, cageId);
+      }
+
+      if (this.activeCageId === cageId) {
+        this.mountActiveTabView();
+      }
+      this.emitState();
+      return preflight;
+    })();
+
+    try {
+      return await cage.activationPromise;
+    } finally {
+      cage.activationPromise = null;
     }
-    return raw;
+  }
+
+  private async enforceCircuitBreakerBlock(
+    cage: ManagedCage,
+    preflight: PreflightResult
+  ): Promise<void> {
+    this.teardownCageTabs(cage);
+    cage.preflightStatus = 'blocked';
+    cage.lastPreflight = preflight;
+    cage.killSwitchEngaged = true;
+    cage.sessionLocked = false;
+
+    if (cage.gateway) {
+      await this.engineClient.setKillSwitch(cage.id, true).catch(() => {});
+    }
+    if (cage.session) {
+      await cage.session.closeAllConnections().catch(() => {});
+    }
+    if (this.activeCageId === cage.id) {
+      this.unmountCurrentView();
+    }
+    this.emitState();
+  }
+
+  public async testDraftProxyPreflight(input: DraftProxyProbeInput): Promise<PreflightResult> {
+    const expectedCountry = input.expectedCountry.trim().toUpperCase();
+    let resolved: { upstreamUrl: string; redactedUrl: string };
+    try {
+      resolved = await this.profileStore.resolveDraftUpstreamProxyUrl(input.proxy, input.cageId);
+    } catch (err) {
+      return {
+        cageId: input.cageId ?? 'draft-probe',
+        ok: false,
+        blocked: true,
+        code: 'INVALID_PROXY_CONFIG',
+        expectedCountry,
+        actualCountry: null,
+        exitIp: null,
+        city: null,
+        asn: null,
+        org: null,
+        dnsPop: null,
+        latencyMs: null,
+        probeSource: null,
+        redactedProxy: '',
+        reason: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString()
+      };
+    }
+
+    return this.engineClient.preflightProbe({
+      cage_id: input.cageId ?? 'draft-probe',
+      expected_country: expectedCountry,
+      upstream_proxy: resolved.upstreamUrl,
+      enforce_kill_switch: false
+    });
   }
 
   /**
    * Gate-before-Navigate Phase 1 (Session Level):
-   * 1. Bind cage gateway via gulugulu-engine-host -> 127.0.0.1:<local_proxy_port>
-   * 2. Lock persist:cage-<id> session proxy to socks5://127.0.0.1:<port> with <-loopback> (zero DIRECT fallback, remote SOCKS5 DNS)
-   * 3. Enforce spoofed Chrome UA + target Accept-Language headers
-   * 4. Permanently & unconditionally deny geolocation permission checks and requests
+   * Runs strictly AFTER Pre-flight Region Guard has passed (`cage.preflightStatus === 'passed'`).
    */
   public async ensureCageSessionLocked(cageId: CageId): Promise<void> {
-    const cage = this.cages[cageId];
-    if (cage.sessionLocked) {
+    const cage = this.requireCage(cageId);
+    if (cage.preflightStatus === 'passed' && cage.sessionLocked) {
       return;
     }
-    if (cage.lockPromise) {
-      return cage.lockPromise;
+    const preflight = await this.activateCage(cageId);
+    if (preflight.blocked || !preflight.ok) {
+      throw new Error(
+        `Pre-flight Region Guard blocked cage '${cageId}' (${preflight.code}): ${preflight.reason}`
+      );
     }
+  }
 
-    cage.lockPromise = (async () => {
-      const upstreamProxy = this.resolveUpstreamProxyConfig(cageId);
-      const gw = await this.engineClient.bindGateway({
-        cage_id: cageId,
-        upstream_proxy: upstreamProxy
-      });
-      cage.gateway = gw;
-      cage.killSwitchEngaged = gw.kill_switch_engaged;
-      cage.proxyBoundAtMs = performance.now();
+  private async lockCageSessionWithUpstream(
+    cage: ManagedCage,
+    upstreamProxy: string
+  ): Promise<void> {
+    const gw = await this.engineClient.bindGateway({
+      cage_id: cage.id,
+      upstream_proxy: upstreamProxy,
+      kill_switch_engaged: false
+    });
+    cage.gateway = gw;
+    cage.killSwitchEngaged = gw.kill_switch_engaged;
+    cage.proxyBoundAtMs = performance.now();
 
-      const ses = session.fromPartition(cage.partition);
-      cage.session = ses;
+    const ses = cage.session ?? session.fromPartition(cage.partition);
+    cage.session = ses;
 
-      const proxyRules = `socks5://127.0.0.1:${gw.local_proxy_port}`;
-      await ses.setProxy({
-        mode: 'fixed_servers',
-        proxyRules,
-        proxyBypassRules: '<-loopback>'
-      });
-      await ses.closeAllConnections();
+    const proxyRules = `socks5://127.0.0.1:${gw.local_proxy_port}`;
+    await ses.setProxy({
+      mode: 'fixed_servers',
+      proxyRules,
+      proxyBypassRules: '<-loopback>'
+    });
+    await ses.closeAllConnections();
 
-      const resolved = await ses.resolveProxy('https://gemini.google.com/app');
-      if (!resolved.startsWith(`SOCKS5 127.0.0.1:${gw.local_proxy_port}`) || resolved.includes('DIRECT')) {
-        throw new Error(
-          `Gate-before-Navigate proxy verification failed for ${cageId}: expected SOCKS5 127.0.0.1:${gw.local_proxy_port} without DIRECT, got '${resolved}'`
-        );
-      }
-      cage.proxyRules = proxyRules;
-      cage.sessionProxySetAtMs = performance.now();
+    const resolved = await ses.resolveProxy('https://gemini.google.com/app');
+    if (
+      !resolved.startsWith(`SOCKS5 127.0.0.1:${gw.local_proxy_port}`) ||
+      resolved.includes('DIRECT')
+    ) {
+      throw new Error(
+        `Gate-before-Navigate proxy verification failed for ${cage.id}: expected SOCKS5 127.0.0.1:${gw.local_proxy_port} without DIRECT, got '${resolved}'`
+      );
+    }
+    cage.proxyRules = proxyRules;
+    cage.sessionProxySetAtMs = performance.now();
 
-      const acceptLangList = `${cage.preset.locale},en`;
-      ses.setUserAgent(this.spoofedUserAgent, acceptLangList);
+    const acceptLangList = `${cage.preset.locale},en`;
+    ses.setUserAgent(this.spoofedUserAgent, acceptLangList);
 
+    if (!cage.sessionHandlersInstalled) {
       ses.webRequest.onBeforeSendHeaders((details, callback) => {
         const headers = { ...details.requestHeaders };
-        // Normalize header keys case-insensitively before setting canonical values.
         for (const key of Object.keys(headers)) {
           const lower = key.toLowerCase();
           if (lower === 'accept-language' || lower === 'user-agent') {
@@ -244,17 +437,113 @@ export class CageBrowserManager {
         }
         callback(true);
       });
-      cage.geolocationDeniedHandlerAtMs = performance.now();
 
-      cage.sessionLocked = true;
-    })();
-
-    try {
-      await cage.lockPromise;
-    } catch (err) {
-      cage.lockPromise = null;
-      throw err;
+      cage.sessionHandlersInstalled = true;
     }
+
+    cage.geolocationDeniedHandlerAtMs = performance.now();
+    cage.sessionLocked = true;
+  }
+
+  // ===========================================================================
+  // CageProfile CRUD Integration
+  // ===========================================================================
+
+  public async createCageProfile(input: CreateCageProfileInput): Promise<CageProfileDTO> {
+    const created = await this.profileStore.createProfile(input);
+    const managed = this.createManagedCageEntry(created);
+    this.cages.set(created.id, managed);
+    this.cageOrder.push(created.id);
+    if (!this.activeCageId) {
+      this.activeCageId = created.id;
+    }
+    this.emitState();
+    return created;
+  }
+
+  public async updateCageProfile(
+    input: UpdateCageProfileInput,
+    options: { reactivateIfActive?: boolean } = { reactivateIfActive: true }
+  ): Promise<CageProfileDTO> {
+    const cage = this.requireCage(input.id);
+    const prev = cage.profile;
+    const updated = await this.profileStore.updateProfile(input);
+
+    const securityCriticalChanged =
+      prev.countryCode !== updated.countryCode ||
+      prev.timezone !== updated.timezone ||
+      prev.locale !== updated.locale ||
+      prev.acceptLanguage !== updated.acceptLanguage ||
+      input.proxy !== undefined;
+
+    cage.profile = updated;
+    cage.preset = profileToRegionPreset(updated);
+
+    if (securityCriticalChanged) {
+      this.teardownCageTabs(cage);
+      cage.preflightStatus = 'idle';
+      cage.lastPreflight = null;
+      cage.sessionLocked = false;
+      if (cage.gateway) {
+        await this.engineClient.setKillSwitch(cage.id, true).catch(() => {});
+        cage.killSwitchEngaged = true;
+      }
+      if (cage.session) {
+        await cage.session.closeAllConnections().catch(() => {});
+      }
+      if (this.activeCageId === cage.id) {
+        this.unmountCurrentView();
+        if (options.reactivateIfActive) {
+          this.emitState();
+          await this.activateCage(cage.id);
+          return updated;
+        }
+      }
+    }
+
+    this.emitState();
+    return updated;
+  }
+
+  public async deleteCageProfile(cageId: CageId): Promise<boolean> {
+    const cage = this.cages.get(cageId);
+    if (cage) {
+      this.teardownCageTabs(cage);
+      if (cage.session) {
+        await cage.session.closeAllConnections().catch(() => {});
+      }
+      if (cage.gateway) {
+        await this.engineClient.unbindGateway(cageId).catch(() => {});
+      }
+      this.cages.delete(cageId);
+      this.cageOrder = this.cageOrder.filter((id) => id !== cageId);
+    }
+
+    const deleted = await this.profileStore.deleteProfile(cageId);
+
+    if (this.activeCageId === cageId) {
+      this.unmountCurrentView();
+      this.activeCageId = this.cageOrder[0] ?? '';
+      if (this.activeCageId) {
+        const nextActive = this.cages.get(this.activeCageId);
+        if (nextActive && nextActive.preflightStatus === 'passed') {
+          this.mountActiveTabView();
+        } else if (nextActive && nextActive.preflightStatus === 'idle') {
+          void this.activateCage(this.activeCageId);
+        }
+      }
+    }
+
+    this.emitState();
+    return deleted;
+  }
+
+  private teardownCageTabs(cage: ManagedCage): void {
+    for (const tab of [...cage.tabs]) {
+      this.destroyTabView(tab);
+    }
+    cage.tabs = [];
+    cage.activeTabId = '';
   }
 
   private buildUserAgentMetadata() {
@@ -309,22 +598,45 @@ export class CageBrowserManager {
 
   /**
    * Gate-before-Navigate Phase 2 (Per-Tab WebContentsView Level):
-   * Attaches CDP 1.3 and locks Timezone, Locale, Chrome UA + Client Hints, WebRTC policy,
-   * and same-cage windowOpenHandler strictly BEFORE calling loadURL().
+   * Requires Pre-flight Region Guard to have PASSED, then attaches CDP 1.3 and locks
+   * Timezone, Locale, Chrome UA + Client Hints, WebRTC policy, and same-cage windowOpenHandler
+   * strictly BEFORE calling loadURL().
    */
   public async createTab(
     cageId: CageId = this.activeCageId,
     rawUrl?: string,
     makeActive = true
   ): Promise<ManagedTab> {
-    await this.ensureCageSessionLocked(cageId);
-    const cage = this.cages[cageId];
-    if (!cage.session || !cage.sessionLocked) {
-      throw new Error(`Cage ${cageId} session lock invariant violated before createTab`);
+    const cage = this.requireCage(cageId);
+    if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+      const preflight = await this.activateCage(cageId, rawUrl);
+      if (preflight.blocked || !preflight.ok) {
+        throw new Error(
+          `Pre-flight Region Guard blocked tab creation for '${cageId}' (${preflight.code}): ${preflight.reason}`
+        );
+      }
+      // `activateCage` already created the initial tab with `rawUrl`!
+      const active = this.getActiveTab(cageId);
+      if (active) {
+        return active;
+      }
+    }
+    return this.createTabInternal(cage, rawUrl, makeActive);
+  }
+
+  private async createTabInternal(
+    cage: ManagedCage,
+    rawUrl?: string,
+    makeActive = true
+  ): Promise<ManagedTab> {
+    if (cage.preflightStatus !== 'passed' || !cage.session || !cage.sessionLocked) {
+      throw new Error(
+        `Cage ${cage.id} Pre-flight / session lock invariant violated before createTab`
+      );
     }
 
-    const targetUrl = this.normalizeInputUrl(rawUrl ?? this.getDefaultHomeUrl());
-    const tabId = `${cageId}-tab-${this.nextTabSeq++}`;
+    const targetUrl = this.normalizeInputUrl(rawUrl ?? this.getDefaultHomeUrl(cage.id));
+    const tabId = `${cage.id}-tab-${this.nextTabSeq++}`;
 
     const view = new WebContentsView({
       webPreferences: {
@@ -354,14 +666,15 @@ export class CageBrowserManager {
     wc.setWindowOpenHandler(({ url }) => {
       const normalized = this.normalizePopupUrl(url);
       if (normalized) {
-        void this.createTab(cageId, normalized, true).catch(() => {});
+        void this.createTab(cage.id, normalized, true).catch(() => {});
       }
       return { action: 'deny' };
     });
 
     const firstNavigateAtMs = performance.now();
     const gateSatisfied =
-      cage.proxyBoundAtMs > 0 &&
+      cage.preflightPassedAtMs > 0 &&
+      cage.preflightPassedAtMs <= cage.proxyBoundAtMs &&
       cage.proxyBoundAtMs <= cage.sessionProxySetAtMs &&
       cage.sessionProxySetAtMs <= cage.geolocationDeniedHandlerAtMs &&
       cage.geolocationDeniedHandlerAtMs <= cdpLockedAtMs &&
@@ -373,13 +686,14 @@ export class CageBrowserManager {
 
     const tab: ManagedTab = {
       id: tabId,
-      cageId,
+      cageId: cage.id,
       view,
       title: 'New Tab',
       url: targetUrl,
       isLoading: true,
       lastError: null,
       gateAudit: {
+        preflightPassedAtMs: cage.preflightPassedAtMs,
         proxyBoundAtMs: cage.proxyBoundAtMs,
         sessionProxySetAtMs: cage.sessionProxySetAtMs,
         geolocationDeniedHandlerAtMs: cage.geolocationDeniedHandlerAtMs,
@@ -394,15 +708,14 @@ export class CageBrowserManager {
     cage.tabs.push(tab);
     if (makeActive || !cage.activeTabId) {
       cage.activeTabId = tab.id;
-      if (cageId === this.activeCageId) {
+      if (cage.id === this.activeCageId) {
         this.mountActiveTabView();
       }
     }
     this.emitState();
 
-    // Only initiate network navigation AFTER all proxy, geolocation, and CDP locks have resolved.
+    // Only initiate network navigation AFTER Pre-flight pass + proxy + geolocation + CDP locks have resolved.
     void wc.loadURL(targetUrl).catch((err: Error) => {
-      // ERR_ABORTED (-3) is normal on rapid redirects / user navigation overrides.
       if (!String(err?.message ?? '').includes('ERR_ABORTED')) {
         tab.lastError = err.message;
         tab.isLoading = false;
@@ -481,7 +794,6 @@ export class CageBrowserManager {
       }
     });
 
-    // Support macOS Cmd+Left / Cmd+Right history navigation when focus is NOT inside an editable field.
     wc.on('before-input-event', (_event, input) => {
       if (
         input.type === 'keyDown' &&
@@ -519,7 +831,13 @@ export class CageBrowserManager {
     });
   }
 
+  /**
+   * Synchronous sub-millisecond view swap for already-activated cages.
+   */
   public switchCage(cageId: CageId): number {
+    if (!this.cages.has(cageId)) {
+      throw new Error(`Unknown cage '${cageId}'`);
+    }
     const t0 = performance.now();
     if (this.activeCageId !== cageId) {
       this.stopFindInActiveTab(false);
@@ -532,8 +850,31 @@ export class CageBrowserManager {
     return elapsedMs;
   }
 
+  /**
+   * Switches active cage and automatically runs Pre-flight Region Guard if the target cage
+   * has not been activated yet (`preflightStatus === 'idle'`).
+   */
+  public async switchCageAndActivateIfIdle(cageId: CageId): Promise<number> {
+    const cage = this.requireCage(cageId);
+    const elapsedMs = this.switchCage(cageId);
+    if (cage.preflightStatus === 'idle') {
+      await this.activateCage(cageId);
+    }
+    return elapsedMs;
+  }
+
+  public switchCageByIndex(zeroBasedIndex: number): void {
+    const targetId = this.cageOrder[zeroBasedIndex];
+    if (targetId) {
+      void this.switchCageAndActivateIfIdle(targetId);
+    }
+  }
+
   public switchTab(tabId: string, cageId: CageId = this.activeCageId): void {
-    const cage = this.cages[cageId];
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return;
+    }
     const target = cage.tabs.find((t) => t.id === tabId);
     if (!target) {
       return;
@@ -549,16 +890,18 @@ export class CageBrowserManager {
   }
 
   public async closeTab(tabId?: string, cageId: CageId = this.activeCageId): Promise<void> {
-    const cage = this.cages[cageId];
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return;
+    }
     const targetId = tabId ?? cage.activeTabId;
     const idx = cage.tabs.findIndex((t) => t.id === targetId);
     if (idx === -1) {
       return;
     }
 
-    // Never close the entire workbench window on Cmd+W; if closing the last tab in a cage, open a fresh tab first.
     if (cage.tabs.length === 1) {
-      const replacement = await this.createTab(cageId, this.getDefaultHomeUrl(), true);
+      const replacement = await this.createTab(cageId, this.getDefaultHomeUrl(cageId), true);
       const [removed] = cage.tabs.splice(idx, 1);
       cage.activeTabId = replacement.id;
       this.destroyTabView(removed);
@@ -583,12 +926,7 @@ export class CageBrowserManager {
 
   private destroyTabView(tab: ManagedTab): void {
     if (this.mountedView === tab.view) {
-      try {
-        this.mainWindow.contentView.removeChildView(tab.view);
-      } catch {
-        // Ignore if window already closing
-      }
-      this.mountedView = null;
+      this.unmountCurrentView();
     }
     const wc = tab.view.webContents;
     if (!wc.isDestroyed()) {
@@ -604,6 +942,11 @@ export class CageBrowserManager {
   }
 
   public async navigateActiveTab(rawUrl: string, cageId: CageId = this.activeCageId): Promise<void> {
+    const cage = this.requireCage(cageId);
+    if (cage.preflightStatus !== 'passed') {
+      await this.activateCage(cageId, rawUrl);
+      return;
+    }
     const tab = this.getActiveTab(cageId);
     if (!tab) {
       await this.createTab(cageId, rawUrl, true);
@@ -648,19 +991,30 @@ export class CageBrowserManager {
     }
   }
 
-  /**
-   * Synchronously toggles CageProxyMultiplexer Kill Switch AND flushes Chromium's socket pool
-   * via session.closeAllConnections() so keep-alive HTTP/1.1 & HTTP/2 connections sever instantaneously.
-   */
   public async setKillSwitch(cageId: CageId, engaged: boolean): Promise<void> {
-    await this.ensureCageSessionLocked(cageId);
-    const cage = this.cages[cageId];
+    const cage = this.requireCage(cageId);
+    if (!engaged && cage.preflightStatus !== 'passed') {
+      // Never allow disengaging Kill Switch on a cage that hasn't passed Pre-flight Region Guard!
+      await this.activateCage(cageId);
+      return;
+    }
+    if (!cage.gateway) {
+      await this.ensureCageSessionLocked(cageId);
+    }
     const res = await this.engineClient.setKillSwitch(cageId, engaged);
     cage.killSwitchEngaged = res.kill_switch_engaged;
     if (cage.session) {
       await cage.session.closeAllConnections();
     }
     this.emitState();
+  }
+
+  public setModalOverlayOpen(open: boolean): void {
+    if (this.modalOverlayOpen === open) {
+      return;
+    }
+    this.modalOverlayOpen = open;
+    this.mountActiveTabView();
   }
 
   public setViewportBounds(bounds: ViewportBounds): void {
@@ -691,20 +1045,39 @@ export class CageBrowserManager {
     }
   }
 
-  private mountActiveTabView(): void {
-    if (this.mainWindow.isDestroyed()) {
-      return;
-    }
-    const nextTab = this.getActiveTab(this.activeCageId);
-    const nextView = nextTab?.view ?? null;
-
-    if (this.mountedView && this.mountedView !== nextView) {
+  private unmountCurrentView(): void {
+    if (this.mountedView) {
       try {
-        this.mainWindow.contentView.removeChildView(this.mountedView);
+        if (!this.mainWindow.isDestroyed()) {
+          this.mainWindow.contentView.removeChildView(this.mountedView);
+        }
       } catch {
         // Ignore
       }
       this.mountedView = null;
+    }
+  }
+
+  private mountActiveTabView(): void {
+    if (this.mainWindow.isDestroyed()) {
+      return;
+    }
+    if (this.modalOverlayOpen || !this.activeCageId) {
+      this.unmountCurrentView();
+      return;
+    }
+    const activeCage = this.cages.get(this.activeCageId);
+    if (!activeCage || activeCage.preflightStatus !== 'passed') {
+      // Strictly never mount a WebContentsView unless Pre-flight Region Guard passed!
+      this.unmountCurrentView();
+      return;
+    }
+
+    const nextTab = this.getActiveTab(this.activeCageId);
+    const nextView = nextTab?.view ?? null;
+
+    if (this.mountedView && this.mountedView !== nextView) {
+      this.unmountCurrentView();
     }
 
     if (nextView) {
@@ -760,17 +1133,36 @@ export class CageBrowserManager {
     return this.activeCageId;
   }
 
+  public getCageOrder(): CageId[] {
+    return [...this.cageOrder];
+  }
+
   public getActiveTab(cageId: CageId = this.activeCageId): ManagedTab | null {
-    const cage = this.cages[cageId];
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return null;
+    }
     return cage.tabs.find((t) => t.id === cage.activeTabId) ?? cage.tabs[0] ?? null;
   }
 
   public getManagedCage(cageId: CageId): ManagedCage {
-    return this.cages[cageId];
+    return this.requireCage(cageId);
+  }
+
+  public findManagedCage(cageId: CageId): ManagedCage | undefined {
+    return this.cages.get(cageId);
   }
 
   public getMountedView(): WebContentsView | null {
     return this.mountedView;
+  }
+
+  private requireCage(cageId: CageId): ManagedCage {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      throw new Error(`Cage '${cageId}' does not exist`);
+    }
+    return cage;
   }
 
   public normalizeInputUrl(rawInput: string): string {
@@ -802,25 +1194,29 @@ export class CageBrowserManager {
   }
 
   public getSnapshot(): WorkbenchStateSnapshot {
+    const cagesRecord: Record<CageId, CageStateSnapshot> = {};
+    for (const cid of this.cageOrder) {
+      cagesRecord[cid] = this.serializeCage(cid);
+    }
+
     return {
       liveMode: this.liveMode,
       daemonPid: this.engineClient.daemonPid,
       socketPath: this.engineClient.socketPath,
       activeCageId: this.activeCageId,
+      cageOrder: [...this.cageOrder],
       lastSwitchLatencyMs: this.lastSwitchLatencyMs,
       chromeVersion: this.chromeVersion,
       spoofedUserAgent: this.spoofedUserAgent,
       bookmarks: PRESET_BOOKMARKS,
+      regionPresets: [...REGION_PRESETS],
       findInPage: { ...this.findInPageState },
-      cages: {
-        'cage-a': this.serializeCage('cage-a'),
-        'cage-b': this.serializeCage('cage-b')
-      }
+      cages: cagesRecord
     };
   }
 
   private serializeCage(cageId: CageId): CageStateSnapshot {
-    const cage = this.cages[cageId];
+    const cage = this.requireCage(cageId);
     const tabs: TabSnapshot[] = cage.tabs.map((tab) => {
       const alive = !tab.view.webContents.isDestroyed();
       return {
@@ -837,15 +1233,19 @@ export class CageBrowserManager {
 
     return {
       id: cage.id,
+      profile: cage.profile,
       preset: cage.preset,
       partition: cage.partition,
       localProxyHost: cage.gateway?.local_proxy_host ?? '127.0.0.1',
       localProxyPort: cage.gateway?.local_proxy_port ?? 0,
       proxyRules: cage.proxyRules,
-      upstreamScheme: cage.gateway?.upstream_proxy.split('://')[0] ?? 'socks5',
-      upstreamEndpoint: cage.gateway?.upstream_proxy ?? '',
+      upstreamScheme:
+        cage.gateway?.upstream_proxy.split('://')[0] ?? cage.profile.proxy.protocol,
+      upstreamEndpoint: cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
       killSwitchEngaged: cage.killSwitchEngaged,
       sessionLocked: cage.sessionLocked,
+      preflightStatus: cage.preflightStatus,
+      lastPreflight: cage.lastPreflight,
       activeTabId: cage.activeTabId,
       tabs,
       lastObservedAcceptLanguage: cage.lastObservedAcceptLanguage,
@@ -860,12 +1260,9 @@ export class CageBrowserManager {
   }
 
   public dispose(): void {
-    for (const cageId of ['cage-a', 'cage-b'] as const) {
-      const cage = this.cages[cageId];
-      for (const tab of [...cage.tabs]) {
-        this.destroyTabView(tab);
-      }
-      cage.tabs = [];
+    this.unmountCurrentView();
+    for (const cage of this.cages.values()) {
+      this.teardownCageTabs(cage);
     }
   }
 }

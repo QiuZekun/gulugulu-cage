@@ -8,19 +8,28 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
     public let ip: String
     public let dns_pop: String
     public let resolvedTargetIPv4: String
+    public let city: String
+    public let asn: String
+    public let org: String
 
     public init(
         cageRoute: String,
         country: String,
         ip: String,
         dnsPop: String,
-        resolvedTargetIPv4: String
+        resolvedTargetIPv4: String,
+        city: String = "Unknown",
+        asn: String = "AS64512",
+        org: String = "AS64512 Mock ISP"
     ) {
         self.cage_route = cageRoute
         self.country = country
         self.ip = ip
         self.dns_pop = dnsPop
         self.resolvedTargetIPv4 = resolvedTargetIPv4
+        self.city = city
+        self.asn = asn
+        self.org = org
     }
 
     public static let indiaProxyA = MockProxyIdentity(
@@ -28,7 +37,10 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         country: "IN",
         ip: "103.21.244.10",
         dnsPop: "BOM-India",
-        resolvedTargetIPv4: "198.18.100.10"
+        resolvedTargetIPv4: "198.18.100.10",
+        city: "Mumbai",
+        asn: "AS45609",
+        org: "AS45609 Bharti Airtel Ltd."
     )
 
     public static let usProxyB = MockProxyIdentity(
@@ -36,7 +48,10 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         country: "US",
         ip: "104.28.14.20",
         dnsPop: "LAX-UnitedStates",
-        resolvedTargetIPv4: "198.18.100.20"
+        resolvedTargetIPv4: "198.18.100.20",
+        city: "Los Angeles",
+        asn: "AS13335",
+        org: "AS13335 Cloudflare, Inc."
     )
 }
 
@@ -45,6 +60,8 @@ public struct LocalMockProxyMetrics: Sendable, Codable, Equatable {
     public let isRunning: Bool
     public let acceptedConnections: Int
     public let httpIdentityResponses: Int
+    public let preflightJsonRequests: Int
+    public let targetPageRequests: Int
     public let tcpDnsQueries: Int
     public let rejectedNonTcpCommands: Int
 }
@@ -83,6 +100,8 @@ public final class LocalMockSocksServer: @unchecked Sendable {
 
     private var acceptedConnections: Int = 0
     private var httpIdentityResponses: Int = 0
+    private var preflightJsonRequests: Int = 0
+    private var targetPageRequests: Int = 0
     private var tcpDnsQueries: Int = 0
     private var rejectedNonTcpCommands: Int = 0
 
@@ -91,6 +110,9 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         let country: String
         let ip: String
         let dns_pop: String
+        let city: String
+        let asn: String
+        let org: String
     }
 
     public init(identity: MockProxyIdentity) {
@@ -119,6 +141,8 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             isRunning: running,
             acceptedConnections: acceptedConnections,
             httpIdentityResponses: httpIdentityResponses,
+            preflightJsonRequests: preflightJsonRequests,
+            targetPageRequests: targetPageRequests,
             tcpDnsQueries: tcpDnsQueries,
             rejectedNonTcpCommands: rejectedNonTcpCommands
         )
@@ -443,6 +467,11 @@ public final class LocalMockSocksServer: @unchecked Sendable {
 
         lock.lock()
         httpIdentityResponses += 1
+        if cleanPath == "/json" {
+            preflightJsonRequests += 1
+        } else {
+            targetPageRequests += 1
+        }
         lock.unlock()
 
         if cleanPath == "/stream" {
@@ -482,7 +511,10 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             cage_route: identity.cage_route,
             country: identity.country,
             ip: identity.ip,
-            dns_pop: identity.dns_pop
+            dns_pop: identity.dns_pop,
+            city: identity.city,
+            asn: identity.asn,
+            org: identity.org
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

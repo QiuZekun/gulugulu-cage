@@ -57,7 +57,7 @@
     - 支持同笼多标签页新建/关闭/切换、`Cmd+C/V/X/A/T/W/R/L` 原生快捷键与预置 4 个养号书签（`Gemini`、`Google AI Studio`、`查账号归属地 policies.google.com/terms`、`IP/DNS 泄漏自检`）。
   - **验收标准**：同时打开印度与美区两个笼子的 `WebContentsView` 访问 `browserleaks.com` 与 `gemini.google.com`，实测 120fps 滚动丝滑、macOS 原生中文输入法候选框零延迟，且两边的 Cookie、出口 IP、远端 DNS、JS 时区/语言、WebRTC 与 Geolocation `PERMISSION_DENIED` 100% 隔离达标。
 
-- [ ] **Step 1.4：实现 `CageProfile` 持久化、Keychain 代理账密管理、国家预设模板与「启动前锁区一致性熔断器」**
+- [x] **Step 1.4：实现 `CageProfile` 持久化、Keychain 代理账密管理、国家预设模板与「启动前锁区一致性熔断器」**
   - 实现账号笼子配置模型 `CageProfile` 的本地持久化增删改查，敏感代理账密通过 macOS Keychain 安全读写；内置高频养号国家预设模板（🇮🇳 印度、🇺🇸 美国、🇯🇵 日本、🇸🇬 新加坡、🇹🇷 土耳其、🇹🇼 台湾等，自动填充标准 IANA 时区与 Locale）。
   - 实现 **Pre-flight Region Guard（启动前锁区一致性熔断器）**：激活任何笼子前，先经由该笼绑定代理实测出口 IP 归属国、延迟与 ASN 类型；**若实测出口国与目标锁区国不一致（或代理不可达），立即红灯熔断拦截**，严禁挂载或导航该笼的 `WebContentsView` 与 CLI 网络。
   - **验收标准**：给「🇮🇳 印度笼子」故意填入英国或美国代理，点击启动 100% 触发红色熔断拦截界面，抓包确认目标网页 0 请求发出；代理密码在磁盘配置文件中 0 明文落盘。

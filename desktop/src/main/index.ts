@@ -2,23 +2,40 @@ import { app, BrowserWindow, ipcMain, Menu } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CageId, ViewportBounds } from '../shared/types';
+import type {
+  CageId,
+  CreateCageProfileInput,
+  DraftProxyProbeInput,
+  UpdateCageProfileInput,
+  ViewportBounds
+} from '../shared/types';
 import { CageBrowserManager } from './cageBrowserManager';
+import { CageProfileStore } from './cageProfileStore';
 import { EngineHostClient } from './engineHostClient';
+import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
+import { runStep14Verification } from './verifyStep14';
 
 interface CliOptions {
   liveMode: boolean;
   verifyStep13: boolean;
+  verifyStep14: boolean;
   verifyOutput?: string;
   repoRoot: string;
+  customUserDataDir?: string;
   ephemeralUserDataDir?: string;
+  isolatedKeychainPath?: string;
+  ephemeralKeychainOwned: boolean;
+  keychainServiceName: string;
 }
 
 function parseCliOptions(argv: string[]): CliOptions {
   let liveMode = false;
   let verifyStep13 = false;
+  let verifyStep14 = false;
   let verifyOutput: string | undefined;
+  let customUserDataDir: string | undefined;
+  let explicitKeychainPath: string | undefined;
   let repoRoot = path.resolve(__dirname, '../../..');
 
   for (let i = 0; i < argv.length; i++) {
@@ -27,6 +44,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       liveMode = true;
     } else if (arg === '--verify-step-1.3') {
       verifyStep13 = true;
+    } else if (arg === '--verify-step-1.4') {
+      verifyStep14 = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -35,30 +54,70 @@ function parseCliOptions(argv: string[]): CliOptions {
       repoRoot = path.resolve(argv[++i]);
     } else if (arg.startsWith('--repo-root=')) {
       repoRoot = path.resolve(arg.slice('--repo-root='.length));
+    } else if (arg === '--user-data-dir' && i + 1 < argv.length) {
+      customUserDataDir = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--user-data-dir=')) {
+      customUserDataDir = path.resolve(arg.slice('--user-data-dir='.length));
+    } else if (arg === '--keychain-path' && i + 1 < argv.length) {
+      explicitKeychainPath = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--keychain-path=')) {
+      explicitKeychainPath = path.resolve(arg.slice('--keychain-path='.length));
     }
   }
 
+  if (!explicitKeychainPath && process.env.GULUGULU_KEYCHAIN_PATH?.trim()) {
+    explicitKeychainPath = path.resolve(process.env.GULUGULU_KEYCHAIN_PATH.trim());
+  }
+
+  const isVerifyMode = verifyStep13 || verifyStep14;
+  const tag = crypto.randomBytes(4).toString('hex');
+
   let ephemeralUserDataDir: string | undefined;
-  if (verifyStep13) {
-    const tag = crypto.randomBytes(4).toString('hex');
-    ephemeralUserDataDir = path.join('/tmp', `gulugulu-verify13-userdata-${process.pid}-${tag}`);
+  if (customUserDataDir) {
+    fs.mkdirSync(customUserDataDir, { recursive: true, mode: 0o700 });
+  } else if (isVerifyMode) {
+    ephemeralUserDataDir = path.join(
+      '/tmp',
+      `gulugulu-verify-userdata-${process.pid}-${tag}`
+    );
     fs.mkdirSync(ephemeralUserDataDir, { recursive: true, mode: 0o700 });
   }
+
+  let isolatedKeychainPath = explicitKeychainPath;
+  let ephemeralKeychainOwned = false;
+  if (!isolatedKeychainPath && isVerifyMode) {
+    isolatedKeychainPath = path.join(
+      '/tmp',
+      `gulugulu-kc-${process.pid}-${tag}`,
+      'gulugulu-verify.keychain-db'
+    );
+    ephemeralKeychainOwned = true;
+  }
+
+  const keychainServiceName = isVerifyMode
+    ? `com.gulugulu.cage.proxy.verify-${process.pid}-${tag}`
+    : process.env.GULUGULU_KEYCHAIN_SERVICE?.trim() || 'com.gulugulu.cage.proxy';
 
   return {
     liveMode,
     verifyStep13,
+    verifyStep14,
     verifyOutput,
     repoRoot,
-    ephemeralUserDataDir
+    customUserDataDir,
+    ephemeralUserDataDir,
+    isolatedKeychainPath,
+    ephemeralKeychainOwned,
+    keychainServiceName
   };
 }
 
 const cliOptions = parseCliOptions(process.argv.slice(1));
 
-// Isolate userData during automated --verify-step-1.3 runs so real logged-in Google sessions remain untouched.
-if (cliOptions.ephemeralUserDataDir) {
-  app.setPath('userData', cliOptions.ephemeralUserDataDir);
+// Isolate userData when --user-data-dir or --verify-step-1.3 / --verify-step-1.4 is specified.
+const targetUserDataPath = cliOptions.customUserDataDir ?? cliOptions.ephemeralUserDataDir;
+if (targetUserDataPath) {
+  app.setPath('userData', targetUserDataPath);
 }
 
 // =============================================================================
@@ -75,6 +134,8 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 
 let mainWindow: BrowserWindow | null = null;
 let engineClient: EngineHostClient | null = null;
+let keychainStore: KeychainSecretStore | null = null;
+let profileStore: CageProfileStore | null = null;
 let browserManager: CageBrowserManager | null = null;
 let shuttingDown = false;
 
@@ -100,6 +161,17 @@ async function shutdownAllAndExit(exitCode = 0): Promise<void> {
     engineClient = null;
   }
 
+  if (keychainStore && cliOptions.ephemeralKeychainOwned) {
+    try {
+      await keychainStore.destroyIsolatedKeychain();
+    } catch {
+      // Ignore isolated keychain cleanup errors
+    }
+  }
+  keychainStore = null;
+  profileStore = null;
+
+  // Note: Only auto-delete internally generated ephemeralUserDataDir; never delete an explicit --user-data-dir!
   if (cliOptions.ephemeralUserDataDir) {
     try {
       fs.rmSync(cliOptions.ephemeralUserDataDir, { recursive: true, force: true });
@@ -152,12 +224,14 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           label: 'New Tab in Active Cage',
           accelerator: 'CmdOrCtrl+T',
           click: () => {
-            void manager.createTab(manager.getActiveCageId(), undefined, true);
+            const activeId = manager.getActiveCageId();
+            if (activeId) {
+              void manager.createTab(activeId, undefined, true).catch(() => {});
+            }
           }
         },
         {
           label: 'Close Current Tab',
-          // Cmd+W closes ONLY the active browser tab, never the entire application window!
           accelerator: 'CmdOrCtrl+W',
           click: () => {
             void manager.closeTab();
@@ -165,17 +239,31 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
         },
         { type: 'separator' },
         {
-          label: 'Switch to 🇮🇳 Cage A (IN)',
+          label: 'Switch to 1st Account Cage',
           accelerator: 'CmdOrCtrl+1',
           click: () => {
-            manager.switchCage('cage-a');
+            manager.switchCageByIndex(0);
           }
         },
         {
-          label: 'Switch to 🇺🇸 Cage B (US)',
+          label: 'Switch to 2nd Account Cage',
           accelerator: 'CmdOrCtrl+2',
           click: () => {
-            manager.switchCage('cage-b');
+            manager.switchCageByIndex(1);
+          }
+        },
+        {
+          label: 'Switch to 3rd Account Cage',
+          accelerator: 'CmdOrCtrl+3',
+          click: () => {
+            manager.switchCageByIndex(2);
+          }
+        },
+        {
+          label: 'Switch to 4th Account Cage',
+          accelerator: 'CmdOrCtrl+4',
+          click: () => {
+            manager.switchCageByIndex(3);
           }
         }
       ]
@@ -273,11 +361,30 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
 function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle('workbench:get-state', () => manager.getSnapshot());
 
-  ipcMain.handle('workbench:switch-cage', (_event, cageId: CageId) => {
-    const elapsedMs = manager.switchCage(cageId);
+  ipcMain.handle('workbench:switch-cage', async (_event, cageId: CageId) => {
+    const elapsedMs = await manager.switchCageAndActivateIfIdle(cageId);
     return {
       state: manager.getSnapshot(),
       elapsedMs
+    };
+  });
+
+  ipcMain.handle(
+    'workbench:activate-cage',
+    async (_event, payload: { cageId: CageId; targetUrl?: string }) => {
+      const preflight = await manager.activateCage(payload.cageId, payload.targetUrl);
+      return {
+        preflight,
+        state: manager.getSnapshot()
+      };
+    }
+  );
+
+  ipcMain.handle('workbench:retry-preflight', async (_event, payload: { cageId: CageId }) => {
+    const preflight = await manager.activateCage(payload.cageId);
+    return {
+      preflight,
+      state: manager.getSnapshot()
     };
   });
 
@@ -337,6 +444,10 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
     manager.setViewportBounds(bounds);
   });
 
+  ipcMain.handle('workbench:set-modal-open', (_event, open: boolean) => {
+    manager.setModalOverlayOpen(Boolean(open));
+  });
+
   ipcMain.handle(
     'workbench:find-in-page',
     (_event, payload: { query: string; forward?: boolean; findNext?: boolean }) => {
@@ -346,6 +457,30 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
 
   ipcMain.handle('workbench:close-find-in-page', () => {
     manager.closeFindInPage();
+  });
+
+  // ===========================================================================
+  // Step 1.4: CageProfile CRUD, Presets & Draft Proxy Preflight IPCs
+  // ===========================================================================
+  ipcMain.handle('profiles:presets', () => manager.profileStore.getRegionPresets());
+
+  ipcMain.handle('profiles:list', () => manager.profileStore.listProfiles());
+
+  ipcMain.handle('profiles:create', async (_event, input: CreateCageProfileInput) => {
+    return manager.createCageProfile(input);
+  });
+
+  ipcMain.handle('profiles:update', async (_event, input: UpdateCageProfileInput) => {
+    return manager.updateCageProfile(input, { reactivateIfActive: true });
+  });
+
+  ipcMain.handle('profiles:delete', async (_event, cageId: CageId) => {
+    const ok = await manager.deleteCageProfile(cageId);
+    return { deletedId: cageId, ok };
+  });
+
+  ipcMain.handle('profiles:test-proxy', async (_event, input: DraftProxyProbeInput) => {
+    return manager.testDraftProxyPreflight(input);
   });
 }
 
@@ -357,6 +492,17 @@ async function bootstrap(): Promise<void> {
       );
     }
   }
+
+  const resolvedUserDataDir = app.getPath('userData');
+  keychainStore = new KeychainSecretStore({
+    serviceName: cliOptions.keychainServiceName,
+    isolatedKeychainPath: cliOptions.isolatedKeychainPath
+  });
+  profileStore = new CageProfileStore({
+    userDataDir: resolvedUserDataDir,
+    keychainStore
+  });
+  await profileStore.initialize({ liveMode: cliOptions.liveMode });
 
   const engineHostBinary = path.join(
     cliOptions.repoRoot,
@@ -373,6 +519,7 @@ async function bootstrap(): Promise<void> {
   });
   await engineClient.start();
 
+  const isVerifyMode = cliOptions.verifyStep13 || cliOptions.verifyStep14;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -381,7 +528,7 @@ async function bootstrap(): Promise<void> {
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    show: !cliOptions.verifyStep13,
+    show: !isVerifyMode,
     backgroundColor: '#090d14',
     title: 'Gulugulu Cage — 120fps Region-Locked Browser Workbench',
     titleBarStyle: 'hiddenInset',
@@ -398,6 +545,7 @@ async function bootstrap(): Promise<void> {
   browserManager = new CageBrowserManager({
     mainWindow,
     engineClient,
+    profileStore,
     liveMode: cliOptions.liveMode,
     onStateChanged: (snapshot) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -411,12 +559,39 @@ async function bootstrap(): Promise<void> {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-    if (!cliOptions.verifyStep13) {
+    if (!isVerifyMode) {
       void shutdownAllAndExit(0);
     }
   });
 
   await mainWindow.loadFile(rendererHtmlPath);
+
+  if (cliOptions.verifyStep14) {
+    const report = await runStep14Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      profileStore,
+      keychainStore,
+      userDataDir: resolvedUserDataDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-1.4] PASS (mode=${report.mode}, scannedFiles=${report.crudAndKeychain.scannedFileCount}, plaintextLeaks=${report.crudAndKeychain.plaintextOccurrencesInUserData}, mismatchTargetReqs=${report.countryMismatchBreaker.targetBusinessRequestsDelta})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-1.4] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
   const initialUrl = cliOptions.verifyStep13
     ? cliOptions.liveMode
       ? 'https://policies.google.com/terms'

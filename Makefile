@@ -22,7 +22,7 @@ ENGINE_DIR := .build/engine
 DESKTOP_DIR := desktop
 ELECTRON_BIN := $(DESKTOP_DIR)/node_modules/.bin/electron
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 clean clean-all
 
 all: ensure-engine build-engine-host build-desktop
 
@@ -72,6 +72,9 @@ build-desktop:
 	@if [ ! -x "$(DESKTOP_DIR)/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" ]; then \
 		echo "==> Installing Electron desktop dependencies (arm64)..."; \
 		cd $(DESKTOP_DIR) && npm install; \
+		if [ ! -x "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" ]; then \
+			node node_modules/electron/install.js; \
+		fi; \
 	fi
 	cd $(DESKTOP_DIR) && npm run build
 
@@ -100,6 +103,9 @@ verify-1.2: ensure-engine build-engine-host
 
 verify-1.3: ensure-engine build-engine-host build-desktop
 	./scripts/verify-step-1.3.sh $(VERIFY_ARGS)
+
+verify-1.4: ensure-engine build-engine-host build-desktop
+	./scripts/verify-step-1.4.sh $(VERIFY_ARGS)
 
 clean:
 	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) $(DESKTOP_DIR)/dist

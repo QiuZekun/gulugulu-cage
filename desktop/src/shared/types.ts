@@ -1,4 +1,8 @@
-export type CageId = 'cage-a' | 'cage-b';
+import type { RegionPreset } from './regionPresets';
+
+export type CageId = string;
+
+export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 
 export interface BookmarkPreset {
   id: string;
@@ -41,7 +45,7 @@ export interface CageRegionPreset {
   id: CageId;
   name: string;
   flag: string;
-  countryCode: 'IN' | 'US';
+  countryCode: string;
   countryName: string;
   timezone: string;
   locale: string;
@@ -52,7 +56,7 @@ export interface CageRegionPreset {
   expectedMockDnsPop: string;
 }
 
-export const CAGE_PRESETS: Record<CageId, CageRegionPreset> = {
+export const CAGE_PRESETS: Record<'cage-a' | 'cage-b', CageRegionPreset> = {
   'cage-a': {
     id: 'cage-a',
     name: 'Cage A (IN)',
@@ -83,6 +87,109 @@ export const CAGE_PRESETS: Record<CageId, CageRegionPreset> = {
   }
 };
 
+/**
+ * Redacted proxy configuration DTO returned to renderer / IPC callers.
+ * NEVER contains a plaintext proxy password or credential-bearing full URL.
+ */
+export interface CageProfileProxyDTO {
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+}
+
+export interface CageProfileDTO {
+  id: CageId;
+  name: string;
+  countryCode: string;
+  countryName: string;
+  flag: string;
+  timezone: string;
+  locale: string;
+  cdpLocale: string;
+  acceptLanguage: string;
+  startUrl: string;
+  proxy: CageProfileProxyDTO;
+  hasProxyPassword: boolean;
+  redactedProxyUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProxyConfigInput {
+  protocol?: ProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  /**
+   * Write-only secret field: stored directly into macOS Keychain in the main process
+   * and immediately discarded; NEVER written to profiles.json or echoed back.
+   */
+  password?: string;
+  clearPassword?: boolean;
+  /**
+   * Optional convenience proxy URL (e.g. socks5://user:pass@host:port, http://host:port, mock://in).
+   * Parsed in memory so password goes exclusively to macOS Keychain.
+   */
+  proxyUrl?: string;
+}
+
+export interface CreateCageProfileInput {
+  id?: string;
+  name: string;
+  countryCode: string;
+  timezone?: string;
+  locale?: string;
+  acceptLanguage?: string;
+  startUrl?: string;
+  proxy: ProxyConfigInput;
+}
+
+export interface UpdateCageProfileInput {
+  id: CageId;
+  name?: string;
+  countryCode?: string;
+  timezone?: string;
+  locale?: string;
+  acceptLanguage?: string;
+  startUrl?: string;
+  proxy?: ProxyConfigInput;
+}
+
+export interface DraftProxyProbeInput {
+  cageId?: CageId;
+  expectedCountry: string;
+  proxy: ProxyConfigInput;
+}
+
+export type PreflightStatus = 'idle' | 'checking' | 'passed' | 'blocked';
+
+export type PreflightFailureCode =
+  | 'COUNTRY_MISMATCH'
+  | 'PROXY_UNREACHABLE'
+  | 'PROXY_AUTH_FAILED'
+  | 'INVALID_PROXY_CONFIG'
+  | 'PROBE_FAILED';
+
+export interface PreflightResult {
+  cageId: CageId;
+  ok: boolean;
+  blocked: boolean;
+  code: 'OK' | PreflightFailureCode;
+  expectedCountry: string;
+  actualCountry: string | null;
+  exitIp: string | null;
+  city: string | null;
+  asn: string | null;
+  org: string | null;
+  dnsPop: string | null;
+  latencyMs: number | null;
+  probeSource: string | null;
+  redactedProxy: string;
+  reason: string;
+  checkedAt: string;
+}
+
 export interface TabSnapshot {
   id: string;
   cageId: CageId;
@@ -95,6 +202,7 @@ export interface TabSnapshot {
 }
 
 export interface GateAuditRecord {
+  preflightPassedAtMs?: number;
   proxyBoundAtMs: number;
   sessionProxySetAtMs: number;
   geolocationDeniedHandlerAtMs: number;
@@ -105,6 +213,7 @@ export interface GateAuditRecord {
 
 export interface CageStateSnapshot {
   id: CageId;
+  profile: CageProfileDTO;
   preset: CageRegionPreset;
   partition: string;
   localProxyHost: string;
@@ -114,6 +223,8 @@ export interface CageStateSnapshot {
   upstreamEndpoint: string;
   killSwitchEngaged: boolean;
   sessionLocked: boolean;
+  preflightStatus: PreflightStatus;
+  lastPreflight: PreflightResult | null;
   activeTabId: string;
   tabs: TabSnapshot[];
   lastObservedAcceptLanguage: string | null;
@@ -139,10 +250,12 @@ export interface WorkbenchStateSnapshot {
   daemonPid: number | null;
   socketPath: string;
   activeCageId: CageId;
+  cageOrder: CageId[];
   lastSwitchLatencyMs: number | null;
   chromeVersion: string;
   spoofedUserAgent: string;
   bookmarks: BookmarkPreset[];
+  regionPresets: RegionPreset[];
   findInPage: FindInPageState;
   cages: Record<CageId, CageStateSnapshot>;
 }
@@ -150,17 +263,34 @@ export interface WorkbenchStateSnapshot {
 export interface GuluguluWorkbenchAPI {
   getInitialState: () => Promise<WorkbenchStateSnapshot>;
   switchCage: (cageId: CageId) => Promise<{ state: WorkbenchStateSnapshot; elapsedMs: number }>;
+  activateCage: (
+    cageId: CageId,
+    targetUrl?: string
+  ) => Promise<{ preflight: PreflightResult; state: WorkbenchStateSnapshot }>;
+  retryPreflight: (
+    cageId: CageId
+  ) => Promise<{ preflight: PreflightResult; state: WorkbenchStateSnapshot }>;
   createTab: (url?: string, cageId?: CageId) => Promise<WorkbenchStateSnapshot>;
   switchTab: (tabId: string, cageId?: CageId) => Promise<WorkbenchStateSnapshot>;
-  closeTab: (tabId: string, cageId?: CageId) => Promise<WorkbenchStateSnapshot>;
+  closeTab: (tabId?: string, cageId?: CageId) => Promise<WorkbenchStateSnapshot>;
   navigate: (url: string) => Promise<WorkbenchStateSnapshot>;
   goBack: () => Promise<WorkbenchStateSnapshot>;
   goForward: () => Promise<WorkbenchStateSnapshot>;
   reload: () => Promise<WorkbenchStateSnapshot>;
   setKillSwitch: (cageId: CageId, engaged: boolean) => Promise<WorkbenchStateSnapshot>;
   setViewportBounds: (bounds: ViewportBounds) => Promise<void>;
+  setModalOpen: (open: boolean) => Promise<void>;
   findInPage: (query: string, forward?: boolean, findNext?: boolean) => Promise<void>;
   closeFindInPage: () => Promise<void>;
+
+  // CageProfile CRUD & Region Presets IPCs (Step 1.4)
+  listRegionPresets: () => Promise<RegionPreset[]>;
+  listProfiles: () => Promise<CageProfileDTO[]>;
+  createProfile: (input: CreateCageProfileInput) => Promise<CageProfileDTO>;
+  updateProfile: (input: UpdateCageProfileInput) => Promise<CageProfileDTO>;
+  deleteProfile: (cageId: CageId) => Promise<{ deletedId: CageId; ok: boolean }>;
+  testProxyPreflight: (input: DraftProxyProbeInput) => Promise<PreflightResult>;
+
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => () => void;
   onFocusAddressBar: (callback: () => void) => () => void;
   onToggleFindBar: (callback: (visible: boolean) => void) => () => void;
