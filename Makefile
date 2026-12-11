@@ -4,6 +4,9 @@ APP_NAME := GuluguluSpikeApp
 APP_BUNDLE := .build/GuluguluSpike.app
 APP_BIN := $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
 
+ENGINE_HOST_NAME := gulugulu-engine-host
+ENGINE_HOST_BIN := .build/release/$(ENGINE_HOST_NAME)
+
 GUEST_DIR := .build/guest
 GUEST_ARTIFACTS := $(GUEST_DIR)/vmlinuz $(GUEST_DIR)/initrd.img $(GUEST_DIR)/rootfs.ext4
 GUEST_SOURCES := \
@@ -17,9 +20,9 @@ GUEST_SOURCES := \
 
 ENGINE_DIR := .build/engine
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app sign run run-spike verify-0.1 verify-0.2 verify-0.3 verify-1.1 clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host sign run run-spike verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 clean clean-all
 
-all: ensure-guest build-app
+all: ensure-engine build-engine-host
 
 build-guest:
 	./guest-image/spike/build-spike-image.sh $(GUEST_DIR)
@@ -45,6 +48,18 @@ build-app:
 	cp Resources/Info.plist $(APP_BUNDLE)/Contents/Info.plist
 	$(MAKE) sign
 
+build-engine-host:
+	swift build -c release --product $(ENGINE_HOST_NAME)
+	codesign --force --sign - \
+		--entitlements Resources/GuluguluCage.entitlements \
+		$(ENGINE_HOST_BIN)
+	codesign --verify --strict $(ENGINE_HOST_BIN)
+	cp $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME)
+	codesign --force --sign - \
+		--entitlements Resources/GuluguluCage.entitlements \
+		.build/$(ENGINE_HOST_NAME)
+	codesign --verify --strict .build/$(ENGINE_HOST_NAME)
+
 sign:
 	codesign --force --sign - \
 		--entitlements Resources/GuluguluCage.entitlements \
@@ -68,8 +83,11 @@ verify-0.3: ensure-guest build-app
 verify-1.1: ensure-engine build-app
 	./scripts/verify-step-1.1.sh $(VERIFY_ARGS)
 
+verify-1.2: ensure-engine build-engine-host
+	./scripts/verify-step-1.2.sh $(VERIFY_ARGS)
+
 clean:
-	rm -rf $(APP_BUNDLE)
+	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME)
 	swift package clean
 
 clean-all: clean

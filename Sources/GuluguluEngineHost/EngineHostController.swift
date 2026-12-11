@@ -1,0 +1,862 @@
+import Darwin
+import Foundation
+import GuluguluCore
+@preconcurrency import Virtualization
+
+struct EngineHostOptions: Sendable {
+    var socketPath: String
+    var engineDir: URL
+    var mockProxies: Bool = false
+    var cpuCount: Int = EngineVMConfiguration.defaultEngineCPUCount
+    var memoryMB: UInt64 = EngineVMConfiguration.defaultEngineMemorySizeMB
+    var remoteDNSHost: String = "8.8.8.8"
+    var ephemeralRootfs: Bool = false
+    var showHelp: Bool = false
+
+    static func parse(
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> EngineHostOptions {
+        var repoRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        if let execPath = CommandLine.arguments.first {
+            let absExec = URL(fileURLWithPath: execPath).standardizedFileURL.path
+            if let range = absExec.range(of: "/.build/") {
+                let candidate = String(absExec[..<range.lowerBound])
+                if FileManager.default.fileExists(atPath: candidate + "/Package.swift") {
+                    repoRoot = URL(fileURLWithPath: candidate, isDirectory: true)
+                }
+            }
+        }
+
+        let defaultSock = environment["GULUGULU_ENGINE_SOCKET"]
+            ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("gulugulu-engine.sock")
+        let defaultEngineDir: URL
+        if let envEngine = environment["GULUGULU_ENGINE_DIR"], !envEngine.isEmpty {
+            defaultEngineDir = URL(fileURLWithPath: envEngine, isDirectory: true)
+        } else {
+            defaultEngineDir = repoRoot.appendingPathComponent(".build/engine", isDirectory: true)
+        }
+
+        var opts = EngineHostOptions(socketPath: defaultSock, engineDir: defaultEngineDir)
+        if let envDNS = environment["CAGE_REMOTE_DNS"], !envDNS.isEmpty {
+            opts.remoteDNSHost = envDNS
+        }
+
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            switch arg {
+            case "--socket", "-s":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --socket")
+                }
+                opts.socketPath = arguments[idx + 1]
+                idx += 1
+            case "--engine-dir":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --engine-dir")
+                }
+                opts.engineDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
+                idx += 1
+            case "--mock-proxies":
+                opts.mockProxies = true
+            case "--ephemeral-rootfs":
+                opts.ephemeralRootfs = true
+            case "--cpu-count":
+                guard idx + 1 < arguments.count, let v = Int(arguments[idx + 1]), v >= 1 else {
+                    throw EngineHostRPCError.invalidParams("Invalid value for --cpu-count")
+                }
+                opts.cpuCount = v
+                idx += 1
+            case "--memory-mb":
+                guard idx + 1 < arguments.count, let v = UInt64(arguments[idx + 1]), v >= 128 else {
+                    throw EngineHostRPCError.invalidParams("Invalid value for --memory-mb")
+                }
+                opts.memoryMB = v
+                idx += 1
+            case "--remote-dns":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --remote-dns")
+                }
+                opts.remoteDNSHost = arguments[idx + 1]
+                idx += 1
+            case "--help", "-h":
+                opts.showHelp = true
+            default:
+                throw EngineHostRPCError.invalidParams("Unknown CLI argument '\(arg)'")
+            }
+            idx += 1
+        }
+
+        return opts
+    }
+
+    static var usageText: String {
+        """
+        Usage: gulugulu-engine-host [options]
+          --socket <path>        Unix Domain Socket path (created with mode 0600)
+          --engine-dir <dir>     Directory containing vmlinuz, initrd.img, rootfs.ext4
+          --mock-proxies         Start built-in offline IN/US dual LocalMockSocksServer instances
+          --ephemeral-rootfs     Clone rootfs.ext4 via APFS CoW before booting so source stays pristine
+          --cpu-count <n>        Requested vCPU count (default: 4, clamped to host cores)
+          --memory-mb <mb>       Max physical memory ceiling in MB (default: 2048, paired with Virtio-Balloon)
+          --remote-dns <ipv4>    Default remote DNS server translated over TCP:53 (default: 8.8.8.8)
+          --help                 Show this help message
+        """
+    }
+}
+
+enum EngineHostRPCError: Error, LocalizedError {
+    case parseError(String)
+    case invalidRequest(String)
+    case methodNotFound(String)
+    case invalidParams(String)
+    case engineStateError(String)
+    case internalError(String)
+
+    var rpcCode: Int {
+        switch self {
+        case .parseError:
+            return -32700
+        case .invalidRequest:
+            return -32600
+        case .methodNotFound:
+            return -32601
+        case .invalidParams:
+            return -32602
+        case .engineStateError:
+            return -32001
+        case .internalError:
+            return -32603
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .parseError(let msg),
+             .invalidRequest(let msg),
+             .invalidParams(let msg),
+             .engineStateError(let msg),
+             .internalError(let msg):
+            return msg
+        case .methodNotFound(let method):
+            return "Unknown RPC method '\(method)'"
+        }
+    }
+}
+
+@MainActor
+final class EngineHostController {
+    let options: EngineHostOptions
+
+    private let vsockClient = VsockControlClient()
+    private let proxyMux = CageProxyMultiplexer()
+
+    private var vmManager: EngineVMManager?
+    private var vmTransitionInProgress: Bool = false
+    private var activeEngineDir: URL
+    private var activeRootfsURL: URL?
+    private var ephemeralRootfsTempURL: URL?
+
+    private var lastColdBootSeconds: Double?
+    private var lastPingRttMs: Double?
+
+    private var mockServerA: LocalMockSocksServer?
+    private var mockServerB: LocalMockSocksServer?
+
+    private var initializedNetnsCages: Set<String> = []
+    private var guestNetStatuses: [String: GuestCageNetStatus] = [:]
+
+    init(options: EngineHostOptions) throws {
+        self.options = options
+        self.activeEngineDir = options.engineDir
+        if options.mockProxies {
+            let srvA = LocalMockSocksServer(identity: .indiaProxyA)
+            let srvB = LocalMockSocksServer(identity: .usProxyB)
+            let portA = try srvA.start()
+            let portB = try srvB.start()
+            self.mockServerA = srvA
+            self.mockServerB = srvB
+            fputs(
+                "[gulugulu-engine-host] Built-in mock proxies listening: IN=\(srvA.socks5URLString) (127.0.0.1:\(portA)), US=\(srvB.socks5URLString) (127.0.0.1:\(portB))\n",
+                stderr
+            )
+        }
+    }
+
+    func handleRequestLine(_ rawLine: Data) async -> (responseLine: Data, shouldShutdownDaemon: Bool) {
+        let parsedObj: Any
+        do {
+            parsedObj = try JSONSerialization.jsonObject(with: rawLine, options: [])
+        } catch {
+            let errLine = Self.serializeErrorResponse(
+                id: NSNull(),
+                code: EngineHostRPCError.parseError("").rpcCode,
+                message: "Invalid JSON payload: \(error.localizedDescription)"
+            )
+            return (errLine, false)
+        }
+
+        guard let dict = parsedObj as? [String: Any] else {
+            let errLine = Self.serializeErrorResponse(
+                id: NSNull(),
+                code: EngineHostRPCError.invalidRequest("").rpcCode,
+                message: "JSON-RPC request must be a JSON object"
+            )
+            return (errLine, false)
+        }
+
+        let rpcID: Any = dict["id"] ?? NSNull()
+        guard let method = dict["method"] as? String, !method.isEmpty else {
+            let errLine = Self.serializeErrorResponse(
+                id: rpcID,
+                code: EngineHostRPCError.invalidRequest("").rpcCode,
+                message: "Missing string field 'method'"
+            )
+            return (errLine, false)
+        }
+
+        let params: [String: Any]
+        if let rawParams = dict["params"], !(rawParams is NSNull) {
+            guard let objParams = rawParams as? [String: Any] else {
+                let errLine = Self.serializeErrorResponse(
+                    id: rpcID,
+                    code: EngineHostRPCError.invalidParams("").rpcCode,
+                    message: "'params' must be a JSON object when provided"
+                )
+                return (errLine, false)
+            }
+            params = objParams
+        } else {
+            params = [:]
+        }
+
+        do {
+            let (resultObj, shouldShutdown) = try await dispatchMethod(method: method, params: params)
+            let okLine = try Self.serializeSuccessResponse(id: rpcID, result: resultObj)
+            return (okLine, shouldShutdown)
+        } catch let rpcErr as EngineHostRPCError {
+            let errLine = Self.serializeErrorResponse(
+                id: rpcID,
+                code: rpcErr.rpcCode,
+                message: rpcErr.localizedDescription
+            )
+            return (errLine, false)
+        } catch {
+            let errLine = Self.serializeErrorResponse(
+                id: rpcID,
+                code: -32000,
+                message: error.localizedDescription
+            )
+            return (errLine, false)
+        }
+    }
+
+    func gracefulShutdown() async {
+        vsockClient.closePersistentConnections()
+        proxyMux.unbindAll()
+        mockServerA?.stop()
+        mockServerB?.stop()
+        mockServerA = nil
+        mockServerB = nil
+
+        if let manager = vmManager {
+            if let vm = manager.virtualMachine, manager.stateDescription == "running" {
+                await vsockClient.requestGuestShutdown(on: vm)
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            await manager.stop()
+        }
+        vmManager = nil
+        activeRootfsURL = nil
+        cleanupEphemeralRootfs()
+        initializedNetnsCages.removeAll()
+        guestNetStatuses.removeAll()
+    }
+
+    // MARK: - RPC Dispatch
+
+    private func dispatchMethod(method: String, params: [String: Any]) async throws -> (Any, Bool) {
+        switch method {
+        case "engine.status", "engine.ping", "daemon.ping":
+            let includeGuest = (params["include_guest_ping"] as? Bool) ?? true
+            return (try await buildStatusSnapshot(includeGuestPing: includeGuest), false)
+
+        case "engine.start":
+            return (try await handleEngineStart(params: params), false)
+
+        case "engine.stop":
+            return (try await handleEngineStop(), false)
+
+        case "engine.set_balloon":
+            return (try await handleSetBalloon(params: params), false)
+
+        case "engine.audit_components":
+            let vm = try requireRunningVM()
+            let audit = try await vsockClient.auditEngineComponents(on: vm)
+            return (try Self.encodeToJSONObject(audit), false)
+
+        case "engine.root_net_probe":
+            let vm = try requireRunningVM()
+            let targets = (params["targets"] as? [String])
+                ?? ["1.1.1.1:80", "8.8.8.8:53", "198.18.100.10:80", "103.21.244.10:443"]
+            let res = try await vsockClient.probeRootZeroNetwork(targets: targets, on: vm)
+            return (try Self.encodeToJSONObject(res), false)
+
+        case "cage.bind_gateway":
+            return (try handleBindGateway(params: params), false)
+
+        case "cage.unbind_gateway":
+            return (try handleUnbindGateway(params: params), false)
+
+        case "cage.set_kill_switch":
+            return (try handleSetKillSwitch(params: params), false)
+
+        case "cage.setup_netns":
+            return (try await handleSetupNetns(params: params), false)
+
+        case "cage.teardown_netns":
+            return (try await handleTeardownNetns(), false)
+
+        case "cage.exec":
+            return (try await handleCageExec(params: params), false)
+
+        case "cage.security_probe":
+            return (try await handleCageSecurityProbe(params: params), false)
+
+        case "cage.loopback_isolation_probe":
+            return (try await handleLoopbackIsolationProbe(params: params), false)
+
+        case "daemon.shutdown":
+            return (["shutting_down": true, "daemon_pid": Int(getpid())], true)
+
+        default:
+            throw EngineHostRPCError.methodNotFound(method)
+        }
+    }
+
+    // MARK: - Engine Lifecycle Handlers
+
+    private func handleEngineStart(params: [String: Any]) async throws -> [String: Any] {
+        if let manager = vmManager,
+           let vm = manager.virtualMachine,
+           manager.stateDescription == "running" {
+            var snapshot = try await buildStatusSnapshot(includeGuestPing: true)
+            snapshot["already_running"] = true
+            _ = vm
+            return snapshot
+        }
+
+        guard !vmTransitionInProgress else {
+            throw EngineHostRPCError.engineStateError("Engine VM lifecycle transition is already in progress")
+        }
+        vmTransitionInProgress = true
+        defer { vmTransitionInProgress = false }
+
+        let dir: URL
+        if let customDir = params["engine_dir"] as? String, !customDir.isEmpty {
+            dir = URL(fileURLWithPath: customDir, isDirectory: true)
+        } else {
+            dir = options.engineDir
+        }
+        self.activeEngineDir = dir
+
+        let requestedCPUs = Self.extractInt(from: params["cpu_count"]) ?? options.cpuCount
+        let requestedMemMB = Self.extractUInt64(from: params["memory_mb"]) ?? options.memoryMB
+        let useEphemeralRootfs = (params["ephemeral_rootfs"] as? Bool) ?? options.ephemeralRootfs
+
+        var cfg = EngineVMConfiguration.defaultEngine(
+            baseDirectory: dir,
+            engineDirectory: dir,
+            cpuCount: requestedCPUs,
+            memorySizeMB: requestedMemMB,
+            enableGraphics: false
+        )
+
+        cleanupEphemeralRootfs()
+        if useEphemeralRootfs {
+            let sourceRootfs = cfg.rootfsURL
+            guard FileManager.default.fileExists(atPath: sourceRootfs.path) else {
+                throw EngineVMError.missingArtifact(sourceRootfs.path)
+            }
+            let tmpPath = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("gulugulu-engine-rootfs-\(getpid())-\(UUID().uuidString.prefix(8)).ext4")
+            let tmpURL = URL(fileURLWithPath: tmpPath)
+            if Darwin.clonefile(sourceRootfs.path, tmpURL.path, 0) != 0 {
+                try FileManager.default.copyItem(at: sourceRootfs, to: tmpURL)
+            }
+            cfg.rootfsURL = tmpURL
+            self.ephemeralRootfsTempURL = tmpURL
+        }
+        self.activeRootfsURL = cfg.rootfsURL
+
+        let manager = EngineVMManager(config: cfg)
+        let vm = try manager.buildVirtualMachine()
+        guard manager.configuredNetworkDeviceCount == 0 else {
+            throw EngineHostRPCError.internalError(
+                "Zero-NAT invariant violated: configuredNetworkDeviceCount=\(manager.configuredNetworkDeviceCount)"
+            )
+        }
+
+        self.vmManager = manager
+        self.initializedNetnsCages.removeAll()
+        self.guestNetStatuses.removeAll()
+
+        do {
+            let bootInstant = try await manager.start()
+            try proxyMux.attachVirtualMachine(vm)
+
+            let ready = try await vsockClient.waitUntilReady(
+                on: vm,
+                bootStart: bootInstant,
+                timeoutSeconds: 10.0
+            )
+            self.lastColdBootSeconds = ready.coldBootSeconds
+            self.lastPingRttMs = ready.handshakeRttMs
+
+            if let initialBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"]) {
+                try manager.setBalloonTargetMemory(megabytes: initialBalloonMB)
+            }
+
+            var snapshot = try await buildStatusSnapshot(
+                includeGuestPing: false,
+                preFetchedGuestStatus: ready.status
+            )
+            snapshot["already_running"] = false
+            return snapshot
+        } catch {
+            proxyMux.detachVirtualMachine()
+            await manager.stop()
+            self.vmManager = nil
+            self.activeRootfsURL = nil
+            cleanupEphemeralRootfs()
+            throw error
+        }
+    }
+
+    private func handleEngineStop() async throws -> [String: Any] {
+        guard !vmTransitionInProgress else {
+            throw EngineHostRPCError.engineStateError("Engine VM lifecycle transition is already in progress")
+        }
+        vmTransitionInProgress = true
+        defer { vmTransitionInProgress = false }
+
+        vsockClient.closePersistentConnections()
+        proxyMux.detachVirtualMachine()
+
+        if let manager = vmManager {
+            if let vm = manager.virtualMachine, manager.stateDescription == "running" {
+                await vsockClient.requestGuestShutdown(on: vm)
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            await manager.stop()
+        }
+        vmManager = nil
+        activeRootfsURL = nil
+        cleanupEphemeralRootfs()
+        initializedNetnsCages.removeAll()
+        guestNetStatuses.removeAll()
+
+        return [
+            "vm_state": "stopped",
+            "vm_running": false,
+            "bound_cages_preserved": proxyMux.allEndpoints().map(\.cageID)
+        ]
+    }
+
+    private func handleSetBalloon(params: [String: Any]) async throws -> [String: Any] {
+        guard let manager = vmManager, let vm = manager.virtualMachine, manager.stateDescription == "running" else {
+            throw EngineHostRPCError.engineStateError("Headless engine VM is not running")
+        }
+        guard let targetMB = Self.extractUInt64(from: params["target_memory_mb"])
+            ?? Self.extractUInt64(from: params["megabytes"])
+            ?? Self.extractUInt64(from: params["mb"])
+        else {
+            throw EngineHostRPCError.invalidParams("Missing numeric 'target_memory_mb' parameter")
+        }
+
+        try manager.setBalloonTargetMemory(megabytes: targetMB)
+        let appliedMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+        let guestStatus = try? await vsockClient.ping(on: vm).value
+        let memSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+
+        var result: [String: Any] = [
+            "balloon_target_mb": appliedMB,
+            "configured_memory_mb": manager.configuredMemorySizeMB
+        ]
+        if let memSample {
+            result["phys_footprint"] = Self.formatFootprintDict(memSample)
+        }
+        if let guestStatus {
+            result["guest_meminfo_kb"] = try Self.encodeToJSONObject(guestStatus.meminfo_kb)
+        }
+        return result
+    }
+
+    // MARK: - Cage Gateway & NetNS Handlers
+
+    private func handleBindGateway(params: [String: Any]) throws -> Any {
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let rawProxyURL: String
+        if let explicitURL = params["upstream_proxy"] as? String, !explicitURL.isEmpty {
+            if explicitURL.lowercased() == "mock://in", let srvA = mockServerA {
+                rawProxyURL = srvA.socks5URLString
+            } else if explicitURL.lowercased() == "mock://us", let srvB = mockServerB {
+                rawProxyURL = srvB.socks5URLString
+            } else {
+                rawProxyURL = explicitURL
+            }
+        } else if options.mockProxies {
+            let mockRegion = (params["mock_region"] as? String)?.uppercased()
+            if mockRegion == "US" || (mockRegion == nil && cageID == "cage-b") {
+                guard let srvB = mockServerB else {
+                    throw EngineHostRPCError.internalError("Mock proxy B is not initialized")
+                }
+                rawProxyURL = srvB.socks5URLString
+            } else {
+                guard let srvA = mockServerA else {
+                    throw EngineHostRPCError.internalError("Mock proxy A is not initialized")
+                }
+                rawProxyURL = srvA.socks5URLString
+            }
+        } else {
+            throw EngineHostRPCError.invalidParams(
+                "Missing 'upstream_proxy' URL (socks5://[user:pass@]host:port or http://[user:pass@]host:port)"
+            )
+        }
+
+        let endpoint = try UpstreamProxyEndpoint.parse(rawProxyURL)
+        let netns = params["netns"] as? String
+        let remoteDNSHost = (params["remote_dns_host"] as? String) ?? options.remoteDNSHost
+        let remoteDNSPort = Self.extractUInt16(from: params["remote_dns_port"]) ?? 53
+        let preferredLocalPort = Self.extractUInt16(from: params["preferred_local_port"]) ?? 0
+        let explicitVsockPort = Self.extractUInt32(from: params["vsock_port"])
+        let ksEngaged = params["kill_switch_engaged"] as? Bool
+
+        let info = try proxyMux.bindGateway(
+            cageID: cageID,
+            upstream: endpoint,
+            netns: netns,
+            remoteDNSHost: remoteDNSHost,
+            remoteDNSPort: remoteDNSPort,
+            preferredLocalPort: preferredLocalPort,
+            explicitVsockPort: explicitVsockPort,
+            killSwitchEngaged: ksEngaged
+        )
+        return try Self.encodeToJSONObject(info)
+    }
+
+    private func handleUnbindGateway(params: [String: Any]) throws -> [String: Any] {
+        guard let cageID = params["cage_id"] as? String, !cageID.isEmpty else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        try proxyMux.unbindGateway(forCage: cageID)
+        initializedNetnsCages.remove(cageID)
+        guestNetStatuses.removeValue(forKey: cageID)
+        return [
+            "cage_id": cageID,
+            "unbound": true
+        ]
+    }
+
+    private func handleSetKillSwitch(params: [String: Any]) throws -> [String: Any] {
+        guard let cageID = params["cage_id"] as? String, !cageID.isEmpty else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        guard let engaged = params["engaged"] as? Bool else {
+            throw EngineHostRPCError.invalidParams("Missing boolean 'engaged'")
+        }
+
+        let ksResult = try proxyMux.setKillSwitch(engaged: engaged, forCage: cageID)
+        var dict = (try Self.encodeToJSONObject(ksResult) as? [String: Any]) ?? [:]
+        if let metrics = proxyMux.metrics(forCage: cageID) {
+            dict["metrics"] = try Self.encodeToJSONObject(metrics)
+        }
+        return dict
+    }
+
+    private func handleSetupNetns(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+
+        let requestedIDs: [String]
+        if let singleID = params["cage_id"] as? String, !singleID.isEmpty {
+            requestedIDs = [singleID]
+        } else if let listIDs = params["cage_ids"] as? [String], !listIDs.isEmpty {
+            requestedIDs = listIDs
+        } else {
+            requestedIDs = proxyMux.allEndpoints().map(\.cageID)
+        }
+
+        guard !requestedIDs.isEmpty else {
+            throw EngineHostRPCError.invalidParams(
+                "No cages bound in CageProxyMultiplexer; call 'cage.bind_gateway' before 'cage.setup_netns'"
+            )
+        }
+
+        var specs: [GuestCageSetupSpec] = []
+        for cid in requestedIDs {
+            guard let binding = proxyMux.binding(forCage: cid) else {
+                throw CageProxyError.unknownCage(cid)
+            }
+            specs.append(GuestCageSetupSpec(from: binding))
+        }
+
+        let setupResp = try await vsockClient.setupCages(specs: specs, on: vm)
+        if let cages = setupResp.cages {
+            for item in cages {
+                initializedNetnsCages.insert(item.cage_id)
+                guestNetStatuses[item.cage_id] = item
+            }
+        }
+        return try Self.encodeToJSONObject(setupResp)
+    }
+
+    private func handleTeardownNetns() async throws -> [String: Any] {
+        let vm = try requireRunningVM()
+        try await vsockClient.teardownCages(on: vm)
+        initializedNetnsCages.removeAll()
+        guestNetStatuses.removeAll()
+        return ["torn_down": true]
+    }
+
+    private func handleCageExec(params: [String: Any]) async throws -> [String: Any] {
+        let vm = try requireRunningVM()
+
+        let cageID = params["cage_id"] as? String
+        let explicitNetns = params["netns"] as? String
+        let resolvedNetns: String
+
+        if let explicitNetns, !explicitNetns.isEmpty {
+            resolvedNetns = explicitNetns
+        } else if let cageID, !cageID.isEmpty {
+            if let binding = proxyMux.binding(forCage: cageID) {
+                resolvedNetns = binding.netns
+            } else {
+                throw CageProxyError.unknownCage(cageID)
+            }
+        } else {
+            throw EngineHostRPCError.invalidParams("Provide either 'cage_id' or 'netns' for cage.exec")
+        }
+
+        guard let rawArgv = params["argv"] as? [Any], !rawArgv.isEmpty else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string array 'argv'")
+        }
+        let argv = rawArgv.map { String(describing: $0) }
+        let timeoutS = Self.extractDouble(from: params["timeout_s"]) ?? 8.0
+
+        let timed = try await vsockClient.execInCage(
+            netns: resolvedNetns,
+            argv: argv,
+            timeoutSeconds: timeoutS,
+            on: vm
+        )
+
+        var out = (try Self.encodeToJSONObject(timed.value) as? [String: Any]) ?? [:]
+        out["cage_id"] = cageID ?? NSNull()
+        out["vsock_rtt_ms"] = timed.rttMilliseconds
+        return out
+    }
+
+    private func handleCageSecurityProbe(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+        let resolvedNetns: String
+        if let explicitNetns = params["netns"] as? String, !explicitNetns.isEmpty {
+            resolvedNetns = explicitNetns
+        } else if let cageID = params["cage_id"] as? String, !cageID.isEmpty {
+            guard let binding = proxyMux.binding(forCage: cageID) else {
+                throw CageProxyError.unknownCage(cageID)
+            }
+            resolvedNetns = binding.netns
+        } else {
+            throw EngineHostRPCError.invalidParams("Provide 'cage_id' or 'netns' for cage.security_probe")
+        }
+        let res = try await vsockClient.probeCageSecurityBoundaries(netns: resolvedNetns, on: vm)
+        return try Self.encodeToJSONObject(res)
+    }
+
+    private func handleLoopbackIsolationProbe(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+        let listenNs = (params["listen_netns"] as? String) ?? "netns-a"
+        let probeNs = (params["probe_netns"] as? String) ?? "netns-b"
+        let port = Self.extractInt(from: params["port"]) ?? 8910
+        let res = try await vsockClient.probeLoopbackIsolation(
+            listenNetns: listenNs,
+            probeNetns: probeNs,
+            port: port,
+            on: vm
+        )
+        return try Self.encodeToJSONObject(res)
+    }
+
+    // MARK: - Status Builder & Helpers
+
+    private func requireRunningVM() throws -> VZVirtualMachine {
+        guard let manager = vmManager,
+              let vm = manager.virtualMachine,
+              manager.stateDescription == "running"
+        else {
+            throw EngineHostRPCError.engineStateError("Headless engine VM is not running (call 'engine.start' first)")
+        }
+        return vm
+    }
+
+    private func buildStatusSnapshot(
+        includeGuestPing: Bool,
+        preFetchedGuestStatus: GuestStatusResponse? = nil
+    ) async throws -> [String: Any] {
+        let stateDesc = vmManager?.stateDescription ?? "stopped"
+        let isRunning = (stateDesc == "running" && vmManager?.virtualMachine != nil)
+
+        var guestStatus: GuestStatusResponse? = preFetchedGuestStatus
+        if guestStatus == nil, includeGuestPing, isRunning, let vm = vmManager?.virtualMachine {
+            if let ping = try? await vsockClient.ping(on: vm) {
+                guestStatus = ping.value
+                lastPingRttMs = ping.rttMilliseconds
+            }
+        }
+
+        let footprintSample = try? MemoryFootprintProbe.sampleEngineFootprint(
+            rootfsURL: isRunning ? activeRootfsURL : nil
+        )
+
+        var cagesList: [[String: Any]] = []
+        for ep in proxyMux.allEndpoints() {
+            var item = (try Self.encodeToJSONObject(ep) as? [String: Any]) ?? [:]
+            item["netns_initialized"] = initializedNetnsCages.contains(ep.cageID)
+            if let guestNet = guestNetStatuses[ep.cageID] {
+                item["guest_netns_status"] = try Self.encodeToJSONObject(guestNet)
+            } else {
+                item["guest_netns_status"] = NSNull()
+            }
+            if let metrics = proxyMux.metrics(forCage: ep.cageID) {
+                item["metrics"] = try Self.encodeToJSONObject(metrics)
+            }
+            cagesList.append(item)
+        }
+
+        var mockDict: [String: Any] = ["enabled": options.mockProxies]
+        if let srvA = mockServerA, let srvB = mockServerB {
+            mockDict["cage_a_proxy_url"] = srvA.socks5URLString
+            mockDict["cage_b_proxy_url"] = srvB.socks5URLString
+            mockDict["proxy_a_metrics"] = try Self.encodeToJSONObject(srvA.metrics())
+            mockDict["proxy_b_metrics"] = try Self.encodeToJSONObject(srvB.metrics())
+        }
+
+        let balloonMB = vmManager?.currentBalloonTargetMemoryMB()
+            ?? vmManager?.targetBalloonMemoryMB
+            ?? options.memoryMB
+
+        return [
+            "daemon_pid": Int(getpid()),
+            "socket_path": options.socketPath,
+            "engine_dir": activeEngineDir.path,
+            "vm_state": stateDesc,
+            "vm_running": isRunning,
+            "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),
+            "vsock_ping_rtt_ms": lastPingRttMs ?? NSNull(),
+            "configured_cpus": vmManager?.configuredCPUCount
+                ?? EngineVMConfiguration.clampedHostCPUCount(options.cpuCount),
+            "configured_memory_mb": vmManager?.configuredMemorySizeMB ?? options.memoryMB,
+            "configured_network_devices": vmManager?.configuredNetworkDeviceCount ?? 0,
+            "configured_graphics_devices": vmManager?.configuredGraphicsDeviceCount ?? 0,
+            "balloon_target_mb": balloonMB,
+            "phys_footprint": footprintSample.map(Self.formatFootprintDict) ?? NSNull(),
+            "guest_status": try guestStatus.map { try Self.encodeToJSONObject($0) } ?? NSNull(),
+            "cages": cagesList,
+            "mock_proxies": mockDict
+        ]
+    }
+
+    private func cleanupEphemeralRootfs() {
+        if let tmpURL = ephemeralRootfsTempURL {
+            try? FileManager.default.removeItem(at: tmpURL)
+            ephemeralRootfsTempURL = nil
+        }
+    }
+
+    private static func formatFootprintDict(_ sample: HostMemorySample) -> [String: Any] {
+        [
+            "daemon_phys_footprint_bytes": sample.appPhysFootprintBytes,
+            "daemon_phys_footprint_mb": sample.appPhysFootprintMB,
+            "vm_service_pid": sample.vmServicePID.map { Int($0) as Any } ?? NSNull(),
+            "vm_service_phys_footprint_bytes": sample.vmServicePhysFootprintBytes,
+            "vm_service_phys_footprint_mb": sample.vmServicePhysFootprintMB,
+            "total_phys_footprint_bytes": sample.totalPhysFootprintBytes,
+            "total_phys_footprint_mb": sample.totalPhysFootprintMB,
+            "total_resident_mb": sample.totalResidentSizeMB
+        ]
+    }
+
+    private static func encodeToJSONObject<T: Encodable>(_ value: T) throws -> Any {
+        let data = try JSONEncoder().encode(value)
+        return try JSONSerialization.jsonObject(with: data, options: [])
+    }
+
+    private static func serializeSuccessResponse(id: Any, result: Any) throws -> Data {
+        let envelope: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": id,
+            "ok": true,
+            "result": result
+        ]
+        var data = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
+        data.append(0x0A)
+        return data
+    }
+
+    private static func serializeErrorResponse(id: Any, code: Int, message: String) -> Data {
+        let safeID: Any = JSONSerialization.isValidJSONObject([id]) ? id : NSNull()
+        let envelope: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": safeID,
+            "ok": false,
+            "error": [
+                "code": code,
+                "message": message
+            ]
+        ]
+        var data = (try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys]))
+            ?? Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"ok\":false,\"error\":{\"code\":-32603,\"message\":\"internal serialization failure\"}}".utf8)
+        data.append(0x0A)
+        return data
+    }
+
+    private static func extractInt(from raw: Any?) -> Int? {
+        if let v = raw as? Int { return v }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String { return Int(s) }
+        return nil
+    }
+
+    private static func extractUInt16(from raw: Any?) -> UInt16? {
+        guard let v = extractInt(from: raw), (0...65535).contains(v) else { return nil }
+        return UInt16(v)
+    }
+
+    private static func extractUInt32(from raw: Any?) -> UInt32? {
+        if let v = raw as? UInt32 { return v }
+        if let v = extractInt(from: raw), v >= 0, v <= Int(UInt32.max) { return UInt32(v) }
+        return nil
+    }
+
+    private static func extractUInt64(from raw: Any?) -> UInt64? {
+        if let v = raw as? UInt64 { return v }
+        if let v = raw as? Int, v >= 0 { return UInt64(v) }
+        if let n = raw as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
+        if let s = raw as? String { return UInt64(s) }
+        return nil
+    }
+
+    private static func extractDouble(from raw: Any?) -> Double? {
+        if let v = raw as? Double { return v }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        if let s = raw as? String { return Double(s) }
+        return nil
+    }
+}

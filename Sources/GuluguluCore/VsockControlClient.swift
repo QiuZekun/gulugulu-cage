@@ -41,6 +41,44 @@ public struct GuestMemoryActionResponse: Sendable, Codable, Equatable {
     public let meminfo_kb: GuestMemInfoKB
 }
 
+public struct GuestCageSetupSpec: Sendable, Codable, Equatable {
+    public let cage_id: String
+    public let netns: String
+    public let temp_tun: String
+    public let tun_ipv4: String
+    public let tun_cidr: String
+    public let gateway_ipv4: String
+    public let bridge_port: Int
+    public let vsock_port: Int
+
+    public init(from binding: CageProxyBinding) {
+        let sanitized = binding.cageID.map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")) ? ch : "-"
+        }
+        self.cage_id = binding.cageID
+        self.netns = binding.netns
+        self.temp_tun = "tun-\(String(sanitized).prefix(10))"
+        self.tun_ipv4 = binding.tunIPv4
+        self.tun_cidr = binding.tunCIDR
+        self.gateway_ipv4 = binding.gatewayDNSIPv4
+        self.bridge_port = Int(binding.bridgePort)
+        self.vsock_port = Int(binding.vsockPort)
+    }
+
+    public func asDictionary() -> [String: Any] {
+        [
+            "cage_id": cage_id,
+            "netns": netns,
+            "temp_tun": temp_tun,
+            "tun_ipv4": tun_ipv4,
+            "tun_cidr": tun_cidr,
+            "gateway_ipv4": gateway_ipv4,
+            "bridge_port": bridge_port,
+            "vsock_port": vsock_port
+        ]
+    }
+}
+
 public struct GuestCageNetStatus: Sendable, Codable, Equatable {
     public let cage_id: String
     public let netns: String
@@ -584,12 +622,27 @@ public final class VsockControlClient {
         return res
     }
 
-    public func setupCages(on vm: VZVirtualMachine) async throws -> GuestSetupCagesResponse {
-        let res = try await request(["cmd": "setup_cages"], on: vm, as: GuestSetupCagesResponse.self).value
+    public func setupCages(
+        specs: [GuestCageSetupSpec]? = nil,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestSetupCagesResponse {
+        var payload: [String: Any] = ["cmd": "setup_cages"]
+        if let specs, !specs.isEmpty {
+            payload["cages"] = specs.map { $0.asDictionary() }
+        }
+        let res = try await request(payload, on: vm, as: GuestSetupCagesResponse.self).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "setup_cages failed")
         }
         return res
+    }
+
+    public func teardownCages(on vm: VZVirtualMachine) async throws {
+        struct SimpleAck: Decodable, Sendable { let ok: Bool; let error: String? }
+        let res = try await request(["cmd": "teardown_cages"], on: vm, as: SimpleAck.self).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "teardown_cages failed")
+        }
     }
 
     public func probeRootZeroNetwork(
