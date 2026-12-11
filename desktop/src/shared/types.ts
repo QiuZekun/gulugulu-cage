@@ -175,6 +175,7 @@ export interface PreflightResult {
   cageId: CageId;
   ok: boolean;
   blocked: boolean;
+  isMock?: boolean;
   code: 'OK' | PreflightFailureCode;
   expectedCountry: string;
   actualCountry: string | null;

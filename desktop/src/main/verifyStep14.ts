@@ -1,7 +1,10 @@
 import type { BrowserWindow, WebContents } from 'electron';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
   isValidIanaTimezone,
@@ -74,6 +77,15 @@ export interface Step14VerificationReport {
     preflight: PreflightResult;
     blocked: boolean;
     code: string;
+  };
+  externalProxyUnderMockDaemon: {
+    isMockFlag: boolean | undefined;
+    rfc1929KeychainAuthVerified: boolean;
+    observedConnectTargets: string[];
+    neverProbedWhoamiMock: boolean;
+    resolvedDefaultHomeUrl: string;
+    rendererModeBadgeForRealCage: string | null;
+    rendererModeBadgeForMockCage: string | null;
   };
   greenLightRecovery: {
     indiaPreflight: PreflightResult;
@@ -171,43 +183,223 @@ async function allocateClosedPort(): Promise<number> {
   });
 }
 
+async function waitForJsonFile<T>(filePath: string, timeoutMs = 5000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      try {
+        const txt = fs.readFileSync(filePath, 'utf8').trim();
+        if (txt) {
+          return JSON.parse(txt) as T;
+        }
+      } catch {
+        // Retry if file write is mid-flush
+      }
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for worker state file ${filePath}`);
+}
+
 async function startRejectingAuthSocksServer(): Promise<{
   port: number;
   close: () => Promise<void>;
 }> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer((sock) => {
-      let stage: 'greet' | 'auth' = 'greet';
-      sock.on('data', (chunk: Buffer) => {
-        if (stage === 'greet' && chunk.length >= 2 && chunk[0] === 0x05) {
-          stage = 'auth';
-          // Request RFC 1929 username/password authentication (0x02)
-          sock.write(Buffer.from([0x05, 0x02]));
-        } else if (stage === 'auth') {
-          // Reject credentials with status 0x01
-          sock.write(Buffer.from([0x01, 0x01]), () => {
-            sock.end();
-          });
-        }
-      });
-    });
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close();
-        reject(new Error('Failed starting auth-rejecting SOCKS5 test server'));
-        return;
-      }
-      resolve({
-        port: addr.port,
-        close: () =>
-          new Promise<void>((res) => {
-            srv.close(() => res());
-          })
-      });
-    });
+  const readyFile = path.join(
+    os.tmpdir(),
+    `gulu-auth-ready-${process.pid}-${crypto.randomBytes(4).toString('hex')}.json`
+  );
+  const pyCode = `
+import json, socket, sys, threading
+ready_file = sys.argv[1]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+with open(ready_file + ".tmp", "w") as f:
+    json.dump({"port": srv.getsockname()[1]}, f)
+import os
+os.replace(ready_file + ".tmp", ready_file)
+
+def handle(conn):
+    try:
+        data = conn.recv(256)
+        if len(data) >= 2 and data[0] == 0x05:
+            conn.sendall(b"\\x05\\x02")
+            _ = conn.recv(512)
+            conn.sendall(b"\\x01\\x01")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+`;
+  const child = spawn('/usr/bin/python3', ['-u', '-c', pyCode, readyFile], {
+    stdio: 'ignore'
   });
+  const { port } = await waitForJsonFile<{ port: number }>(readyFile);
+  return {
+    port,
+    close: async () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      try {
+        fs.rmSync(readyFile, { force: true });
+      } catch {
+        // Ignore
+      }
+    }
+  };
+}
+
+async function startExternalProxySpySocksServer(
+  expectedUser: string,
+  expectedPass: string
+): Promise<{
+  port: number;
+  didVerifyCredentials: () => boolean;
+  getObservedTargets: () => string[];
+  close: () => Promise<void>;
+}> {
+  const tag = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const readyFile = path.join(os.tmpdir(), `gulu-spy-ready-${tag}.json`);
+  const stateFile = path.join(os.tmpdir(), `gulu-spy-state-${tag}.json`);
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ verifiedCreds: false, observedTargets: [] }),
+    { mode: 0o600 }
+  );
+
+  // Note: Pass expected password via hex on stdin (never via argv or disk!) so `ps` and files remain 0-plaintext.
+  const pyCode = `
+import json, os, socket, struct, sys, threading
+
+ready_file = sys.argv[1]
+state_file = sys.argv[2]
+expected_user = sys.argv[3]
+expected_pass = bytes.fromhex(sys.stdin.readline().strip()).decode("utf-8")
+
+lock = threading.Lock()
+verified_creds = False
+observed_targets = []
+
+def flush_state():
+    tmp = state_file + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"verifiedCreds": verified_creds, "observedTargets": observed_targets}, f)
+    os.replace(tmp, state_file)
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError()
+        buf += chunk
+    return buf
+
+def handle(conn):
+    global verified_creds
+    try:
+        hdr = recv_exact(conn, 2)
+        if hdr[0] != 0x05:
+            return
+        _ = recv_exact(conn, hdr[1])
+        conn.sendall(b"\\x05\\x02")
+
+        ah = recv_exact(conn, 2)
+        ulen = ah[1]
+        user = recv_exact(conn, ulen).decode("utf-8", "replace")
+        plen = recv_exact(conn, 1)[0]
+        pw = recv_exact(conn, plen).decode("utf-8", "replace")
+        if user != expected_user or pw != expected_pass:
+            conn.sendall(b"\\x01\\x01")
+            return
+        with lock:
+            verified_creds = True
+            flush_state()
+        conn.sendall(b"\\x01\\x00")
+
+        ch = recv_exact(conn, 4)
+        atyp = ch[3]
+        if atyp == 0x03:
+            dlen = recv_exact(conn, 1)[0]
+            host = recv_exact(conn, dlen).decode("utf-8", "replace")
+            port = struct.unpack("!H", recv_exact(conn, 2))[0]
+        elif atyp == 0x01:
+            ipb = recv_exact(conn, 4)
+            host = ".".join(str(b) for b in ipb)
+            port = struct.unpack("!H", recv_exact(conn, 2))[0]
+        else:
+            return
+        with lock:
+            observed_targets.append(f"{host}:{port}")
+            flush_state()
+        conn.sendall(b"\\x05\\x05\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+with open(ready_file + ".tmp", "w") as f:
+    json.dump({"port": srv.getsockname()[1]}, f)
+os.replace(ready_file + ".tmp", ready_file)
+
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+`;
+
+  const child = spawn('/usr/bin/python3', ['-u', '-c', pyCode, readyFile, stateFile, expectedUser], {
+    stdio: ['pipe', 'ignore', 'ignore']
+  });
+  child.stdin.write(Buffer.from(expectedPass, 'utf8').toString('hex') + '\n');
+  child.stdin.end();
+
+  const { port } = await waitForJsonFile<{ port: number }>(readyFile);
+
+  const readCurrentState = (): { verifiedCreds: boolean; observedTargets: string[] } => {
+    try {
+      return JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    } catch {
+      return { verifiedCreds: false, observedTargets: [] };
+    }
+  };
+
+  return {
+    port,
+    didVerifyCredentials: () => readCurrentState().verifiedCreds,
+    getObservedTargets: () => readCurrentState().observedTargets,
+    close: async () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      try {
+        fs.rmSync(readyFile, { force: true });
+        fs.rmSync(stateFile, { force: true });
+      } catch {
+        // Ignore
+      }
+    }
+  };
 }
 
 async function startSentinelHttpServer(): Promise<{
@@ -370,6 +562,7 @@ async function inspectRendererCircuitBreakerDom(mainWindow: BrowserWindow): Prom
   hasEditBtn: boolean;
   hasRetryBtn: boolean;
   hudText: string | null;
+  modeBadgeText: string | null;
 }> {
   // Allow React state broadcast + render frame to settle
   await new Promise((r) => setTimeout(r, 80));
@@ -383,6 +576,7 @@ async function inspectRendererCircuitBreakerDom(mainWindow: BrowserWindow): Prom
       const editBtn = document.querySelector('[data-testid="circuit-breaker-edit-btn"]');
       const retryBtn = document.querySelector('[data-testid="circuit-breaker-retry-btn"]');
       const hudEl = document.querySelector('[data-testid="region-lock-hud"]');
+      const badgeEl = document.querySelector('[data-testid="active-cage-mode-badge"]');
       return {
         visible: Boolean(cb),
         code: codeEl ? codeEl.textContent : null,
@@ -391,7 +585,8 @@ async function inspectRendererCircuitBreakerDom(mainWindow: BrowserWindow): Prom
         ipText: ipEl ? ipEl.textContent : null,
         hasEditBtn: Boolean(editBtn),
         hasRetryBtn: Boolean(retryBtn),
-        hudText: hudEl ? hudEl.textContent : null
+        hudText: hudEl ? hudEl.textContent : null,
+        modeBadgeText: badgeEl ? badgeEl.textContent : null
       };
     })()`,
     true
@@ -428,6 +623,10 @@ export async function runStep14Verification(params: {
 
   const sentinel = await startSentinelHttpServer();
   const authRejectServer = await startRejectingAuthSocksServer();
+  const externalSpyServer = await startExternalProxySpySocksServer(
+    'sg_live_user',
+    specialSecret
+  );
 
   try {
     // =========================================================================
@@ -460,17 +659,15 @@ export async function runStep14Verification(params: {
 
     // Clear initial seeded cages first so we test full lifecycle cleanly
     for (const seededId of [...manager.getCageOrder()]) {
-      await manager.deleteCageProfile(seededId);
+      await manager.deleteCageProfile(seededId, { autoActivateNext: false });
     }
 
     const indiaMisconfiguredProxyInput = liveMode
-      ? { proxyUrl: process.env.CAGE_B_PROXY!.trim(), password: specialSecret }
+      ? { proxyUrl: process.env.CAGE_B_PROXY!.trim() }
       : {
           protocol: 'socks5' as const,
           host: '127.0.0.1',
-          port: usMockPort,
-          username: 'india_account_user',
-          password: specialSecret
+          port: usMockPort
         };
 
     const usValidProxyInput = liveMode
@@ -478,15 +675,21 @@ export async function runStep14Verification(params: {
       : {
           protocol: 'socks5' as const,
           host: '127.0.0.1',
-          port: usMockPort,
-          username: 'us_east_user',
-          password: specialSecret
+          port: usMockPort
         };
+
+    const sgExternalLiveProxyInput = {
+      protocol: 'socks5' as const,
+      host: '127.0.0.1',
+      port: externalSpyServer.port,
+      username: 'sg_live_user',
+      password: specialSecret
+    };
 
     const jpTempProxyInput = {
       protocol: 'socks5' as const,
       host: '127.0.0.1',
-      port: inMockPort,
+      port: externalSpyServer.port,
       username: 'jp_temp_user',
       password: specialSecret
     };
@@ -504,6 +707,14 @@ export async function runStep14Verification(params: {
       timezone: 'America/New_York',
       proxy: usValidProxyInput
     });
+    const createdSg = await manager.createCageProfile({
+      id: 'cage-sg-live-proxy',
+      name: '🇸🇬 新加坡真实代理笼',
+      countryCode: 'SG',
+      // Deliberately pass whoami.cage.test to verify real-proxy cages auto-upgrade home URL to gemini.google.com!
+      startUrl: MOCK_INSPECT_URL,
+      proxy: sgExternalLiveProxyInput
+    });
     const createdJp = await manager.createCageProfile({
       id: 'cage-jp-delete-me',
       name: '🇯🇵 日本测试笼',
@@ -512,11 +723,17 @@ export async function runStep14Verification(params: {
     });
 
     const listedAfterCreate = profileStore.listProfiles();
-    const dtoSerialized = JSON.stringify([createdIn, createdUs, createdJp, listedAfterCreate]);
+    const dtoSerialized = JSON.stringify([
+      createdIn,
+      createdUs,
+      createdSg,
+      createdJp,
+      listedAfterCreate
+    ]);
     const dtoRedactedVerified =
-      createdIn.hasProxyPassword === true &&
+      createdSg.hasProxyPassword === true &&
       createdJp.hasProxyPassword === true &&
-      createdIn.redactedProxyUrl.includes('***') &&
+      createdSg.redactedProxyUrl.includes('***') &&
       !dtoSerialized.includes(specialSecret);
     if (!dtoRedactedVerified) {
       errors.push('CageProfileDTO failed password redaction or leaked secret in DTO');
@@ -526,11 +743,12 @@ export async function runStep14Verification(params: {
       createdIn.timezone !== 'Asia/Kolkata' ||
       createdIn.locale !== 'en-IN' ||
       createdUs.timezone !== 'America/New_York' ||
+      createdSg.timezone !== 'Asia/Singapore' ||
       createdJp.timezone !== 'Asia/Tokyo' ||
       createdJp.locale !== 'ja-JP'
     ) {
       errors.push(
-        `Preset auto-fill / timezone fine-tuning mismatch: IN=${createdIn.timezone}, US=${createdUs.timezone}, JP=${createdJp.timezone}`
+        `Preset auto-fill / timezone fine-tuning mismatch: IN=${createdIn.timezone}, US=${createdUs.timezone}, SG=${createdSg.timezone}, JP=${createdJp.timezone}`
       );
     }
 
@@ -542,16 +760,17 @@ export async function runStep14Verification(params: {
     const reloadedProfiles = await restartedStore.initialize({ liveMode });
     const reloadedIn = reloadedProfiles.find((p) => p.id === 'cage-in-verify');
     const reloadedUs = reloadedProfiles.find((p) => p.id === 'cage-us-verify');
+    const reloadedSg = reloadedProfiles.find((p) => p.id === 'cage-sg-live-proxy');
     const reloadedFromDiskVerified =
-      reloadedProfiles.length === 3 &&
+      reloadedProfiles.length === 4 &&
       reloadedIn?.countryCode === 'IN' &&
-      reloadedIn?.hasProxyPassword === true &&
+      reloadedSg?.hasProxyPassword === true &&
       reloadedUs?.timezone === 'America/New_York';
     if (!reloadedFromDiskVerified) {
       errors.push('Restarted CageProfileStore failed to recover persisted profiles from profiles.json');
     }
 
-    const recoveredPassword = await keychainStore.getProxyPassword('cage-in-verify');
+    const recoveredPassword = await keychainStore.getProxyPassword('cage-sg-live-proxy');
     const specialPasswordRoundtripMatch = recoveredPassword === specialSecret;
     if (!specialPasswordRoundtripMatch) {
       errors.push('macOS Keychain special-character password roundtrip did not match original secret');
@@ -570,6 +789,57 @@ export async function runStep14Verification(params: {
     }
     if (!deletedProfileRemovedFromKeychain) {
       errors.push('Deleted profile Keychain generic-password entry was NOT removed');
+    }
+
+    // =========================================================================
+    // 2.5 Regression Assertion: External Non-Mock Proxy under `--mock-proxies`
+    //     MUST use `isMock = false` (live GeoIP, real start URL, LIVE PROXY UI badge)
+    // =========================================================================
+    manager.switchCage('cage-sg-live-proxy');
+    const sgDomBeforeProbe = await inspectRendererCircuitBreakerDom(mainWindow);
+    const rendererModeBadgeForRealCage = sgDomBeforeProbe.modeBadgeText;
+    if (!rendererModeBadgeForRealCage?.startsWith('LIVE PROXY')) {
+      errors.push(
+        `Expected topbar mode badge 'LIVE PROXY...' for real external proxy cage, got '${rendererModeBadgeForRealCage}'`
+      );
+    }
+
+    const extPreflight = await manager.testDraftProxyPreflight({
+      cageId: 'cage-sg-live-proxy',
+      expectedCountry: 'SG',
+      proxy: {
+        protocol: 'socks5',
+        host: '127.0.0.1',
+        port: externalSpyServer.port,
+        username: 'sg_live_user'
+      }
+    });
+    const observedConnectTargets = externalSpyServer.getObservedTargets();
+    const rfc1929KeychainAuthVerified = externalSpyServer.didVerifyCredentials();
+    const neverProbedWhoamiMock =
+      observedConnectTargets.length > 0 &&
+      observedConnectTargets[0] === 'ipinfo.io:443' &&
+      observedConnectTargets.every((t) => !t.toLowerCase().includes('whoami.cage.test'));
+
+    if (extPreflight.isMock !== false) {
+      errors.push(
+        `Expected external non-mock proxy under --mock-proxies daemon to return isMock=false, got ${String(extPreflight.isMock)}`
+      );
+    }
+    if (!rfc1929KeychainAuthVerified) {
+      errors.push('External proxy spy server did not receive Keychain password via SOCKS5 RFC1929');
+    }
+    if (!neverProbedWhoamiMock) {
+      errors.push(
+        `External proxy under --mock-proxies probed unexpected targets (expected ipinfo.io:443, 0 whoami.cage.test): ${JSON.stringify(observedConnectTargets)}`
+      );
+    }
+
+    const resolvedDefaultHomeUrl = manager.getDefaultHomeUrl('cage-sg-live-proxy');
+    if (resolvedDefaultHomeUrl !== 'https://gemini.google.com/app') {
+      errors.push(
+        `Expected real-proxy cage defaultHomeUrl to resolve to 'https://gemini.google.com/app' instead of offline mock page, got '${resolvedDefaultHomeUrl}'`
+      );
     }
 
     // =========================================================================
@@ -724,13 +994,9 @@ export async function runStep14Verification(params: {
     // 5. Fix Proxy to India (IN / 103.21.244.10) -> Green-Light Pass & Mount!
     // =========================================================================
     const validIndiaProxyInput = liveMode
-      ? { proxyUrl: process.env.CAGE_A_PROXY!.trim(), password: specialSecret }
+      ? { proxyUrl: process.env.CAGE_A_PROXY!.trim() }
       : {
-          protocol: 'socks5' as const,
-          host: '127.0.0.1',
-          port: inMockPort,
-          username: 'india_account_user',
-          password: specialSecret
+          proxyUrl: 'mock://in'
         };
 
     await manager.updateCageProfile(
@@ -766,6 +1032,12 @@ export async function runStep14Verification(params: {
     }
 
     const recoveryDom = await inspectRendererCircuitBreakerDom(mainWindow);
+    const rendererModeBadgeForMockCage = recoveryDom.modeBadgeText;
+    if (!liveMode && rendererModeBadgeForMockCage !== 'OFFLINE MOCK') {
+      errors.push(
+        `Expected topbar mode badge 'OFFLINE MOCK' for mock://in cage, got '${rendererModeBadgeForMockCage}'`
+      );
+    }
     const indiaCircuitBreakerCleared = !recoveryDom.visible;
     if (!indiaCircuitBreakerCleared) {
       errors.push('Red Circuit-Breaker UI remained visible after Pre-flight passed');
@@ -900,7 +1172,7 @@ export async function runStep14Verification(params: {
       },
       crudAndKeychain: {
         profilesFilePath: profileStore.profilesFilePath,
-        createdCount: 3,
+        createdCount: 4,
         dtoRedactedVerified,
         reloadedFromDiskVerified,
         specialPasswordRoundtripMatch,
@@ -939,6 +1211,15 @@ export async function runStep14Verification(params: {
         blocked: authFailedPreflight.blocked,
         code: authFailedPreflight.code
       },
+      externalProxyUnderMockDaemon: {
+        isMockFlag: extPreflight.isMock,
+        rfc1929KeychainAuthVerified,
+        observedConnectTargets,
+        neverProbedWhoamiMock,
+        resolvedDefaultHomeUrl,
+        rendererModeBadgeForRealCage,
+        rendererModeBadgeForMockCage
+      },
       greenLightRecovery: {
         indiaPreflight: indiaRecoveryPreflight,
         indiaMountedViewOk,
@@ -958,5 +1239,6 @@ export async function runStep14Verification(params: {
   } finally {
     await sentinel.close().catch(() => {});
     await authRejectServer.close().catch(() => {});
+    await externalSpyServer.close().catch(() => {});
   }
 }

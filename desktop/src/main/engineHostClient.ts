@@ -18,6 +18,7 @@ interface RawPreflightProbeRpcResponse {
   cage_id: string;
   ok: boolean;
   blocked: boolean;
+  is_mock?: boolean;
   code: 'OK' | PreflightFailureCode;
   expected_country: string;
   actual_country: string | null;
@@ -125,6 +126,7 @@ export class EngineHostClient {
   private readBuffer = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
+  private ioPumpInterval: NodeJS.Timeout | null = null;
   private stopping = false;
   public daemonPid: number | null = null;
   public socketModeOctal: string | null = null;
@@ -304,6 +306,7 @@ export class EngineHostClient {
     }
     this.pending.delete(parsed.id);
     clearTimeout(entry.timer);
+    this.syncIoPumpInterval();
 
     if (parsed.ok) {
       entry.resolve(parsed.result);
@@ -319,6 +322,28 @@ export class EngineHostClient {
       clearTimeout(entry.timer);
       entry.reject(err);
       this.pending.delete(id);
+    }
+    this.syncIoPumpInterval();
+  }
+
+  /**
+   * Electron's macOS NSApplication <-> libuv NodeBindingsMac kqueue integration can occasionally
+   * miss an edge-triggered AF_UNIX socket wakeup when BrowserWindow is hidden and another loopback
+   * socket closes in the same tick. Keeping a lightweight 20ms pump active ONLY while >=1 RPC is
+   * in-flight guarantees deterministic libuv I/O polling with zero idle CPU overhead.
+   */
+  private syncIoPumpInterval(): void {
+    if (this.pending.size > 0 && !this.stopping) {
+      if (!this.ioPumpInterval) {
+        this.ioPumpInterval = setInterval(() => {
+          if (this.pending.size === 0 || this.stopping) {
+            this.syncIoPumpInterval();
+          }
+        }, 20);
+      }
+    } else if (this.ioPumpInterval) {
+      clearInterval(this.ioPumpInterval);
+      this.ioPumpInterval = null;
     }
   }
 
@@ -344,6 +369,7 @@ export class EngineHostClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
+        this.syncIoPumpInterval();
         reject(new Error(`RPC '${method}' timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
@@ -353,11 +379,13 @@ export class EngineHostClient {
         reject,
         timer
       });
+      this.syncIoPumpInterval();
 
       sock.write(payload, 'utf8', (writeErr) => {
         if (writeErr) {
           clearTimeout(timer);
           this.pending.delete(reqId);
+          this.syncIoPumpInterval();
           reject(new Error(`Failed writing RPC '${method}': ${writeErr.message}`));
         }
       });
@@ -381,6 +409,7 @@ export class EngineHostClient {
       cageId: raw.cage_id,
       ok: Boolean(raw.ok),
       blocked: Boolean(raw.blocked),
+      isMock: Boolean(raw.is_mock),
       code: raw.code,
       expectedCountry: raw.expected_country,
       actualCountry: raw.actual_country ?? null,

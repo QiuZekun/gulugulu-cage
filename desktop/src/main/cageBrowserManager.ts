@@ -5,7 +5,11 @@ import {
   type Session
 } from 'electron';
 import { performance } from 'node:perf_hooks';
-import { REGION_PRESETS } from '../shared/regionPresets';
+import {
+  DEFAULT_NURTURE_START_URL,
+  getRegionPreset,
+  REGION_PRESETS
+} from '../shared/regionPresets';
 import {
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
@@ -157,30 +161,51 @@ export class CageBrowserManager {
     };
   }
 
-  public getDefaultHomeUrl(cageId?: CageId): string {
-    if (!this.liveMode) {
-      return MOCK_INSPECT_URL;
+  private isCageUsingMockProxy(cage?: ManagedCage): boolean {
+    if (!cage) {
+      return !this.liveMode;
     }
-    const cage = cageId ? this.cages.get(cageId) : this.cages.get(this.activeCageId);
-    if (cage?.profile.startUrl) {
-      return cage.profile.startUrl;
+    if (typeof cage.lastPreflight?.isMock === 'boolean') {
+      return cage.lastPreflight.isMock;
     }
-    return 'https://browserleaks.com/ip';
+    return cage.profile.proxy.protocol === 'mock';
   }
 
-  private resolveInitialActivationUrl(profile: CageProfileDTO, explicitUrl?: string): string {
-    if (explicitUrl) {
-      return explicitUrl;
+  private resolveRealStartUrl(profile: CageProfileDTO): string {
+    const candidate = profile.startUrl?.trim() ?? '';
+    if (candidate && !candidate.toLowerCase().includes('whoami.cage.test')) {
+      return candidate;
     }
-    if (!this.liveMode) {
-      // In offline mock mode, external https URLs cannot resolve over offline mock SOCKS5;
-      // fall back to built-in self-test page unless user configured an offline whoami.cage.test URL.
-      if (profile.startUrl && profile.startUrl.includes('whoami.cage.test')) {
-        return profile.startUrl;
+    return (
+      getRegionPreset(profile.countryCode)?.defaultStartUrl || DEFAULT_NURTURE_START_URL
+    );
+  }
+
+  public getDefaultHomeUrl(cageId?: CageId): string {
+    const cage = cageId ? this.cages.get(cageId) : this.cages.get(this.activeCageId);
+    if (this.isCageUsingMockProxy(cage)) {
+      if (cage?.profile.startUrl?.toLowerCase().includes('whoami.cage.test')) {
+        return cage.profile.startUrl;
       }
       return MOCK_INSPECT_URL;
     }
-    return profile.startUrl || 'https://gemini.google.com/app';
+    if (cage) {
+      return this.resolveRealStartUrl(cage.profile);
+    }
+    return DEFAULT_NURTURE_START_URL;
+  }
+
+  private resolveInitialActivationUrl(cage: ManagedCage, explicitUrl?: string): string {
+    if (explicitUrl) {
+      return explicitUrl;
+    }
+    if (this.isCageUsingMockProxy(cage)) {
+      if (cage.profile.startUrl && cage.profile.startUrl.toLowerCase().includes('whoami.cage.test')) {
+        return cage.profile.startUrl;
+      }
+      return MOCK_INSPECT_URL;
+    }
+    return this.resolveRealStartUrl(cage.profile);
   }
 
   public async initializeAllCages(initialUrl?: string): Promise<void> {
@@ -251,6 +276,11 @@ export class CageBrowserManager {
         enforce_kill_switch: true
       });
 
+      // Guard against concurrent profile deletion while preflight RPC was in-flight.
+      if (!this.cages.has(cageId)) {
+        return preflight;
+      }
+
       if (
         preflight.blocked ||
         !preflight.ok ||
@@ -274,7 +304,7 @@ export class CageBrowserManager {
       await this.lockCageSessionWithUpstream(cage, upstreamProxy);
 
       if (cage.tabs.length === 0) {
-        const openUrl = this.resolveInitialActivationUrl(cage.profile, targetUrl);
+        const openUrl = this.resolveInitialActivationUrl(cage, targetUrl);
         await this.createTabInternal(cage, openUrl, true);
       } else if (targetUrl) {
         await this.navigateActiveTab(targetUrl, cageId);
@@ -505,7 +535,10 @@ export class CageBrowserManager {
     return updated;
   }
 
-  public async deleteCageProfile(cageId: CageId): Promise<boolean> {
+  public async deleteCageProfile(
+    cageId: CageId,
+    options: { autoActivateNext?: boolean } = { autoActivateNext: true }
+  ): Promise<boolean> {
     const cage = this.cages.get(cageId);
     if (cage) {
       this.teardownCageTabs(cage);
@@ -528,7 +561,11 @@ export class CageBrowserManager {
         const nextActive = this.cages.get(this.activeCageId);
         if (nextActive && nextActive.preflightStatus === 'passed') {
           this.mountActiveTabView();
-        } else if (nextActive && nextActive.preflightStatus === 'idle') {
+        } else if (
+          options.autoActivateNext &&
+          nextActive &&
+          nextActive.preflightStatus === 'idle'
+        ) {
           void this.activateCage(this.activeCageId);
         }
       }

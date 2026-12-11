@@ -567,6 +567,10 @@ async function bootstrap(): Promise<void> {
   await mainWindow.loadFile(rendererHtmlPath);
 
   if (cliOptions.verifyStep14) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
     const report = await runStep14Verification({
       mainWindow,
       engineClient,

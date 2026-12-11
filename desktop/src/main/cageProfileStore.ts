@@ -460,13 +460,21 @@ export class CageProfileStore {
             ? buildAcceptLanguage(nextLocale)
             : current.acceptLanguage;
 
-    const nextStartUrl =
+    let nextStartUrl =
       input.startUrl !== undefined ? input.startUrl.trim() || current.startUrl : current.startUrl;
 
     let nextProxy: StoredCageProfileProxy = { ...current.proxy };
     if (input.proxy) {
       const parsedProxy = parseProxyConfigInput(input.proxy);
       let hasPassword = current.proxy.hasPassword;
+
+      if (
+        parsedProxy.protocol !== 'mock' &&
+        nextStartUrl.toLowerCase().includes('whoami.cage.test') &&
+        input.startUrl === undefined
+      ) {
+        nextStartUrl = regionPreset?.defaultStartUrl ?? DEFAULT_NURTURE_START_URL;
+      }
 
       if (parsedProxy.protocol === 'mock' || parsedProxy.clearPassword) {
         await this.keychainStore.deleteProxyPassword(current.id);

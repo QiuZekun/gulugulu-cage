@@ -499,8 +499,10 @@ final class EngineHostController {
     // MARK: - Cage Gateway & NetNS Handlers
 
     private func resolveUpstreamProxyURL(cageID: String, params: [String: Any]) throws -> (rawURL: String, isMock: Bool) {
-        if let explicitURL = params["upstream_proxy"] as? String, !explicitURL.isEmpty {
-            let lower = explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let explicitURL = params["upstream_proxy"] as? String,
+           !explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = explicitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
             if lower == "mock://in" {
                 guard let srvA = mockServerA else {
                     throw EngineHostRPCError.invalidParams("mock://in is only available when --mock-proxies is enabled")
@@ -513,7 +515,15 @@ final class EngineHostController {
                 }
                 return (srvB.socks5URLString, true)
             }
-            return (explicitURL, options.mockProxies)
+            if let srvA = mockServerA, trimmed.caseInsensitiveCompare(srvA.socks5URLString) == .orderedSame {
+                return (srvA.socks5URLString, true)
+            }
+            if let srvB = mockServerB, trimmed.caseInsensitiveCompare(srvB.socks5URLString) == .orderedSame {
+                return (srvB.socks5URLString, true)
+            }
+            // Any other explicit external socks5:// or http:// proxy is NEVER treated as mock,
+            // even when gulugulu-engine-host was started with --mock-proxies!
+            return (trimmed, false)
         } else if options.mockProxies {
             let mockRegion = (params["mock_region"] as? String)?.uppercased()
             if mockRegion == "US" || (mockRegion == nil && cageID == "cage-b") {

@@ -244,6 +244,12 @@ export function App(): React.JSX.Element {
       const shouldUpdateName =
         prev.mode === 'create' &&
         (prev.name.endsWith('养号笼') || prev.name.trim() === '');
+      const nextStartUrl =
+        prev.protocol !== 'mock'
+          ? prev.startUrl && !prev.startUrl.toLowerCase().includes('whoami.cage.test')
+            ? prev.startUrl
+            : preset.defaultStartUrl || DEFAULT_NURTURE_START_URL
+          : prev.startUrl || MOCK_INSPECT_URL;
       return {
         ...prev,
         countryCode: preset.countryCode,
@@ -253,10 +259,7 @@ export function App(): React.JSX.Element {
         timezone: preset.defaultTimezone,
         locale: preset.locale,
         acceptLanguage: preset.acceptLanguage,
-        startUrl:
-          state?.liveMode
-            ? preset.defaultStartUrl || DEFAULT_NURTURE_START_URL
-            : prev.startUrl || MOCK_INSPECT_URL,
+        startUrl: nextStartUrl,
         mockRegion: nextMockRegion
       };
     });
@@ -400,6 +403,16 @@ export function App(): React.JSX.Element {
   const activePresetMeta = modalForm ? getRegionPreset(modalForm.countryCode) : undefined;
   const cageIds = state?.cageOrder ?? [];
   const isBrowserActive = activeCage?.preflightStatus === 'passed';
+  const isActiveCageMock = activeCage
+    ? typeof activeCage.lastPreflight?.isMock === 'boolean'
+      ? activeCage.lastPreflight.isMock
+      : activeCage.profile.proxy.protocol === 'mock'
+    : !state?.liveMode;
+  const activeModeBadgeLabel = !isActiveCageMock
+    ? activeCage
+      ? `LIVE PROXY · ${activeCage.profile.proxy.protocol.toUpperCase()}`
+      : 'LIVE PROXY'
+    : 'OFFLINE MOCK';
 
   return (
     <div className="workbench-shell">
@@ -408,8 +421,16 @@ export function App(): React.JSX.Element {
         <div className="titlebar-row">
           <div className="titlebar-left">
             <span className="brand-title">Gulugulu Cage</span>
-            <span className={`mode-badge ${state?.liveMode ? 'live' : 'mock'}`}>
-              {state?.liveMode ? 'LIVE PROXY' : 'OFFLINE MOCK'}
+            <span
+              data-testid="active-cage-mode-badge"
+              className={`mode-badge ${!isActiveCageMock ? 'live' : 'mock'}`}
+              title={
+                !isActiveCageMock
+                  ? '当前笼子已绑定真实外部代理（走真实公网 GeoIP 预检与真实启动页）'
+                  : '当前笼子使用内置离线回环 Mock 代理（0 外网连接）'
+              }
+            >
+              {activeModeBadgeLabel}
             </span>
           </div>
 
@@ -692,7 +713,7 @@ export function App(): React.JSX.Element {
               </button>
             ))}
 
-            {!state?.liveMode && (
+            {isActiveCageMock && (
               <>
                 <span className="bookmarks-divider" />
                 <button
@@ -1113,10 +1134,32 @@ export function App(): React.JSX.Element {
                       className="form-select"
                       value={modalForm.protocol}
                       onChange={(e) => {
+                        const nextProto = e.target.value as ProxyProtocol;
                         setModalProbeResult(null);
-                        setModalForm({
-                          ...modalForm,
-                          protocol: e.target.value as ProxyProtocol
+                        setModalForm((prev) => {
+                          if (!prev) {
+                            return prev;
+                          }
+                          const presetDefaultUrl =
+                            getRegionPreset(prev.countryCode)?.defaultStartUrl ||
+                            DEFAULT_NURTURE_START_URL;
+                          let nextStartUrl = prev.startUrl;
+                          if (
+                            nextProto !== 'mock' &&
+                            prev.startUrl.toLowerCase().includes('whoami.cage.test')
+                          ) {
+                            nextStartUrl = presetDefaultUrl;
+                          } else if (
+                            nextProto === 'mock' &&
+                            (!prev.startUrl || prev.startUrl === presetDefaultUrl)
+                          ) {
+                            nextStartUrl = MOCK_INSPECT_URL;
+                          }
+                          return {
+                            ...prev,
+                            protocol: nextProto,
+                            startUrl: nextStartUrl
+                          };
                         });
                       }}
                     >

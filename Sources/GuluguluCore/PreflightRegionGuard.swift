@@ -14,6 +14,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
     public let cageID: String
     public let ok: Bool
     public let blocked: Bool
+    public let isMock: Bool
     public let code: PreflightResultCode
     public let expectedCountry: String
     public let actualCountry: String?
@@ -32,6 +33,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         cageID: String,
         ok: Bool,
         blocked: Bool,
+        isMock: Bool = false,
         code: PreflightResultCode,
         expectedCountry: String,
         actualCountry: String?,
@@ -49,6 +51,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         self.cageID = cageID
         self.ok = ok
         self.blocked = blocked
+        self.isMock = isMock
         self.code = code
         self.expectedCountry = expectedCountry
         self.actualCountry = actualCountry
@@ -68,6 +71,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         case cageID = "cage_id"
         case ok
         case blocked
+        case isMock = "is_mock"
         case code
         case expectedCountry = "expected_country"
         case actualCountry = "actual_country"
@@ -138,6 +142,7 @@ public enum PreflightRegionGuard {
                 cageID: cageID,
                 ok: false,
                 blocked: true,
+                isMock: mockMode,
                 code: .invalidProxyConfig,
                 expectedCountry: cleanExpected,
                 actualCountry: nil,
@@ -162,6 +167,7 @@ public enum PreflightRegionGuard {
                 cageID: cageID,
                 ok: false,
                 blocked: true,
+                isMock: mockMode,
                 code: .invalidProxyConfig,
                 expectedCountry: cleanExpected,
                 actualCountry: nil,
@@ -188,9 +194,16 @@ public enum PreflightRegionGuard {
         }
 
         let clampedTimeoutMs = max(800, min(timeoutMs, 20_000))
+        let overallDeadline = ContinuousClock.now.advanced(by: .milliseconds(clampedTimeoutMs + 2500))
+        let perSourceTimeoutMs = candidateURLs.count > 1
+            ? max(1500, min(4000, clampedTimeoutMs / 2))
+            : clampedTimeoutMs
         var lastProbeErrorDescription = "All GeoIP probe endpoints failed"
 
         for rawProbeURL in candidateURLs {
+            if ContinuousClock.now >= overallDeadline {
+                break
+            }
             guard let target = parseTargetURL(rawProbeURL) else {
                 lastProbeErrorDescription = "Malformed probe URL '\(rawProbeURL)'"
                 continue
@@ -203,13 +216,13 @@ public enum PreflightRegionGuard {
                     bodyData = try fetchHTTPSViaProxyOnly(
                         target: target,
                         upstream: upstream,
-                        timeoutMs: clampedTimeoutMs
+                        timeoutMs: perSourceTimeoutMs
                     )
                 } else {
                     bodyData = try fetchHTTPViaProxyOnly(
                         target: target,
                         upstream: upstream,
-                        timeoutMs: clampedTimeoutMs
+                        timeoutMs: perSourceTimeoutMs
                     )
                 }
 
@@ -228,6 +241,7 @@ public enum PreflightRegionGuard {
                         cageID: cageID,
                         ok: false,
                         blocked: true,
+                        isMock: mockMode,
                         code: .countryMismatch,
                         expectedCountry: cleanExpected,
                         actualCountry: geo.country,
@@ -248,6 +262,7 @@ public enum PreflightRegionGuard {
                     cageID: cageID,
                     ok: true,
                     blocked: false,
+                    isMock: mockMode,
                     code: .ok,
                     expectedCountry: cleanExpected,
                     actualCountry: geo.country,
@@ -267,6 +282,7 @@ public enum PreflightRegionGuard {
                     cageID: cageID,
                     ok: false,
                     blocked: true,
+                    isMock: mockMode,
                     code: .proxyAuthFailed,
                     expectedCountry: cleanExpected,
                     actualCountry: nil,
@@ -286,6 +302,7 @@ public enum PreflightRegionGuard {
                     cageID: cageID,
                     ok: false,
                     blocked: true,
+                    isMock: mockMode,
                     code: .proxyUnreachable,
                     expectedCountry: cleanExpected,
                     actualCountry: nil,
@@ -313,6 +330,7 @@ public enum PreflightRegionGuard {
             cageID: cageID,
             ok: false,
             blocked: true,
+            isMock: mockMode,
             code: .probeFailed,
             expectedCountry: cleanExpected,
             actualCountry: nil,
@@ -464,7 +482,7 @@ public enum PreflightRegionGuard {
         let relay = try EphemeralLoopbackConnectRelay(upstream: upstream, timeoutMs: timeoutMs)
         defer { relay.stop() }
 
-        let timeoutSec = max(2, (timeoutMs + 999) / 1000)
+        let timeoutSec = max(2, min(5, (timeoutMs + 999) / 1000))
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         proc.environment = ["PATH": "/usr/bin:/bin"]
@@ -475,7 +493,7 @@ public enum PreflightRegionGuard {
             "--location",
             "--max-redirs", "2",
             "--connect-timeout", "\(timeoutSec)",
-            "--max-time", "\(timeoutSec + 2)",
+            "--max-time", "\(timeoutSec + 1)",
             "--noproxy", "",
             "--proxy", "http://127.0.0.1:\(relay.boundPort)",
             "--user-agent", "curl/8.7.1",

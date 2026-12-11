@@ -79,7 +79,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> [2/5] Running Electron --verify-step-1.4 (process-group isolated with timeout guard)..."
-python3 - "${ELECTRON_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${USER_DATA_DIR}" "${KEYCHAIN_DB}" "${REPORT_JSON}" "${RUN_LOG}" "${LIVE_MODE}" <<'PY'
+python3 - "${ELECTRON_MACHO}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${USER_DATA_DIR}" "${KEYCHAIN_DB}" "${REPORT_JSON}" "${RUN_LOG}" "${LIVE_MODE}" <<'PY'
 import os
 import signal
 import subprocess
@@ -130,12 +130,12 @@ with open(run_log, "wb") as log_f:
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         time.sleep(1.0)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         proc.wait()
         with open(run_log, "r", encoding="utf-8", errors="replace") as rf:
@@ -146,7 +146,7 @@ with open(run_log, "wb") as log_f:
     # Reap any lingering helper process in the process group
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 with open(run_log, "r", encoding="utf-8", errors="replace") as rf:
@@ -241,11 +241,11 @@ if deleted_check.returncode == 0:
     sys.exit(1)
 
 active_check = subprocess.run(
-    ["/usr/bin/security", "find-generic-password", "-s", svc, "-a", "cage-in-verify", keychain_db],
+    ["/usr/bin/security", "find-generic-password", "-s", svc, "-a", "cage-sg-live-proxy", keychain_db],
     capture_output=True,
 )
 if active_check.returncode != 0:
-    print("FAIL: Expected active profile 'cage-in-verify' entry in macOS Keychain!", file=sys.stderr)
+    print("FAIL: Expected active profile 'cage-sg-live-proxy' entry in macOS Keychain!", file=sys.stderr)
     sys.exit(1)
 
 # 3. Verify daemon exited cleanly and Unix Domain Socket was cleaned up
@@ -277,6 +277,7 @@ ck = r["crudAndKeychain"]
 cm = r["countryMismatchBreaker"]
 ub = r["unreachableBreaker"]
 ab = r["authFailedBreaker"]
+ep = r["externalProxyUnderMockDaemon"]
 gr = r["greenLightRecovery"]
 
 print("----------------------------------------------------------------------")
@@ -290,6 +291,8 @@ print(f"                           Red Circuit-Breaker DOM={cm['rendererCircuitB
 print(f"                           Target business page requests delta = {cm['targetBusinessRequestsDelta']} (MUST BE 0) | Proxy /json probe delta = {cm['preflightProbeRequestsDelta']}")
 print(f"  PROXY_UNREACHABLE Guard: blocked={ub['blocked']} | code={ub['code']} | DOM={ub['rendererDomCode']} | directEscapeHits={ub['directEscapeHits']} (MUST BE 0)")
 print(f"  PROXY_AUTH_FAILED Guard: blocked={ab['blocked']} | code={ab['code']}")
+print(f"  Non-Mock Proxy Fix     : --mock-proxies daemon -> isMock={ep['isMockFlag']} | wireTarget={ep['observedConnectTargets'][0]} (noWhoami={ep['neverProbedWhoamiMock']}) | KeychainAuth={ep['rfc1929KeychainAuthVerified']}")
+print(f"                           Real-proxy startUrl={ep['resolvedDefaultHomeUrl']} | UI badge real='{ep['rendererModeBadgeForRealCage']}' vs mock='{ep['rendererModeBadgeForMockCage']}'")
 print(f"  Green-Light Recovery   : Fix IN proxy -> code={gr['indiaPreflight']['code']} ({gr['indiaPreflight']['exitIp']}, {gr['indiaPreflight']['latencyMs']}ms) | mounted={gr['indiaMountedViewOk']}")
 print(f"                           IN WebContentsView: exit={gr['indiaTelemetry']['ip']} ({gr['indiaTelemetry']['country']}) | TZ={gr['indiaTelemetry']['timezone']} | Lang={gr['indiaTelemetry']['language']} | GeoCode={gr['indiaTelemetry']['geolocationErrorCode']} | WebRTC={gr['indiaTelemetry']['webrtcLeakCount']}")
 print(f"                           US East Fine-Tuned: exit={gr['usEastTelemetry']['ip']} ({gr['usEastTelemetry']['country']}) | TZ={gr['usEastTelemetry']['timezone']} | Lang={gr['usEastTelemetry']['language']}")
