@@ -47,7 +47,7 @@
   - 扩展 `CageProxyMultiplexer` 为 **Web + CLI 双端统一零泄漏网关**：为每个激活笼子同时暴露**宿主机 `127.0.0.1:<port>` 本地代理网关端口**（供 Electron `WebContentsView` 绑定）与**专属 `vsock` 代理端口**（供 Linux `netns` 内 `hev-socks5-tunnel` 接入），100% 共享同一上游代理隧道、远端 TCP DNS 与物理级 Kill Switch（无任何直连回退分支）。
   - **验收标准**：同一笼子的宿主机本地代理端口与 Linux `netns` 并发请求均 100% 命中同一上游出口 IP 与远端 DNS；触发该笼 Kill Switch 或断开上游代理后，本地代理端口与 `netns` 双端在 < 100ms 内同步 100% 物理断网，0 直连漏包，且不影响其他笼子。
 
-- [ ] **Step 1.3：搭建 Electron + `WebContentsView` 120fps 锁区浏览器内核**
+- [x] **Step 1.3：搭建 Electron + `WebContentsView` 120fps 锁区浏览器内核**
   - 初始化 Electron（Apple Silicon `arm64`，React + TypeScript）主进程与原生 `WebContentsView` 多实例/多标签页管理器，每个账号笼子绑定独立持久化分区 `session.fromPartition('persist:cage-<id>')`。
   - 落实全套「防 Google 归属地漂移」会话锁（先锁后开 Gate-before-Navigate）：
     - `session.setProxy()` 强制绑死 Step 1.2 分配的本笼本地代理网关端口（无 `DIRECT` 回退）；
