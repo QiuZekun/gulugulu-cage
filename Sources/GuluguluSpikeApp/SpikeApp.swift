@@ -217,18 +217,21 @@ struct Step11VerificationReport: Codable, Sendable {
     let configuredCPUCount: Int
     let configuredMemoryMB: UInt64
     let configuredNetworkDevices: Int
+    let configuredGraphicsDevices: Int
+    let configuredBalloonDevices: Int
+    let sourceDigestVerified: Bool
     let manifestVerified: Bool
     let manifest: EngineImageManifest
     let coldBootVsockReadySeconds: Double
-    let coldBootWaylandReadySeconds: Double
     let vsockHandshakeRttMs: Double
     let guestStatus: GuestStatusResponse
-    let waylandReady: EngineWaylandReadyResponse
-    let dynamicResizeOutputs: [GuestSwayOutputInfo]
     let componentAudit: EngineComponentAuditResponse
     let idleHostMemory: HostMemorySample
     let idleGuestMemInfoKB: GuestMemInfoKB
+    let preBalloonHostMemory: HostMemorySample
+    let preBalloonGuestMemInfoKB: GuestMemInfoKB
     let balloonShrinkTargetMB: UInt64
+    let postBalloonHostMemory: HostMemorySample
     let postBalloonGuestMemInfoKB: GuestMemInfoKB
 }
 
@@ -1107,16 +1110,11 @@ enum HeadlessStep03Verifier {
 
 @MainActor
 enum HeadlessStep11Verifier {
-    private static func secondsElapsed(since start: ContinuousClock.Instant) -> Double {
-        let dur = start.duration(to: ContinuousClock.now)
-        return Double(dur.components.seconds)
-            + Double(dur.components.attoseconds) / 1_000_000_000_000_000_000.0
-    }
-
     static func run(options: HeadlessVerifyOptions) async -> Int32 {
         let pid = ProcessInfo.processInfo.processIdentifier
         let engineDir = options.engineDir
             ?? options.repoRoot.appendingPathComponent(".build/engine", isDirectory: true)
+        let engineSrcDir = options.repoRoot.appendingPathComponent("guest-image/engine", isDirectory: true)
         let manifestURL = engineDir.appendingPathComponent("manifest.json")
 
         print("==> [GuluguluEngine] Headless Step 1.1 verification (PID=\(pid), dir=\(engineDir.path))")
@@ -1128,8 +1126,7 @@ enum HeadlessStep11Verifier {
         var vmConfig = EngineVMConfiguration.defaultEngine(
             baseDirectory: options.repoRoot,
             engineDirectory: engineDir,
-            memorySizeMB: requestedMemMB,
-            enableGraphics: true
+            memorySizeMB: requestedMemMB
         )
         if options.verboseBoot {
             vmConfig.kernelCommandLine = "init=/sbin/engine-init console=hvc0 earlycon root=/dev/vda rw noresume init_on_alloc=0 init_on_free=0 loglevel=7 ipv6.disable_ipv6=1"
@@ -1139,15 +1136,17 @@ enum HeadlessStep11Verifier {
         let vsock = VsockControlClient()
 
         do {
-            // 1. Verify manifest.json & SHA-256 digests of all bootable + archive artifacts
+            // 1. Verify manifest.json sourceDigest & SHA-256 digests of bootable + archive artifacts
             let manifest = try EngineImageManifest.load(from: manifestURL)
+            try manifest.verifySourceDigest(in: engineSrcDir)
             let hasArchiveHere = FileManager.default.fileExists(
                 atPath: engineDir.appendingPathComponent(manifest.archive.filename).path
             )
             try manifest.verifyAllArtifacts(in: engineDir, includeArchive: hasArchiveHere)
             print(
                 String(
-                    format: "==> [Manifest] SHA-256 verified (version=%@, kernel=%@, archive=%.2f MiB / %.2f MB)",
+                    format: "==> [Manifest] sourceDigest=%@ & SHA-256 verified (version=%@, kernel=%@, archive=%.2f MiB / %.2f MB)",
+                    String(manifest.sourceDigest.prefix(16)),
                     manifest.imageVersion,
                     manifest.kernelVersion,
                     Double(manifest.archive.sizeBytes) / (1024.0 * 1024.0),
@@ -1156,102 +1155,127 @@ enum HeadlessStep11Verifier {
             )
             fflush(stdout)
 
-            // 2. Build Zero-NAT 4-vCPU / 4096MB Virtio-Balloon + Virtio-GPU formal Engine VM
+            // 2. Build pure headless Zero-NAT + Virtio-Balloon formal Engine VM (enableGraphics == false)
             let vm = try manager.buildVirtualMachine()
             guard manager.configuredNetworkDeviceCount == 0 else {
                 fputs("FAIL: expected 0 VZ network devices (Zero-NAT), found \(manager.configuredNetworkDeviceCount)\n", stderr)
                 return 2
             }
+            guard manager.configuredGraphicsDeviceCount == 0 else {
+                fputs("FAIL: expected 0 VZ graphics devices (pure headless), found \(manager.configuredGraphicsDeviceCount)\n", stderr)
+                return 2
+            }
+            guard manager.configuredMemoryBalloonDeviceCount == 1 else {
+                fputs("FAIL: expected 1 Virtio-Balloon device, found \(manager.configuredMemoryBalloonDeviceCount)\n", stderr)
+                return 2
+            }
 
-            // 3. Cold-boot and measure exact wall-clock time to vsock:5000 AND Wayland (Sway IPC) ready
+            // 3. Cold-boot and measure exact wall-clock time to vsock:5000 ready (target < 1.5s)
             let t0 = try await manager.start()
             let vsockReady = try await vsock.waitUntilReady(on: vm, bootStart: t0, timeoutSeconds: 8.0)
-            let waylandReady = try await vsock.waitWaylandReady(timeoutSeconds: 8.0, on: vm)
-            let coldBootWaylandSec = secondsElapsed(since: t0)
 
             print(
                 String(
-                    format: "==> [ColdBoot] vsock ready in %.3fs -> Wayland (Sway IPC) ready in %.3fs (vCPUs=%d, RAM ceiling=%llu MB, NICs=%d, Sway=%@)",
+                    format: "==> [ColdBoot] Headless vsock:5000 ready in %.3fs (ping RTT=%.2fms, vCPUs=%d, RAM ceiling=%llu MB, NICs=%d, GPUs=%d)",
                     vsockReady.coldBootSeconds,
-                    coldBootWaylandSec,
+                    vsockReady.handshakeRttMs,
                     manager.configuredCPUCount,
                     manager.configuredMemorySizeMB,
                     manager.configuredNetworkDeviceCount,
-                    waylandReady.sway_version ?? "?"
+                    manager.configuredGraphicsDeviceCount
                 )
             )
             fflush(stdout)
 
-            // 4. Sample idle host phys_footprint & guest /proc/meminfo right after Wayland ready
-            try await Task.sleep(for: .milliseconds(200))
+            // 4. Sample idle host phys_footprint & guest /proc/meminfo
+            try await Task.sleep(for: .milliseconds(250))
             let idleStatus = try await vsock.ping(on: vm).value
             let idleHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
             print(
                 String(
-                    format: "==> [Idle] Host phys_footprint=%.2f MB (App=%.2f MB + VZ[pid=%d]=%.2f MB) | Guest MemUsed=%.2f / %.0f MB",
+                    format: "==> [Idle] Host phys_footprint=%.2f MB (App=%.2f MB + VZ[pid=%d]=%.2f MB) | Guest MemUsed=%.2f / %.0f MB (procs=%d)",
                     idleHostMem.totalPhysFootprintMB,
                     idleHostMem.appPhysFootprintMB,
                     idleHostMem.vmServicePID ?? -1,
                     idleHostMem.vmServicePhysFootprintMB,
                     idleStatus.meminfo_kb.memUsedMB,
-                    idleStatus.meminfo_kb.memTotalMB
+                    idleStatus.meminfo_kb.memTotalMB,
+                    idleStatus.user_procs
                 )
             )
             fflush(stdout)
 
-            try await CheckpointSync.sync(name: "1_idle_wayland_ready", dir: options.checkpointDir)
+            try await CheckpointSync.sync(name: "1_idle_ready", dir: options.checkpointDir)
 
-            // 5. Verify Virtual-1 dynamic resolution adaptation across aspect-ratio change (1920x1200 -> 2560x1440)
-            try manager.reconfigurePrimaryDisplay(widthInPixels: 2560, heightInPixels: 1440)
-            var resizedOutputs: [GuestSwayOutputInfo] = waylandReady.outputs ?? []
-            let resizeDeadline = ContinuousClock.now.advanced(by: .milliseconds(2000))
-            while ContinuousClock.now < resizeDeadline {
-                try await Task.sleep(for: .milliseconds(50))
-                resizedOutputs = try await vsock.getDisplayOutputs(on: vm).outputs ?? []
-                if let v1 = resizedOutputs.first(where: { $0.name == "Virtual-1" }),
-                   v1.pixel_width == 2560,
-                   v1.pixel_height == 1440 {
-                    break
-                }
-            }
-            if !(resizedOutputs.first(where: { $0.name == "Virtual-1" }).map({ $0.pixel_width == 2560 && $0.pixel_height == 1440 }) ?? false) {
-                let syncRes = try await vsock.syncDisplayMode(on: vm)
-                resizedOutputs = syncRes.outputs ?? resizedOutputs
-            }
-            if let v1 = resizedOutputs.first(where: { $0.name == "Virtual-1" }) {
-                print("==> [DisplayResize] Virtual-1 dynamically adapted -> \(v1.pixel_width)x\(v1.pixel_height) px (\(v1.logical_width)x\(v1.logical_height) logical @ \(v1.scale)x)")
-                fflush(stdout)
-            }
-
-            // 6. Audit all in-guest runtime components (chromium, fcitx5, fcitx5-pinyin, zh fonts, hev, nft, secctx, cage user, 16k pages, modules)
+            // 5. Audit headless runtime components & verify 0 GUI/IME/DBus/compiler/systemd residue
             let audit = try await vsock.auditEngineComponents(on: vm)
             print(
-                "==> [Audit] \(audit.chromium_version) | fcitx5 \(audit.fcitx5_version) (pinyin=\(audit.fcitx5_pinyin_ready)) | zh_fonts=\(audit.zh_font_count) | pageSize=\(audit.page_size_bytes)B | modules=\(audit.mandatory_modules_checked - audit.missing_modules.count)/\(audit.mandatory_modules_checked)"
+                "==> [Audit] headless=\(audit.headless) | kernel=\(audit.kernel_release) (pageSize=\(audit.page_size_bytes)B) | hev=\(audit.hev_version) | \(audit.nft_version) | forbidden_clean=\(audit.all_forbidden_absent) | modules=\(audit.mandatory_modules_checked - audit.missing_modules.count)/\(audit.mandatory_modules_checked)"
             )
             fflush(stdout)
 
-            // 7. Touch +256 MB, release, and verify Virtio-Balloon shrink on 4096 MB formal Engine VM
-            _ = try await vsock.touchGuestMemory(mb: 256, on: vm)
-            try await Task.sleep(for: .milliseconds(100))
-            let afterRelease = try await vsock.releaseGuestMemory(on: vm)
+            // 6. Touch +280 MB anonymous 16KB pages in Guest and release them inside Guest
+            let burstMB = max(1, options.touchBurstMB)
+            _ = try await vsock.touchGuestMemory(mb: burstMB, on: vm)
+            try await Task.sleep(for: .milliseconds(150))
+            _ = try await vsock.releaseGuestMemory(on: vm)
+            try await Task.sleep(for: .milliseconds(250))
+
+            let preBalloonStatus = try await vsock.ping(on: vm).value
+            let preBalloonHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
+            print(
+                String(
+                    format: "==> [Pre-Balloon] Host phys_footprint=%.2f MB (VZ=%.2f MB) | Guest MemUsed=%.2f / %.0f MB",
+                    preBalloonHostMem.totalPhysFootprintMB,
+                    preBalloonHostMem.vmServicePhysFootprintMB,
+                    preBalloonStatus.meminfo_kb.memUsedMB,
+                    preBalloonStatus.meminfo_kb.memTotalMB
+                )
+            )
+            fflush(stdout)
+
+            try await CheckpointSync.sync(name: "2_pre_balloon", dir: options.checkpointDir)
+
+            // 7. Shrink Virtio-Balloon target to reclaim idle Guest 16KB pages back to macOS XNU
             let balloonTargetMB = min(
                 manager.configuredMemorySizeMB,
-                max(384, UInt64(ceil(afterRelease.meminfo_kb.memUsedMB)) + 160)
+                max(options.shrinkTargetMB, UInt64(ceil(preBalloonStatus.meminfo_kb.memUsedMB)) + 128)
             )
-            try manager.setBalloonTargetMemory(megabytes: balloonTargetMB)
             let expectedBalloonReserveMB = Double(
                 manager.configuredMemorySizeMB > balloonTargetMB
                     ? manager.configuredMemorySizeMB - balloonTargetMB
                     : 0
             )
-            var postBalloonGuest = afterRelease.meminfo_kb
+            try manager.setBalloonTargetMemory(megabytes: balloonTargetMB)
+
+            var postBalloonHostMem = preBalloonHostMem
+            var postBalloonStatus = preBalloonStatus
             for _ in 0..<25 {
-                try await Task.sleep(for: .milliseconds(80))
-                postBalloonGuest = try await vsock.ping(on: vm).value.meminfo_kb
-                if postBalloonGuest.memUsedMB >= expectedBalloonReserveMB * 0.85 {
+                try await Task.sleep(for: .milliseconds(100))
+                postBalloonStatus = try await vsock.ping(on: vm).value
+                postBalloonHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
+                if postBalloonStatus.meminfo_kb.memUsedMB >= expectedBalloonReserveMB * 0.85 + 30.0 {
                     break
                 }
             }
+            try await Task.sleep(for: .milliseconds(250))
+            postBalloonStatus = try await vsock.ping(on: vm).value
+            postBalloonHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
+
+            print(
+                String(
+                    format: "==> [Post-Balloon -> %llu MB] Host phys_footprint=%.2f MB (VZ=%.2f MB) | Guest MemUsed=%.2f / %.0f MB (Balloon reserved ~%.0f MB)",
+                    balloonTargetMB,
+                    postBalloonHostMem.totalPhysFootprintMB,
+                    postBalloonHostMem.vmServicePhysFootprintMB,
+                    postBalloonStatus.meminfo_kb.memUsedMB,
+                    postBalloonStatus.meminfo_kb.memTotalMB,
+                    max(0.0, postBalloonStatus.meminfo_kb.memUsedMB - preBalloonStatus.meminfo_kb.memUsedMB)
+                )
+            )
+            fflush(stdout)
+
+            try await CheckpointSync.sync(name: "3_post_balloon", dir: options.checkpointDir)
 
             let report = Step11VerificationReport(
                 pid: pid,
@@ -1260,19 +1284,22 @@ enum HeadlessStep11Verifier {
                 configuredCPUCount: manager.configuredCPUCount,
                 configuredMemoryMB: manager.configuredMemorySizeMB,
                 configuredNetworkDevices: manager.configuredNetworkDeviceCount,
+                configuredGraphicsDevices: manager.configuredGraphicsDeviceCount,
+                configuredBalloonDevices: manager.configuredMemoryBalloonDeviceCount,
+                sourceDigestVerified: true,
                 manifestVerified: true,
                 manifest: manifest,
                 coldBootVsockReadySeconds: vsockReady.coldBootSeconds,
-                coldBootWaylandReadySeconds: coldBootWaylandSec,
                 vsockHandshakeRttMs: vsockReady.handshakeRttMs,
                 guestStatus: idleStatus,
-                waylandReady: waylandReady,
-                dynamicResizeOutputs: resizedOutputs,
                 componentAudit: audit,
                 idleHostMemory: idleHostMem,
                 idleGuestMemInfoKB: idleStatus.meminfo_kb,
+                preBalloonHostMemory: preBalloonHostMem,
+                preBalloonGuestMemInfoKB: preBalloonStatus.meminfo_kb,
                 balloonShrinkTargetMB: balloonTargetMB,
-                postBalloonGuestMemInfoKB: postBalloonGuest
+                postBalloonHostMemory: postBalloonHostMem,
+                postBalloonGuestMemInfoKB: postBalloonStatus.meminfo_kb
             )
 
             if let reportURL = options.reportJSONPath {

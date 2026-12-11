@@ -16,25 +16,8 @@ GUEST_SOURCES := \
 	guest-image/spike/overlay/etc/chromium/policies/managed/spike_lock.json
 
 ENGINE_DIR := .build/engine
-ENGINE_ARTIFACTS := \
-	$(ENGINE_DIR)/vmlinuz \
-	$(ENGINE_DIR)/initrd.img \
-	$(ENGINE_DIR)/rootfs.ext4 \
-	$(ENGINE_DIR)/gulugulu-engine-arm64.tar.zst \
-	$(ENGINE_DIR)/manifest.json
-ENGINE_SOURCES := \
-	guest-image/engine/Dockerfile \
-	guest-image/engine/build-engine-image.sh \
-	guest-image/engine/src/cage-wl-secctx.c \
-	guest-image/engine/overlay/sbin/engine-init \
-	guest-image/engine/overlay/usr/local/bin/gulugulu-engined \
-	guest-image/engine/overlay/etc/profile.d/gulugulu-wayland-ime.sh \
-	guest-image/engine/overlay/etc/sway/config \
-	guest-image/engine/overlay/etc/skel/.config/fcitx5/profile \
-	guest-image/engine/overlay/etc/skel/.config/fcitx5/config \
-	guest-image/engine/overlay/etc/chromium/policies/managed/gulugulu_lock.json
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine build-app sign run run-spike verify-0.1 verify-0.2 verify-0.3 verify-1.1 clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app sign run run-spike verify-0.1 verify-0.2 verify-0.3 verify-1.1 clean clean-all
 
 all: ensure-guest build-app
 
@@ -49,10 +32,11 @@ ensure-guest: $(GUEST_ARTIFACTS)
 build-engine:
 	./guest-image/engine/build-engine-image.sh $(ENGINE_DIR)
 
-$(ENGINE_ARTIFACTS): $(ENGINE_SOURCES)
-	./guest-image/engine/build-engine-image.sh $(ENGINE_DIR)
+check-engine-cache:
+	./guest-image/engine/build-engine-image.sh --check-cache $(ENGINE_DIR)
 
-ensure-engine: $(ENGINE_ARTIFACTS)
+ensure-engine:
+	./guest-image/engine/build-engine-image.sh --ensure $(ENGINE_DIR)
 
 build-app:
 	swift build -c release --product $(APP_NAME)

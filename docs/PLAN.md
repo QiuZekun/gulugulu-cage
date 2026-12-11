@@ -37,7 +37,7 @@
 
 > **交付价值**：做完这一阶段，**你当天就可以在 120fps Metal 硬件加速 + Mac 原生输入法的丝滑体验下，把真实的印度/美国 Google 账号安全登进去日常刷 `gemini.google.com` 稳定养号了**，多开内存比 `Claude-Cage` 省 70%+！
 
-- [ ] **Step 1.1：将 `gulugulu-engine` 瘦身为纯无头 CLI 底座镜像并修复 `Makefile` 镜像缓存校验**
+- [x] **Step 1.1：将 `gulugulu-engine` 瘦身为纯无头 CLI 底座镜像并修复 `Makefile` 镜像缓存校验**
   - 重构 `guest-image/engine/` 构建流水线：彻底移除 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk`、`cage-wl-secctx` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、无 `systemd` 极简 PID 1、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 与核心系统工具。
   - 修复 `Makefile` 与校验脚本中的引擎镜像缓存判定逻辑：改为基于 `manifest.json`（校验源码摘要与产物 `SHA-256` 完整性）判断缓存有效性，而非依赖容易因 `git checkout` 失真的文件 `mtime`（`-nt` / Make 时间戳比较）触发不必要重编。
   - **验收标准**：`gulugulu-engine-arm64.tar.zst` 体积从 ~402MB 暴瘦至 **~80–120MB**；无头微内核冷启动至 `vsock` RPC 就绪耗时 **< 1.5s**，宿主机空载 `phys_footprint` 稳定在 **~200MB**；重复执行 `make verify-1.1` 在 `manifest.json` 校验通过时秒级命中缓存不重编。

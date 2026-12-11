@@ -20,6 +20,7 @@ public struct GuestMemInfoKB: Sendable, Codable, Equatable {
 public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let ok: Bool
     public let pong: Bool?
+    public let headless: Bool?
     public let kernel: String
     public let arch: String
     public let uptime_s: Double
@@ -286,50 +287,24 @@ public struct GuestGUIProbeResponse: Sendable, Codable, Equatable {
     public let cages: [GuestGUICageProbeReport]?
 }
 
-public struct EngineWaylandReadyResponse: Sendable, Codable, Equatable {
-    public let ok: Bool
-    public let wayland_ready: Bool
-    public let error: String?
-    public let sway_version: String?
-    public let wayland_socket: String?
-    public let sway_ipc_socket: String?
-    public let wp_security_context_v1: Bool?
-    public let seatd_pid: Int?
-    public let sway_pid: Int?
-    public let wayland_ready_uptime_s: Double?
-    public let outputs: [GuestSwayOutputInfo]?
-}
-
-public struct EngineDisplayOutputsResponse: Sendable, Codable, Equatable {
-    public let ok: Bool
-    public let error: String?
-    public let preferred: String?
-    public let mode_cmd: String?
-    public let outputs: [GuestSwayOutputInfo]?
-}
-
 public struct EngineComponentAuditResponse: Sendable, Codable, Equatable {
     public let ok: Bool
     public let error: String?
+    public let headless: Bool
     public let kernel_release: String
     public let page_size_bytes: Int
     public let pid1_comm: String
     public let systemd_absent_as_pid1: Bool
     public let compiler_toolchain_absent: Bool
-    public let chromium_version: String
-    public let fcitx5_version: String
-    public let fcitx5_pinyin_ready: Bool
-    public let ime_env_configured: Bool
-    public let pinyin_profile_seeded: Bool
-    public let zh_font_count: Int
-    public let zh_font_families: [String]
-    public let liberation_fonts_present: Bool
-    public let noto_serif_cjk_pruned: Bool
+    public let forbidden_absent: [String: Bool]
+    public let all_forbidden_absent: Bool
     public let executables: [String: Bool]
     public let nft_version: String
     public let hev_version: String
-    public let sway_version: String
-    public let xwayland_disabled: Bool
+    public let curl_version: String
+    public let python_version: String
+    public let tzdata_ready: Bool
+    public let ca_certificates_ready: Bool
     public let cage_user_ready: Bool
     public let cage_unprivileged_userns_ok: Bool
     public let bind_mount_targets_regular: Bool
@@ -683,45 +658,6 @@ public final class VsockControlClient {
         ).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "cage_security_probe failed")
-        }
-        return res
-    }
-
-    public func waitWaylandReady(
-        timeoutSeconds: Double = 6.0,
-        on vm: VZVirtualMachine
-    ) async throws -> EngineWaylandReadyResponse {
-        let res = try await request(
-            ["cmd": "wait_wayland_ready", "timeout_s": timeoutSeconds],
-            on: vm,
-            as: EngineWaylandReadyResponse.self
-        ).value
-        if !res.ok || !res.wayland_ready {
-            throw VsockControlError.guestError(res.error ?? "wait_wayland_ready failed")
-        }
-        return res
-    }
-
-    public func getDisplayOutputs(on vm: VZVirtualMachine) async throws -> EngineDisplayOutputsResponse {
-        let res = try await request(
-            ["cmd": "get_display_outputs"],
-            on: vm,
-            as: EngineDisplayOutputsResponse.self
-        ).value
-        if !res.ok {
-            throw VsockControlError.guestError(res.error ?? "get_display_outputs failed")
-        }
-        return res
-    }
-
-    public func syncDisplayMode(on vm: VZVirtualMachine) async throws -> EngineDisplayOutputsResponse {
-        let res = try await request(
-            ["cmd": "sync_display_mode"],
-            on: vm,
-            as: EngineDisplayOutputsResponse.self
-        ).value
-        if !res.ok {
-            throw VsockControlError.guestError(res.error ?? "sync_display_mode failed")
         }
         return res
     }
