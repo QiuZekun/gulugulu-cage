@@ -69,6 +69,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fcitx5-frontend-gtk3 \
         fcitx5-frontend-gtk4 \
         dbus-daemon \
+        wtype \
+        wl-clipboard \
     && rm -f /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc \
     && fc-cache -f \
     && apt-get clean \
@@ -118,6 +120,7 @@ COPY overlay/etc/profile.d/gulugulu-wayland-ime.sh /etc/profile.d/gulugulu-wayla
 COPY overlay/etc/sway/config /etc/sway/config
 COPY overlay/etc/skel/.config/fcitx5/profile /etc/skel/.config/fcitx5/profile
 COPY overlay/etc/skel/.config/fcitx5/config /etc/skel/.config/fcitx5/config
+COPY overlay/etc/skel/.config/fcitx5/conf/classicui.conf /etc/skel/.config/fcitx5/conf/classicui.conf
 COPY overlay/etc/chromium/policies/managed/gulugulu_lock.json /etc/chromium/policies/managed/gulugulu_lock.json
 
 RUN chmod 0755 \
@@ -131,15 +134,21 @@ RUN chmod 0755 \
         /etc/chromium/policies/managed \
         /etc/skel/.config \
         /etc/skel/.config/fcitx5 \
+        /etc/skel/.config/fcitx5/conf \
     && chmod 0644 \
         /etc/profile.d/gulugulu-wayland-ime.sh \
         /etc/sway/config \
         /etc/skel/.config/fcitx5/profile \
         /etc/skel/.config/fcitx5/config \
+        /etc/skel/.config/fcitx5/conf/classicui.conf \
         /etc/chromium/policies/managed/gulugulu_lock.json \
-    && mkdir -p /home/cage/.config/fcitx5 \
+    && mkdir -p /home/cage/.config/fcitx5/conf /root/.config/fcitx5/conf \
     && cp /etc/skel/.config/fcitx5/profile /home/cage/.config/fcitx5/profile \
     && cp /etc/skel/.config/fcitx5/config /home/cage/.config/fcitx5/config \
+    && cp /etc/skel/.config/fcitx5/conf/classicui.conf /home/cage/.config/fcitx5/conf/classicui.conf \
+    && cp /etc/skel/.config/fcitx5/profile /root/.config/fcitx5/profile \
+    && cp /etc/skel/.config/fcitx5/config /root/.config/fcitx5/config \
+    && cp /etc/skel/.config/fcitx5/conf/classicui.conf /root/.config/fcitx5/conf/classicui.conf \
     && chown -R 1000:1000 /home/cage/.config \
     && printf '%s\n' \
         'XDG_SESSION_TYPE=wayland' \
@@ -165,6 +174,7 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
         xhci_hcd \
         usbhid \
         hid_generic \
+        uinput \
         nf_tables \
         nf_conntrack \
         nft_ct \
@@ -177,6 +187,10 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && test -f /usr/lib/aarch64-linux-gnu/fcitx5/libpinyin.so \
     && test -f /usr/lib/aarch64-linux-gnu/fcitx5/libwaylandim.so \
     && test -f /usr/share/fcitx5/inputmethod/pinyin.conf \
+    && test -x /usr/bin/wtype \
+    && test -x /usr/bin/wl-copy \
+    && test -x /usr/bin/fcitx5-remote \
+    && python3 -c "import json; d=json.load(open('/etc/chromium/policies/managed/gulugulu_lock.json')); assert d['DefaultGeolocationSetting']==2 and d['QuicAllowed'] is False and d['DnsOverHttpsMode']=='off' and d['BookmarkBarEnabled'] is True and len([b for b in d['ManagedBookmarks'] if 'url' in b])==4" \
     && test -n "$(fc-list :lang=zh)" \
     && test -f /usr/share/zoneinfo/Asia/Kolkata \
     && test -f /usr/share/zoneinfo/America/Los_Angeles \

@@ -28,7 +28,8 @@ modprobe -a \
     xhci_pci \
     xhci_hcd \
     usbhid \
-    hid_generic || true
+    hid_generic \
+    uinput || true
 
 # Lock down AF_VSOCK cross-namespace isolation (Linux 6.12+)
 if [ -w /proc/sys/net/vsock/ns_mode ]; then

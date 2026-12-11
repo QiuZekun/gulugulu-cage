@@ -7,10 +7,31 @@ EnumerateBackwardKeys=
 EnumerateSkipFirst=False
 
 [Hotkey/TriggerKeys]
-0=Control+space
+0=Super+space
+1=Control+space
+2=Zenkaku_Hankaku
+3=Hangul
+
+[Hotkey/AltTriggerKeys]
+0=Shift_L
+
+[Hotkey/PrevPage]
+0=Up
+1=minus
+
+[Hotkey/NextPage]
+0=Down
+1=equal
+
+[Hotkey/PrevCandidate]
+0=Shift+Tab
+
+[Hotkey/NextCandidate]
+0=Tab
 
 [Behavior]
 ActiveByDefault=False
+resetStateWhenFocusIn=No
 ShareInputState=No
 PreeditEnabledByDefault=True
 ShowInputMethodInformation=True
@@ -18,3 +39,5 @@ showInputMethodInformationWhenFocusIn=False
 CompactInputMethodInformation=True
 ShowFirstInputMethodInformation=True
 DefaultPageSize=7
+OverrideXkbOption=False
+PreloadInputMethod=True

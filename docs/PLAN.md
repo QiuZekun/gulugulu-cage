@@ -32,7 +32,7 @@
   - 在 `guest-image/` 下编写自动化构建脚本，裁剪精简版 Debian Minimal `arm64`（剔除所有冗余后台服务），预装轻量 Wayland 合成器、Chromium、中文字体、`fcitx5-pinyin` 中文输入法及基础运行库，使用 `zstd` 压缩控制在 ~350-450MB。
   - **验收标准**：脚本可一键产出标准引擎镜像，冷启动至 Wayland 就绪耗时 < 4 秒。
 
-- [ ] **Step 1.2：固化 Chromium「防 Google 归属地漂移」托管策略与 Mac 键位映射**
+- [x] **Step 1.2：固化 Chromium「防 Google 归属地漂移」托管策略与 Mac 键位映射**
   - 配置 `/etc/chromium/policies/managed/gulugulu_lock.json`：全局禁止 HTML5 `Geolocation`、锁定 WebRTC `disable_non_proxied_udp`、预置顶栏书签（`Gemini`、`AI Studio`、`查账号归属地 policies.google.com/terms`、`IP/DNS 泄漏自检`）。
   - 完成 Wayland / Chromium 层的 Mac 快捷键映射（`Cmd+C/V/X/A/T/W/R/L`）与中文输入调优。
   - **验收标准**：在笼内刷 Gemini 网页版输入中文自然，`Cmd+C/V/T/W` 与 Mac 原生 Chrome 手感一致。

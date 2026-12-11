@@ -597,6 +597,16 @@ public final class LocalMockSocksServer: @unchecked Sendable {
 
           <pre id="probe-json">Running in-browser isolation self-test...</pre>
 
+          <div class="card" style="margin-top: 16px;">
+            <div class="label">Step 1.2 Interactive Playground — 中文拼音输入 (Ctrl+Space) &amp; Mac 快捷键 (Cmd+C/V/X/A/Z/T/W/L/F)</div>
+            <textarea
+              id="playground-input"
+              rows="3"
+              placeholder="点击此处按 Ctrl+Space 切换中文拼音输入，测试 Cmd+A/C/V/X/Z 复制粘贴撤销、Cmd+T 新标签页、Cmd+W 关标签页..."
+              style="margin-top: 10px; width: 100%; border-radius: 8px; border: 1px solid #30363d; background: #010409; color: #f0f6fc; padding: 10px 12px; font-size: 15px; font-family: -apple-system, 'Liberation Sans', 'Noto Sans CJK SC', sans-serif;"
+            ></textarea>
+          </div>
+
           <script>
             (async () => {
               const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;

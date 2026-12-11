@@ -1,6 +1,46 @@
 {
   "DefaultGeolocationSetting": 2,
+  "WebRtcIPHandling": "disable_non_proxied_udp",
   "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
   "DnsOverHttpsMode": "off",
-  "QuicAllowed": false
+  "QuicAllowed": false,
+  "BookmarkBarEnabled": true,
+  "ShowAppsShortcutInBookmarkBar": false,
+  "ManagedBookmarks": [
+    {
+      "toplevel_name": "Gulugulu 养号锁区"
+    },
+    {
+      "name": "Gemini",
+      "url": "https://gemini.google.com/app"
+    },
+    {
+      "name": "AI Studio",
+      "url": "https://aistudio.google.com"
+    },
+    {
+      "name": "查账号归属地",
+      "url": "https://policies.google.com/terms"
+    },
+    {
+      "name": "IP/DNS 泄漏自检",
+      "url": "https://browserleaks.com/ip"
+    }
+  ],
+  "DefaultBrowserSettingEnabled": false,
+  "MetricsReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "PromotionsEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "PrivacySandboxPromptEnabled": false,
+  "PrivacySandboxAdTopicsEnabled": false,
+  "PrivacySandboxSiteEnabledAdsEnabled": false,
+  "PrivacySandboxAdMeasurementEnabled": false,
+  "TranslateEnabled": false,
+  "BackgroundModeEnabled": false,
+  "EnableMediaRouter": false,
+  "SyncDisabled": true,
+  "BrowserSignin": 1,
+  "SigninInterceptionEnabled": false,
+  "SuppressUnsupportedOSWarning": true
 }

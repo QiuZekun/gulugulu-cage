@@ -216,8 +216,11 @@ public struct GuestSwayWindowInfo: Sendable, Codable, Equatable {
     public let workspace: String?
     public let border: String?
     public let focused: Bool
+    public let x: Int?
+    public let y: Int?
     public let width: Int
     public let height: Int
+    public let deco_height: Int?
 }
 
 public struct GuestCDPOpenPage: Sendable, Codable, Equatable {
@@ -296,8 +299,150 @@ public struct EngineWaylandReadyResponse: Sendable, Codable, Equatable {
     public let wp_security_context_v1: Bool?
     public let seatd_pid: Int?
     public let sway_pid: Int?
+    public let fcitx5_pid: Int?
     public let wayland_ready_uptime_s: Double?
     public let outputs: [GuestSwayOutputInfo]?
+}
+
+public struct EngineIMEStatusResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let fcitx5_running: Bool
+    public let dbus_running: Bool
+    public let fcitx5_pid: Int?
+    public let dbus_pid: Int?
+    public let remote_check_ok: Bool
+    public let remote_state: Int
+    public let active_im_name: String
+    public let waylandim_loaded: Bool
+    public let classicui_wayland_loaded: Bool
+    public let pinyin_configured: Bool
+    public let ctrl_space_trigger_configured: Bool
+    public let share_input_state_isolated: Bool
+    public let cjk_font_configured: Bool
+}
+
+public struct Step12ManagedBookmarkEntry: Sendable, Codable, Equatable {
+    public let toplevel_name: String?
+    public let name: String?
+    public let url: String?
+}
+
+public struct Step12PolicyFileAudit: Sendable, Codable, Equatable {
+    public let DefaultGeolocationSetting: Int?
+    public let WebRtcIPHandling: String?
+    public let WebRtcIPHandlingPolicy: String?
+    public let DnsOverHttpsMode: String?
+    public let QuicAllowed: Bool?
+    public let BookmarkBarEnabled: Bool?
+    public let ShowAppsShortcutInBookmarkBar: Bool?
+    public let ManagedBookmarks: [Step12ManagedBookmarkEntry]?
+    public let DefaultBrowserSettingEnabled: Bool?
+    public let MetricsReportingEnabled: Bool?
+    public let UrlKeyedAnonymizedDataCollectionEnabled: Bool?
+    public let PromotionsEnabled: Bool?
+    public let SyncDisabled: Bool?
+}
+
+public struct Step12InsideCageAudit: Sendable, Codable, Equatable {
+    public let policy_file: Step12PolicyFileAudit
+    public let wayland_globals: [String]
+    public let leaked_privileged_wayland_globals: [String]
+    public let has_text_input_v3: Bool
+    public let fcitx_dbus_hidden: Bool
+    public let root_sway_hidden: Bool
+}
+
+public struct Step12ChromePolicyActiveAudit: Sendable, Codable, Equatable {
+    public let DefaultGeolocationSetting: Bool
+    public let WebRtcDisableNonProxiedUdp: Bool
+    public let DnsOverHttpsModeOff: Bool
+    public let QuicAllowedFalse: Bool
+    public let BookmarkBarEnabledTrue: Bool
+    public let ManagedBookmarksLoaded: Bool
+    public let DefaultBrowserSettingDisabled: Bool
+    public let MetricsReportingDisabled: Bool
+    public let Bookmarks: [String: Bool]
+    public let StructuredChromePoliciesAvailable: Bool
+}
+
+public struct Step12ChromiumFlagsAudit: Sendable, Codable, Equatable {
+    public let ozone_wayland: Bool
+    public let enable_wayland_ime: Bool
+    public let wayland_text_input_v3: Bool
+    public let disable_gpu_swrast: Bool
+    public let enable_zero_copy: Bool
+    public let enable_smooth_scrolling: Bool
+    public let no_sandbox_absent: Bool
+}
+
+public struct Step12IMEEndToEndAudit: Sendable, Codable, Equatable {
+    public let focused_textarea: Bool
+    public let chinese_committed_text: String
+    public let contains_nihao_hanzi: Bool
+    public let after_ctrl_space_english_toggle: String
+    public let english_appended_cleanly: Bool
+    public let composition_events: [String]
+}
+
+public struct Step12SwayKeyboardInfo: Sendable, Codable, Equatable {
+    public let identifier: String?
+    public let name: String?
+    public let xkb_active_layout_name: String?
+}
+
+public struct Step12MacShortcutsAudit: Sendable, Codable, Equatable {
+    public let xkb_swap_configured: Bool
+    public let cmd_q_nop_configured: Bool
+    public let cmd_nav_configured: Bool
+    public let sway_keyboards: [Step12SwayKeyboardInfo]
+    public let after_cmd_a_cmd_x: String
+    public let after_double_cmd_v: String
+    public let after_cmd_z: String
+    public let copy_cut_paste_ok: Bool
+    public let undo_ok: Bool
+    public let ctrl_modifier_received_from_super: Bool
+    public let baseline_tabs: Int
+    public let tabs_after_cmd_t: Int
+    public let tabs_after_cmd_w: Int
+    public let cmd_t_opened_tab: Bool
+    public let cmd_w_closed_tab: Bool
+    public let sway_alive_after_cmd_q: Bool
+    public let chromium_alive_after_cmd_q: Bool
+}
+
+public struct Step12RenderPerfInfo: Sendable, Codable, Equatable {
+    public let cjk_canvas_nonzero_pixels: Int
+    public let frames_sampled: Int
+    public let avg_frame_ms: Double
+    public let estimated_fps: Double
+    public let scroll_top_end: Double
+    public let inner_width: Int
+    public let inner_height: Int
+    public let device_pixel_ratio: Double
+}
+
+public struct Step12ViewportFluencyAudit: Sendable, Codable, Equatable {
+    public let output: GuestSwayOutputInfo
+    public let window: GuestSwayWindowInfo
+    public let zero_black_bars: Bool
+    public let render_perf: Step12RenderPerfInfo
+    public let root_wayland_socket: String
+}
+
+public struct EngineStep12VerifyResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let browser_pid: Int?
+    public let chromium_flags: Step12ChromiumFlagsAudit?
+    public let inside_cage: Step12InsideCageAudit?
+    public let chrome_policy_active: Step12ChromePolicyActiveAudit?
+    public let ime_before: EngineIMEStatusResponse?
+    public let ime_during_pinyin: EngineIMEStatusResponse?
+    public let ime_after_toggle_back: EngineIMEStatusResponse?
+    public let ime_e2e: Step12IMEEndToEndAudit?
+    public let mac_shortcuts_e2e: Step12MacShortcutsAudit?
+    public let viewport_and_fluency: Step12ViewportFluencyAudit?
 }
 
 public struct EngineDisplayOutputsResponse: Sendable, Codable, Equatable {
@@ -734,6 +879,36 @@ public final class VsockControlClient {
         ).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "audit_engine_components failed")
+        }
+        return res
+    }
+
+    public func getIMEStatus(
+        ensureStarted: Bool = true,
+        on vm: VZVirtualMachine
+    ) async throws -> EngineIMEStatusResponse {
+        let res = try await request(
+            ["cmd": "get_ime_status", "ensure_started": ensureStarted],
+            on: vm,
+            as: EngineIMEStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "get_ime_status failed")
+        }
+        return res
+    }
+
+    public func verifyStep12Runtime(
+        live: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> EngineStep12VerifyResponse {
+        let res = try await request(
+            ["cmd": "verify_step12_runtime", "live": live],
+            on: vm,
+            as: EngineStep12VerifyResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "verify_step12_runtime failed")
         }
         return res
     }

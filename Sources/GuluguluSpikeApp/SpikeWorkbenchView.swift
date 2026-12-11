@@ -7,7 +7,38 @@ import SwiftUI
 @MainActor
 final class RetinaAwareVirtualMachineView: VZVirtualMachineView {
     var onBackingScaleChange: ((Double) -> Void)?
+    /// Fired when the view's pixel dimensions change so the guest Wayland compositor can also
+    /// synchronously verify/apply the exact arbitrary aspect-ratio DRM mode (zero left/right black bars).
+    var onViewportPixelSizeChange: ((Int, Int) -> Void)?
     private var lastReportedScale: Double = 0.0
+    private var lastReportedPixelSize: (Int, Int) = (0, 0)
+
+    /// Intercepts macOS AppKit `performKeyEquivalent` while this `VZVirtualMachineView` is the
+    /// active first responder:
+    /// - Blocks accidental `Cmd+Q` / `Cmd+H` / `Cmd+M` from terminating or hiding the entire host
+    ///   Gulugulu Cage app while typing inside the guest Chromium browser;
+    /// - Routes `Cmd+C/V/X/A/Z/Shift+Z/T/W/R/L/F/N/+/-/0` and `Cmd+Left/Right` / `Cmd+[/]` directly
+    ///   into `VZVirtualMachineView` (`capturesSystemKeys = true`) -> USB HID `Super` -> Sway XKB
+    ///   (`ctrl:swap_lwin_lctl,ctrl:swap_rwin_rctl`) -> Chromium standard browser shortcuts.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, virtualMachine != nil else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command), let chars = event.charactersIgnoringModifiers?.lowercased() {
+            // Swallow Cmd+Q / Cmd+W / Cmd+H / Cmd+M from macOS menu equivalents:
+            // - For Cmd+Q / Cmd+H / Cmd+M, swallow completely so neither macOS host window nor
+            //   guest Sway/Chromium exits unexpectedly.
+            if chars == "q" || chars == "h" || chars == "m" {
+                return true
+            }
+            // - Forward Cmd+W/T/R/L/C/V/X/A/Z/F/N/+/-/0/[ / ] directly to VZVirtualMachineView's
+            //   keyDown handler rather than letting AppKit's File -> Close Window menu kill the host NSWindow!
+            self.keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -24,27 +55,50 @@ final class RetinaAwareVirtualMachineView: VZVirtualMachineView {
                 object: win
             )
             reportCurrentScaleIfNeeded()
+            reportViewportPixelSizeIfNeeded()
         }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        reportViewportPixelSizeIfNeeded()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         reportCurrentScaleIfNeeded()
+        reportViewportPixelSizeIfNeeded()
     }
 
     @objc private func handleWindowScreenChange(_ notification: Notification) {
         reportCurrentScaleIfNeeded()
+        reportViewportPixelSizeIfNeeded()
     }
 
-    private func reportCurrentScaleIfNeeded() {
+    private func currentBackingScale() -> Double {
         let rawScale = window?.screen?.backingScaleFactor
             ?? window?.backingScaleFactor
             ?? NSScreen.main?.backingScaleFactor
             ?? 2.0
-        let scale = Double(max(1.0, rawScale))
+        return Double(max(1.0, rawScale))
+    }
+
+    private func reportCurrentScaleIfNeeded() {
+        let scale = currentBackingScale()
         if abs(scale - lastReportedScale) > 0.01 {
             lastReportedScale = scale
             onBackingScaleChange?(scale)
+        }
+    }
+
+    private func reportViewportPixelSizeIfNeeded() {
+        let scale = currentBackingScale()
+        let pxW = Int(round(Double(bounds.width) * scale))
+        let pxH = Int(round(Double(bounds.height) * scale))
+        guard pxW >= 320, pxH >= 240 else { return }
+        if pxW != lastReportedPixelSize.0 || pxH != lastReportedPixelSize.1 {
+            lastReportedPixelSize = (pxW, pxH)
+            onViewportPixelSizeChange?(pxW, pxH)
         }
     }
 
@@ -57,13 +111,16 @@ final class RetinaAwareVirtualMachineView: VZVirtualMachineView {
 public struct VirtualMachineContainerView: NSViewRepresentable {
     public let virtualMachine: VZVirtualMachine?
     public var onBackingScaleChange: ((Double) -> Void)?
+    public var onViewportPixelSizeChange: ((Int, Int) -> Void)?
 
     public init(
         virtualMachine: VZVirtualMachine?,
-        onBackingScaleChange: ((Double) -> Void)? = nil
+        onBackingScaleChange: ((Double) -> Void)? = nil,
+        onViewportPixelSizeChange: ((Int, Int) -> Void)? = nil
     ) {
         self.virtualMachine = virtualMachine
         self.onBackingScaleChange = onBackingScaleChange
+        self.onViewportPixelSizeChange = onViewportPixelSizeChange
     }
 
     public func makeNSView(context: Context) -> VZVirtualMachineView {
@@ -71,6 +128,7 @@ public struct VirtualMachineContainerView: NSViewRepresentable {
         view.capturesSystemKeys = true
         view.automaticallyReconfiguresDisplay = true
         view.onBackingScaleChange = onBackingScaleChange
+        view.onViewportPixelSizeChange = onViewportPixelSizeChange
         view.virtualMachine = virtualMachine
         return view
     }
@@ -78,6 +136,7 @@ public struct VirtualMachineContainerView: NSViewRepresentable {
     public func updateNSView(_ nsView: VZVirtualMachineView, context: Context) {
         if let retinaView = nsView as? RetinaAwareVirtualMachineView {
             retinaView.onBackingScaleChange = onBackingScaleChange
+            retinaView.onViewportPixelSizeChange = onViewportPixelSizeChange
         }
         if nsView.virtualMachine !== virtualMachine {
             nsView.virtualMachine = virtualMachine
@@ -192,6 +251,8 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     @Published var lastGuestSwitchMs: Double? = nil
     @Published var switchCount: Int = 0
     @Published var backingScaleFactor: Double
+    @Published var engineMode: Bool
+    @Published var autoStartOnAppear: Bool
     @Published var liveMode: Bool
     @Published var showTelemetrySidebar: Bool = true
     @Published var killSwitchA: Bool = false
@@ -212,6 +273,8 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     private let liveProxyBURL: String?
     private let remoteDNSHost: String
     private var pollTask: Task<Void, Never>?
+    private var resizeDebounceTask: Task<Void, Never>?
+    private var didTriggerAutoStart: Bool = false
     private var pendingFollowupProbeReason: String?
 
     private static let timeFormatter: DateFormatter = {
@@ -224,19 +287,63 @@ final class SpikeWorkbenchViewModel: ObservableObject {
     init(repoRoot: URL) {
         let parsed = HeadlessVerifyOptions.parse(arguments: CommandLine.arguments)
         let hasLiveEnv = !(parsed.cageAProxyURL ?? "").isEmpty && !(parsed.cageBProxyURL ?? "").isEmpty
+        let useEngine = parsed.useFormalEngine
+        self.engineMode = useEngine
+        self.autoStartOnAppear = parsed.autoStartGUI
         self.liveMode = parsed.liveMode || hasLiveEnv
         self.liveProxyAURL = parsed.cageAProxyURL
         self.liveProxyBURL = parsed.cageBProxyURL
         self.remoteDNSHost = parsed.remoteDNSHost
 
-        let guiMemoryMB: UInt64 = CommandLine.arguments.contains("--memory-mb") ? parsed.memoryMB : 2048
-        let cfg = EngineVMConfiguration.defaultGUIGuestArtifacts(
-            baseDirectory: repoRoot,
-            memorySizeMB: guiMemoryMB
-        )
+        let cfg: EngineVMConfiguration
+        if useEngine {
+            let memMB: UInt64 = parsed.explicitMemoryFlag
+                ? parsed.memoryMB
+                : EngineVMConfiguration.defaultEngineMemorySizeMB
+            cfg = EngineVMConfiguration.defaultEngine(
+                baseDirectory: repoRoot,
+                engineDirectory: parsed.engineDir,
+                memorySizeMB: memMB,
+                enableGraphics: true
+            )
+        } else {
+            let guiMemoryMB: UInt64 = parsed.explicitMemoryFlag ? parsed.memoryMB : 2048
+            cfg = EngineVMConfiguration.defaultGUIGuestArtifacts(
+                baseDirectory: repoRoot,
+                memorySizeMB: guiMemoryMB
+            )
+        }
         self.vmManager = EngineVMManager(config: cfg)
         self.balloonSliderMB = Double(cfg.memorySizeMB)
         self.backingScaleFactor = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+    }
+
+    func handleAppear() {
+        guard autoStartOnAppear, !didTriggerAutoStart else { return }
+        didTriggerAutoStart = true
+        startEngine(autoLaunchBrowsers: true)
+    }
+
+    func handleViewportResize(pixelWidth: Int, pixelHeight: Int) {
+        guard vmManager.stateDescription == "running" else { return }
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled,
+                  let self,
+                  let vm = self.vmManager.virtualMachine,
+                  self.vmManager.stateDescription == "running"
+            else {
+                return
+            }
+            // Ensure Virtio-GPU scanout and Sway `--custom` CVT mode stay 100% locked to the
+            // arbitrary window aspect ratio so dragging the window never leaves left/right black bars.
+            // (DRM CVT horizontal active pixels align to 8-cell boundaries; aligning to 8px avoids 2-4px mismatch.)
+            let alignedW = max(320, (pixelWidth / 8) * 8)
+            let alignedH = max(240, (pixelHeight / 2) * 2)
+            try? self.vmManager.reconfigurePrimaryDisplay(widthInPixels: alignedW, heightInPixels: alignedH)
+            _ = try? await self.vsockClient.syncDisplayMode(on: vm)
+        }
     }
 
     private func nowTimestamp() -> String {
@@ -267,10 +374,11 @@ final class SpikeWorkbenchViewModel: ObservableObject {
         }
     }
 
-    func startEngine() {
+    func startEngine(autoLaunchBrowsers: Bool = false) {
         guard !isBusy else { return }
         isBusy = true
-        statusBanner = "Cold-booting Linux 6.12 arm64 micro-VM (\(vmManager.config.memorySizeMB) MB max)..."
+        let imageLabel = engineMode ? "gulugulu-engine v0.1" : "spike-guest"
+        statusBanner = "Cold-booting \(imageLabel) (\(vmManager.config.cpuCount) vCPUs, \(vmManager.config.memorySizeMB) MB max)..."
         Task {
             defer { isBusy = false }
             do {
@@ -333,6 +441,10 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                 self.statusBanner = readyMsg
                 self.logTelemetry("[Engine] \(readyMsg); Proxies=\(modeSummary)")
                 startTelemetryLoop()
+                if autoLaunchBrowsers {
+                    self.isBusy = false
+                    self.launchDualChromium()
+                }
             } catch {
                 self.statusBanner = "Start failed: \(error.localizedDescription)"
                 self.logTelemetry("[Engine] Start failed: \(error.localizedDescription)")
@@ -674,6 +786,9 @@ public struct SpikeWorkbenchView: View {
                     virtualMachine: viewModel.vmManager.virtualMachine,
                     onBackingScaleChange: { scale in
                         viewModel.handleBackingScaleChange(scale)
+                    },
+                    onViewportPixelSizeChange: { pxW, pxH in
+                        viewModel.handleViewportResize(pixelWidth: pxW, pixelHeight: pxH)
                     }
                 )
                 .frame(minWidth: 720, minHeight: 460)
@@ -685,13 +800,16 @@ public struct SpikeWorkbenchView: View {
             }
         }
         .frame(minWidth: 1120, minHeight: 740)
+        .onAppear {
+            viewModel.handleAppear()
+        }
     }
 
     private var hudBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Row 1: Engine status, memory footprint & lifecycle controls
             HStack(spacing: 10) {
-                Text("Gulugulu Spike 0.3")
+                Text(viewModel.engineMode ? "Gulugulu Engine v0.1 (Step 1.2)" : "Gulugulu Spike 0.3")
                     .font(.headline)
 
                 Text("NICs: \(viewModel.vmManager.configuredNetworkDeviceCount) (Zero-NAT)")

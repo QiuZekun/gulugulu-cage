@@ -1,4 +1,4 @@
-# Gulugulu Engine v0.1 - Borderless Fullscreen Wayland Compositor Config
+# Gulugulu Engine v0.1 (Step 1.2) - Borderless Wayland Compositor & Mac Keymap Config
 # Zero top/bottom bar, zero borders, zero gaps, XWayland disabled:
 # 100% of Virtio-GPU viewport is dedicated to the active cage's browser workspace.
 
@@ -25,3 +25,46 @@ output Virtual-1 enable position 0 0 scale 2
 # Ensure every cage Chromium window is strictly borderless
 for_window [all] border none
 for_window [app_id="^chromium-cage-.*"] border none
+
+# ------------------------------------------------------------------------------
+# Mac Native Browser Keymap Chain (`VZVirtualMachineView` -> USB HID -> Sway XKB)
+# ------------------------------------------------------------------------------
+# 1. Host `VZVirtualMachineView` runs with `capturesSystemKeys = true` and blocks
+#    `Cmd+Q` / `Cmd+H` / `Cmd+M` before macOS AppKit menus can terminate the host
+#    app, forwarding physical Mac `Cmd` as Linux `Super_L`/`Super_R` and physical
+#    Mac `Control` as Linux `Control_L`/`Control_R`.
+# 2. Sway applies `ctrl:swap_lwin_lctl,ctrl:swap_rwin_rctl` strictly inside the
+#    Wayland browser compositor (leaving non-Wayland `vsock` PTY / `agy` terminal
+#    `Ctrl+C` / `Ctrl+D` / `Ctrl+Z` untouched for Milestone 2):
+#      - Physical Mac `Cmd` (`LWIN`/`RWIN`) -> `Control` modifier inside Chromium:
+#        `Cmd+C/V/X/A/Z/Shift+Z/T/Shift+T/W/R/Shift+R/L/F/N/+/-/0` & `Cmd+1..9`
+#        all work natively with zero synthetic latency.
+#      - Physical Mac `Control` (`LCTL`/`RCTL`) -> `Mod4` (`Super`) modifier:
+#        `Ctrl+Space` is bound in `fcitx5` (`Super+space` + `Control+space`) so
+#        physical `Ctrl+Space` toggles Chinese Pinyin IME without conflict.
+# 3. Safety & Mac Navigation Guards:
+#      - Default Sway `Mod4+*` window-kill/exit bindings are omitted here so neither
+#        `Cmd+W` nor `Cmd+Q` can ever kill Sway; `Control+q` (physical `Cmd+Q`) is
+#        explicitly swallowed as `nop` so an accidental `Cmd+Q` never closes all
+#        tabs of a cage's Chromium instance (`Cmd+W` still closes the current tab,
+#        except when only 1 tab remains via host/cage guard or standard tab close).
+#      - Physical `Cmd+[` / `Cmd+]` and `Cmd+Left` / `Cmd+Right` are bridged to
+#        `Alt+Left` / `Alt+Right` (`XF86Back` / `XF86Forward`) for Mac-native
+#        browser Back/Forward navigation.
+# ------------------------------------------------------------------------------
+input type:keyboard {
+    xkb_layout us
+    xkb_options ctrl:swap_lwin_lctl,ctrl:swap_rwin_rctl
+    repeat_delay 240
+    repeat_rate 35
+}
+
+# Swallow accidental physical Cmd+Q (XKB Control+q) so Chromium inside the cage is never exited
+bindsym Control+q nop
+bindsym Control+Shift+q nop
+
+# Mac-native Back / Forward navigation: physical Cmd+Left/Right and Cmd+[/]
+bindsym --no-repeat Control+Left exec /usr/bin/wtype -k XF86Back
+bindsym --no-repeat Control+Right exec /usr/bin/wtype -k XF86Forward
+bindsym --no-repeat Control+bracketleft exec /usr/bin/wtype -k XF86Back
+bindsym --no-repeat Control+bracketright exec /usr/bin/wtype -k XF86Forward
