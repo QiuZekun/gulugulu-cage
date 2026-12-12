@@ -307,6 +307,80 @@ public enum CageProxyError: Error, LocalizedError {
     }
 }
 
+// MARK: - Dedicated POSIX Thread Spawner (Zero DispatchQueue.global Dependency)
+
+private final class PosixThreadBox: @unchecked Sendable {
+    let name: String
+    let onStart: (@Sendable (pthread_t) -> Void)?
+    let body: @Sendable () -> Void
+
+    init(
+        name: String,
+        onStart: (@Sendable (pthread_t) -> Void)? = nil,
+        body: @escaping @Sendable () -> Void
+    ) {
+        self.name = name
+        self.onStart = onStart
+        self.body = body
+    }
+}
+
+private func guluguluPosixThreadTrampoline(_ rawPtr: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
+    let box = Unmanaged<PosixThreadBox>.fromOpaque(rawPtr).takeRetainedValue()
+    if !box.name.isEmpty {
+        _ = box.name.withCString { Darwin.pthread_setname_np($0) }
+    }
+    box.onStart?(Darwin.pthread_self())
+    autoreleasepool {
+        box.body()
+    }
+    return nil
+}
+
+internal func spawnDedicatedPosixThread(
+    name: String,
+    stackSize: Int = 512 * 1024,
+    qos: qos_class_t = QOS_CLASS_USER_INITIATED,
+    onStart: (@Sendable (pthread_t) -> Void)? = nil,
+    _ body: @escaping @Sendable () -> Void
+) {
+    var attr = pthread_attr_t()
+    Darwin.pthread_attr_init(&attr)
+    defer { Darwin.pthread_attr_destroy(&attr) }
+
+    _ = Darwin.pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)
+    // Apple Silicon requires 16KB page-aligned stack sizes for pthread_attr_setstacksize.
+    let minStack = max(Int(PTHREAD_STACK_MIN), 65536)
+    let alignedStack = max(minStack, (stackSize + 16383) & ~16383)
+    _ = Darwin.pthread_attr_setstacksize(&attr, alignedStack)
+    _ = Darwin.pthread_attr_set_qos_class_np(&attr, qos, 0)
+
+    let box = PosixThreadBox(name: name, onStart: onStart, body: body)
+    let opaque = Unmanaged.passRetained(box).toOpaque()
+    var tid: pthread_t?
+    let rc = Darwin.pthread_create(&tid, &attr, guluguluPosixThreadTrampoline, opaque)
+    if rc != 0 {
+        _ = Unmanaged<PosixThreadBox>.fromOpaque(opaque).takeRetainedValue()
+        let fallback = Thread {
+            if !name.isEmpty {
+                _ = name.withCString { Darwin.pthread_setname_np($0) }
+            }
+            onStart?(Darwin.pthread_self())
+            body()
+        }
+        fallback.qualityOfService = .userInitiated
+        fallback.stackSize = alignedStack
+        fallback.start()
+    }
+}
+
+// MARK: - Low-Level Socket & ByteQueue Helpers
+
+private enum CageChannelKind: Sendable {
+    case localProxy
+    case vsock
+}
+
 private final class ActiveVsockBox: @unchecked Sendable {
     let connection: VZVirtioSocketConnection
     init(_ connection: VZVirtioSocketConnection) {
@@ -314,1229 +388,591 @@ private final class ActiveVsockBox: @unchecked Sendable {
     }
 }
 
-/// Thread-safe unified Web (`127.0.0.1:<port>`) + CLI (`AF_VSOCK:<vsockPort>`) per-cage gateway.
-///
-/// Security invariants:
-/// 1. **100% Same-Origin Upstream**: Both the Host local proxy port (SOCKS5 + HTTP CONNECT / HTTP proxy)
-///    and the Guest `vsock` tunnel converge onto the exact same `UpstreamProxyEndpoint`.
-/// 2. **Zero Direct-Connection Fallback**: No code path resolves target domains locally via `getaddrinfo`
-///    or dials target hosts directly; every request is tunneled strictly through `binding.upstream`.
-/// 3. **Non-Proxied UDP Blockade**: Host SOCKS5 `UDP ASSOCIATE` (`0x03`) is explicitly rejected (`0x07`),
-///    and Guest `hev-socks5-tunnel` `FWD_UDP` (`0x05`) permits ONLY port-53 DNS translated to remote TCP-53.
-/// 4. **Synchronized Dual-End Physical Kill Switch**: `setKillSwitch(engaged: true)` atomically severs
-///    all active local TCP proxy sockets AND all active `vsock` + upstream sockets via `shutdown(SHUT_RDWR)`
-///    and immediately rejects new connections on both entrances.
-private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
-    private enum ChannelKind {
-        case localProxy
-        case vsock
+private func configureNonBlockingSocket(_ fd: Int32, isTCP: Bool) {
+    let flags = Darwin.fcntl(fd, F_GETFL, 0)
+    if flags >= 0 && (flags & O_NONBLOCK) == 0 {
+        _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
+    var yes: Int32 = 1
+    _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    if isTCP {
+        _ = Darwin.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
+}
+
+/// Compact amortized O(1) FIFO byte buffer that releases backing heap memory once drained,
+/// ensuring idle HTTP/HTTPS Keep-Alive connections consume zero lingering buffer RAM.
+private struct ByteQueue {
+    private var storage: [UInt8] = []
+    private var head: Int = 0
+
+    var count: Int { storage.count - head }
+    var isEmpty: Bool { head >= storage.count }
+
+    var unreadSlice: ArraySlice<UInt8> {
+        storage[head..<storage.count]
     }
 
-    private struct TrackedSession {
-        let id: UInt64
-        let channel: ChannelKind
-        let primaryClientFD: Int32
-        var fds: [Int32]
-        let vsockBox: ActiveVsockBox?
+    subscript(offset: Int) -> UInt8 {
+        storage[head + offset]
     }
 
-    private struct ParsedHTTPProxyRequest {
-        let method: String
-        let rawTarget: String
-        let httpVersion: String
-        let targetHost: String
-        let targetPort: UInt16
-        let originFormPath: String
-        let headerLines: [String]
-        let leftoverBody: [UInt8]
+    mutating func append(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        compactIfNeeded()
+        storage.append(contentsOf: bytes)
+    }
+
+    mutating func append(_ slice: ArraySlice<UInt8>) {
+        guard !slice.isEmpty else { return }
+        compactIfNeeded()
+        storage.append(contentsOf: slice)
+    }
+
+    mutating func append(_ ptr: UnsafePointer<UInt8>, count: Int) {
+        guard count > 0 else { return }
+        compactIfNeeded()
+        storage.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+    }
+
+    mutating func consume(_ n: Int) {
+        guard n > 0 else { return }
+        head = min(storage.count, head + n)
+        if head >= storage.count {
+            head = 0
+            if storage.capacity > 16384 {
+                storage = []
+            } else {
+                storage.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    mutating func takeAllBytes() -> [UInt8] {
+        guard head < storage.count else {
+            clearAndRelease()
+            return []
+        }
+        let out = Array(storage[head..<storage.count])
+        clearAndRelease()
+        return out
+    }
+
+    mutating func clearAndRelease() {
+        head = 0
+        storage = []
+    }
+
+    func withUnreadUnsafeBytes<R>(_ body: (UnsafePointer<UInt8>, Int) -> R) -> R {
+        let unread = storage.count - head
+        return storage.withUnsafeBufferPointer { buf in
+            let base = buf.baseAddress!.advanced(by: head)
+            return body(base, unread)
+        }
+    }
+
+    private mutating func compactIfNeeded() {
+        if head > 0 && (head >= 8192 || head * 2 >= storage.count) {
+            storage.removeFirst(head)
+            head = 0
+        }
+    }
+}
+
+// MARK: - Non-Blocking Upstream Proxy Endpoint Address Cache & Resolver
+
+private struct ResolvedSockAddr: Sendable {
+    let family: Int32
+    let bytes: [UInt8]
+
+    static func parseLiteral(host: String, port: UInt16) -> ResolvedSockAddr? {
+        var addr4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = port.bigEndian
+            sin.sin_addr = addr4
+            let raw = withUnsafeBytes(of: &sin) { Array($0) }
+            return ResolvedSockAddr(family: AF_INET, bytes: raw)
+        }
+
+        let cleanV6: String
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            cleanV6 = String(host.dropFirst().dropLast())
+        } else {
+            cleanV6 = host
+        }
+        var addr6 = in6_addr()
+        if cleanV6.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = port.bigEndian
+            sin6.sin6_addr = addr6
+            let raw = withUnsafeBytes(of: &sin6) { Array($0) }
+            return ResolvedSockAddr(family: AF_INET6, bytes: raw)
+        }
+
+        return nil
+    }
+
+    func connectSocket(_ fd: Int32) -> Int32 {
+        bytes.withUnsafeBytes { rawBuf in
+            let saPtr = rawBuf.baseAddress!.assumingMemoryBound(to: sockaddr.self)
+            return Darwin.connect(fd, saPtr, socklen_t(bytes.count))
+        }
+    }
+}
+
+/// Resolves ONLY the configured upstream proxy endpoint (`upstream.host:upstream.port`) — NEVER target domains.
+/// IPv4/IPv6 literals and cached proxy hostnames resolve synchronously in ~50ns with zero blocking;
+/// uncached proxy hostnames resolve asynchronously on dedicated POSIX threads without ever touching GCD global queues.
+private final class UpstreamProxyAddressResolver: @unchecked Sendable {
+    static let shared = UpstreamProxyAddressResolver()
+
+    private struct HostPortKey: Hashable, Sendable {
+        let host: String
+        let port: UInt16
+    }
+
+    private struct CacheEntry {
+        let addresses: [ResolvedSockAddr]
+        let expiresAt: ContinuousClock.Instant
     }
 
     private let lock = NSLock()
-    private var binding: CageProxyBinding
-    private var localListenFD: Int32 = -1
-    private var localBoundPort: UInt16 = 0
-    private var localListenerRunning: Bool = false
-    private var vsockAttachedFlag: Bool = false
-    private var killSwitchEngaged: Bool = false
+    private let cond = NSCondition()
+    private var cache: [HostPortKey: CacheEntry] = [:]
+    private var inflightCallbacks: [HostPortKey: [@Sendable ([ResolvedSockAddr]) -> Void]] = [:]
+    private var pendingJobs: [HostPortKey] = []
+    private var workersStarted = false
 
-    private var nextSessionID: UInt64 = 1
-    private var activeSessions: [UInt64: TrackedSession] = [:]
+    private init() {}
 
-    private var localAcceptedConnections: Int = 0
-    private var vsockAcceptedConnections: Int = 0
-    private var tcpConnectRequests: Int = 0
-    private var localSocks5Requests: Int = 0
-    private var localHttpConnectRequests: Int = 0
-    private var localHttpForwardRequests: Int = 0
-    private var rejectedLocalUdpAssociateRequests: Int = 0
-    private var udpDnsTranslatedQueries: Int = 0
-    private var blockedNonDnsUdpFrames: Int = 0
-    private var rejectedByKillSwitch: Int = 0
-    private var upstreamFailures: Int = 0
-
-    init(binding: CageProxyBinding) {
-        self.binding = binding
-        super.init()
-    }
-
-    deinit {
-        shutdownGateway()
-    }
-
-    var vsockPort: UInt32 {
+    func resolveImmediate(host: String, port: UInt16) -> [ResolvedSockAddr]? {
+        if let literal = ResolvedSockAddr.parseLiteral(host: host, port: port) {
+            return [literal]
+        }
+        let key = HostPortKey(host: host.lowercased(), port: port)
+        let now = ContinuousClock.now
         lock.lock()
         defer { lock.unlock() }
-        return binding.vsockPort
+        if let entry = cache[key], entry.expiresAt > now, !entry.addresses.isEmpty {
+            return entry.addresses
+        }
+        return nil
     }
 
-    var localProxyPort: UInt16 {
+    func invalidate(host: String, port: UInt16) {
+        let key = HostPortKey(host: host.lowercased(), port: port)
         lock.lock()
-        defer { lock.unlock() }
-        return localBoundPort
-    }
-
-    func currentBinding() -> CageProxyBinding {
-        lock.lock()
-        defer { lock.unlock() }
-        return binding
-    }
-
-    func setVsockAttached(_ attached: Bool) {
-        var vsockToSever: [TrackedSession] = []
-        lock.lock()
-        vsockAttachedFlag = attached
-        if !attached {
-            for (sid, sess) in activeSessions where sess.channel == .vsock {
-                vsockToSever.append(sess)
-                activeSessions.removeValue(forKey: sid)
-            }
-        }
-        lock.unlock()
-
-        Self.severSessions(vsockToSever)
-    }
-
-    @discardableResult
-    func startLocalListener(preferredPort: UInt16 = 0) throws -> UInt16 {
-        lock.lock()
-        if localListenerRunning, localListenFD >= 0,
-           preferredPort == 0 || preferredPort == localBoundPort {
-            let existing = localBoundPort
-            lock.unlock()
-            return existing
-        }
-        lock.unlock()
-
-        stopLocalListener()
-
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw CageProxyError.localListenerFailed("socket(AF_INET) errno=\(errno)")
-        }
-
-        var yes: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = preferredPort.bigEndian
-        // Strictly bind 127.0.0.1 loopback only — never 0.0.0.0
-        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
-
-        let bindRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRC == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw CageProxyError.localListenerFailed("bind(127.0.0.1:\(preferredPort)) errno=\(err)")
-        }
-
-        guard Darwin.listen(fd, 256) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw CageProxyError.localListenerFailed("listen() errno=\(err)")
-        }
-
-        var boundAddr = sockaddr_in()
-        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.getsockname(fd, saPtr, &addrLen)
-            }
-        }
-        guard nameRC == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw CageProxyError.localListenerFailed("getsockname() errno=\(err)")
-        }
-
-        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
-
-        lock.lock()
-        self.localListenFD = fd
-        self.localBoundPort = assignedPort
-        self.localListenerRunning = true
-        lock.unlock()
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.localAcceptLoop(serverFD: fd)
-        }
-
-        return assignedPort
-    }
-
-    func stopLocalListener() {
-        var localToSever: [TrackedSession] = []
-        lock.lock()
-        let serverFD = localListenFD
-        localListenFD = -1
-        localBoundPort = 0
-        localListenerRunning = false
-        for (sid, sess) in activeSessions where sess.channel == .localProxy {
-            localToSever.append(sess)
-            activeSessions.removeValue(forKey: sid)
-        }
-        lock.unlock()
-
-        if serverFD >= 0 {
-            _ = Darwin.shutdown(serverFD, SHUT_RDWR)
-            Darwin.close(serverFD)
-        }
-        Self.severSessions(localToSever)
-    }
-
-    func shutdownGateway() {
-        _ = setKillSwitch(engaged: true)
-        stopLocalListener()
-    }
-
-    func updateBinding(
-        upstream: UpstreamProxyEndpoint,
-        remoteDNSHost: String? = nil,
-        remoteDNSPort: UInt16? = nil,
-        netns: String? = nil,
-        severOnUpstreamChange: Bool = true
-    ) {
-        var sessionsToSever: [TrackedSession] = []
-        lock.lock()
-        let changed = (binding.upstream != upstream)
-        binding.upstream = upstream
-        if let remoteDNSHost, !remoteDNSHost.isEmpty {
-            binding.remoteDNSHost = remoteDNSHost
-        }
-        if let remoteDNSPort, remoteDNSPort > 0 {
-            binding.remoteDNSPort = remoteDNSPort
-        }
-        if let netns, !netns.isEmpty {
-            binding.netns = netns
-        }
-        if changed && severOnUpstreamChange {
-            sessionsToSever = Array(activeSessions.values)
-            activeSessions.removeAll()
-        }
-        lock.unlock()
-
-        if !sessionsToSever.isEmpty {
-            Self.severSessions(sessionsToSever)
-        }
-    }
-
-    @discardableResult
-    func setKillSwitch(engaged: Bool) -> CageKillSwitchResult {
-        let t0 = ContinuousClock.now
-        var sessionsToSever: [TrackedSession] = []
-        var cageIDCopy = ""
-
-        lock.lock()
-        cageIDCopy = binding.cageID
-        killSwitchEngaged = engaged
-        if engaged {
-            sessionsToSever = Array(activeSessions.values)
-            activeSessions.removeAll()
-        }
-        lock.unlock()
-
-        var severedLocal = 0
-        var severedVsock = 0
-        for sess in sessionsToSever {
-            switch sess.channel {
-            case .localProxy:
-                severedLocal += 1
-            case .vsock:
-                severedVsock += 1
-            }
-        }
-
-        Self.severSessions(sessionsToSever)
-
-        let dur = t0.duration(to: ContinuousClock.now)
-        let elapsedMs = Double(dur.components.seconds) * 1000.0
-            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
-
-        return CageKillSwitchResult(
-            cageID: cageIDCopy,
-            killSwitchEngaged: engaged,
-            severedLocalSessions: severedLocal,
-            severedVsockSessions: severedVsock,
-            severElapsedMs: elapsedMs
-        )
-    }
-
-    private static func severSessions(_ sessions: [TrackedSession]) {
-        for session in sessions {
-            if session.channel == .localProxy && session.primaryClientFD >= 0 {
-                // Force immediate TCP RST on local 127.0.0.1 socket so WebContentsView / curl
-                // aborts in <5ms instead of lingering in half-closed state.
-                var rst = linger(l_onoff: 1, l_linger: 0)
-                _ = Darwin.setsockopt(
-                    session.primaryClientFD,
-                    SOL_SOCKET,
-                    SO_LINGER,
-                    &rst,
-                    socklen_t(MemoryLayout<linger>.size)
-                )
-            }
-            for fd in session.fds where fd >= 0 {
-                _ = Darwin.shutdown(fd, SHUT_RDWR)
-            }
-            session.vsockBox?.connection.close()
-        }
-    }
-
-    func isKillSwitchEngaged() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return killSwitchEngaged
-    }
-
-    func endpointInfo() -> CageGatewayEndpointInfo {
-        lock.lock()
-        defer { lock.unlock() }
-        let host = "127.0.0.1"
-        let port = localBoundPort
-        return CageGatewayEndpointInfo(
-            cageID: binding.cageID,
-            netns: binding.netns,
-            localProxyHost: host,
-            localProxyPort: port,
-            socks5ProxyURL: "socks5://\(host):\(port)",
-            socks5hProxyURL: "socks5h://\(host):\(port)",
-            httpProxyURL: "http://\(host):\(port)",
-            vsockPort: binding.vsockPort,
-            vsockAttached: vsockAttachedFlag,
-            gatewayDNSIPv4: binding.gatewayDNSIPv4,
-            tunIPv4: binding.tunIPv4,
-            tunCIDR: binding.tunCIDR,
-            bridgePort: binding.bridgePort,
-            remoteDNSHost: binding.remoteDNSHost,
-            remoteDNSPort: binding.remoteDNSPort,
-            upstreamProxy: binding.upstream.redactedDescription,
-            killSwitchEngaged: killSwitchEngaged
-        )
-    }
-
-    func snapshotMetrics() -> CageGatewayMetrics {
-        lock.lock()
-        defer { lock.unlock() }
-        var activeLocal = 0
-        var activeVsock = 0
-        for sess in activeSessions.values {
-            switch sess.channel {
-            case .localProxy:
-                activeLocal += 1
-            case .vsock:
-                activeVsock += 1
-            }
-        }
-        return CageGatewayMetrics(
-            cageID: binding.cageID,
-            localProxyHost: "127.0.0.1",
-            localProxyPort: localBoundPort,
-            vsockPort: binding.vsockPort,
-            vsockAttached: vsockAttachedFlag,
-            upstreamProxy: binding.upstream.redactedDescription,
-            killSwitchEngaged: killSwitchEngaged,
-            activeSessions: activeSessions.count,
-            activeLocalSessions: activeLocal,
-            activeVsockSessions: activeVsock,
-            totalAcceptedConnections: localAcceptedConnections + vsockAcceptedConnections,
-            localAcceptedConnections: localAcceptedConnections,
-            vsockAcceptedConnections: vsockAcceptedConnections,
-            tcpConnectRequests: tcpConnectRequests,
-            localSocks5Requests: localSocks5Requests,
-            localHttpConnectRequests: localHttpConnectRequests,
-            localHttpForwardRequests: localHttpForwardRequests,
-            rejectedLocalUdpAssociateRequests: rejectedLocalUdpAssociateRequests,
-            udpDnsTranslatedQueries: udpDnsTranslatedQueries,
-            blockedNonDnsUdpFrames: blockedNonDnsUdpFrames,
-            rejectedByKillSwitch: rejectedByKillSwitch,
-            upstreamFailures: upstreamFailures
-        )
-    }
-
-    // MARK: - Entrance 1: Host Local Loopback Proxy (`127.0.0.1:<ephemeral_port>`)
-
-    private func localAcceptLoop(serverFD: Int32) {
-        while true {
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.accept(serverFD, saPtr, &clientLen)
-                }
-            }
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-
-            var yes: Int32 = 1
-            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-            _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-            lock.lock()
-            let running = localListenerRunning
-            let ksEngaged = killSwitchEngaged
-            if !running {
-                lock.unlock()
-                Darwin.close(clientFD)
-                break
-            }
-            if ksEngaged {
-                rejectedByKillSwitch += 1
-                lock.unlock()
-                var rst = linger(l_onoff: 1, l_linger: 0)
-                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_LINGER, &rst, socklen_t(MemoryLayout<linger>.size))
-                _ = Darwin.shutdown(clientFD, SHUT_RDWR)
-                Darwin.close(clientFD)
-                continue
-            }
-
-            let sessionID = nextSessionID
-            nextSessionID += 1
-            localAcceptedConnections += 1
-            activeSessions[sessionID] = TrackedSession(
-                id: sessionID,
-                channel: .localProxy,
-                primaryClientFD: clientFD,
-                fds: [clientFD],
-                vsockBox: nil
-            )
-            lock.unlock()
-
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.serveLocalProxySession(sessionID: sessionID, clientFD: clientFD)
-            }
-        }
-    }
-
-    private func serveLocalProxySession(sessionID: UInt64, clientFD: Int32) {
-        defer {
-            finishSession(sessionID: sessionID, primaryFD: clientFD, vsockBox: nil)
-        }
-
-        // Guard handshake read with an 8-second timeout so idle half-opened clients don't leak FDs
-        var handshakeTv = timeval(tv_sec: 8, tv_usec: 0)
-        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &handshakeTv, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &handshakeTv, socklen_t(MemoryLayout<timeval>.size))
-
-        guard let firstByteArr = Self.readExact(fd: clientFD, count: 1) else {
-            return
-        }
-        let firstByte = firstByteArr[0]
-
-        guard !isKillSwitchEngaged() else {
-            return
-        }
-
-        // Clear handshake read timeout on client socket before long-lived stream pumping
-        var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
-        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-
-        if firstByte == 0x05 {
-            serveLocalSocks5Session(sessionID: sessionID, clientFD: clientFD)
-        } else {
-            serveLocalHTTPSession(sessionID: sessionID, clientFD: clientFD, firstByte: firstByte)
-        }
-    }
-
-    private func serveLocalSocks5Session(sessionID: UInt64, clientFD: Int32) {
-        // First byte 0x05 was already consumed during protocol auto-detection.
-        guard let nMethodsArr = Self.readExact(fd: clientFD, count: 1) else {
-            return
-        }
-        let nMethods = Int(nMethodsArr[0])
-        guard nMethods > 0, let methods = Self.readExact(fd: clientFD, count: nMethods) else {
-            return
-        }
-        guard methods.contains(0x00) else {
-            _ = Self.writeAll(fd: clientFD, bytes: [0x05, 0xFF])
-            return
-        }
-        guard Self.writeAll(fd: clientFD, bytes: [0x05, 0x00]) else {
-            return
-        }
-
-        guard let reqHead = Self.readExact(fd: clientFD, count: 4), reqHead[0] == 0x05 else {
-            return
-        }
-        let cmd = reqHead[1]
-        let atyp = reqHead[3]
-        guard let parsedTarget = Self.readSocks5Address(fd: clientFD, firstAtyp: atyp) else {
-            return
-        }
-
-        guard !isKillSwitchEngaged() else {
-            return
-        }
-
-        // Reject UDP ASSOCIATE (0x03) and any non-CONNECT command on Host local gateway port
-        // to block non-proxied UDP / QUIC escape paths.
-        guard cmd == 0x01 else {
-            lock.lock()
-            if cmd == 0x03 {
-                rejectedLocalUdpAssociateRequests += 1
-            }
-            lock.unlock()
-            _ = Self.writeAll(fd: clientFD, bytes: [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            return
-        }
-
-        lock.lock()
-        localSocks5Requests += 1
-        tcpConnectRequests += 1
-        let activeBinding = self.binding
-        lock.unlock()
-
-        var dstHost = parsedTarget.host
-        var dstPort = parsedTarget.port
-        if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
-            dstHost = activeBinding.remoteDNSHost
-            dstPort = activeBinding.remoteDNSPort
-        }
-
-        handleSocks5TCPConnect(
-            sessionID: sessionID,
-            clientFD: clientFD,
-            targetHost: dstHost,
-            targetPort: dstPort,
-            upstream: activeBinding.upstream
-        )
-    }
-
-    private func serveLocalHTTPSession(sessionID: UInt64, clientFD: Int32, firstByte: UInt8) {
-        guard let parsed = Self.readHTTPProxyRequest(fd: clientFD, firstByte: firstByte) else {
-            _ = Self.writeAll(
-                fd: clientFD,
-                bytes: Array("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
-            )
-            return
-        }
-
-        guard !isKillSwitchEngaged() else {
-            return
-        }
-
-        if parsed.method.uppercased() == "CONNECT" {
-            lock.lock()
-            localHttpConnectRequests += 1
-            tcpConnectRequests += 1
-            let activeUpstream = self.binding.upstream
-            lock.unlock()
-
-            let upstreamFD: Int32
-            do {
-                upstreamFD = try dialUpstreamTunnelForSession(
-                    sessionID: sessionID,
-                    targetHost: parsed.targetHost,
-                    targetPort: parsed.targetPort,
-                    upstream: activeUpstream,
-                    clearReadTimeoutAfterHandshake: true
-                )
-            } catch {
-                lock.lock()
-                upstreamFailures += 1
-                lock.unlock()
-                if !isKillSwitchEngaged() {
-                    _ = Self.writeAll(
-                        fd: clientFD,
-                        bytes: Array("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
-                    )
-                }
-                return
-            }
-
-            defer {
-                unregisterUpstreamFD(upstreamFD, forSession: sessionID)
-                Darwin.close(upstreamFD)
-            }
-
-            guard !isKillSwitchEngaged(),
-                  Self.writeAll(fd: clientFD, bytes: Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-            else {
-                return
-            }
-
-            if !parsed.leftoverBody.isEmpty {
-                guard Self.writeAll(fd: upstreamFD, bytes: parsed.leftoverBody) else {
-                    return
-                }
-            }
-
-            Self.spliceFullDuplex(clientFD: clientFD, upstreamFD: upstreamFD)
-        } else {
-            // Plain HTTP proxy request (e.g. GET http://whoami.cage.test/json HTTP/1.1)
-            lock.lock()
-            localHttpForwardRequests += 1
-            tcpConnectRequests += 1
-            let activeUpstream = self.binding.upstream
-            lock.unlock()
-
-            let upstreamFD: Int32
-            let outboundHeaderBytes: [UInt8]
-
-            do {
-                switch activeUpstream.scheme {
-                case .socks5:
-                    // Tunnel over SOCKS5 CONNECT (using ATYP=0x03 domain name — zero local DNS resolution!)
-                    // and rewrite request line into origin-form for the target HTTP server.
-                    upstreamFD = try dialUpstreamTunnelForSession(
-                        sessionID: sessionID,
-                        targetHost: parsed.targetHost,
-                        targetPort: parsed.targetPort,
-                        upstream: activeUpstream,
-                        clearReadTimeoutAfterHandshake: true
-                    )
-                    outboundHeaderBytes = Self.serializeForwardedHTTPHeader(
-                        parsed: parsed,
-                        useAbsoluteProxyURI: false,
-                        upstreamProxyAuth: nil
-                    )
-
-                case .http:
-                    // Chain directly to upstream HTTP proxy in standard absolute-URI proxy form.
-                    upstreamFD = try connectTCPForSession(
-                        sessionID: sessionID,
-                        host: activeUpstream.host,
-                        port: activeUpstream.port,
-                        clearReadTimeoutAfterConnect: true
-                    )
-                    let authValue: String?
-                    if let user = activeUpstream.username, !user.isEmpty {
-                        let creds = "\(user):\(activeUpstream.password ?? "")"
-                        authValue = "Basic \(Data(creds.utf8).base64EncodedString())"
-                    } else {
-                        authValue = nil
-                    }
-                    outboundHeaderBytes = Self.serializeForwardedHTTPHeader(
-                        parsed: parsed,
-                        useAbsoluteProxyURI: true,
-                        upstreamProxyAuth: authValue
-                    )
-                }
-            } catch {
-                lock.lock()
-                upstreamFailures += 1
-                lock.unlock()
-                if !isKillSwitchEngaged() {
-                    _ = Self.writeAll(
-                        fd: clientFD,
-                        bytes: Array("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8)
-                    )
-                }
-                return
-            }
-
-            defer {
-                unregisterUpstreamFD(upstreamFD, forSession: sessionID)
-                Darwin.close(upstreamFD)
-            }
-
-            guard !isKillSwitchEngaged(),
-                  Self.writeAll(fd: upstreamFD, bytes: outboundHeaderBytes)
-            else {
-                return
-            }
-
-            if !parsed.leftoverBody.isEmpty {
-                guard Self.writeAll(fd: upstreamFD, bytes: parsed.leftoverBody) else {
-                    return
-                }
-            }
-
-            Self.spliceFullDuplex(clientFD: clientFD, upstreamFD: upstreamFD)
-        }
-    }
-
-    // MARK: - Entrance 2: Guest CLI `AF_VSOCK` Listener (`VZVirtioSocketListenerDelegate`)
-
-    @objc(listener:shouldAcceptNewConnection:fromSocketDevice:)
-    func listener(
-        _ listener: VZVirtioSocketListener,
-        shouldAcceptNewConnection connection: VZVirtioSocketConnection,
-        from socketDevice: VZVirtioSocketDevice
-    ) -> Bool {
-        let rawFD = connection.fileDescriptor
-        lock.lock()
-        if killSwitchEngaged {
-            rejectedByKillSwitch += 1
-            lock.unlock()
-            connection.close()
-            return false
-        }
-
-        let dupFD = Darwin.dup(rawFD)
-        guard dupFD >= 0 else {
-            let err = errno
-            lock.unlock()
-            fputs("[CageUnifiedGateway] dup(fd=\(rawFD)) failed errno=\(err)\n", stderr)
-            connection.close()
-            return false
-        }
-
-        // Ensure blocking I/O mode on the socket description (Virtualization.framework may hand out O_NONBLOCK fds)
-        let flags = Darwin.fcntl(dupFD, F_GETFL, 0)
-        if flags >= 0 && (flags & O_NONBLOCK) != 0 {
-            _ = Darwin.fcntl(dupFD, F_SETFL, flags & ~O_NONBLOCK)
-        }
-
-        var yes: Int32 = 1
-        _ = Darwin.setsockopt(dupFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        let sessionID = nextSessionID
-        nextSessionID += 1
-        vsockAcceptedConnections += 1
-        let box = ActiveVsockBox(connection)
-        activeSessions[sessionID] = TrackedSession(
-            id: sessionID,
-            channel: .vsock,
-            primaryClientFD: dupFD,
-            fds: [dupFD],
-            vsockBox: box
-        )
-        lock.unlock()
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.serveVsockSession(sessionID: sessionID, vsockFD: dupFD, box: box)
-        }
-        return true
-    }
-
-    private func serveVsockSession(
-        sessionID: UInt64,
-        vsockFD: Int32,
-        box: ActiveVsockBox
-    ) {
-        defer {
-            finishSession(sessionID: sessionID, primaryFD: vsockFD, vsockBox: box)
-        }
-
-        // 1. Local SOCKS5 greeting from Guest Root bridge / hev-socks5-tunnel
-        guard let greet = Self.readExact(fd: vsockFD, count: 2), greet[0] == 0x05 else {
-            return
-        }
-        let nMethods = Int(greet[1])
-        guard nMethods > 0, let methods = Self.readExact(fd: vsockFD, count: nMethods) else {
-            return
-        }
-        guard methods.contains(0x00) else {
-            _ = Self.writeAll(fd: vsockFD, bytes: [0x05, 0xFF])
-            return
-        }
-        guard Self.writeAll(fd: vsockFD, bytes: [0x05, 0x00]) else {
-            return
-        }
-
-        // 2. SOCKS5 request: VER CMD RSV ATYP DST.ADDR DST.PORT
-        guard let reqHead = Self.readExact(fd: vsockFD, count: 4), reqHead[0] == 0x05 else {
-            return
-        }
-        let cmd = reqHead[1]
-        let atyp = reqHead[3]
-        guard let parsedTarget = Self.readSocks5Address(fd: vsockFD, firstAtyp: atyp) else {
-            return
-        }
-
-        guard !isKillSwitchEngaged() else {
-            return
-        }
-
-        switch cmd {
-        case 0x01:
-            // Standard TCP CONNECT
-            lock.lock()
-            tcpConnectRequests += 1
-            let activeBinding = self.binding
-            lock.unlock()
-
-            var dstHost = parsedTarget.host
-            var dstPort = parsedTarget.port
-            if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
-                dstHost = activeBinding.remoteDNSHost
-                dstPort = activeBinding.remoteDNSPort
-            }
-
-            handleSocks5TCPConnect(
-                sessionID: sessionID,
-                clientFD: vsockFD,
-                targetHost: dstHost,
-                targetPort: dstPort,
-                upstream: activeBinding.upstream
-            )
-
-        case 0x05:
-            // hev-socks5-tunnel FWD_UDP (UDP-in-TCP): strictly translate port-53 DNS to remote TCP-53
-            guard Self.writeAll(fd: vsockFD, bytes: [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]) else {
-                return
-            }
-            handleHevFwdUDP(sessionID: sessionID, vsockFD: vsockFD)
-
-        default:
-            _ = Self.writeAll(fd: vsockFD, bytes: [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        }
-    }
-
-    // MARK: - Shared Tunnel & Remote TCP-DNS Core
-
-    private func registerUpstreamFD(_ upstreamFD: Int32, forSession sessionID: UInt64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if killSwitchEngaged || activeSessions[sessionID] == nil {
-            return false
-        }
-        activeSessions[sessionID]?.fds.append(upstreamFD)
-        return true
-    }
-
-    private func unregisterUpstreamFD(_ upstreamFD: Int32, forSession sessionID: UInt64) {
-        lock.lock()
-        activeSessions[sessionID]?.fds.removeAll(where: { $0 == upstreamFD })
+        cache.removeValue(forKey: key)
         lock.unlock()
     }
 
-    private func finishSession(sessionID: UInt64, primaryFD: Int32, vsockBox: ActiveVsockBox?) {
-        lock.lock()
-        activeSessions.removeValue(forKey: sessionID)
-        lock.unlock()
-        if primaryFD >= 0 {
-            Darwin.close(primaryFD)
-        }
-        vsockBox?.connection.close()
-    }
-
-    private func handleSocks5TCPConnect(
-        sessionID: UInt64,
-        clientFD: Int32,
-        targetHost: String,
-        targetPort: UInt16,
-        upstream: UpstreamProxyEndpoint
-    ) {
-        let upstreamFD: Int32
-        do {
-            upstreamFD = try dialUpstreamTunnelForSession(
-                sessionID: sessionID,
-                targetHost: targetHost,
-                targetPort: targetPort,
-                upstream: upstream,
-                clearReadTimeoutAfterHandshake: true
-            )
-        } catch {
-            lock.lock()
-            upstreamFailures += 1
-            lock.unlock()
-            if !isKillSwitchEngaged() {
-                _ = Self.writeAll(fd: clientFD, bytes: [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            }
-            return
-        }
-
-        defer {
-            unregisterUpstreamFD(upstreamFD, forSession: sessionID)
-            Darwin.close(upstreamFD)
-        }
-
-        guard !isKillSwitchEngaged(),
-              Self.writeAll(fd: clientFD, bytes: [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        else {
-            return
-        }
-
-        Self.spliceFullDuplex(clientFD: clientFD, upstreamFD: upstreamFD)
-    }
-
-    private static func spliceFullDuplex(clientFD: Int32, upstreamFD: Int32) {
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            pumpBytes(from: clientFD, to: upstreamFD)
-            _ = Darwin.shutdown(upstreamFD, SHUT_WR)
-            group.leave()
-        }
-
-        pumpBytes(from: upstreamFD, to: clientFD)
-        _ = Darwin.shutdown(clientFD, SHUT_WR)
-        group.wait()
-    }
-
-    private final class VsockUDPFrameWriter: @unchecked Sendable {
-        private let lock = NSLock()
-        private let fd: Int32
-        private var broken = false
-
-        init(fd: Int32) {
-            self.fd = fd
-        }
-
-        var isBroken: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return broken
-        }
-
-        func writeFrame(_ frame: [UInt8]) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard !broken else { return }
-            if !CageUnifiedGateway.writeAll(fd: fd, bytes: frame) {
-                broken = true
-            }
-        }
-    }
-
-    /// Translates `hev-socks5-tunnel` `FWD_UDP` (`cmd == 0x05`) port-53 DNS frames into
-    /// concurrent RFC 1035 TCP-DNS queries sent strictly through the cage's bound upstream TCP proxy.
-    /// Non-DNS UDP frames (port != 53) are blocked immediately.
-    private func handleHevFwdUDP(sessionID: UInt64, vsockFD: Int32) {
-        let frameWriter = VsockUDPFrameWriter(fd: vsockFD)
-        let dnsGroup = DispatchGroup()
-        let concurrencyGate = DispatchSemaphore(value: 32)
-
-        while !isKillSwitchEngaged() && !frameWriter.isBroken {
-            guard let prefix = Self.readExact(fd: vsockFD, count: 3) else {
-                break
-            }
-            let datLen = (Int(prefix[0]) << 8) | Int(prefix[1])
-            let hdrLen = Int(prefix[2])
-            let addrLen = hdrLen - 3
-            guard addrLen >= 4, datLen >= 0, datLen <= 65535,
-                  let rawAddr = Self.readExact(fd: vsockFD, count: addrLen),
-                  let udpPayload = Self.readExact(fd: vsockFD, count: datLen)
-            else {
-                break
-            }
-
-            guard let parsedAddr = Self.parseRawSocks5AddrBuffer(rawAddr) else {
-                break
-            }
-
-            // Defense-in-depth: block any non-DNS UDP packet at the Host multiplexer boundary
-            guard parsedAddr.port == 53 else {
-                lock.lock()
-                blockedNonDnsUdpFrames += 1
-                lock.unlock()
-                break
-            }
-
-            guard !isKillSwitchEngaged() else {
-                break
-            }
-
-            lock.lock()
-            udpDnsTranslatedQueries += 1
-            let activeBinding = self.binding
-            lock.unlock()
-
-            let dnsHost = (parsedAddr.host == activeBinding.gatewayDNSIPv4)
-                ? activeBinding.remoteDNSHost
-                : parsedAddr.host
-            let dnsPort = (parsedAddr.host == activeBinding.gatewayDNSIPv4)
-                ? activeBinding.remoteDNSPort
-                : parsedAddr.port
-
-            concurrencyGate.wait()
-            dnsGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                defer {
-                    concurrencyGate.signal()
-                    dnsGroup.leave()
-                }
-                guard let self, !self.isKillSwitchEngaged(), !frameWriter.isBroken else { return }
-
-                if let dnsReply = self.performRemoteTCPDNSQuery(
-                    sessionID: sessionID,
-                    dnsPayload: udpPayload,
-                    remoteDNSHost: dnsHost,
-                    remoteDNSPort: dnsPort,
-                    upstream: activeBinding.upstream
-                ) {
-                    let frame = Self.encodeHevUDPFrame(rawAddr: rawAddr, payload: dnsReply)
-                    frameWriter.writeFrame(frame)
-                } else {
-                    self.lock.lock()
-                    self.upstreamFailures += 1
-                    self.lock.unlock()
-                    if !self.isKillSwitchEngaged(),
-                       let servfail = Self.buildServfailDNSReply(for: udpPayload) {
-                        let frame = Self.encodeHevUDPFrame(rawAddr: rawAddr, payload: servfail)
-                        frameWriter.writeFrame(frame)
-                    }
-                }
-            }
-        }
-
-        dnsGroup.wait()
-    }
-
-    private func performRemoteTCPDNSQuery(
-        sessionID: UInt64,
-        dnsPayload: [UInt8],
-        remoteDNSHost: String,
-        remoteDNSPort: UInt16,
-        upstream: UpstreamProxyEndpoint
-    ) -> [UInt8]? {
-        guard dnsPayload.count >= 12, !isKillSwitchEngaged() else {
-            return nil
-        }
-
-        guard let upstreamFD = try? dialUpstreamTunnelForSession(
-            sessionID: sessionID,
-            targetHost: remoteDNSHost,
-            targetPort: remoteDNSPort,
-            upstream: upstream,
-            clearReadTimeoutAfterHandshake: false
-        ) else {
-            return nil
-        }
-
-        defer {
-            unregisterUpstreamFD(upstreamFD, forSession: sessionID)
-            Darwin.close(upstreamFD)
-        }
-
-        var tcpDNSReq = [UInt8]()
-        tcpDNSReq.reserveCapacity(2 + dnsPayload.count)
-        tcpDNSReq.append(UInt8((dnsPayload.count >> 8) & 0xFF))
-        tcpDNSReq.append(UInt8(dnsPayload.count & 0xFF))
-        tcpDNSReq.append(contentsOf: dnsPayload)
-
-        guard Self.writeAll(fd: upstreamFD, bytes: tcpDNSReq),
-              let lenBytes = Self.readExact(fd: upstreamFD, count: 2)
-        else {
-            return nil
-        }
-
-        let respLen = (Int(lenBytes[0]) << 8) | Int(lenBytes[1])
-        guard respLen >= 12, respLen <= 65535 else {
-            return nil
-        }
-        return Self.readExact(fd: upstreamFD, count: respLen)
-    }
-
-    // MARK: - Upstream Proxy Dialers (SOCKS5 & HTTP Proxy ONLY; ZERO Direct Fallback)
-
-    private func dialUpstreamTunnelForSession(
-        sessionID: UInt64,
-        targetHost: String,
-        targetPort: UInt16,
-        upstream: UpstreamProxyEndpoint,
-        clearReadTimeoutAfterHandshake: Bool
-    ) throws -> Int32 {
-        let fd = try connectTCPForSession(
-            sessionID: sessionID,
-            host: upstream.host,
-            port: upstream.port,
-            clearReadTimeoutAfterConnect: false
-        )
-        do {
-            switch upstream.scheme {
-            case .socks5:
-                try Self.performUpstreamSocks5Handshake(
-                    fd: fd,
-                    targetHost: targetHost,
-                    targetPort: targetPort,
-                    username: upstream.username,
-                    password: upstream.password
-                )
-            case .http:
-                try Self.performUpstreamHTTPConnectHandshake(
-                    fd: fd,
-                    targetHost: targetHost,
-                    targetPort: targetPort,
-                    username: upstream.username,
-                    password: upstream.password
-                )
-            }
-            if isKillSwitchEngaged() {
-                throw CageProxyError.upstreamConnectFailed("aborted by Kill Switch")
-            }
-            if clearReadTimeoutAfterHandshake {
-                var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-                var yes: Int32 = 1
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, socklen_t(MemoryLayout<Int32>.size))
-            }
-            return fd
-        } catch {
-            unregisterUpstreamFD(fd, forSession: sessionID)
-            Darwin.close(fd)
-            throw error
-        }
-    }
-
-    /// Connects strictly to the configured upstream proxy endpoint (`upstream.host:upstream.port`)
-    /// and registers the socket FD under `sessionID` BEFORE `connect()` so an in-flight Kill Switch
-    /// immediately aborts pending upstream dials as well.
-    private func connectTCPForSession(
-        sessionID: UInt64,
+    func resolveAsync(
         host: String,
         port: UInt16,
-        clearReadTimeoutAfterConnect: Bool
-    ) throws -> Int32 {
-        guard !isKillSwitchEngaged() else {
-            throw CageProxyError.upstreamConnectFailed("Kill Switch engaged")
+        completion: @escaping @Sendable ([ResolvedSockAddr]) -> Void
+    ) {
+        if let immediate = resolveImmediate(host: host, port: port) {
+            completion(immediate)
+            return
         }
 
+        let key = HostPortKey(host: host.lowercased(), port: port)
+        var shouldEnqueueJob = false
+
+        lock.lock()
+        if var existing = inflightCallbacks[key] {
+            existing.append(completion)
+            inflightCallbacks[key] = existing
+        } else {
+            inflightCallbacks[key] = [completion]
+            shouldEnqueueJob = true
+        }
+        let needStartWorkers = !workersStarted
+        if needStartWorkers {
+            workersStarted = true
+        }
+        lock.unlock()
+
+        if needStartWorkers {
+            for idx in 0..<2 {
+                spawnDedicatedPosixThread(
+                    name: "gulugulu.proxy-dns.\(idx)",
+                    stackSize: 256 * 1024
+                ) { [weak self] in
+                    self?.workerLoop()
+                }
+            }
+        }
+
+        if shouldEnqueueJob {
+            cond.lock()
+            pendingJobs.append(key)
+            cond.signal()
+            cond.unlock()
+        }
+    }
+
+    private func workerLoop() {
+        while true {
+            cond.lock()
+            while pendingJobs.isEmpty {
+                cond.wait()
+            }
+            let job = pendingJobs.removeFirst()
+            cond.unlock()
+
+            let resolved = Self.blockingGetAddrInfo(host: job.host, port: job.port)
+            let expires = ContinuousClock.now.advanced(by: .seconds(30))
+
+            lock.lock()
+            if !resolved.isEmpty {
+                cache[job] = CacheEntry(addresses: resolved, expiresAt: expires)
+            }
+            let callbacks = inflightCallbacks.removeValue(forKey: job) ?? []
+            lock.unlock()
+
+            for cb in callbacks {
+                cb(resolved)
+            }
+        }
+    }
+
+    private static func blockingGetAddrInfo(host: String, port: UInt16) -> [ResolvedSockAddr] {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         hints.ai_protocol = IPPROTO_TCP
 
         var resPtr: UnsafeMutablePointer<addrinfo>?
-        let portStr = String(port)
-        let gai = getaddrinfo(host, portStr, &hints, &resPtr)
+        let gai = Darwin.getaddrinfo(host, String(port), &hints, &resPtr)
         guard gai == 0, let first = resPtr else {
-            throw CageProxyError.upstreamConnectFailed("getaddrinfo(\(host):\(port)) code=\(gai)")
+            return []
         }
-        defer { freeaddrinfo(first) }
+        defer { Darwin.freeaddrinfo(first) }
 
-        var lastErrno: Int32 = EHOSTUNREACH
+        var out: [ResolvedSockAddr] = []
         var cur: UnsafeMutablePointer<addrinfo>? = first
         while let info = cur {
-            let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
-            if fd >= 0 {
-                var yes: Int32 = 1
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-                _ = Darwin.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-                var tv = timeval(tv_sec: 8, tv_usec: 0)
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-                guard registerUpstreamFD(fd, forSession: sessionID) else {
-                    Darwin.close(fd)
-                    throw CageProxyError.upstreamConnectFailed("Kill Switch engaged")
-                }
-
-                if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
-                    if isKillSwitchEngaged() {
-                        unregisterUpstreamFD(fd, forSession: sessionID)
-                        Darwin.close(fd)
-                        throw CageProxyError.upstreamConnectFailed("Kill Switch engaged")
-                    }
-                    if clearReadTimeoutAfterConnect {
-                        var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
-                        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-                        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
-                        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, socklen_t(MemoryLayout<Int32>.size))
-                    }
-                    return fd
-                }
-                lastErrno = errno
-                unregisterUpstreamFD(fd, forSession: sessionID)
-                Darwin.close(fd)
+            if let sa = info.pointee.ai_addr, info.pointee.ai_addrlen > 0 {
+                let raw = Array(
+                    UnsafeBufferPointer(
+                        start: UnsafeRawPointer(sa).assumingMemoryBound(to: UInt8.self),
+                        count: Int(info.pointee.ai_addrlen)
+                    )
+                )
+                out.append(ResolvedSockAddr(family: info.pointee.ai_family, bytes: raw))
             }
             cur = info.pointee.ai_next
         }
+        return out
+    }
+}
 
-        throw CageProxyError.upstreamConnectFailed("\(host):\(port) errno=\(lastErrno)")
+// MARK: - Thread-Safe Session FD Handle (Race-Free <10ms Kill Switch Severing)
+
+/// Coordinates mutual exclusion between cross-thread Kill Switch `SO_LINGER` + `shutdown(SHUT_RDWR)`
+/// and `KqueueProxyShard` `Darwin.close(fd)`, guaranteeing zero FD recycling races and `< 10ms` instant severing.
+private final class SharedSessionHandle: @unchecked Sendable {
+    let sessionID: UInt64
+    let shardIndex: Int
+    let channel: CageChannelKind
+    let vsockBox: ActiveVsockBox?
+
+    private let fdLock = NSLock()
+    private var clientFD: Int32
+    private var upstreamFD: Int32 = -1
+    private var dnsFDs: [UInt64: Int32] = [:]
+    private var severedFlag: Bool = false
+
+    init(
+        sessionID: UInt64,
+        shardIndex: Int,
+        channel: CageChannelKind,
+        clientFD: Int32,
+        vsockBox: ActiveVsockBox?
+    ) {
+        self.sessionID = sessionID
+        self.shardIndex = shardIndex
+        self.channel = channel
+        self.clientFD = clientFD
+        self.vsockBox = vsockBox
     }
 
-    private static func performUpstreamSocks5Handshake(
-        fd: Int32,
-        targetHost: String,
-        targetPort: UInt16,
-        username: String?,
-        password: String?
-    ) throws {
-        let hasAuth = (username != nil && !(username?.isEmpty ?? true))
-        let greeting: [UInt8] = hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
-        guard writeAll(fd: fd, bytes: greeting),
-              let chosen = readExact(fd: fd, count: 2),
-              chosen[0] == 0x05
-        else {
-            throw CageProxyError.upstreamHandshakeFailed("SOCKS5 method negotiation I/O failed")
-        }
+    var isSevered: Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return severedFlag
+    }
 
-        if chosen[1] == 0x02 {
-            guard let userBytes = username?.utf8,
-                  userBytes.count <= 255
-            else {
-                throw CageProxyError.upstreamHandshakeFailed("SOCKS5 server requested auth but credentials invalid")
-            }
-            let passBytes = Array((password ?? "").utf8)
-            guard passBytes.count <= 255 else {
-                throw CageProxyError.upstreamHandshakeFailed("SOCKS5 password exceeds 255 bytes")
-            }
-            var authPacket: [UInt8] = [0x01, UInt8(userBytes.count)]
-            authPacket.append(contentsOf: userBytes)
-            authPacket.append(UInt8(passBytes.count))
-            authPacket.append(contentsOf: passBytes)
-            guard writeAll(fd: fd, bytes: authPacket),
-                  let authReply = readExact(fd: fd, count: 2),
-                  authReply[1] == 0x00
-            else {
-                throw CageProxyError.upstreamHandshakeFailed("SOCKS5 RFC1929 authentication rejected")
-            }
-        } else if chosen[1] != 0x00 {
-            throw CageProxyError.upstreamHandshakeFailed("SOCKS5 server rejected auth methods (0x\(String(chosen[1], radix: 16)))")
-        }
+    var currentClientFD: Int32 {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return clientFD
+    }
 
-        var connectReq: [UInt8] = [0x05, 0x01, 0x00]
+    var currentUpstreamFD: Int32 {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return upstreamFD
+    }
+
+    func attachUpstreamFD(_ fd: Int32) -> Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        if severedFlag || clientFD < 0 {
+            return false
+        }
+        upstreamFD = fd
+        return true
+    }
+
+    func closeUpstreamFD(beforeClose: (Int32) -> Void) {
+        fdLock.lock()
+        let fd = upstreamFD
+        upstreamFD = -1
+        if fd >= 0 {
+            beforeClose(fd)
+            Darwin.close(fd)
+        }
+        fdLock.unlock()
+    }
+
+    func attachDNSFD(_ fd: Int32, queryID: UInt64) -> Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        if severedFlag || clientFD < 0 {
+            return false
+        }
+        dnsFDs[queryID] = fd
+        return true
+    }
+
+    func closeDNSFD(queryID: UInt64, beforeClose: (Int32) -> Void) {
+        fdLock.lock()
+        if let fd = dnsFDs.removeValue(forKey: queryID), fd >= 0 {
+            beforeClose(fd)
+            Darwin.close(fd)
+        }
+        fdLock.unlock()
+    }
+
+    func shutdownWriteClient() {
+        fdLock.lock()
+        if clientFD >= 0 {
+            _ = Darwin.shutdown(clientFD, SHUT_WR)
+        }
+        fdLock.unlock()
+    }
+
+    func shutdownWriteUpstream() {
+        fdLock.lock()
+        if upstreamFD >= 0 {
+            _ = Darwin.shutdown(upstreamFD, SHUT_WR)
+        }
+        fdLock.unlock()
+    }
+
+    /// Invoked synchronously by Kill Switch / unbind / upstream hot-swap to immediately
+    /// emit TCP RST (`SO_LINGER={1,0}`) and `shutdown(SHUT_RDWR)` across all session sockets.
+    func severImmediately() {
+        fdLock.lock()
+        severedFlag = true
+        let cfd = clientFD
+        let ufd = upstreamFD
+        let dfds = Array(dnsFDs.values)
+
+        if channel == .localProxy && cfd >= 0 {
+            var rst = linger(l_onoff: 1, l_linger: 0)
+            _ = Darwin.setsockopt(
+                cfd,
+                SOL_SOCKET,
+                SO_LINGER,
+                &rst,
+                socklen_t(MemoryLayout<linger>.size)
+            )
+        }
+        if cfd >= 0 {
+            _ = Darwin.shutdown(cfd, SHUT_RDWR)
+        }
+        if ufd >= 0 {
+            _ = Darwin.shutdown(ufd, SHUT_RDWR)
+        }
+        for dfd in dfds where dfd >= 0 {
+            _ = Darwin.shutdown(dfd, SHUT_RDWR)
+        }
+        fdLock.unlock()
+
+        vsockBox?.connection.close()
+    }
+
+    /// Invoked on the owning `KqueueProxyShard` thread to atomically unregister and close all FDs.
+    func closeAllFDs(beforeEachClose: (Int32) -> Void) {
+        fdLock.lock()
+        let cfd = clientFD
+        clientFD = -1
+        let ufd = upstreamFD
+        upstreamFD = -1
+        let dfds = Array(dnsFDs.values)
+        dnsFDs.removeAll()
+
+        if cfd >= 0 {
+            beforeEachClose(cfd)
+            Darwin.close(cfd)
+        }
+        if ufd >= 0 {
+            beforeEachClose(ufd)
+            Darwin.close(ufd)
+        }
+        for dfd in dfds where dfd >= 0 {
+            beforeEachClose(dfd)
+            Darwin.close(dfd)
+        }
+        fdLock.unlock()
+
+        vsockBox?.connection.close()
+    }
+}
+
+// MARK: - Wire Protocol Parsing & Serialization Helpers
+
+private struct ParsedHTTPProxyRequest {
+    let method: String
+    let rawTarget: String
+    let httpVersion: String
+    let targetHost: String
+    let targetPort: UInt16
+    let originFormPath: String
+    let headerLines: [String]
+    let leftoverBody: [UInt8]
+}
+
+private enum Socks5PacketParseResult {
+    case needMore
+    case invalid
+    case parsed(code: UInt8, host: String, port: UInt16, consumed: Int)
+}
+
+private enum CageProxyWire {
+    static let http400Response = Array(
+        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8
+    )
+    static let http502Response = Array(
+        "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8
+    )
+    static let http200ConnectResponse = Array(
+        "HTTP/1.1 200 Connection Established\r\n\r\n".utf8
+    )
+    static let socks5NoAuthChosen: [UInt8] = [0x05, 0x00]
+    static let socks5NoAcceptableAuth: [UInt8] = [0x05, 0xFF]
+    static let socks5ReplySucceeded: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    static let socks5ReplyGeneralFailure: [UInt8] = [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    static let socks5ReplyCommandNotSupported: [UInt8] = [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+
+    /// Parses a SOCKS5 request (`VER CMD RSV ATYP ADDR PORT`) or reply (`VER REP RSV ATYP ADDR PORT`) from `buf`.
+    static func parseSocks5Packet(_ buf: ByteQueue) -> Socks5PacketParseResult {
+        let available = buf.count
+        guard available >= 4 else { return .needMore }
+        guard buf[0] == 0x05 else { return .invalid }
+        let code = buf[1]
+        let atyp = buf[3]
+
+        switch atyp {
+        case 0x01:
+            guard available >= 10 else { return .needMore }
+            let host = "\(buf[4]).\(buf[5]).\(buf[6]).\(buf[7])"
+            let port = (UInt16(buf[8]) << 8) | UInt16(buf[9])
+            return .parsed(code: code, host: host, port: port, consumed: 10)
+
+        case 0x04:
+            guard available >= 22 else { return .needMore }
+            var ip6 = [UInt8](repeating: 0, count: 16)
+            for i in 0..<16 {
+                ip6[i] = buf[4 + i]
+            }
+            var strBuf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            let host = ip6.withUnsafeBytes { rawPtr -> String? in
+                let cPtr = strBuf.withUnsafeMutableBytes { $0.baseAddress!.assumingMemoryBound(to: CChar.self) }
+                guard inet_ntop(AF_INET6, rawPtr.baseAddress, cPtr, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return nil
+                }
+                let nulIdx = strBuf.firstIndex(of: 0) ?? strBuf.count
+                return String(decoding: strBuf[..<nulIdx], as: UTF8.self)
+            }
+            guard let host else { return .invalid }
+            let port = (UInt16(buf[20]) << 8) | UInt16(buf[21])
+            return .parsed(code: code, host: host, port: port, consumed: 22)
+
+        case 0x03:
+            guard available >= 5 else { return .needMore }
+            let nameLen = Int(buf[4])
+            let total = 4 + 1 + nameLen + 2
+            guard available >= total else { return .needMore }
+            var nameBytes = [UInt8](repeating: 0, count: nameLen)
+            for i in 0..<nameLen {
+                nameBytes[i] = buf[5 + i]
+            }
+            guard let host = String(bytes: nameBytes, encoding: .utf8) else {
+                return .invalid
+            }
+            let port = (UInt16(buf[5 + nameLen]) << 8) | UInt16(buf[6 + nameLen])
+            return .parsed(code: code, host: host, port: port, consumed: total)
+
+        default:
+            return .invalid
+        }
+    }
+
+    static func buildUpstreamSocks5AuthPacket(username: String?, password: String?) -> [UInt8]? {
+        guard let userBytes = username?.utf8, userBytes.count <= 255 else {
+            return nil
+        }
+        let passBytes = Array((password ?? "").utf8)
+        guard passBytes.count <= 255 else {
+            return nil
+        }
+        var pkt: [UInt8] = [0x01, UInt8(userBytes.count)]
+        pkt.append(contentsOf: userBytes)
+        pkt.append(UInt8(passBytes.count))
+        pkt.append(contentsOf: passBytes)
+        return pkt
+    }
+
+    static func buildUpstreamSocks5ConnectRequest(targetHost: String, targetPort: UInt16) -> [UInt8]? {
+        var req: [UInt8] = [0x05, 0x01, 0x00]
         var ipv4 = in_addr()
         var ipv6 = in6_addr()
         if targetHost.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
-            connectReq.append(0x01)
-            withUnsafeBytes(of: &ipv4) { connectReq.append(contentsOf: $0) }
+            req.append(0x01)
+            withUnsafeBytes(of: &ipv4) { req.append(contentsOf: $0) }
         } else if targetHost.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
-            connectReq.append(0x04)
-            withUnsafeBytes(of: &ipv6) { connectReq.append(contentsOf: $0) }
+            req.append(0x04)
+            withUnsafeBytes(of: &ipv6) { req.append(contentsOf: $0) }
         } else {
             // ATYP = 0x03 DOMAINNAME -> remote DNS resolution on upstream proxy, zero macOS local DNS leak
             let hostBytes = Array(targetHost.utf8)
             guard hostBytes.count <= 255 else {
-                throw CageProxyError.upstreamHandshakeFailed("Target domain too long")
+                return nil
             }
-            connectReq.append(0x03)
-            connectReq.append(UInt8(hostBytes.count))
-            connectReq.append(contentsOf: hostBytes)
+            req.append(0x03)
+            req.append(UInt8(hostBytes.count))
+            req.append(contentsOf: hostBytes)
         }
-        connectReq.append(UInt8((targetPort >> 8) & 0xFF))
-        connectReq.append(UInt8(targetPort & 0xFF))
-
-        guard writeAll(fd: fd, bytes: connectReq),
-              let repHead = readExact(fd: fd, count: 4),
-              repHead[0] == 0x05,
-              repHead[1] == 0x00,
-              readSocks5Address(fd: fd, firstAtyp: repHead[3]) != nil
-        else {
-            throw CageProxyError.upstreamHandshakeFailed("SOCKS5 CONNECT to \(targetHost):\(targetPort) failed")
-        }
+        req.append(UInt8((targetPort >> 8) & 0xFF))
+        req.append(UInt8(targetPort & 0xFF))
+        return req
     }
 
-    private static func performUpstreamHTTPConnectHandshake(
-        fd: Int32,
+    static func buildUpstreamHTTPConnectRequest(
         targetHost: String,
         targetPort: UInt16,
         username: String?,
         password: String?
-    ) throws {
+    ) -> [UInt8] {
         let authority = targetHost.contains(":") ? "[\(targetHost)]:\(targetPort)" : "\(targetHost):\(targetPort)"
         var req = "CONNECT \(authority) HTTP/1.1\r\nHost: \(authority)\r\nProxy-Connection: keep-alive\r\n"
         if let username, !username.isEmpty {
@@ -1545,79 +981,25 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             req += "Proxy-Authorization: Basic \(b64)\r\n"
         }
         req += "\r\n"
-
-        guard writeAll(fd: fd, bytes: Array(req.utf8)) else {
-            throw CageProxyError.upstreamHandshakeFailed("HTTP CONNECT write failed")
-        }
-
-        var respBuf = [UInt8]()
-        var byte: UInt8 = 0
-        var foundEnd = false
-        while respBuf.count < 16384 {
-            let n = Darwin.read(fd, &byte, 1)
-            if n < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if n == 0 {
-                break
-            }
-            respBuf.append(byte)
-            let c = respBuf.count
-            if c >= 4,
-               respBuf[c - 4] == 0x0D,
-               respBuf[c - 3] == 0x0A,
-               respBuf[c - 2] == 0x0D,
-               respBuf[c - 1] == 0x0A {
-                foundEnd = true
-                break
-            }
-        }
-
-        guard foundEnd,
-              let headerText = String(bytes: respBuf, encoding: .isoLatin1),
-              let statusLine = headerText.split(whereSeparator: \.isNewline).first,
-              statusLine.contains(" 200 ") || statusLine.hasSuffix(" 200")
-        else {
-            throw CageProxyError.upstreamHandshakeFailed("HTTP CONNECT rejected for \(authority)")
-        }
+        return Array(req.utf8)
     }
 
-    // MARK: - HTTP Proxy Parsing & Rewriting Helpers
-
-    private static func readHTTPProxyRequest(fd: Int32, firstByte: UInt8) -> ParsedHTTPProxyRequest? {
-        var raw = [firstByte]
-        raw.reserveCapacity(1024)
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        var headerEndIndex: Int?
-
-        while raw.count < 65536 {
-            if let idx = findHeaderDelimiterEnd(in: raw) {
-                headerEndIndex = idx
-                break
+    static func findHeaderDelimiterEnd(in buf: ByteQueue) -> Int? {
+        let n = buf.count
+        guard n >= 4 else { return nil }
+        for i in 3..<n {
+            if buf[i - 3] == 0x0D && buf[i - 2] == 0x0A && buf[i - 1] == 0x0D && buf[i] == 0x0A {
+                return i + 1
             }
-            let n = chunk.withUnsafeMutableBytes { buf in
-                Darwin.read(fd, buf.baseAddress!, buf.count)
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                return nil
-            }
-            if n == 0 {
-                break
-            }
-            raw.append(contentsOf: chunk[0..<n])
         }
+        return nil
+    }
 
-        if headerEndIndex == nil {
-            headerEndIndex = findHeaderDelimiterEnd(in: raw)
-        }
-        guard let endIdx = headerEndIndex else {
-            return nil
-        }
-
-        let headerSlice = Array(raw[0..<endIdx])
-        let leftover = endIdx < raw.count ? Array(raw[endIdx..<raw.count]) : []
+    static func parseHTTPProxyRequest(from buf: inout ByteQueue, headerEndIndex: Int) -> ParsedHTTPProxyRequest? {
+        let raw = buf.takeAllBytes()
+        guard headerEndIndex <= raw.count else { return nil }
+        let headerSlice = Array(raw[0..<headerEndIndex])
+        let leftover = headerEndIndex < raw.count ? Array(raw[headerEndIndex..<raw.count]) : []
         guard let headerString = String(bytes: headerSlice, encoding: .isoLatin1) else {
             return nil
         }
@@ -1711,7 +1093,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return nil
     }
 
-    private static func serializeForwardedHTTPHeader(
+    static func serializeForwardedHTTPHeader(
         parsed: ParsedHTTPProxyRequest,
         useAbsoluteProxyURI: Bool,
         upstreamProxyAuth: String?
@@ -1756,17 +1138,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return Array(out.utf8)
     }
 
-    private static func findHeaderDelimiterEnd(in bytes: [UInt8]) -> Int? {
-        guard bytes.count >= 4 else { return nil }
-        for i in 3..<bytes.count {
-            if bytes[i - 3] == 0x0D && bytes[i - 2] == 0x0A && bytes[i - 1] == 0x0D && bytes[i] == 0x0A {
-                return i + 1
-            }
-        }
-        return nil
-    }
-
-    private static func parseAuthorityHostPort(_ rawAuthority: String, defaultPort: UInt16) -> (String, UInt16)? {
+    static func parseAuthorityHostPort(_ rawAuthority: String, defaultPort: UInt16) -> (String, UInt16)? {
         var authority = rawAuthority.trimmingCharacters(in: .whitespacesAndNewlines)
         if let atIdx = authority.lastIndex(of: "@") {
             authority = String(authority[authority.index(after: atIdx)...])
@@ -1802,92 +1174,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return (authority, defaultPort)
     }
 
-    // MARK: - Wire Helpers
-
-    private static func encodeHevUDPFrame(rawAddr: [UInt8], payload: [UInt8]) -> [UInt8] {
-        let hdrLen = UInt8(3 + rawAddr.count)
-        var frame = [UInt8]()
-        frame.reserveCapacity(3 + rawAddr.count + payload.count)
-        frame.append(UInt8((payload.count >> 8) & 0xFF))
-        frame.append(UInt8(payload.count & 0xFF))
-        frame.append(hdrLen)
-        frame.append(contentsOf: rawAddr)
-        frame.append(contentsOf: payload)
-        return frame
-    }
-
-    private static func buildServfailDNSReply(for query: [UInt8]) -> [UInt8]? {
-        guard query.count >= 16 else { return nil }
-        var idx = 12
-        while idx < query.count {
-            let ln = Int(query[idx])
-            if ln == 0 {
-                idx += 1
-                break
-            }
-            if (ln & 0xC0) == 0xC0 {
-                idx += 2
-                break
-            }
-            idx += 1 + ln
-        }
-        let qEnd = idx + 4
-        guard qEnd <= query.count else { return nil }
-
-        var reply = Array(query[0..<qEnd])
-        // QR=1, Opcode preserved, TC=0, RD preserved; RA=1, RCODE=2 (SERVFAIL)
-        reply[2] = 0x80 | (query[2] & 0x79)
-        reply[3] = 0x82
-        reply[4] = 0x00
-        reply[5] = 0x01
-        for i in 6..<12 {
-            reply[i] = 0x00
-        }
-        return reply
-    }
-
-    private static func readSocks5Address(fd: Int32, firstAtyp: UInt8) -> (host: String, port: UInt16)? {
-        switch firstAtyp {
-        case 0x01:
-            guard let ip = readExact(fd: fd, count: 4),
-                  let portBytes = readExact(fd: fd, count: 2)
-            else { return nil }
-            let host = "\(ip[0]).\(ip[1]).\(ip[2]).\(ip[3])"
-            let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
-            return (host, port)
-
-        case 0x04:
-            guard let ip6 = readExact(fd: fd, count: 16),
-                  let portBytes = readExact(fd: fd, count: 2)
-            else { return nil }
-            var buf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            let host = ip6.withUnsafeBytes { rawPtr -> String? in
-                let cPtr = buf.withUnsafeMutableBytes { $0.baseAddress!.assumingMemoryBound(to: CChar.self) }
-                guard inet_ntop(AF_INET6, rawPtr.baseAddress, cPtr, socklen_t(INET6_ADDRSTRLEN)) != nil else {
-                    return nil
-                }
-                let nulIdx = buf.firstIndex(of: 0) ?? buf.count
-                return String(decoding: buf[..<nulIdx], as: UTF8.self)
-            }
-            guard let host else { return nil }
-            let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
-            return (host, port)
-
-        case 0x03:
-            guard let lenByte = readExact(fd: fd, count: 1),
-                  let nameBytes = readExact(fd: fd, count: Int(lenByte[0])),
-                  let portBytes = readExact(fd: fd, count: 2),
-                  let host = String(bytes: nameBytes, encoding: .utf8)
-            else { return nil }
-            let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
-            return (host, port)
-
-        default:
-            return nil
-        }
-    }
-
-    private static func parseRawSocks5AddrBuffer(_ buf: [UInt8]) -> (host: String, port: UInt16)? {
+    static func parseRawSocks5AddrBuffer(_ buf: [UInt8]) -> (host: String, port: UInt16)? {
         guard !buf.isEmpty else { return nil }
         switch buf[0] {
         case 0x01:
@@ -1926,75 +1213,2689 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         }
     }
 
-    private static func pumpBytes(from srcFD: Int32, to dstFD: Int32) {
-        var buffer = [UInt8](repeating: 0, count: 32768)
+    static func encodeHevUDPFrame(rawAddr: [UInt8], payload: [UInt8]) -> [UInt8] {
+        let hdrLen = UInt8(3 + rawAddr.count)
+        var frame = [UInt8]()
+        frame.reserveCapacity(3 + rawAddr.count + payload.count)
+        frame.append(UInt8((payload.count >> 8) & 0xFF))
+        frame.append(UInt8(payload.count & 0xFF))
+        frame.append(hdrLen)
+        frame.append(contentsOf: rawAddr)
+        frame.append(contentsOf: payload)
+        return frame
+    }
+
+    static func buildServfailDNSReply(for query: [UInt8]) -> [UInt8]? {
+        guard query.count >= 16 else { return nil }
+        var idx = 12
+        while idx < query.count {
+            let ln = Int(query[idx])
+            if ln == 0 {
+                idx += 1
+                break
+            }
+            if (ln & 0xC0) == 0xC0 {
+                idx += 2
+                break
+            }
+            idx += 1 + ln
+        }
+        let qEnd = idx + 4
+        guard qEnd <= query.count else { return nil }
+
+        var reply = Array(query[0..<qEnd])
+        reply[2] = 0x80 | (query[2] & 0x79)
+        reply[3] = 0x82
+        reply[4] = 0x00
+        reply[5] = 0x01
+        for i in 6..<12 {
+            reply[i] = 0x00
+        }
+        return reply
+    }
+}
+
+// MARK: - Native Non-Blocking Sharded `kqueue` Event Loop Engine
+
+/// Global fixed-thread non-blocking `kqueue` reactor pool (4 dedicated POSIX `pthread` shards).
+///
+/// Drives:
+/// - All `127.0.0.1:<port>` listener accepts (`O_NONBLOCK`),
+/// - Client SOCKS5 & HTTP proxy handshakes,
+/// - Non-blocking upstream proxy dials (`SOCKS5` & `HTTP CONNECT`),
+/// - Full-duplex zero-thread-per-connection stream splicing (`64 KB` scratch buffer + `EVFILT_WRITE` backpressure + `SHUT_WR` half-close),
+/// - Guest `AF_VSOCK` `hev-socks5-tunnel` `FWD_UDP` port-53 -> remote TCP-53 DNS multiplexing.
+///
+/// Completely detached from `DispatchQueue.global` (immune to macOS libdispatch's 64-thread cap even with 500+ active Keep-Alive connections).
+private final class KqueueProxyEngine: @unchecked Sendable {
+    static let shared = KqueueProxyEngine(shardCount: 4)
+
+    let shardCount: Int
+    private let shards: [KqueueProxyShard]
+    private let idLock = NSLock()
+    private var nextListenerID: UInt64 = 1
+    private var nextSessionID: UInt64 = 1
+
+    private init(shardCount: Int) {
+        Self.raiseOpenFileLimitIfNeeded()
+        let count = max(2, shardCount)
+        self.shardCount = count
+        var built: [KqueueProxyShard] = []
+        built.reserveCapacity(count)
+        for idx in 0..<count {
+            built.append(KqueueProxyShard(shardIndex: idx))
+        }
+        self.shards = built
+        for shard in built {
+            shard.start(engine: self)
+        }
+    }
+
+    /// Raises macOS `RLIMIT_NOFILE` soft cap (often 256 under GUI `launchd`) so 500+ simultaneous
+    /// Keep-Alive tunnels (1000+ socket FDs) never fail with `EMFILE`.
+    private static func raiseOpenFileLimitIfNeeded() {
+        var rl = Darwin.rlimit()
+        guard Darwin.getrlimit(RLIMIT_NOFILE, &rl) == 0 else { return }
+        let desired: rlim_t = 32768
+        guard rl.rlim_cur < desired else { return }
+        for candidate in [desired, rlim_t(OPEN_MAX), rlim_t(8192)] {
+            var attempt = rl
+            let ceiling = min(candidate, rl.rlim_max)
+            guard ceiling > rl.rlim_cur else { continue }
+            attempt.rlim_cur = ceiling
+            if Darwin.setrlimit(RLIMIT_NOFILE, &attempt) == 0 {
+                break
+            }
+        }
+    }
+
+    func allocateListenerID() -> UInt64 {
+        idLock.lock()
+        defer { idLock.unlock() }
+        let id = nextListenerID
+        nextListenerID += 1
+        return id
+    }
+
+    func allocateSessionID() -> UInt64 {
+        idLock.lock()
+        defer { idLock.unlock() }
+        let id = nextSessionID
+        nextSessionID += 1
+        return id
+    }
+
+    func shardIndex(forSessionID sessionID: UInt64) -> Int {
+        Int(sessionID % UInt64(shardCount))
+    }
+
+    func registerListener(listenerID: UInt64, serverFD: Int32, gateway: CageUnifiedGateway) {
+        let idx = Int(listenerID % UInt64(shardCount))
+        shards[idx].enqueue(.addListener(listenerID: listenerID, serverFD: serverFD, gateway: gateway))
+    }
+
+    func unregisterAndCloseListener(listenerID: UInt64) {
+        let idx = Int(listenerID % UInt64(shardCount))
+        shards[idx].unregisterAndCloseListenerSync(listenerID: listenerID)
+    }
+
+    func enqueueSession(handle: SharedSessionHandle, gateway: CageUnifiedGateway) {
+        shards[handle.shardIndex].enqueue(.addSession(handle: handle, gateway: gateway))
+    }
+
+    func severSessions(_ handles: [SharedSessionHandle]) {
+        guard !handles.isEmpty else { return }
+        var byShard: [[UInt64]] = Array(repeating: [], count: shardCount)
+        for h in handles {
+            byShard[h.shardIndex].append(h.sessionID)
+        }
+        for idx in 0..<shardCount where !byShard[idx].isEmpty {
+            shards[idx].enqueue(.severSessions(byShard[idx]))
+        }
+    }
+}
+
+private final class KqueueProxyShard: @unchecked Sendable {
+    private static let wakeupIdent: UInt64 = 1
+    private static let timerIdent: UInt64 = 2
+    private static let scratchBufferBytes: Int = 65536
+    private static let spliceHighWaterBytes: Int = 131072
+    private static let maxReadsPerEventTurn: Int = 4
+    private static let handshakeTimeoutSeconds: Int = 8
+    private static let halfCloseTimeoutSeconds: Int = 30
+    private static let maxConcurrentDNSPerSession: Int = 64
+
+    enum Command: @unchecked Sendable {
+        case addListener(listenerID: UInt64, serverFD: Int32, gateway: CageUnifiedGateway)
+        case removeListener(listenerID: UInt64, done: DispatchSemaphore?)
+        case addSession(handle: SharedSessionHandle, gateway: CageUnifiedGateway)
+        case severSessions([UInt64])
+        case upstreamDNSResolved(sessionID: UInt64, addresses: [ResolvedSockAddr])
+        case subDNSUpstreamResolved(sessionID: UInt64, queryID: UInt64, addresses: [ResolvedSockAddr])
+    }
+
+    private enum FDOwner {
+        case listener(UInt64)
+        case sessionClient(UInt64)
+        case sessionUpstream(UInt64)
+        case dnsSubUpstream(sessionID: UInt64, queryID: UInt64)
+    }
+
+    private struct FDFilterState {
+        var readAdded = false
+        var readEnabled = false
+        var writeAdded = false
+        var writeEnabled = false
+    }
+
+    private enum ClientReplyMode {
+        case socks5Connect
+        case httpConnect
+        case noneHttpForward
+    }
+
+    private enum SessionPhase {
+        case localAutoDetect
+        case socks5Greeting
+        case socks5Request
+        case localHTTPHeaders
+        case resolvingUpstream
+        case connectingUpstream
+        case upstreamSocks5Greeting
+        case upstreamSocks5Auth
+        case upstreamSocks5Connect
+        case upstreamHTTPConnect
+        case splicing
+        case hevFwdUDP
+        case flushingClientErrorAndClose
+        case closed
+    }
+
+    private struct PendingDNSJob {
+        let rawAddr: [UInt8]
+        let udpPayload: [UInt8]
+        let remoteDNSHost: String
+        let remoteDNSPort: UInt16
+        let upstream: UpstreamProxyEndpoint
+    }
+
+    private enum DNSSubPhase {
+        case resolving
+        case connecting
+        case socks5Greeting
+        case socks5Auth
+        case socks5Connect
+        case httpConnect
+        case exchangingDNS
+    }
+
+    private final class DNSSubQuery {
+        let queryID: UInt64
+        let rawAddr: [UInt8]
+        let udpPayload: [UInt8]
+        let targetHost: String
+        let targetPort: UInt16
+        let upstream: UpstreamProxyEndpoint
+        let deadline: ContinuousClock.Instant
+
+        var fd: Int32 = -1
+        var phase: DNSSubPhase = .resolving
+        var candidateAddrs: [ResolvedSockAddr] = []
+        var inBuf = ByteQueue()
+        var outBuf = ByteQueue()
+
+        init(
+            queryID: UInt64,
+            rawAddr: [UInt8],
+            udpPayload: [UInt8],
+            targetHost: String,
+            targetPort: UInt16,
+            upstream: UpstreamProxyEndpoint,
+            deadline: ContinuousClock.Instant
+        ) {
+            self.queryID = queryID
+            self.rawAddr = rawAddr
+            self.udpPayload = udpPayload
+            self.targetHost = targetHost
+            self.targetPort = targetPort
+            self.upstream = upstream
+            self.deadline = deadline
+        }
+    }
+
+    private final class ListenerContext {
+        let listenerID: UInt64
+        var serverFD: Int32
+        weak var gateway: CageUnifiedGateway?
+
+        init(listenerID: UInt64, serverFD: Int32, gateway: CageUnifiedGateway) {
+            self.listenerID = listenerID
+            self.serverFD = serverFD
+            self.gateway = gateway
+        }
+    }
+
+    private final class SessionContext {
+        let handle: SharedSessionHandle
+        weak var gateway: CageUnifiedGateway?
+
+        var phase: SessionPhase
+        var deadline: ContinuousClock.Instant?
+
+        // Dial parameters
+        var targetHost: String = ""
+        var targetPort: UInt16 = 0
+        var upstream: UpstreamProxyEndpoint?
+        var replyMode: ClientReplyMode = .socks5Connect
+        var needsTunnelHandshake: Bool = true
+        var candidateAddrs: [ResolvedSockAddr] = []
+
+        // Bidirectional I/O buffers:
+        // - During client handshake: `clientInBuf` collects client request, `bToABuf` queues replies to client.
+        // - During upstream handshake: `upstreamInBuf` collects upstream reply, `aToBBuf` queues packets to upstream.
+        // - During splicing: `aToBBuf` = client -> upstream, `bToABuf` = upstream -> client.
+        var clientInBuf = ByteQueue()
+        var upstreamInBuf = ByteQueue()
+        var initialUpstreamPayload: [UInt8] = []
+        var aToBBuf = ByteQueue()
+        var bToABuf = ByteQueue()
+
+        // Half-close & EOF flags
+        var aReadEOF = false
+        var aReadReset = false
+        var bReadEOF = false
+        var bReadReset = false
+        var aWriteShutdown = false
+        var bWriteShutdown = false
+
+        // Guest `hev-socks5-tunnel` FWD_UDP state
+        var nextDNSQueryID: UInt64 = 1
+        var activeDNSQueries: [UInt64: DNSSubQuery] = [:]
+        var pendingDNSJobs: [PendingDNSJob] = []
+
+        init(handle: SharedSessionHandle, gateway: CageUnifiedGateway) {
+            self.handle = handle
+            self.gateway = gateway
+            self.phase = (handle.channel == .localProxy) ? .localAutoDetect : .socks5Greeting
+            self.deadline = ContinuousClock.now.advanced(by: .seconds(KqueueProxyShard.handshakeTimeoutSeconds))
+        }
+    }
+
+    let shardIndex: Int
+    private let kq: Int32
+    private weak var engine: KqueueProxyEngine?
+
+    private let cmdLock = NSLock()
+    private var pendingCommands: [Command] = []
+    private var wakeupArmed: Bool = false
+    private var shardPthread: pthread_t?
+
+    // Reactor thread-exclusive state
+    private var listeners: [UInt64: ListenerContext] = [:]
+    private var sessions: [UInt64: SessionContext] = [:]
+    private var fdOwners: [Int32: FDOwner] = [:]
+    private var fdFilters: [Int32: FDFilterState] = [:]
+    private var pendingChanges: [kevent64_s] = []
+    private var scratchBuffer = [UInt8](repeating: 0, count: KqueueProxyShard.scratchBufferBytes)
+
+    init(shardIndex: Int) {
+        self.shardIndex = shardIndex
+        let created = Darwin.kqueue()
+        precondition(created >= 0, "kqueue() creation failed errno=\(errno)")
+        self.kq = created
+
+        var initEvents = [
+            kevent64_s(
+                ident: Self.wakeupIdent,
+                filter: Int16(EVFILT_USER),
+                flags: UInt16(EV_ADD | EV_CLEAR),
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            ),
+            kevent64_s(
+                ident: Self.timerIdent,
+                filter: Int16(EVFILT_TIMER),
+                flags: UInt16(EV_ADD | EV_ENABLE),
+                fflags: 0,
+                data: 1000,
+                udata: 0,
+                ext: (0, 0)
+            )
+        ]
+        _ = initEvents.withUnsafeMutableBufferPointer { buf in
+            Darwin.kevent64(created, buf.baseAddress, Int32(buf.count), nil, 0, 0, nil)
+        }
+    }
+
+    func start(engine: KqueueProxyEngine) {
+        self.engine = engine
+        spawnDedicatedPosixThread(
+            name: "gulugulu.kqueue.\(shardIndex)",
+            stackSize: 512 * 1024,
+            onStart: { [weak self] tid in
+                guard let self else { return }
+                self.cmdLock.lock()
+                self.shardPthread = tid
+                self.cmdLock.unlock()
+            },
+            { [weak self] in
+                self?.eventLoop()
+            }
+        )
+    }
+
+    func enqueue(_ command: Command) {
+        var shouldTrigger = false
+        cmdLock.lock()
+        pendingCommands.append(command)
+        if !wakeupArmed {
+            wakeupArmed = true
+            shouldTrigger = true
+        }
+        cmdLock.unlock()
+
+        if shouldTrigger {
+            var trig = kevent64_s(
+                ident: Self.wakeupIdent,
+                filter: Int16(EVFILT_USER),
+                flags: 0,
+                fflags: UInt32(NOTE_TRIGGER),
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            )
+            _ = Darwin.kevent64(kq, &trig, 1, nil, 0, 0, nil)
+        }
+    }
+
+    func unregisterAndCloseListenerSync(listenerID: UInt64) {
+        cmdLock.lock()
+        let isOnShard = (shardPthread != nil && Darwin.pthread_equal(Darwin.pthread_self(), shardPthread!) != 0)
+        cmdLock.unlock()
+
+        if isOnShard {
+            removeListenerOnShard(listenerID: listenerID)
+            return
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        enqueue(.removeListener(listenerID: listenerID, done: done))
+        done.wait()
+    }
+
+    // MARK: - Core Non-Blocking `kevent64` Loop
+
+    private func eventLoop() {
+        var eventBuf = [kevent64_s](
+            repeating: kevent64_s(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0, ext: (0, 0)),
+            count: 256
+        )
+
         while true {
-            let n = buffer.withUnsafeMutableBytes { rawBuf in
-                Darwin.read(srcFD, rawBuf.baseAddress!, rawBuf.count)
+            drainPendingCommands()
+
+            let nEvents: Int32 = pendingChanges.withUnsafeBufferPointer { chgBuf in
+                eventBuf.withUnsafeMutableBufferPointer { evBuf in
+                    Darwin.kevent64(
+                        kq,
+                        chgBuf.isEmpty ? nil : chgBuf.baseAddress,
+                        Int32(chgBuf.count),
+                        evBuf.baseAddress,
+                        Int32(evBuf.count),
+                        0,
+                        nil
+                    )
+                }
             }
-            if n < 0 {
+            pendingChanges.removeAll(keepingCapacity: true)
+
+            if nEvents < 0 {
                 if errno == EINTR { continue }
-                break
+                continue
             }
-            if n == 0 {
-                break
+            if nEvents == 0 {
+                continue
             }
-            var offset = 0
-            while offset < n {
-                let w = buffer.withUnsafeBytes { rawBuf in
-                    Darwin.write(dstFD, rawBuf.baseAddress!.advanced(by: offset), n - offset)
+
+            var sweepTimeouts = false
+            for i in 0..<Int(nEvents) {
+                let ev = eventBuf[i]
+                if (Int32(ev.flags) & EV_ERROR) != 0 {
+                    continue
                 }
-                if w < 0 {
-                    if errno == EINTR { continue }
-                    return
+                if ev.filter == Int16(EVFILT_USER) {
+                    continue
                 }
-                if w == 0 {
-                    return
+                if ev.filter == Int16(EVFILT_TIMER) {
+                    sweepTimeouts = true
+                    continue
                 }
-                offset += w
+
+                let fd = Int32(truncatingIfNeeded: ev.ident)
+                guard let owner = fdOwners[fd] else {
+                    continue
+                }
+
+                switch owner {
+                case .listener(let listenerID):
+                    if ev.filter == Int16(EVFILT_READ) {
+                        handleListenerReadable(listenerID: listenerID)
+                    }
+
+                case .sessionClient(let sessionID):
+                    guard let sess = sessions[sessionID] else { continue }
+                    handleClientEvent(session: sess, ev: ev)
+
+                case .sessionUpstream(let sessionID):
+                    guard let sess = sessions[sessionID] else { continue }
+                    handleUpstreamEvent(session: sess, ev: ev)
+
+                case .dnsSubUpstream(let sessionID, let queryID):
+                    guard let sess = sessions[sessionID],
+                          let sub = sess.activeDNSQueries[queryID]
+                    else { continue }
+                    handleDNSSubEvent(session: sess, sub: sub, ev: ev)
+                }
+            }
+
+            if sweepTimeouts {
+                handlePeriodicTimeoutSweep()
             }
         }
     }
 
-    private static func readExact(fd: Int32, count: Int) -> [UInt8]? {
-        guard count >= 0 else { return nil }
-        if count == 0 { return [] }
-        var buf = [UInt8](repeating: 0, count: count)
-        var offset = 0
-        while offset < count {
-            let n = buf.withUnsafeMutableBytes { rawBuf in
-                Darwin.read(fd, rawBuf.baseAddress!.advanced(by: offset), count - offset)
+    private func drainPendingCommands() {
+        while true {
+            cmdLock.lock()
+            if pendingCommands.isEmpty {
+                wakeupArmed = false
+                cmdLock.unlock()
+                return
             }
-            if n < 0 {
-                if errno == EINTR { continue }
-                return nil
+            let batch = pendingCommands
+            pendingCommands.removeAll(keepingCapacity: true)
+            wakeupArmed = false
+            cmdLock.unlock()
+
+            for cmd in batch {
+                switch cmd {
+                case .addListener(let listenerID, let serverFD, let gateway):
+                    if let old = listeners.removeValue(forKey: listenerID), old.serverFD >= 0 {
+                        unregisterFDFromShard(old.serverFD)
+                        Darwin.close(old.serverFD)
+                    }
+                    let ctx = ListenerContext(listenerID: listenerID, serverFD: serverFD, gateway: gateway)
+                    listeners[listenerID] = ctx
+                    fdOwners[serverFD] = .listener(listenerID)
+                    setFDFilter(fd: serverFD, isRead: true, enabled: true)
+
+                case .removeListener(let listenerID, let done):
+                    removeListenerOnShard(listenerID: listenerID)
+                    done?.signal()
+
+                case .addSession(let handle, let gateway):
+                    addSessionOnShard(handle: handle, gateway: gateway)
+
+                case .severSessions(let ids):
+                    for sid in ids {
+                        if let sess = sessions[sid] {
+                            closeSession(sess)
+                        }
+                    }
+
+                case .upstreamDNSResolved(let sessionID, let addresses):
+                    guard let sess = sessions[sessionID], sess.phase == .resolvingUpstream else {
+                        continue
+                    }
+                    if sess.handle.isSevered || (sess.gateway?.isKillSwitchEngaged() ?? true) {
+                        closeSession(sess)
+                        continue
+                    }
+                    sess.candidateAddrs = addresses
+                    tryConnectNextUpstreamAddr(session: sess)
+
+                case .subDNSUpstreamResolved(let sessionID, let queryID, let addresses):
+                    guard let sess = sessions[sessionID],
+                          sess.phase == .hevFwdUDP,
+                          let sub = sess.activeDNSQueries[queryID],
+                          sub.phase == .resolving
+                    else {
+                        continue
+                    }
+                    if sess.handle.isSevered || (sess.gateway?.isKillSwitchEngaged() ?? true) {
+                        closeSession(sess)
+                        continue
+                    }
+                    sub.candidateAddrs = addresses
+                    tryConnectNextDNSSubAddr(session: sess, sub: sub)
+                }
             }
-            if n == 0 {
-                return nil
-            }
-            offset += n
         }
-        return buf
     }
 
-    private static func writeAll(fd: Int32, bytes: [UInt8]) -> Bool {
-        var offset = 0
-        while offset < bytes.count {
-            let n = bytes.withUnsafeBytes { rawBuf in
-                Darwin.write(fd, rawBuf.baseAddress!.advanced(by: offset), bytes.count - offset)
+    private func removeListenerOnShard(listenerID: UInt64) {
+        guard let ctx = listeners.removeValue(forKey: listenerID) else { return }
+        if ctx.serverFD >= 0 {
+            unregisterFDFromShard(ctx.serverFD)
+            Darwin.close(ctx.serverFD)
+            ctx.serverFD = -1
+        }
+    }
+
+    // MARK: - `kqueue` Filter State Management
+
+    private func setFDFilter(fd: Int32, isRead: Bool, enabled: Bool) {
+        guard fd >= 0, fdOwners[fd] != nil else { return }
+        var state = fdFilters[fd] ?? FDFilterState()
+
+        if isRead {
+            if enabled {
+                guard !state.readEnabled else { return }
+                let flags: UInt16 = state.readAdded ? UInt16(EV_ENABLE) : UInt16(EV_ADD | EV_ENABLE)
+                state.readAdded = true
+                state.readEnabled = true
+                fdFilters[fd] = state
+                stageChange(fd: fd, filter: Int16(EVFILT_READ), flags: flags)
+            } else {
+                guard state.readAdded && state.readEnabled else { return }
+                state.readEnabled = false
+                fdFilters[fd] = state
+                stageChange(fd: fd, filter: Int16(EVFILT_READ), flags: UInt16(EV_DISABLE))
             }
-            if n < 0 {
-                if errno == EINTR { continue }
+        } else {
+            if enabled {
+                guard !state.writeEnabled else { return }
+                let flags: UInt16 = state.writeAdded ? UInt16(EV_ENABLE) : UInt16(EV_ADD | EV_ENABLE)
+                state.writeAdded = true
+                state.writeEnabled = true
+                fdFilters[fd] = state
+                stageChange(fd: fd, filter: Int16(EVFILT_WRITE), flags: flags)
+            } else {
+                guard state.writeAdded && state.writeEnabled else { return }
+                state.writeEnabled = false
+                fdFilters[fd] = state
+                stageChange(fd: fd, filter: Int16(EVFILT_WRITE), flags: UInt16(EV_DISABLE))
+            }
+        }
+    }
+
+    private func stageChange(fd: Int32, filter: Int16, flags: UInt16) {
+        pendingChanges.append(
+            kevent64_s(
+                ident: UInt64(fd),
+                filter: filter,
+                flags: flags,
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            )
+        )
+        if pendingChanges.count >= 128 {
+            _ = pendingChanges.withUnsafeBufferPointer { buf in
+                Darwin.kevent64(kq, buf.baseAddress, Int32(buf.count), nil, 0, 0, nil)
+            }
+            pendingChanges.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func unregisterFDFromShard(_ fd: Int32) {
+        fdOwners.removeValue(forKey: fd)
+        fdFilters.removeValue(forKey: fd)
+        if !pendingChanges.isEmpty {
+            let targetIdent = UInt64(fd)
+            pendingChanges.removeAll { $0.ident == targetIdent }
+        }
+    }
+
+    // MARK: - Non-Blocking Listener Accept
+
+    private func handleListenerReadable(listenerID: UInt64) {
+        guard let ctx = listeners[listenerID], ctx.serverFD >= 0 else { return }
+        guard let gateway = ctx.gateway, let engine = self.engine else {
+            removeListenerOnShard(listenerID: listenerID)
+            return
+        }
+
+        for _ in 0..<64 {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(ctx.serverFD, saPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                break
+            }
+
+            configureNonBlockingSocket(clientFD, isTCP: true)
+
+            guard let handle = gateway.registerAcceptedLocalClient(
+                clientFD: clientFD,
+                listenerID: listenerID,
+                engine: engine
+            ) else {
+                continue
+            }
+
+            if handle.shardIndex == self.shardIndex {
+                addSessionOnShard(handle: handle, gateway: gateway)
+            } else {
+                engine.enqueueSession(handle: handle, gateway: gateway)
+            }
+        }
+    }
+
+    private func addSessionOnShard(handle: SharedSessionHandle, gateway: CageUnifiedGateway) {
+        let cfd = handle.currentClientFD
+        if handle.isSevered || cfd < 0 || gateway.isKillSwitchEngaged() {
+            handle.closeAllFDs { unregisterFDFromShard($0) }
+            gateway.notifySessionFinished(sessionID: handle.sessionID)
+            return
+        }
+
+        let sess = SessionContext(handle: handle, gateway: gateway)
+        sessions[handle.sessionID] = sess
+        fdOwners[cfd] = .sessionClient(handle.sessionID)
+        setFDFilter(fd: cfd, isRead: true, enabled: true)
+    }
+
+    private func closeSession(_ session: SessionContext) {
+        guard session.phase != .closed else { return }
+        session.phase = .closed
+        session.activeDNSQueries.removeAll()
+        session.pendingDNSJobs.removeAll()
+        session.clientInBuf.clearAndRelease()
+        session.upstreamInBuf.clearAndRelease()
+        session.aToBBuf.clearAndRelease()
+        session.bToABuf.clearAndRelease()
+        session.initialUpstreamPayload = []
+
+        let sid = session.handle.sessionID
+        sessions.removeValue(forKey: sid)
+        session.handle.closeAllFDs { fd in
+            unregisterFDFromShard(fd)
+        }
+        session.gateway?.notifySessionFinished(sessionID: sid)
+    }
+
+    // MARK: - Client Socket Event Handling (Handshake + Splicing + FWD_UDP)
+
+    private func handleClientEvent(session: SessionContext, ev: kevent64_s) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            closeSession(session)
+            return
+        }
+
+        switch session.phase {
+        case .localAutoDetect, .socks5Greeting, .socks5Request, .localHTTPHeaders:
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.bToABuf, to: session.handle.currentClientFD) {
+                    closeSession(session)
+                    return
+                }
+                setFDFilter(fd: session.handle.currentClientFD, isRead: false, enabled: !session.bToABuf.isEmpty)
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                handleClientHandshakeRead(session: session)
+            }
+
+        case .flushingClientErrorAndClose:
+            if ev.filter == Int16(EVFILT_WRITE) || ev.filter == Int16(EVFILT_READ) {
+                if !flushWriteQueue(&session.bToABuf, to: session.handle.currentClientFD) || session.bToABuf.isEmpty {
+                    closeSession(session)
+                }
+            }
+
+        case .splicing:
+            let cfd = session.handle.currentClientFD
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.bToABuf, to: cfd) {
+                    handleSpliceWriteFailure(session: session, failedClientSide: true)
+                    return
+                }
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                pumpNonBlockingSplice(session: session, fromClientToUpstream: true)
+                if session.phase == .closed { return }
+            }
+            syncSpliceFiltersAndHalfClose(session: session)
+
+        case .hevFwdUDP:
+            let cfd = session.handle.currentClientFD
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.bToABuf, to: cfd) {
+                    closeSession(session)
+                    return
+                }
+                setFDFilter(fd: cfd, isRead: false, enabled: !session.bToABuf.isEmpty)
+                if session.aReadEOF && session.activeDNSQueries.isEmpty && session.bToABuf.isEmpty {
+                    closeSession(session)
+                    return
+                }
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                handleHevFwdUDPReadable(session: session)
+            }
+
+        case .resolvingUpstream, .connectingUpstream,
+             .upstreamSocks5Greeting, .upstreamSocks5Auth, .upstreamSocks5Connect, .upstreamHTTPConnect:
+            // Flush any pending SOCKS5 greeting reply (`[0x05, 0x00]`) while dialing upstream
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.bToABuf, to: session.handle.currentClientFD) {
+                    closeSession(session)
+                    return
+                }
+                setFDFilter(fd: session.handle.currentClientFD, isRead: false, enabled: !session.bToABuf.isEmpty)
+            }
+
+        case .closed:
+            break
+        }
+    }
+
+    private func handleClientHandshakeRead(session: SessionContext) {
+        let cfd = session.handle.currentClientFD
+        guard cfd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        var sawEOF = false
+        while session.clientInBuf.count < 65536 {
+            let maxToRead = min(scratchBuffer.count, 65536 - session.clientInBuf.count)
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(cfd, rawBuf.baseAddress!, maxToRead)
+            }
+            if n > 0 {
+                scratchBuffer.withUnsafeBufferPointer { ptr in
+                    session.clientInBuf.append(ptr.baseAddress!, count: n)
+                }
+            } else if n == 0 {
+                sawEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                closeSession(session)
+                return
+            }
+        }
+
+        advanceClientHandshakeStateMachine(session: session, sawEOF: sawEOF)
+    }
+
+    private func advanceClientHandshakeStateMachine(session: SessionContext, sawEOF: Bool) {
+        guard let gateway = session.gateway, !gateway.isKillSwitchEngaged(), !session.handle.isSevered else {
+            closeSession(session)
+            return
+        }
+
+        let cfd = session.handle.currentClientFD
+        guard cfd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        stateLoop: while true {
+            switch session.phase {
+            case .localAutoDetect:
+                guard !session.clientInBuf.isEmpty else {
+                    if sawEOF { closeSession(session) }
+                    return
+                }
+                if session.clientInBuf[0] == 0x05 {
+                    session.phase = .socks5Greeting
+                    continue stateLoop
+                } else {
+                    session.phase = .localHTTPHeaders
+                    continue stateLoop
+                }
+
+            case .socks5Greeting:
+                guard session.clientInBuf.count >= 2 else {
+                    if sawEOF { closeSession(session) }
+                    return
+                }
+                guard session.clientInBuf[0] == 0x05 else {
+                    closeSession(session)
+                    return
+                }
+                let nMethods = Int(session.clientInBuf[1])
+                guard nMethods > 0 else {
+                    closeSession(session)
+                    return
+                }
+                guard session.clientInBuf.count >= 2 + nMethods else {
+                    if sawEOF { closeSession(session) }
+                    return
+                }
+                var supportsNoAuth = false
+                for i in 0..<nMethods where session.clientInBuf[2 + i] == 0x00 {
+                    supportsNoAuth = true
+                    break
+                }
+                session.clientInBuf.consume(2 + nMethods)
+                guard supportsNoAuth else {
+                    sendClientErrorAndClose(session: session, bytes: CageProxyWire.socks5NoAcceptableAuth)
+                    return
+                }
+                queueAndFlushToClient(session: session, bytes: CageProxyWire.socks5NoAuthChosen)
+                if session.phase == .closed { return }
+                session.phase = .socks5Request
+                continue stateLoop
+
+            case .socks5Request:
+                switch CageProxyWire.parseSocks5Packet(session.clientInBuf) {
+                case .needMore:
+                    if sawEOF { closeSession(session) }
+                    return
+
+                case .invalid:
+                    closeSession(session)
+                    return
+
+                case .parsed(let cmd, let parsedHost, let parsedPort, let consumed):
+                    session.clientInBuf.consume(consumed)
+                    guard !gateway.isKillSwitchEngaged() else {
+                        closeSession(session)
+                        return
+                    }
+
+                    if session.handle.channel == .localProxy {
+                        // Reject UDP ASSOCIATE (0x03) and any non-CONNECT command on Host local gateway port
+                        // to block non-proxied UDP / QUIC escape paths.
+                        guard cmd == 0x01 else {
+                            gateway.recordRejectedLocalCommand(cmd: cmd)
+                            sendClientErrorAndClose(session: session, bytes: CageProxyWire.socks5ReplyCommandNotSupported)
+                            return
+                        }
+
+                        let activeBinding = gateway.recordLocalSocks5Connect()
+                        var dstHost = parsedHost
+                        var dstPort = parsedPort
+                        if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
+                            dstHost = activeBinding.remoteDNSHost
+                            dstPort = activeBinding.remoteDNSPort
+                        }
+                        let leftover = session.clientInBuf.takeAllBytes()
+                        beginUpstreamDial(
+                            session: session,
+                            targetHost: dstHost,
+                            targetPort: dstPort,
+                            upstream: activeBinding.upstream,
+                            replyMode: .socks5Connect,
+                            needsTunnelHandshake: true,
+                            initialUpstreamPayload: leftover
+                        )
+                        return
+                    } else {
+                        // Guest AF_VSOCK entrance
+                        switch cmd {
+                        case 0x01:
+                            let activeBinding = gateway.recordVsockTCPConnect()
+                            var dstHost = parsedHost
+                            var dstPort = parsedPort
+                            if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
+                                dstHost = activeBinding.remoteDNSHost
+                                dstPort = activeBinding.remoteDNSPort
+                            }
+                            let leftover = session.clientInBuf.takeAllBytes()
+                            beginUpstreamDial(
+                                session: session,
+                                targetHost: dstHost,
+                                targetPort: dstPort,
+                                upstream: activeBinding.upstream,
+                                replyMode: .socks5Connect,
+                                needsTunnelHandshake: true,
+                                initialUpstreamPayload: leftover
+                            )
+                            return
+
+                        case 0x05:
+                            // hev-socks5-tunnel FWD_UDP (UDP-in-TCP): strictly translate port-53 DNS to remote TCP-53
+                            session.deadline = nil
+                            session.phase = .hevFwdUDP
+                            queueAndFlushToClient(session: session, bytes: CageProxyWire.socks5ReplySucceeded)
+                            if session.phase == .closed { return }
+                            processBufferedHevUDPFrames(session: session)
+                            return
+
+                        default:
+                            sendClientErrorAndClose(session: session, bytes: CageProxyWire.socks5ReplyCommandNotSupported)
+                            return
+                        }
+                    }
+                }
+
+            case .localHTTPHeaders:
+                if let endIdx = CageProxyWire.findHeaderDelimiterEnd(in: session.clientInBuf) {
+                    guard let parsed = CageProxyWire.parseHTTPProxyRequest(
+                        from: &session.clientInBuf,
+                        headerEndIndex: endIdx
+                    ) else {
+                        sendClientErrorAndClose(session: session, bytes: CageProxyWire.http400Response)
+                        return
+                    }
+                    guard !gateway.isKillSwitchEngaged() else {
+                        closeSession(session)
+                        return
+                    }
+
+                    if parsed.method.uppercased() == "CONNECT" {
+                        let activeUpstream = gateway.recordLocalHTTPConnect()
+                        beginUpstreamDial(
+                            session: session,
+                            targetHost: parsed.targetHost,
+                            targetPort: parsed.targetPort,
+                            upstream: activeUpstream,
+                            replyMode: .httpConnect,
+                            needsTunnelHandshake: true,
+                            initialUpstreamPayload: parsed.leftoverBody
+                        )
+                        return
+                    } else {
+                        let activeUpstream = gateway.recordLocalHTTPForward()
+                        switch activeUpstream.scheme {
+                        case .socks5:
+                            var outbound = CageProxyWire.serializeForwardedHTTPHeader(
+                                parsed: parsed,
+                                useAbsoluteProxyURI: false,
+                                upstreamProxyAuth: nil
+                            )
+                            outbound.append(contentsOf: parsed.leftoverBody)
+                            beginUpstreamDial(
+                                session: session,
+                                targetHost: parsed.targetHost,
+                                targetPort: parsed.targetPort,
+                                upstream: activeUpstream,
+                                replyMode: .noneHttpForward,
+                                needsTunnelHandshake: true,
+                                initialUpstreamPayload: outbound
+                            )
+                            return
+
+                        case .http:
+                            let authValue: String?
+                            if let user = activeUpstream.username, !user.isEmpty {
+                                let creds = "\(user):\(activeUpstream.password ?? "")"
+                                authValue = "Basic \(Data(creds.utf8).base64EncodedString())"
+                            } else {
+                                authValue = nil
+                            }
+                            var outbound = CageProxyWire.serializeForwardedHTTPHeader(
+                                parsed: parsed,
+                                useAbsoluteProxyURI: true,
+                                upstreamProxyAuth: authValue
+                            )
+                            outbound.append(contentsOf: parsed.leftoverBody)
+                            beginUpstreamDial(
+                                session: session,
+                                targetHost: parsed.targetHost,
+                                targetPort: parsed.targetPort,
+                                upstream: activeUpstream,
+                                replyMode: .noneHttpForward,
+                                needsTunnelHandshake: false,
+                                initialUpstreamPayload: outbound
+                            )
+                            return
+                        }
+                    }
+                } else if sawEOF || session.clientInBuf.count >= 65536 {
+                    sendClientErrorAndClose(session: session, bytes: CageProxyWire.http400Response)
+                    return
+                } else {
+                    return
+                }
+
+            default:
+                return
+            }
+        }
+    }
+
+    private func queueAndFlushToClient(session: SessionContext, bytes: [UInt8]) {
+        let cfd = session.handle.currentClientFD
+        guard cfd >= 0 else {
+            closeSession(session)
+            return
+        }
+        session.bToABuf.append(bytes)
+        if !flushWriteQueue(&session.bToABuf, to: cfd) {
+            closeSession(session)
+            return
+        }
+        setFDFilter(fd: cfd, isRead: false, enabled: !session.bToABuf.isEmpty)
+    }
+
+    private func sendClientErrorAndClose(session: SessionContext, bytes: [UInt8]) {
+        let cfd = session.handle.currentClientFD
+        guard cfd >= 0, !session.handle.isSevered else {
+            closeSession(session)
+            return
+        }
+        session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
+        setFDFilter(fd: cfd, isRead: true, enabled: false)
+        session.bToABuf.append(bytes)
+        if !flushWriteQueue(&session.bToABuf, to: cfd) || session.bToABuf.isEmpty {
+            closeSession(session)
+            return
+        }
+        session.phase = .flushingClientErrorAndClose
+        session.deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        setFDFilter(fd: cfd, isRead: false, enabled: true)
+    }
+
+    // MARK: - Non-Blocking Upstream Proxy Dial & Handshake (Zero Direct Fallback)
+
+    private func beginUpstreamDial(
+        session: SessionContext,
+        targetHost: String,
+        targetPort: UInt16,
+        upstream: UpstreamProxyEndpoint,
+        replyMode: ClientReplyMode,
+        needsTunnelHandshake: Bool,
+        initialUpstreamPayload: [UInt8]
+    ) {
+        let cfd = session.handle.currentClientFD
+        setFDFilter(fd: cfd, isRead: true, enabled: false)
+
+        session.targetHost = targetHost
+        session.targetPort = targetPort
+        session.upstream = upstream
+        session.replyMode = replyMode
+        session.needsTunnelHandshake = needsTunnelHandshake
+        session.initialUpstreamPayload = initialUpstreamPayload
+        session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
+
+        if let immediateAddrs = UpstreamProxyAddressResolver.shared.resolveImmediate(
+            host: upstream.host,
+            port: upstream.port
+        ) {
+            session.candidateAddrs = immediateAddrs
+            tryConnectNextUpstreamAddr(session: session)
+        } else {
+            session.phase = .resolvingUpstream
+            let sid = session.handle.sessionID
+            UpstreamProxyAddressResolver.shared.resolveAsync(
+                host: upstream.host,
+                port: upstream.port
+            ) { [weak self] resolved in
+                self?.enqueue(.upstreamDNSResolved(sessionID: sid, addresses: resolved))
+            }
+        }
+    }
+
+    private func failUpstreamDial(session: SessionContext) {
+        session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
+        guard let gateway = session.gateway else {
+            closeSession(session)
+            return
+        }
+        gateway.recordUpstreamFailure()
+        if gateway.isKillSwitchEngaged() || session.handle.isSevered {
+            closeSession(session)
+            return
+        }
+        switch session.replyMode {
+        case .socks5Connect:
+            sendClientErrorAndClose(session: session, bytes: CageProxyWire.socks5ReplyGeneralFailure)
+        case .httpConnect, .noneHttpForward:
+            sendClientErrorAndClose(session: session, bytes: CageProxyWire.http502Response)
+        }
+    }
+
+    private func tryConnectNextUpstreamAddr(session: SessionContext) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            closeSession(session)
+            return
+        }
+
+        session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
+
+        while !session.candidateAddrs.isEmpty {
+            let addr = session.candidateAddrs.removeFirst()
+            let fd = Darwin.socket(addr.family, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { continue }
+
+            configureNonBlockingSocket(fd, isTCP: true)
+
+            guard session.handle.attachUpstreamFD(fd) else {
+                Darwin.close(fd)
+                closeSession(session)
+                return
+            }
+
+            let rc = addr.connectSocket(fd)
+            if rc == 0 {
+                fdOwners[fd] = .sessionUpstream(session.handle.sessionID)
+                onUpstreamTCPConnected(session: session, upstreamFD: fd)
+                return
+            }
+
+            let err = errno
+            if err == EINPROGRESS || err == EINTR {
+                session.phase = .connectingUpstream
+                fdOwners[fd] = .sessionUpstream(session.handle.sessionID)
+                setFDFilter(fd: fd, isRead: true, enabled: true)
+                setFDFilter(fd: fd, isRead: false, enabled: true)
+                return
+            }
+
+            session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
+        }
+
+        if let up = session.upstream {
+            UpstreamProxyAddressResolver.shared.invalidate(host: up.host, port: up.port)
+        }
+        failUpstreamDial(session: session)
+    }
+
+    private static func verifyNonBlockingConnectSucceeded(_ fd: Int32, ev: kevent64_s) -> Bool {
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0, soErr == 0 else {
+            return false
+        }
+        if (Int32(ev.flags) & EV_EOF) != 0 && ev.fflags != 0 {
+            return false
+        }
+        var peer = sockaddr_storage()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let peerRC = withUnsafeMutablePointer(to: &peer) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getpeername(fd, saPtr, &peerLen)
+            }
+        }
+        return peerRC == 0
+    }
+
+    private func handleUpstreamEvent(session: SessionContext, ev: kevent64_s) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            closeSession(session)
+            return
+        }
+
+        let ufd = session.handle.currentUpstreamFD
+        guard ufd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        switch session.phase {
+        case .connectingUpstream:
+            if Self.verifyNonBlockingConnectSucceeded(ufd, ev: ev) {
+                onUpstreamTCPConnected(session: session, upstreamFD: ufd)
+            } else {
+                tryConnectNextUpstreamAddr(session: session)
+            }
+
+        case .upstreamSocks5Greeting, .upstreamSocks5Auth, .upstreamSocks5Connect, .upstreamHTTPConnect:
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.aToBBuf, to: ufd) {
+                    failUpstreamDial(session: session)
+                    return
+                }
+                setFDFilter(fd: ufd, isRead: false, enabled: !session.aToBBuf.isEmpty)
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                handleUpstreamHandshakeRead(session: session, upstreamFD: ufd)
+            }
+
+        case .splicing:
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.aToBBuf, to: ufd) {
+                    handleSpliceWriteFailure(session: session, failedClientSide: false)
+                    return
+                }
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                pumpNonBlockingSplice(session: session, fromClientToUpstream: false)
+                if session.phase == .closed { return }
+            }
+            syncSpliceFiltersAndHalfClose(session: session)
+
+        default:
+            break
+        }
+    }
+
+    private func onUpstreamTCPConnected(session: SessionContext, upstreamFD: Int32) {
+        guard let upstream = session.upstream,
+              !(session.gateway?.isKillSwitchEngaged() ?? true),
+              !session.handle.isSevered
+        else {
+            closeSession(session)
+            return
+        }
+
+        session.upstreamInBuf.clearAndRelease()
+        session.aToBBuf.clearAndRelease()
+
+        if !session.needsTunnelHandshake {
+            transitionToSplicing(session: session, earlyUpstreamBytes: [])
+            return
+        }
+
+        switch upstream.scheme {
+        case .socks5:
+            let hasAuth = (upstream.username != nil && !(upstream.username?.isEmpty ?? true))
+            let greeting: [UInt8] = hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
+            session.phase = .upstreamSocks5Greeting
+            session.aToBBuf.append(greeting)
+
+        case .http:
+            let req = CageProxyWire.buildUpstreamHTTPConnectRequest(
+                targetHost: session.targetHost,
+                targetPort: session.targetPort,
+                username: upstream.username,
+                password: upstream.password
+            )
+            session.phase = .upstreamHTTPConnect
+            session.aToBBuf.append(req)
+        }
+
+        if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+            failUpstreamDial(session: session)
+            return
+        }
+        setFDFilter(fd: upstreamFD, isRead: true, enabled: true)
+        setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+    }
+
+    private func handleUpstreamHandshakeRead(session: SessionContext, upstreamFD: Int32) {
+        var sawEOF = false
+        while session.upstreamInBuf.count < 32768 {
+            let maxRead = min(scratchBuffer.count, 32768 - session.upstreamInBuf.count)
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(upstreamFD, rawBuf.baseAddress!, maxRead)
+            }
+            if n > 0 {
+                scratchBuffer.withUnsafeBufferPointer { ptr in
+                    session.upstreamInBuf.append(ptr.baseAddress!, count: n)
+                }
+            } else if n == 0 {
+                sawEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                failUpstreamDial(session: session)
+                return
+            }
+        }
+
+        guard let upstream = session.upstream else {
+            closeSession(session)
+            return
+        }
+
+        handshakeLoop: while true {
+            switch session.phase {
+            case .upstreamSocks5Greeting:
+                guard session.upstreamInBuf.count >= 2 else {
+                    if sawEOF { failUpstreamDial(session: session) }
+                    return
+                }
+                let ver = session.upstreamInBuf[0]
+                let chosen = session.upstreamInBuf[1]
+                session.upstreamInBuf.consume(2)
+                guard ver == 0x05 else {
+                    failUpstreamDial(session: session)
+                    return
+                }
+                if chosen == 0x02 {
+                    guard let authPkt = CageProxyWire.buildUpstreamSocks5AuthPacket(
+                        username: upstream.username,
+                        password: upstream.password
+                    ) else {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    session.phase = .upstreamSocks5Auth
+                    session.aToBBuf.append(authPkt)
+                    if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+                    continue handshakeLoop
+                } else if chosen == 0x00 {
+                    guard let connectReq = CageProxyWire.buildUpstreamSocks5ConnectRequest(
+                        targetHost: session.targetHost,
+                        targetPort: session.targetPort
+                    ) else {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    session.phase = .upstreamSocks5Connect
+                    session.aToBBuf.append(connectReq)
+                    if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+                    continue handshakeLoop
+                } else {
+                    failUpstreamDial(session: session)
+                    return
+                }
+
+            case .upstreamSocks5Auth:
+                guard session.upstreamInBuf.count >= 2 else {
+                    if sawEOF { failUpstreamDial(session: session) }
+                    return
+                }
+                let status = session.upstreamInBuf[1]
+                session.upstreamInBuf.consume(2)
+                guard status == 0x00,
+                      let connectReq = CageProxyWire.buildUpstreamSocks5ConnectRequest(
+                          targetHost: session.targetHost,
+                          targetPort: session.targetPort
+                      )
+                else {
+                    failUpstreamDial(session: session)
+                    return
+                }
+                session.phase = .upstreamSocks5Connect
+                session.aToBBuf.append(connectReq)
+                if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+                    failUpstreamDial(session: session)
+                    return
+                }
+                setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+                continue handshakeLoop
+
+            case .upstreamSocks5Connect:
+                switch CageProxyWire.parseSocks5Packet(session.upstreamInBuf) {
+                case .needMore:
+                    if sawEOF { failUpstreamDial(session: session) }
+                    return
+
+                case .invalid:
+                    failUpstreamDial(session: session)
+                    return
+
+                case .parsed(let rep, _, _, let consumed):
+                    session.upstreamInBuf.consume(consumed)
+                    guard rep == 0x00 else {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    let earlyBytes = session.upstreamInBuf.takeAllBytes()
+                    transitionToSplicing(session: session, earlyUpstreamBytes: earlyBytes)
+                    return
+                }
+
+            case .upstreamHTTPConnect:
+                if let endIdx = CageProxyWire.findHeaderDelimiterEnd(in: session.upstreamInBuf) {
+                    let allBytes = session.upstreamInBuf.takeAllBytes()
+                    let headerBytes = Array(allBytes[0..<endIdx])
+                    let leftover = endIdx < allBytes.count ? Array(allBytes[endIdx..<allBytes.count]) : []
+                    guard let headerText = String(bytes: headerBytes, encoding: .isoLatin1),
+                          let statusLine = headerText.split(whereSeparator: \.isNewline).first,
+                          statusLine.contains(" 200 ") || statusLine.hasSuffix(" 200")
+                    else {
+                        failUpstreamDial(session: session)
+                        return
+                    }
+                    transitionToSplicing(session: session, earlyUpstreamBytes: leftover)
+                    return
+                } else if sawEOF || session.upstreamInBuf.count >= 16384 {
+                    failUpstreamDial(session: session)
+                    return
+                } else {
+                    return
+                }
+
+            default:
+                return
+            }
+        }
+    }
+
+    // MARK: - Non-Blocking Zero-Thread-Per-Connection Full-Duplex Splicing
+
+    private func transitionToSplicing(session: SessionContext, earlyUpstreamBytes: [UInt8]) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            closeSession(session)
+            return
+        }
+        let cfd = session.handle.currentClientFD
+        let ufd = session.handle.currentUpstreamFD
+        guard cfd >= 0, ufd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(ufd, SOL_SOCKET, SO_KEEPALIVE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        if session.handle.channel == .localProxy {
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        }
+
+        session.deadline = nil
+        session.phase = .splicing
+
+        switch session.replyMode {
+        case .socks5Connect:
+            session.bToABuf.append(CageProxyWire.socks5ReplySucceeded)
+        case .httpConnect:
+            session.bToABuf.append(CageProxyWire.http200ConnectResponse)
+        case .noneHttpForward:
+            break
+        }
+        if !earlyUpstreamBytes.isEmpty {
+            session.bToABuf.append(earlyUpstreamBytes)
+        }
+
+        if !session.initialUpstreamPayload.isEmpty {
+            session.aToBBuf.append(session.initialUpstreamPayload)
+            session.initialUpstreamPayload = []
+        }
+
+        if !session.bToABuf.isEmpty {
+            if !flushWriteQueue(&session.bToABuf, to: cfd) {
+                closeSession(session)
+                return
+            }
+        }
+        if !session.aToBBuf.isEmpty {
+            if !flushWriteQueue(&session.aToBBuf, to: ufd) {
+                closeSession(session)
+                return
+            }
+        }
+
+        syncSpliceFiltersAndHalfClose(session: session)
+    }
+
+    private func flushWriteQueue(_ queue: inout ByteQueue, to fd: Int32) -> Bool {
+        guard fd >= 0 else { return false }
+        while !queue.isEmpty {
+            let result = queue.withUnreadUnsafeBytes { ptr, count -> Int in
+                Darwin.write(fd, ptr, count)
+            }
+            if result > 0 {
+                queue.consume(result)
+            } else if result < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return true
+                }
+                return false
+            } else {
                 return false
             }
-            if n == 0 {
-                return false
-            }
-            offset += n
         }
         return true
     }
+
+    private func pumpNonBlockingSplice(session: SessionContext, fromClientToUpstream: Bool) {
+        let srcFD = fromClientToUpstream ? session.handle.currentClientFD : session.handle.currentUpstreamFD
+        let dstFD = fromClientToUpstream ? session.handle.currentUpstreamFD : session.handle.currentClientFD
+        guard srcFD >= 0, dstFD >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        for _ in 0..<Self.maxReadsPerEventTurn {
+            let currentBuffered = fromClientToUpstream ? session.aToBBuf.count : session.bToABuf.count
+            if currentBuffered >= Self.spliceHighWaterBytes {
+                break
+            }
+
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(srcFD, rawBuf.baseAddress!, rawBuf.count)
+            }
+
+            if n > 0 {
+                if fromClientToUpstream {
+                    if !writeOrBufferSpliceChunk(
+                        count: n,
+                        dstFD: dstFD,
+                        dstWriteShutdown: session.bWriteShutdown,
+                        outQueue: &session.aToBBuf
+                    ) {
+                        handleSpliceWriteFailure(session: session, failedClientSide: false)
+                        return
+                    }
+                    if !session.aToBBuf.isEmpty {
+                        break
+                    }
+                } else {
+                    if !writeOrBufferSpliceChunk(
+                        count: n,
+                        dstFD: dstFD,
+                        dstWriteShutdown: session.aWriteShutdown,
+                        outQueue: &session.bToABuf
+                    ) {
+                        handleSpliceWriteFailure(session: session, failedClientSide: true)
+                        return
+                    }
+                    if !session.bToABuf.isEmpty {
+                        break
+                    }
+                }
+            } else if n == 0 {
+                if fromClientToUpstream {
+                    session.aReadEOF = true
+                } else {
+                    session.bReadEOF = true
+                }
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    break
+                }
+                if fromClientToUpstream {
+                    session.aReadEOF = true
+                    session.aReadReset = true
+                } else {
+                    session.bReadEOF = true
+                    session.bReadReset = true
+                }
+                break
+            }
+        }
+    }
+
+    private func writeOrBufferSpliceChunk(
+        count: Int,
+        dstFD: Int32,
+        dstWriteShutdown: Bool,
+        outQueue: inout ByteQueue
+    ) -> Bool {
+        guard !dstWriteShutdown else { return true }
+
+        if outQueue.isEmpty {
+            // Fast path: write directly from thread-local 64KB scratch buffer with zero heap allocation!
+            var offset = 0
+            while offset < count {
+                let w = scratchBuffer.withUnsafeBufferPointer { ptr in
+                    Darwin.write(dstFD, ptr.baseAddress!.advanced(by: offset), count - offset)
+                }
+                if w > 0 {
+                    offset += w
+                } else if w < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        scratchBuffer.withUnsafeBufferPointer { ptr in
+                            outQueue.append(ptr.baseAddress!.advanced(by: offset), count: count - offset)
+                        }
+                        return true
+                    }
+                    return false
+                } else {
+                    return false
+                }
+            }
+            return true
+        } else {
+            scratchBuffer.withUnsafeBufferPointer { ptr in
+                outQueue.append(ptr.baseAddress!, count: count)
+            }
+            return flushWriteQueue(&outQueue, to: dstFD)
+        }
+    }
+
+    private func handleSpliceWriteFailure(session: SessionContext, failedClientSide: Bool) {
+        if failedClientSide {
+            session.bToABuf.clearAndRelease()
+            session.aWriteShutdown = true
+            session.bReadEOF = true
+            if session.aReadEOF && session.aToBBuf.isEmpty {
+                closeSession(session)
+                return
+            }
+        } else {
+            session.aToBBuf.clearAndRelease()
+            session.bWriteShutdown = true
+            session.aReadEOF = true
+            if session.bReadEOF && session.bToABuf.isEmpty {
+                closeSession(session)
+                return
+            }
+        }
+        syncSpliceFiltersAndHalfClose(session: session)
+    }
+
+    private func syncSpliceFiltersAndHalfClose(session: SessionContext) {
+        guard session.phase == .splicing else { return }
+
+        if session.aReadEOF && session.aToBBuf.isEmpty && !session.bWriteShutdown {
+            if session.aReadReset && session.bToABuf.isEmpty {
+                closeSession(session)
+                return
+            }
+            session.handle.shutdownWriteUpstream()
+            session.bWriteShutdown = true
+            if session.deadline == nil {
+                session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.halfCloseTimeoutSeconds))
+            }
+        }
+
+        if session.bReadEOF && session.bToABuf.isEmpty && !session.aWriteShutdown {
+            if session.bReadReset && session.aToBBuf.isEmpty {
+                closeSession(session)
+                return
+            }
+            session.handle.shutdownWriteClient()
+            session.aWriteShutdown = true
+            if session.deadline == nil {
+                session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.halfCloseTimeoutSeconds))
+            }
+        }
+
+        if session.aWriteShutdown && session.bWriteShutdown {
+            closeSession(session)
+            return
+        }
+
+        let cfd = session.handle.currentClientFD
+        let ufd = session.handle.currentUpstreamFD
+        guard cfd >= 0, ufd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        let wantClientRead = !session.aReadEOF && !session.bWriteShutdown && (session.aToBBuf.count < Self.spliceHighWaterBytes)
+        let wantClientWrite = !session.aWriteShutdown && !session.bToABuf.isEmpty
+        let wantUpstreamRead = !session.bReadEOF && !session.aWriteShutdown && (session.bToABuf.count < Self.spliceHighWaterBytes)
+        let wantUpstreamWrite = !session.bWriteShutdown && !session.aToBBuf.isEmpty
+
+        setFDFilter(fd: cfd, isRead: true, enabled: wantClientRead)
+        setFDFilter(fd: cfd, isRead: false, enabled: wantClientWrite)
+        setFDFilter(fd: ufd, isRead: true, enabled: wantUpstreamRead)
+        setFDFilter(fd: ufd, isRead: false, enabled: wantUpstreamWrite)
+    }
+
+    // MARK: - Non-Blocking `hev-socks5-tunnel` `FWD_UDP` Port-53 -> Remote TCP-53 DNS Multiplexing
+
+    private func handleHevFwdUDPReadable(session: SessionContext) {
+        let cfd = session.handle.currentClientFD
+        guard cfd >= 0 else {
+            closeSession(session)
+            return
+        }
+
+        while session.clientInBuf.count < 262144 {
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(cfd, rawBuf.baseAddress!, rawBuf.count)
+            }
+            if n > 0 {
+                scratchBuffer.withUnsafeBufferPointer { ptr in
+                    session.clientInBuf.append(ptr.baseAddress!, count: n)
+                }
+            } else if n == 0 {
+                session.aReadEOF = true
+                setFDFilter(fd: cfd, isRead: true, enabled: false)
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                closeSession(session)
+                return
+            }
+        }
+
+        processBufferedHevUDPFrames(session: session)
+        if session.phase == .closed { return }
+
+        if session.aReadEOF && session.activeDNSQueries.isEmpty && session.bToABuf.isEmpty {
+            closeSession(session)
+        }
+    }
+
+    private func processBufferedHevUDPFrames(session: SessionContext) {
+        guard let gateway = session.gateway else {
+            closeSession(session)
+            return
+        }
+
+        while session.clientInBuf.count >= 3 {
+            let datLen = (Int(session.clientInBuf[0]) << 8) | Int(session.clientInBuf[1])
+            let hdrLen = Int(session.clientInBuf[2])
+            let addrLen = hdrLen - 3
+            guard addrLen >= 4, datLen >= 0, datLen <= 65535 else {
+                closeSession(session)
+                return
+            }
+            let totalFrameLen = 3 + addrLen + datLen
+            guard session.clientInBuf.count >= totalFrameLen else {
+                break
+            }
+
+            var rawAddr = [UInt8](repeating: 0, count: addrLen)
+            for i in 0..<addrLen {
+                rawAddr[i] = session.clientInBuf[3 + i]
+            }
+            var udpPayload = [UInt8](repeating: 0, count: datLen)
+            for i in 0..<datLen {
+                udpPayload[i] = session.clientInBuf[3 + addrLen + i]
+            }
+            session.clientInBuf.consume(totalFrameLen)
+
+            guard let parsedAddr = CageProxyWire.parseRawSocks5AddrBuffer(rawAddr) else {
+                closeSession(session)
+                return
+            }
+
+            // Defense-in-depth: block any non-DNS UDP packet at the Host multiplexer boundary
+            guard parsedAddr.port == 53 else {
+                gateway.recordBlockedNonDnsUdpFrame()
+                closeSession(session)
+                return
+            }
+
+            guard !gateway.isKillSwitchEngaged() && !session.handle.isSevered else {
+                closeSession(session)
+                return
+            }
+
+            let activeBinding = gateway.recordUdpDnsTranslatedQuery()
+            guard udpPayload.count >= 12 else {
+                gateway.recordUpstreamFailure()
+                continue
+            }
+
+            let dnsHost = (parsedAddr.host == activeBinding.gatewayDNSIPv4)
+                ? activeBinding.remoteDNSHost
+                : parsedAddr.host
+            let dnsPort = (parsedAddr.host == activeBinding.gatewayDNSIPv4)
+                ? activeBinding.remoteDNSPort
+                : parsedAddr.port
+
+            let job = PendingDNSJob(
+                rawAddr: rawAddr,
+                udpPayload: udpPayload,
+                remoteDNSHost: dnsHost,
+                remoteDNSPort: dnsPort,
+                upstream: activeBinding.upstream
+            )
+            if session.activeDNSQueries.count < Self.maxConcurrentDNSPerSession {
+                startDNSSubQuery(session: session, job: job)
+            } else if session.pendingDNSJobs.count < 256 {
+                session.pendingDNSJobs.append(job)
+            }
+        }
+    }
+
+    private func startDNSSubQuery(session: SessionContext, job: PendingDNSJob) {
+        let qid = session.nextDNSQueryID
+        session.nextDNSQueryID += 1
+
+        let sub = DNSSubQuery(
+            queryID: qid,
+            rawAddr: job.rawAddr,
+            udpPayload: job.udpPayload,
+            targetHost: job.remoteDNSHost,
+            targetPort: job.remoteDNSPort,
+            upstream: job.upstream,
+            deadline: ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
+        )
+        session.activeDNSQueries[qid] = sub
+
+        if let immediate = UpstreamProxyAddressResolver.shared.resolveImmediate(
+            host: job.upstream.host,
+            port: job.upstream.port
+        ) {
+            sub.candidateAddrs = immediate
+            tryConnectNextDNSSubAddr(session: session, sub: sub)
+        } else {
+            sub.phase = .resolving
+            let sid = session.handle.sessionID
+            UpstreamProxyAddressResolver.shared.resolveAsync(
+                host: job.upstream.host,
+                port: job.upstream.port
+            ) { [weak self] resolved in
+                self?.enqueue(.subDNSUpstreamResolved(sessionID: sid, queryID: qid, addresses: resolved))
+            }
+        }
+    }
+
+    private func finishDNSSubQuery(session: SessionContext, sub: DNSSubQuery, dnsReply: [UInt8]?) {
+        session.handle.closeDNSFD(queryID: sub.queryID) { unregisterFDFromShard($0) }
+        sub.fd = -1
+        session.activeDNSQueries.removeValue(forKey: sub.queryID)
+
+        if let gateway = session.gateway, !gateway.isKillSwitchEngaged(), !session.handle.isSevered {
+            if let dnsReply {
+                let frame = CageProxyWire.encodeHevUDPFrame(rawAddr: sub.rawAddr, payload: dnsReply)
+                queueAndFlushToClient(session: session, bytes: frame)
+            } else {
+                gateway.recordUpstreamFailure()
+                if let servfail = CageProxyWire.buildServfailDNSReply(for: sub.udpPayload) {
+                    let frame = CageProxyWire.encodeHevUDPFrame(rawAddr: sub.rawAddr, payload: servfail)
+                    queueAndFlushToClient(session: session, bytes: frame)
+                }
+            }
+        } else if dnsReply == nil {
+            session.gateway?.recordUpstreamFailure()
+        }
+
+        guard session.phase == .hevFwdUDP else { return }
+
+        while session.activeDNSQueries.count < Self.maxConcurrentDNSPerSession && !session.pendingDNSJobs.isEmpty {
+            let nextJob = session.pendingDNSJobs.removeFirst()
+            startDNSSubQuery(session: session, job: nextJob)
+        }
+
+        if session.aReadEOF && session.activeDNSQueries.isEmpty && session.bToABuf.isEmpty {
+            closeSession(session)
+        }
+    }
+
+    private func tryConnectNextDNSSubAddr(session: SessionContext, sub: DNSSubQuery) {
+        session.handle.closeDNSFD(queryID: sub.queryID) { unregisterFDFromShard($0) }
+        sub.fd = -1
+
+        while !sub.candidateAddrs.isEmpty {
+            let addr = sub.candidateAddrs.removeFirst()
+            let fd = Darwin.socket(addr.family, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { continue }
+            configureNonBlockingSocket(fd, isTCP: true)
+
+            guard session.handle.attachDNSFD(fd, queryID: sub.queryID) else {
+                Darwin.close(fd)
+                closeSession(session)
+                return
+            }
+            sub.fd = fd
+
+            let rc = addr.connectSocket(fd)
+            if rc == 0 {
+                fdOwners[fd] = .dnsSubUpstream(sessionID: session.handle.sessionID, queryID: sub.queryID)
+                onDNSSubTCPConnected(session: session, sub: sub)
+                return
+            }
+            let err = errno
+            if err == EINPROGRESS || err == EINTR {
+                sub.phase = .connecting
+                fdOwners[fd] = .dnsSubUpstream(sessionID: session.handle.sessionID, queryID: sub.queryID)
+                setFDFilter(fd: fd, isRead: true, enabled: true)
+                setFDFilter(fd: fd, isRead: false, enabled: true)
+                return
+            }
+
+            session.handle.closeDNSFD(queryID: sub.queryID) { unregisterFDFromShard($0) }
+            sub.fd = -1
+        }
+
+        UpstreamProxyAddressResolver.shared.invalidate(host: sub.upstream.host, port: sub.upstream.port)
+        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+    }
+
+    private func onDNSSubTCPConnected(session: SessionContext, sub: DNSSubQuery) {
+        guard sub.fd >= 0 else {
+            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+            return
+        }
+        sub.inBuf.clearAndRelease()
+        sub.outBuf.clearAndRelease()
+
+        switch sub.upstream.scheme {
+        case .socks5:
+            let hasAuth = (sub.upstream.username != nil && !(sub.upstream.username?.isEmpty ?? true))
+            sub.phase = .socks5Greeting
+            sub.outBuf.append(hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00])
+        case .http:
+            sub.phase = .httpConnect
+            sub.outBuf.append(
+                CageProxyWire.buildUpstreamHTTPConnectRequest(
+                    targetHost: sub.targetHost,
+                    targetPort: sub.targetPort,
+                    username: sub.upstream.username,
+                    password: sub.upstream.password
+                )
+            )
+        }
+
+        if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+            return
+        }
+        setFDFilter(fd: sub.fd, isRead: true, enabled: true)
+        setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+    }
+
+    private func sendTCPDNSRequestOverSubTunnel(session: SessionContext, sub: DNSSubQuery, earlyBytes: [UInt8]) {
+        sub.phase = .exchangingDNS
+        sub.inBuf.clearAndRelease()
+        if !earlyBytes.isEmpty {
+            sub.inBuf.append(earlyBytes)
+        }
+
+        var tcpDNSReq = [UInt8]()
+        tcpDNSReq.reserveCapacity(2 + sub.udpPayload.count)
+        tcpDNSReq.append(UInt8((sub.udpPayload.count >> 8) & 0xFF))
+        tcpDNSReq.append(UInt8(sub.udpPayload.count & 0xFF))
+        tcpDNSReq.append(contentsOf: sub.udpPayload)
+
+        sub.outBuf.append(tcpDNSReq)
+        if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+            return
+        }
+        setFDFilter(fd: sub.fd, isRead: true, enabled: true)
+        setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+    }
+
+    private func handleDNSSubEvent(session: SessionContext, sub: DNSSubQuery, ev: kevent64_s) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            closeSession(session)
+            return
+        }
+        guard sub.fd >= 0 else {
+            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+            return
+        }
+
+        if sub.phase == .connecting {
+            if Self.verifyNonBlockingConnectSucceeded(sub.fd, ev: ev) {
+                onDNSSubTCPConnected(session: session, sub: sub)
+            } else {
+                tryConnectNextDNSSubAddr(session: session, sub: sub)
+            }
+            return
+        }
+
+        if ev.filter == Int16(EVFILT_WRITE) {
+            if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                return
+            }
+            setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+        }
+
+        guard ev.filter == Int16(EVFILT_READ) else { return }
+
+        var sawEOF = false
+        while sub.inBuf.count < 65540 {
+            let maxRead = min(scratchBuffer.count, 65540 - sub.inBuf.count)
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(sub.fd, rawBuf.baseAddress!, maxRead)
+            }
+            if n > 0 {
+                scratchBuffer.withUnsafeBufferPointer { ptr in
+                    sub.inBuf.append(ptr.baseAddress!, count: n)
+                }
+            } else if n == 0 {
+                sawEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                return
+            }
+        }
+
+        subLoop: while true {
+            switch sub.phase {
+            case .socks5Greeting:
+                guard sub.inBuf.count >= 2 else {
+                    if sawEOF { finishDNSSubQuery(session: session, sub: sub, dnsReply: nil) }
+                    return
+                }
+                let ver = sub.inBuf[0]
+                let chosen = sub.inBuf[1]
+                sub.inBuf.consume(2)
+                guard ver == 0x05 else {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                }
+                if chosen == 0x02 {
+                    guard let authPkt = CageProxyWire.buildUpstreamSocks5AuthPacket(
+                        username: sub.upstream.username,
+                        password: sub.upstream.password
+                    ) else {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    sub.phase = .socks5Auth
+                    sub.outBuf.append(authPkt)
+                    if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+                    continue subLoop
+                } else if chosen == 0x00 {
+                    guard let req = CageProxyWire.buildUpstreamSocks5ConnectRequest(
+                        targetHost: sub.targetHost,
+                        targetPort: sub.targetPort
+                    ) else {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    sub.phase = .socks5Connect
+                    sub.outBuf.append(req)
+                    if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+                    continue subLoop
+                } else {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                }
+
+            case .socks5Auth:
+                guard sub.inBuf.count >= 2 else {
+                    if sawEOF { finishDNSSubQuery(session: session, sub: sub, dnsReply: nil) }
+                    return
+                }
+                let status = sub.inBuf[1]
+                sub.inBuf.consume(2)
+                guard status == 0x00,
+                      let req = CageProxyWire.buildUpstreamSocks5ConnectRequest(
+                          targetHost: sub.targetHost,
+                          targetPort: sub.targetPort
+                      )
+                else {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                }
+                sub.phase = .socks5Connect
+                sub.outBuf.append(req)
+                if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                }
+                setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+                continue subLoop
+
+            case .socks5Connect:
+                switch CageProxyWire.parseSocks5Packet(sub.inBuf) {
+                case .needMore:
+                    if sawEOF { finishDNSSubQuery(session: session, sub: sub, dnsReply: nil) }
+                    return
+                case .invalid:
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                case .parsed(let rep, _, _, let consumed):
+                    sub.inBuf.consume(consumed)
+                    guard rep == 0x00 else {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    let early = sub.inBuf.takeAllBytes()
+                    sendTCPDNSRequestOverSubTunnel(session: session, sub: sub, earlyBytes: early)
+                    continue subLoop
+                }
+
+            case .httpConnect:
+                if let endIdx = CageProxyWire.findHeaderDelimiterEnd(in: sub.inBuf) {
+                    let allBytes = sub.inBuf.takeAllBytes()
+                    let hdr = Array(allBytes[0..<endIdx])
+                    let leftover = endIdx < allBytes.count ? Array(allBytes[endIdx..<allBytes.count]) : []
+                    guard let txt = String(bytes: hdr, encoding: .isoLatin1),
+                          let line = txt.split(whereSeparator: \.isNewline).first,
+                          line.contains(" 200 ") || line.hasSuffix(" 200")
+                    else {
+                        finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                        return
+                    }
+                    sendTCPDNSRequestOverSubTunnel(session: session, sub: sub, earlyBytes: leftover)
+                    continue subLoop
+                } else if sawEOF || sub.inBuf.count >= 16384 {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                } else {
+                    return
+                }
+
+            case .exchangingDNS:
+                guard sub.inBuf.count >= 2 else {
+                    if sawEOF { finishDNSSubQuery(session: session, sub: sub, dnsReply: nil) }
+                    return
+                }
+                let respLen = (Int(sub.inBuf[0]) << 8) | Int(sub.inBuf[1])
+                guard respLen >= 12, respLen <= 65535 else {
+                    finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                    return
+                }
+                guard sub.inBuf.count >= 2 + respLen else {
+                    if sawEOF { finishDNSSubQuery(session: session, sub: sub, dnsReply: nil) }
+                    return
+                }
+                sub.inBuf.consume(2)
+                var reply = [UInt8](repeating: 0, count: respLen)
+                for i in 0..<respLen {
+                    reply[i] = sub.inBuf[i]
+                }
+                finishDNSSubQuery(session: session, sub: sub, dnsReply: reply)
+                return
+
+            default:
+                return
+            }
+        }
+    }
+
+    // MARK: - Periodic Handshake / Half-Close Deadline Sweep
+
+    private func handlePeriodicTimeoutSweep() {
+        let now = ContinuousClock.now
+        var timedOutSessions: [SessionContext] = []
+
+        for sess in sessions.values {
+            if let dl = sess.deadline, now >= dl {
+                timedOutSessions.append(sess)
+                continue
+            }
+            if sess.phase == .hevFwdUDP && !sess.activeDNSQueries.isEmpty {
+                var expiredSubs: [DNSSubQuery] = []
+                for sub in sess.activeDNSQueries.values where now >= sub.deadline {
+                    expiredSubs.append(sub)
+                }
+                for sub in expiredSubs {
+                    finishDNSSubQuery(session: sess, sub: sub, dnsReply: nil)
+                }
+            }
+        }
+
+        for sess in timedOutSessions {
+            switch sess.phase {
+            case .resolvingUpstream, .connectingUpstream,
+                 .upstreamSocks5Greeting, .upstreamSocks5Auth, .upstreamSocks5Connect, .upstreamHTTPConnect:
+                failUpstreamDial(session: sess)
+            default:
+                closeSession(sess)
+            }
+        }
+    }
 }
+
+// MARK: - Unified Per-Cage Gateway (`127.0.0.1:<port>` + `AF_VSOCK:<vsockPort>`)
+
+/// Thread-safe unified Web (`127.0.0.1:<port>`) + CLI (`AF_VSOCK:<vsockPort>`) per-cage gateway.
+///
+/// Security invariants:
+/// 1. **100% Same-Origin Upstream**: Both the Host local proxy port (SOCKS5 + HTTP CONNECT / HTTP proxy)
+///    and the Guest `vsock` tunnel converge onto the exact same `UpstreamProxyEndpoint`.
+/// 2. **Zero Direct-Connection Fallback**: No code path resolves target domains locally via `getaddrinfo`
+///    or dials target hosts directly; every request is tunneled strictly through `binding.upstream`.
+/// 3. **Non-Proxied UDP Blockade**: Host SOCKS5 `UDP ASSOCIATE` (`0x03`) is explicitly rejected (`0x07`),
+///    and Guest `hev-socks5-tunnel` `FWD_UDP` (`0x05`) permits ONLY port-53 DNS translated to remote TCP-53.
+/// 4. **Synchronized Dual-End Physical Kill Switch**: `setKillSwitch(engaged: true)` atomically severs
+///    all active local TCP proxy sockets AND all active `vsock` + upstream sockets via `SO_LINGER` + `shutdown(SHUT_RDWR)`
+///    and immediately removes them from the non-blocking `kqueue` shards in `< 10ms`.
+private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var binding: CageProxyBinding
+    private var activeListenerID: UInt64 = 0
+    private var localBoundPort: UInt16 = 0
+    private var localListenerRunning: Bool = false
+    private var vsockAttachedFlag: Bool = false
+    private var killSwitchEngaged: Bool = false
+
+    private var activeSessions: [UInt64: SharedSessionHandle] = [:]
+
+    private var localAcceptedConnections: Int = 0
+    private var vsockAcceptedConnections: Int = 0
+    private var tcpConnectRequests: Int = 0
+    private var localSocks5Requests: Int = 0
+    private var localHttpConnectRequests: Int = 0
+    private var localHttpForwardRequests: Int = 0
+    private var rejectedLocalUdpAssociateRequests: Int = 0
+    private var udpDnsTranslatedQueries: Int = 0
+    private var blockedNonDnsUdpFrames: Int = 0
+    private var rejectedByKillSwitch: Int = 0
+    private var upstreamFailures: Int = 0
+
+    init(binding: CageProxyBinding) {
+        self.binding = binding
+        super.init()
+    }
+
+    deinit {
+        shutdownGateway()
+    }
+
+    var vsockPort: UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return binding.vsockPort
+    }
+
+    var localProxyPort: UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return localBoundPort
+    }
+
+    func currentBinding() -> CageProxyBinding {
+        lock.lock()
+        defer { lock.unlock() }
+        return binding
+    }
+
+    func setVsockAttached(_ attached: Bool) {
+        var vsockToSever: [SharedSessionHandle] = []
+        lock.lock()
+        vsockAttachedFlag = attached
+        if !attached {
+            for (sid, handle) in activeSessions where handle.channel == .vsock {
+                vsockToSever.append(handle)
+                activeSessions.removeValue(forKey: sid)
+            }
+        }
+        lock.unlock()
+
+        Self.severHandles(vsockToSever)
+    }
+
+    @discardableResult
+    func startLocalListener(preferredPort: UInt16 = 0) throws -> UInt16 {
+        lock.lock()
+        if localListenerRunning, activeListenerID != 0,
+           preferredPort == 0 || preferredPort == localBoundPort {
+            let existing = localBoundPort
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        stopLocalListener()
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw CageProxyError.localListenerFailed("socket(AF_INET) errno=\(errno)")
+        }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        configureNonBlockingSocket(fd, isTCP: false)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = preferredPort.bigEndian
+        // Strictly bind 127.0.0.1 loopback only — never 0.0.0.0
+        addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw CageProxyError.localListenerFailed("bind(127.0.0.1:\(preferredPort)) errno=\(err)")
+        }
+
+        guard Darwin.listen(fd, 1024) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw CageProxyError.localListenerFailed("listen() errno=\(err)")
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &addrLen)
+            }
+        }
+        guard nameRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw CageProxyError.localListenerFailed("getsockname() errno=\(err)")
+        }
+
+        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
+        let listenerID = KqueueProxyEngine.shared.allocateListenerID()
+
+        lock.lock()
+        self.activeListenerID = listenerID
+        self.localBoundPort = assignedPort
+        self.localListenerRunning = true
+        lock.unlock()
+
+        KqueueProxyEngine.shared.registerListener(listenerID: listenerID, serverFD: fd, gateway: self)
+        return assignedPort
+    }
+
+    func stopLocalListener() {
+        var localToSever: [SharedSessionHandle] = []
+        lock.lock()
+        let listenerID = activeListenerID
+        activeListenerID = 0
+        localBoundPort = 0
+        localListenerRunning = false
+        for (sid, handle) in activeSessions where handle.channel == .localProxy {
+            localToSever.append(handle)
+            activeSessions.removeValue(forKey: sid)
+        }
+        lock.unlock()
+
+        if listenerID != 0 {
+            KqueueProxyEngine.shared.unregisterAndCloseListener(listenerID: listenerID)
+        }
+        Self.severHandles(localToSever)
+    }
+
+    func shutdownGateway() {
+        _ = setKillSwitch(engaged: true)
+        stopLocalListener()
+    }
+
+    func updateBinding(
+        upstream: UpstreamProxyEndpoint,
+        remoteDNSHost: String? = nil,
+        remoteDNSPort: UInt16? = nil,
+        netns: String? = nil,
+        severOnUpstreamChange: Bool = true
+    ) {
+        var sessionsToSever: [SharedSessionHandle] = []
+        lock.lock()
+        let changed = (binding.upstream != upstream)
+        binding.upstream = upstream
+        if let remoteDNSHost, !remoteDNSHost.isEmpty {
+            binding.remoteDNSHost = remoteDNSHost
+        }
+        if let remoteDNSPort, remoteDNSPort > 0 {
+            binding.remoteDNSPort = remoteDNSPort
+        }
+        if let netns, !netns.isEmpty {
+            binding.netns = netns
+        }
+        if changed && severOnUpstreamChange {
+            sessionsToSever = Array(activeSessions.values)
+            activeSessions.removeAll()
+        }
+        lock.unlock()
+
+        Self.severHandles(sessionsToSever)
+    }
+
+    @discardableResult
+    func setKillSwitch(engaged: Bool) -> CageKillSwitchResult {
+        let t0 = ContinuousClock.now
+        var sessionsToSever: [SharedSessionHandle] = []
+        var cageIDCopy = ""
+
+        lock.lock()
+        cageIDCopy = binding.cageID
+        killSwitchEngaged = engaged
+        if engaged {
+            sessionsToSever = Array(activeSessions.values)
+            activeSessions.removeAll()
+        }
+        lock.unlock()
+
+        var severedLocal = 0
+        var severedVsock = 0
+        for handle in sessionsToSever {
+            switch handle.channel {
+            case .localProxy:
+                severedLocal += 1
+            case .vsock:
+                severedVsock += 1
+            }
+        }
+
+        Self.severHandles(sessionsToSever)
+
+        let dur = t0.duration(to: ContinuousClock.now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+
+        return CageKillSwitchResult(
+            cageID: cageIDCopy,
+            killSwitchEngaged: engaged,
+            severedLocalSessions: severedLocal,
+            severedVsockSessions: severedVsock,
+            severElapsedMs: elapsedMs
+        )
+    }
+
+    private static func severHandles(_ handles: [SharedSessionHandle]) {
+        guard !handles.isEmpty else { return }
+        for handle in handles {
+            handle.severImmediately()
+        }
+        KqueueProxyEngine.shared.severSessions(handles)
+    }
+
+    func isKillSwitchEngaged() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return killSwitchEngaged
+    }
+
+    func endpointInfo() -> CageGatewayEndpointInfo {
+        lock.lock()
+        defer { lock.unlock() }
+        let host = "127.0.0.1"
+        let port = localBoundPort
+        return CageGatewayEndpointInfo(
+            cageID: binding.cageID,
+            netns: binding.netns,
+            localProxyHost: host,
+            localProxyPort: port,
+            socks5ProxyURL: "socks5://\(host):\(port)",
+            socks5hProxyURL: "socks5h://\(host):\(port)",
+            httpProxyURL: "http://\(host):\(port)",
+            vsockPort: binding.vsockPort,
+            vsockAttached: vsockAttachedFlag,
+            gatewayDNSIPv4: binding.gatewayDNSIPv4,
+            tunIPv4: binding.tunIPv4,
+            tunCIDR: binding.tunCIDR,
+            bridgePort: binding.bridgePort,
+            remoteDNSHost: binding.remoteDNSHost,
+            remoteDNSPort: binding.remoteDNSPort,
+            upstreamProxy: binding.upstream.redactedDescription,
+            killSwitchEngaged: killSwitchEngaged
+        )
+    }
+
+    func snapshotMetrics() -> CageGatewayMetrics {
+        lock.lock()
+        defer { lock.unlock() }
+        var activeLocal = 0
+        var activeVsock = 0
+        for handle in activeSessions.values {
+            switch handle.channel {
+            case .localProxy:
+                activeLocal += 1
+            case .vsock:
+                activeVsock += 1
+            }
+        }
+        return CageGatewayMetrics(
+            cageID: binding.cageID,
+            localProxyHost: "127.0.0.1",
+            localProxyPort: localBoundPort,
+            vsockPort: binding.vsockPort,
+            vsockAttached: vsockAttachedFlag,
+            upstreamProxy: binding.upstream.redactedDescription,
+            killSwitchEngaged: killSwitchEngaged,
+            activeSessions: activeSessions.count,
+            activeLocalSessions: activeLocal,
+            activeVsockSessions: activeVsock,
+            totalAcceptedConnections: localAcceptedConnections + vsockAcceptedConnections,
+            localAcceptedConnections: localAcceptedConnections,
+            vsockAcceptedConnections: vsockAcceptedConnections,
+            tcpConnectRequests: tcpConnectRequests,
+            localSocks5Requests: localSocks5Requests,
+            localHttpConnectRequests: localHttpConnectRequests,
+            localHttpForwardRequests: localHttpForwardRequests,
+            rejectedLocalUdpAssociateRequests: rejectedLocalUdpAssociateRequests,
+            udpDnsTranslatedQueries: udpDnsTranslatedQueries,
+            blockedNonDnsUdpFrames: blockedNonDnsUdpFrames,
+            rejectedByKillSwitch: rejectedByKillSwitch,
+            upstreamFailures: upstreamFailures
+        )
+    }
+
+    // MARK: - Entrance 1 & 2 Registration Callbacks for `KqueueProxyEngine`
+
+    fileprivate func registerAcceptedLocalClient(
+        clientFD: Int32,
+        listenerID: UInt64,
+        engine: KqueueProxyEngine
+    ) -> SharedSessionHandle? {
+        lock.lock()
+        if !localListenerRunning || activeListenerID != listenerID {
+            lock.unlock()
+            Darwin.close(clientFD)
+            return nil
+        }
+        if killSwitchEngaged {
+            rejectedByKillSwitch += 1
+            lock.unlock()
+            var rst = linger(l_onoff: 1, l_linger: 0)
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_LINGER, &rst, socklen_t(MemoryLayout<linger>.size))
+            _ = Darwin.shutdown(clientFD, SHUT_RDWR)
+            Darwin.close(clientFD)
+            return nil
+        }
+
+        let sessionID = engine.allocateSessionID()
+        localAcceptedConnections += 1
+        let shardIdx = engine.shardIndex(forSessionID: sessionID)
+        let handle = SharedSessionHandle(
+            sessionID: sessionID,
+            shardIndex: shardIdx,
+            channel: .localProxy,
+            clientFD: clientFD,
+            vsockBox: nil
+        )
+        activeSessions[sessionID] = handle
+        lock.unlock()
+        return handle
+    }
+
+    @objc(listener:shouldAcceptNewConnection:fromSocketDevice:)
+    func listener(
+        _ listener: VZVirtioSocketListener,
+        shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+        from socketDevice: VZVirtioSocketDevice
+    ) -> Bool {
+        let rawFD = connection.fileDescriptor
+        lock.lock()
+        if killSwitchEngaged {
+            rejectedByKillSwitch += 1
+            lock.unlock()
+            connection.close()
+            return false
+        }
+
+        let dupFD = Darwin.dup(rawFD)
+        guard dupFD >= 0 else {
+            let err = errno
+            lock.unlock()
+            fputs("[CageUnifiedGateway] dup(fd=\(rawFD)) failed errno=\(err)\n", stderr)
+            connection.close()
+            return false
+        }
+
+        configureNonBlockingSocket(dupFD, isTCP: false)
+
+        let sessionID = KqueueProxyEngine.shared.allocateSessionID()
+        vsockAcceptedConnections += 1
+        let box = ActiveVsockBox(connection)
+        let shardIdx = KqueueProxyEngine.shared.shardIndex(forSessionID: sessionID)
+        let handle = SharedSessionHandle(
+            sessionID: sessionID,
+            shardIndex: shardIdx,
+            channel: .vsock,
+            clientFD: dupFD,
+            vsockBox: box
+        )
+        activeSessions[sessionID] = handle
+        lock.unlock()
+
+        KqueueProxyEngine.shared.enqueueSession(handle: handle, gateway: self)
+        return true
+    }
+
+    fileprivate func notifySessionFinished(sessionID: UInt64) {
+        lock.lock()
+        activeSessions.removeValue(forKey: sessionID)
+        lock.unlock()
+    }
+
+    // MARK: - Thread-Safe Metric & Binding Accessors for `KqueueProxyShard`
+
+    fileprivate func recordRejectedLocalCommand(cmd: UInt8) {
+        lock.lock()
+        if cmd == 0x03 {
+            rejectedLocalUdpAssociateRequests += 1
+        }
+        lock.unlock()
+    }
+
+    fileprivate func recordLocalSocks5Connect() -> CageProxyBinding {
+        lock.lock()
+        defer { lock.unlock() }
+        localSocks5Requests += 1
+        tcpConnectRequests += 1
+        return binding
+    }
+
+    fileprivate func recordLocalHTTPConnect() -> UpstreamProxyEndpoint {
+        lock.lock()
+        defer { lock.unlock() }
+        localHttpConnectRequests += 1
+        tcpConnectRequests += 1
+        return binding.upstream
+    }
+
+    fileprivate func recordLocalHTTPForward() -> UpstreamProxyEndpoint {
+        lock.lock()
+        defer { lock.unlock() }
+        localHttpForwardRequests += 1
+        tcpConnectRequests += 1
+        return binding.upstream
+    }
+
+    fileprivate func recordVsockTCPConnect() -> CageProxyBinding {
+        lock.lock()
+        defer { lock.unlock() }
+        tcpConnectRequests += 1
+        return binding
+    }
+
+    fileprivate func recordUdpDnsTranslatedQuery() -> CageProxyBinding {
+        lock.lock()
+        defer { lock.unlock() }
+        udpDnsTranslatedQueries += 1
+        return binding
+    }
+
+    fileprivate func recordBlockedNonDnsUdpFrame() {
+        lock.lock()
+        blockedNonDnsUdpFrames += 1
+        lock.unlock()
+    }
+
+    fileprivate func recordUpstreamFailure() {
+        lock.lock()
+        upstreamFailures += 1
+        lock.unlock()
+    }
+}
+
+// MARK: - Public `@MainActor` `CageProxyMultiplexer`
 
 /// Host-side Web + CLI unified per-cage proxy gateway & synchronized physical Kill Switch controller.
 ///
@@ -2005,8 +3906,8 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
 /// 2. A dedicated `AF_VSOCK` listener (`5101`, `5102`, ...) for Guest Linux `netns` `hev-socks5-tunnel`
 ///    (including UDP-53 -> remote TCP-53 DNS translation).
 ///
-/// Both entrances share 100% the same `UpstreamProxyEndpoint` and synchronized `<100ms` physical Kill Switch
-/// with zero direct-connection fallback. Cages can be dynamically bound/unbound before or after VM startup.
+/// All tunnel I/O is driven by a shared sharded non-blocking `kqueue` event loop (4 fixed POSIX threads),
+/// completely eliminating per-connection GCD thread exhaustion even with 500+ active Keep-Alive HTTPS connections.
 @MainActor
 public final class CageProxyMultiplexer: ObservableObject {
     public static let defaultCageAVsockPort: UInt32 = 5101

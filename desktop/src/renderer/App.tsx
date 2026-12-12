@@ -1268,7 +1268,7 @@ export function App(): React.JSX.Element {
               />
               {activeTab?.lastError && (
                 <span className="omnibox-err-tag" title={activeTab.lastError}>
-                  已断流
+                  {activeCage?.killSwitchEngaged === true ? '已断流' : '加载失败'}
                 </span>
               )}
             </form>

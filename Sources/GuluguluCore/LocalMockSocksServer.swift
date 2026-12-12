@@ -280,7 +280,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             throw LocalMockSocksError.bindFailed(err)
         }
 
-        guard Darwin.listen(fd, 128) == 0 else {
+        guard Darwin.listen(fd, 1024) == 0 else {
             let err = errno
             Darwin.close(fd)
             throw LocalMockSocksError.listenFailed(err)
@@ -307,7 +307,10 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         self.running = true
         lock.unlock()
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        spawnDedicatedPosixThread(
+            name: "gulugulu.mock-accept.\(identity.country)",
+            stackSize: 256 * 1024
+        ) { [weak self] in
             self?.acceptLoop(serverFD: fd)
         }
 
@@ -362,7 +365,10 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 break
             }
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            spawnDedicatedPosixThread(
+                name: "gulugulu.mock-client",
+                stackSize: 256 * 1024
+            ) { [weak self] in
                 self?.handleClient(fd: clientFD)
             }
         }
@@ -528,110 +534,126 @@ public final class LocalMockSocksServer: @unchecked Sendable {
     }
 
     private func serveHTTPIdentity(fd: Int32) {
-        // Read until "\r\n\r\n" (or up to 8 KB)
-        var reqBuf = [UInt8]()
-        var byte: UInt8 = 0
-        while reqBuf.count < 8192 {
-            let n = Darwin.read(fd, &byte, 1)
-            if n < 0 {
-                if errno == EINTR { continue }
-                return
-            }
-            if n == 0 {
-                break
-            }
-            reqBuf.append(byte)
-            let c = reqBuf.count
-            if c >= 4,
-               reqBuf[c - 4] == 0x0D,
-               reqBuf[c - 3] == 0x0A,
-               reqBuf[c - 2] == 0x0D,
-               reqBuf[c - 1] == 0x0A {
-                break
-            }
-        }
-        guard !reqBuf.isEmpty else { return }
-
-        let rawReq = String(bytes: reqBuf, encoding: .isoLatin1) ?? ""
-        let firstLine = rawReq.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        let reqParts = firstLine.split(separator: " ")
-        let rawPath = reqParts.count >= 2 ? String(reqParts[1]) : "/json"
-        let cleanPath = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
-
-        if cleanPath == "/favicon.ico" {
-            let header =
-                "HTTP/1.1 204 No Content\r\n" +
-                "Cache-Control: no-store\r\n" +
-                "Connection: close\r\n\r\n"
-            _ = Self.writeAll(fd: fd, bytes: Array(header.utf8))
-            return
-        }
-
-        lock.lock()
-        httpIdentityResponses += 1
-        if cleanPath == "/json" {
-            preflightJsonRequests += 1
-        } else {
-            targetPageRequests += 1
-        }
-        lock.unlock()
-
-        if cleanPath == "/stream" {
-            let header =
-                "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: application/x-ndjson\r\n" +
-                "Cache-Control: no-store\r\n" +
-                "Connection: keep-alive\r\n\r\n"
-            guard Self.writeAll(fd: fd, bytes: Array(header.utf8)) else {
-                return
-            }
-            for seq in 0..<300 {
-                let chunk = "{\"seq\":\(seq),\"status\":\"streaming\",\"cage_route\":\"\(identity.cage_route)\",\"country\":\"\(identity.country)\",\"ip\":\"\(identity.ip)\",\"dns_pop\":\"\(identity.dns_pop)\"}\n"
-                if !Self.writeAll(fd: fd, bytes: Array(chunk.utf8)) {
+        while true {
+            // Read until "\r\n\r\n" (or up to 8 KB)
+            var reqBuf = [UInt8]()
+            var byte: UInt8 = 0
+            while reqBuf.count < 8192 {
+                let n = Darwin.read(fd, &byte, 1)
+                if n < 0 {
+                    if errno == EINTR { continue }
                     return
                 }
-                usleep(100_000) // 100ms heartbeat up to 30s until client or Kill Switch closes stream
+                if n == 0 {
+                    return
+                }
+                reqBuf.append(byte)
+                let c = reqBuf.count
+                if c >= 4,
+                   reqBuf[c - 4] == 0x0D,
+                   reqBuf[c - 3] == 0x0A,
+                   reqBuf[c - 2] == 0x0D,
+                   reqBuf[c - 1] == 0x0A {
+                    break
+                }
             }
-            return
-        }
+            guard !reqBuf.isEmpty else { return }
 
-        if cleanPath == "/" || cleanPath == "/inspect" || cleanPath == "/index.html" {
-            let htmlData = Data(buildSelfTestHTML().utf8)
+            let rawReq = String(bytes: reqBuf, encoding: .isoLatin1) ?? ""
+            let lowerReq = rawReq.lowercased()
+            let wantsKeepAlive = lowerReq.contains("connection: keep-alive")
+            let connHeader = wantsKeepAlive ? "keep-alive" : "close"
+            let firstLine = rawReq.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            let reqParts = firstLine.split(separator: " ")
+            let method = reqParts.first.map { $0.uppercased() } ?? "GET"
+            let rawPath = reqParts.count >= 2 ? String(reqParts[1]) : "/json"
+            let cleanPath = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+
+            if cleanPath == "/favicon.ico" {
+                let header =
+                    "HTTP/1.1 204 No Content\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: \(connHeader)\r\n\r\n"
+                if !Self.writeAll(fd: fd, bytes: Array(header.utf8)) || !wantsKeepAlive {
+                    return
+                }
+                continue
+            }
+
+            lock.lock()
+            httpIdentityResponses += 1
+            if cleanPath == "/json" {
+                preflightJsonRequests += 1
+            } else {
+                targetPageRequests += 1
+            }
+            lock.unlock()
+
+            if cleanPath == "/stream" {
+                let header =
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/x-ndjson\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: keep-alive\r\n\r\n"
+                guard Self.writeAll(fd: fd, bytes: Array(header.utf8)) else {
+                    return
+                }
+                for seq in 0..<300 {
+                    let chunk = "{\"seq\":\(seq),\"status\":\"streaming\",\"cage_route\":\"\(identity.cage_route)\",\"country\":\"\(identity.country)\",\"ip\":\"\(identity.ip)\",\"dns_pop\":\"\(identity.dns_pop)\"}\n"
+                    if !Self.writeAll(fd: fd, bytes: Array(chunk.utf8)) {
+                        return
+                    }
+                    usleep(100_000) // 100ms heartbeat up to 30s until client or Kill Switch closes stream
+                }
+                return
+            }
+
+            if cleanPath == "/" || cleanPath == "/inspect" || cleanPath == "/index.html" {
+                let htmlData = Data(buildSelfTestHTML().utf8)
+                let header =
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: text/html; charset=utf-8\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: \(connHeader)\r\n" +
+                    "Content-Length: \(htmlData.count)\r\n\r\n"
+                var out = Array(header.utf8)
+                if method != "HEAD" {
+                    out.append(contentsOf: htmlData)
+                }
+                if !Self.writeAll(fd: fd, bytes: out) || !wantsKeepAlive {
+                    return
+                }
+                continue
+            }
+
+            let payload = HTTPIdentityPayload(
+                cage_route: identity.cage_route,
+                country: identity.country,
+                ip: identity.ip,
+                dns_pop: identity.dns_pop,
+                city: identity.city,
+                asn: identity.asn,
+                org: identity.org
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let bodyData = (try? encoder.encode(payload)) ?? Data("{}".utf8)
             let header =
                 "HTTP/1.1 200 OK\r\n" +
-                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
                 "Cache-Control: no-store\r\n" +
-                "Connection: close\r\n" +
-                "Content-Length: \(htmlData.count)\r\n\r\n"
+                "Connection: \(connHeader)\r\n" +
+                "Content-Length: \(bodyData.count)\r\n\r\n"
+
             var out = Array(header.utf8)
-            out.append(contentsOf: htmlData)
-            _ = Self.writeAll(fd: fd, bytes: out)
-            return
+            if method != "HEAD" {
+                out.append(contentsOf: bodyData)
+            }
+            if !Self.writeAll(fd: fd, bytes: out) || !wantsKeepAlive {
+                return
+            }
         }
-
-        let payload = HTTPIdentityPayload(
-            cage_route: identity.cage_route,
-            country: identity.country,
-            ip: identity.ip,
-            dns_pop: identity.dns_pop,
-            city: identity.city,
-            asn: identity.asn,
-            org: identity.org
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bodyData = (try? encoder.encode(payload)) ?? Data("{}".utf8)
-        let header =
-            "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: application/json\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Cache-Control: no-store\r\n" +
-            "Connection: close\r\n" +
-            "Content-Length: \(bodyData.count)\r\n\r\n"
-
-        var out = Array(header.utf8)
-        out.append(contentsOf: bodyData)
-        _ = Self.writeAll(fd: fd, bytes: out)
     }
 
     private func buildSelfTestHTML() -> String {
