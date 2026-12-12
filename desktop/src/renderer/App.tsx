@@ -127,7 +127,9 @@ function resolveCageStatusVisual(cage: CageStateSnapshot): {
       return { dotClass: 'cut', badgeIcon: '✂️', shortLabel: '已断流' };
     }
     if (cage.hibernated) {
-      return { dotClass: 'hibernated', badgeIcon: '🌙', shortLabel: '已休眠' };
+      return cage.containerFrozen
+        ? { dotClass: 'hibernated', badgeIcon: '❄️', shortLabel: '已冷冻' }
+        : { dotClass: 'hibernated', badgeIcon: '🌙', shortLabel: '已休眠' };
     }
     return { dotClass: 'online', badgeIcon: '🟢', shortLabel: '已锁定在线' };
   }

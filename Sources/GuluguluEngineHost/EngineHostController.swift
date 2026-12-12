@@ -167,6 +167,8 @@ final class EngineHostController {
 
     private var initializedNetnsCages: Set<String> = []
     private var guestNetStatuses: [String: GuestCageNetStatus] = [:]
+    private var activeContainerCages: Set<String> = []
+    private var guestContainerStatuses: [String: GuestCageContainerStatusResponse] = [:]
 
     init(options: EngineHostOptions) throws {
         self.options = options
@@ -277,6 +279,8 @@ final class EngineHostController {
         cleanupEphemeralRootfs()
         initializedNetnsCages.removeAll()
         guestNetStatuses.removeAll()
+        activeContainerCages.removeAll()
+        guestContainerStatuses.removeAll()
     }
 
     // MARK: - RPC Dispatch
@@ -328,6 +332,21 @@ final class EngineHostController {
 
         case "cage.teardown_netns":
             return (try await handleTeardownNetns(), false)
+
+        case "cage.start_container":
+            return (try await handleStartContainer(params: params), false)
+
+        case "cage.freeze":
+            return (try await handleCageFreeze(params: params), false)
+
+        case "cage.thaw":
+            return (try await handleCageThaw(params: params), false)
+
+        case "cage.container_status":
+            return (try await handleCageContainerStatus(params: params), false)
+
+        case "cage.destroy_container":
+            return (try await handleDestroyContainer(params: params), false)
 
         case "cage.exec":
             return (try await handleCageExec(params: params), false)
@@ -412,6 +431,8 @@ final class EngineHostController {
         self.vmManager = manager
         self.initializedNetnsCages.removeAll()
         self.guestNetStatuses.removeAll()
+        self.activeContainerCages.removeAll()
+        self.guestContainerStatuses.removeAll()
 
         do {
             let bootInstant = try await manager.start()
@@ -467,6 +488,8 @@ final class EngineHostController {
         cleanupEphemeralRootfs()
         initializedNetnsCages.removeAll()
         guestNetStatuses.removeAll()
+        activeContainerCages.removeAll()
+        guestContainerStatuses.removeAll()
 
         return [
             "vm_state": "stopped",
@@ -685,6 +708,8 @@ final class EngineHostController {
         try proxyMux.unbindGateway(forCage: cageID)
         initializedNetnsCages.remove(cageID)
         guestNetStatuses.removeValue(forKey: cageID)
+        activeContainerCages.remove(cageID)
+        guestContainerStatuses.removeValue(forKey: cageID)
         return [
             "cage_id": cageID,
             "unbound": true
@@ -748,7 +773,166 @@ final class EngineHostController {
         try await vsockClient.teardownCages(on: vm)
         initializedNetnsCages.removeAll()
         guestNetStatuses.removeAll()
+        activeContainerCages.removeAll()
+        guestContainerStatuses.removeAll()
         return ["torn_down": true]
+    }
+
+    // MARK: - Step 2.2: Dynamic 5-Namespace Container & cgroup.freeze Handlers
+
+    private func handleStartContainer(params: [String: Any]) async throws -> [String: Any] {
+        let vm = try requireRunningVM()
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasExplicitProxy = (params["upstream_proxy"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+            || (params["mock_region"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+
+        if hasExplicitProxy || proxyMux.binding(forCage: cageID) == nil {
+            let rawProxyURL = try resolveUpstreamProxyURL(cageID: cageID, params: params).rawURL
+            let endpoint = try UpstreamProxyEndpoint.parse(rawProxyURL)
+            let netns = params["netns"] as? String
+            let remoteDNSHost = (params["remote_dns_host"] as? String) ?? options.remoteDNSHost
+            let remoteDNSPort = Self.extractUInt16(from: params["remote_dns_port"]) ?? 53
+            let preferredLocalPort = Self.extractUInt16(from: params["preferred_local_port"]) ?? 0
+            let explicitVsockPort = Self.extractUInt32(from: params["vsock_port"])
+            let ksEngaged = params["kill_switch_engaged"] as? Bool
+
+            _ = try proxyMux.bindGateway(
+                cageID: cageID,
+                upstream: endpoint,
+                netns: netns,
+                remoteDNSHost: remoteDNSHost,
+                remoteDNSPort: remoteDNSPort,
+                preferredLocalPort: preferredLocalPort,
+                explicitVsockPort: explicitVsockPort,
+                killSwitchEngaged: ksEngaged
+            )
+        }
+
+        guard let binding = proxyMux.binding(forCage: cageID) else {
+            throw CageProxyError.unknownCage(cageID)
+        }
+
+        let rawTZ = (params["timezone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let timezone = rawTZ.isEmpty ? "Etc/UTC" : rawTZ
+
+        let rawLocale = ((params["locale"] as? String) ?? (params["lang"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let locale = rawLocale.isEmpty ? "en_US.UTF-8" : rawLocale
+
+        let rawHostname = (params["hostname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hostname: String? = rawHostname.isEmpty ? nil : rawHostname
+
+        let spec = GuestCageStartContainerSpec(
+            from: binding,
+            timezone: timezone,
+            locale: locale,
+            hostname: hostname
+        )
+        let resp = try await vsockClient.startCageContainer(spec: spec, on: vm)
+        initializedNetnsCages.insert(cageID)
+        activeContainerCages.insert(cageID)
+        guestContainerStatuses[cageID] = resp
+
+        var dict = (try Self.encodeToJSONObject(resp) as? [String: Any]) ?? [:]
+        if let ep = proxyMux.endpointInfo(forCage: cageID) {
+            dict["gateway"] = try Self.encodeToJSONObject(ep)
+        }
+        return dict
+    }
+
+    private func handleCageFreeze(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timeoutS = Self.extractDouble(from: params["timeout_s"]) ?? 5.0
+        let resp = try await vsockClient.freezeCage(
+            cageID: cageID,
+            timeoutSeconds: timeoutS,
+            on: vm
+        )
+        guestContainerStatuses[cageID] = resp
+        return try Self.encodeToJSONObject(resp)
+    }
+
+    private func handleCageThaw(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timeoutS = Self.extractDouble(from: params["timeout_s"]) ?? 5.0
+        let resp = try await vsockClient.thawCage(
+            cageID: cageID,
+            timeoutSeconds: timeoutS,
+            on: vm
+        )
+        guestContainerStatuses[cageID] = resp
+        return try Self.encodeToJSONObject(resp)
+    }
+
+    private func handleCageContainerStatus(params: [String: Any]) async throws -> Any {
+        let vm = try requireRunningVM()
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resp = try await vsockClient.cageContainerStatus(cageID: cageID, on: vm)
+        if resp.running {
+            activeContainerCages.insert(cageID)
+            guestContainerStatuses[cageID] = resp
+        } else {
+            activeContainerCages.remove(cageID)
+            guestContainerStatuses.removeValue(forKey: cageID)
+        }
+        return try Self.encodeToJSONObject(resp)
+    }
+
+    private func handleDestroyContainer(params: [String: Any]) async throws -> [String: Any] {
+        let vm = try requireRunningVM()
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let purgeData = (params["purge_data"] as? Bool) ?? false
+        let unbindGateway = (params["unbind_gateway"] as? Bool) ?? false
+
+        let resp = try await vsockClient.destroyCageContainer(
+            cageID: cageID,
+            purgeData: purgeData,
+            on: vm
+        )
+        initializedNetnsCages.remove(cageID)
+        guestNetStatuses.removeValue(forKey: cageID)
+        activeContainerCages.remove(cageID)
+        guestContainerStatuses.removeValue(forKey: cageID)
+
+        if unbindGateway, proxyMux.endpointInfo(forCage: cageID) != nil {
+            try? proxyMux.unbindGateway(forCage: cageID)
+        }
+
+        var dict = (try Self.encodeToJSONObject(resp) as? [String: Any]) ?? [:]
+        dict["gateway_unbound"] = unbindGateway
+        return dict
     }
 
     private func handleCageExec(params: [String: Any]) async throws -> [String: Any] {
@@ -763,6 +947,8 @@ final class EngineHostController {
         } else if let cageID, !cageID.isEmpty {
             if let binding = proxyMux.binding(forCage: cageID) {
                 resolvedNetns = binding.netns
+            } else if let containerNetns = guestContainerStatuses[cageID]?.netns, !containerNetns.isEmpty {
+                resolvedNetns = containerNetns
             } else {
                 throw CageProxyError.unknownCage(cageID)
             }
@@ -822,8 +1008,36 @@ final class EngineHostController {
 
     private func handleLoopbackIsolationProbe(params: [String: Any]) async throws -> Any {
         let vm = try requireRunningVM()
-        let listenNs = (params["listen_netns"] as? String) ?? "netns-a"
-        let probeNs = (params["probe_netns"] as? String) ?? "netns-b"
+        let listenNs: String
+        if let explicit = params["listen_netns"] as? String, !explicit.isEmpty {
+            listenNs = explicit
+        } else if let cid = params["listen_cage_id"] as? String, !cid.isEmpty {
+            if let binding = proxyMux.binding(forCage: cid) {
+                listenNs = binding.netns
+            } else if let cns = guestContainerStatuses[cid]?.netns, !cns.isEmpty {
+                listenNs = cns
+            } else {
+                throw CageProxyError.unknownCage(cid)
+            }
+        } else {
+            listenNs = "netns-a"
+        }
+
+        let probeNs: String
+        if let explicit = params["probe_netns"] as? String, !explicit.isEmpty {
+            probeNs = explicit
+        } else if let cid = params["probe_cage_id"] as? String, !cid.isEmpty {
+            if let binding = proxyMux.binding(forCage: cid) {
+                probeNs = binding.netns
+            } else if let cns = guestContainerStatuses[cid]?.netns, !cns.isEmpty {
+                probeNs = cns
+            } else {
+                throw CageProxyError.unknownCage(cid)
+            }
+        } else {
+            probeNs = "netns-b"
+        }
+
         let port = Self.extractInt(from: params["port"]) ?? 8910
         let res = try await vsockClient.probeLoopbackIsolation(
             listenNetns: listenNs,
@@ -920,10 +1134,16 @@ final class EngineHostController {
         for ep in proxyMux.allEndpoints() {
             var item = (try Self.encodeToJSONObject(ep) as? [String: Any]) ?? [:]
             item["netns_initialized"] = initializedNetnsCages.contains(ep.cageID)
+            item["container_running"] = activeContainerCages.contains(ep.cageID)
             if let guestNet = guestNetStatuses[ep.cageID] {
                 item["guest_netns_status"] = try Self.encodeToJSONObject(guestNet)
             } else {
                 item["guest_netns_status"] = NSNull()
+            }
+            if let containerSt = guestContainerStatuses[ep.cageID] {
+                item["guest_container_status"] = try Self.encodeToJSONObject(containerSt)
+            } else {
+                item["guest_container_status"] = NSNull()
             }
             if let metrics = proxyMux.metrics(forCage: ep.cageID) {
                 item["metrics"] = try Self.encodeToJSONObject(metrics)

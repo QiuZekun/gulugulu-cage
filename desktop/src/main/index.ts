@@ -18,12 +18,14 @@ import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
 import { runStep15Verification } from './verifyStep15';
+import { runStep22ElectronVerification } from './verifyStep22Electron';
 
 interface CliOptions {
   liveMode: boolean;
   verifyStep13: boolean;
   verifyStep14: boolean;
   verifyStep15: boolean;
+  verifyStep22Electron: boolean;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -38,6 +40,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep13 = false;
   let verifyStep14 = false;
   let verifyStep15 = false;
+  let verifyStep22Electron = false;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -53,6 +56,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep14 = true;
     } else if (arg === '--verify-step-1.5') {
       verifyStep15 = true;
+    } else if (arg === '--verify-step-2.2-electron') {
+      verifyStep22Electron = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -76,7 +81,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     explicitKeychainPath = path.resolve(process.env.GULUGULU_KEYCHAIN_PATH.trim());
   }
 
-  const isVerifyMode = verifyStep13 || verifyStep14 || verifyStep15;
+  const isVerifyMode = verifyStep13 || verifyStep14 || verifyStep15 || verifyStep22Electron;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -110,6 +115,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep13,
     verifyStep14,
     verifyStep15,
+    verifyStep22Electron,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -644,7 +650,10 @@ async function bootstrap(): Promise<void> {
   await engineClient.start();
 
   const isVerifyMode =
-    cliOptions.verifyStep13 || cliOptions.verifyStep14 || cliOptions.verifyStep15;
+    cliOptions.verifyStep13 ||
+    cliOptions.verifyStep14 ||
+    cliOptions.verifyStep15 ||
+    cliOptions.verifyStep22Electron;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -692,7 +701,7 @@ async function bootstrap(): Promise<void> {
         });
         browserManager.recordEngineBootStatus(vmStatus);
       } catch (err) {
-        if (cliOptions.verifyStep15) {
+        if (cliOptions.verifyStep15 || cliOptions.verifyStep22Electron) {
           throw err;
         }
         console.warn(
@@ -766,6 +775,33 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-1.5] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep22Electron) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep22ElectronVerification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-2.2-electron] PASS (mode=${report.mode}, preFreezeDeltaUsec=${report.linkedContainerFreezeThaw.preFreezeDeltaUsec}, frozen=${report.linkedContainerFreezeThaw.frozenFlagDuringHibernate}, frozenDeltaUsec=${report.linkedContainerFreezeThaw.frozenDeltaUsec}, postWakeDeltaUsec=${report.linkedContainerFreezeThaw.postWakeDeltaUsec})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-2.2-electron] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

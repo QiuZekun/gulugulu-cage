@@ -79,7 +79,7 @@
   - 在无头 `gulugulu-engine` 镜像只读共享层预装官方 `linux_arm64` 版 **Antigravity CLI (`agy`)**、Node.js LTS、Python 3、Git、ripgrep（所有账号共享同一份二进制物理内存页，每个笼子的 `~/.gemini/antigravity-cli` 配置与凭证独立落盘于各自 `/data/cages/<id>/home`）。
   - **验收标准**：笼内执行 `agy --version` 秒级响应，镜像压缩体积仍严格保持在轻量区间，笼子 A 与笼子 B 的 `agy` 凭证目录完全隔离。
 
-- [ ] **Step 2.2：完善 `gulugulu-engined` 动态五重 Namespace 笼子编排与 `cgroup.freeze` 冷冻管理**
+- [x] **Step 2.2：完善 `gulugulu-engined` 动态五重 Namespace 笼子编排与 `cgroup.freeze` 冷冻管理**
   - 由 `gulugulu-engined` 接收 `gulugulu-engine-host` 下发的 `vsock` 指令，按 `cage_id` 动态创建五重硬隔离容器（`netns` + `mntns` + `utsns` + `pidns` + `ipcns`）并纳入独立 `cgroup v2`：
     - 绑定该笼专属 `tun0` + `hev-socks5-tunnel` 接入宿主机 `CageProxyMultiplexer` 同一上游网关，拥有独立 `127.0.0.1` 回环；
     - 独立持久化 `/data/cages/<id>/home`、独立 bind-mount `/etc/localtime`（与前端 CDP 时区严格一致）、独立随机持久化 `/etc/machine-id` 与对应 `LANG`；

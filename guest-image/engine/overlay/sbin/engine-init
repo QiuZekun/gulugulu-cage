@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gulugulu Engine v0.1 (PRD v1.3 Headless) - Minimal systemd-free PID 1 init
+# Gulugulu Engine v0.2 (PRD v1.3 Headless) - Minimal systemd-free PID 1 init
 set -eu
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -8,13 +8,29 @@ mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys  || mount -t sysfs sysfs /sys
 mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev
 
-mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data/cages /var/lib/cages
+mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data/cages /var/lib/cages /workspace
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
 mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=64m
 mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
-mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
+
+# Mount unified cgroup v2 hierarchy & create gulugulu.slice with cpu/memory/pids controllers enabled
+if ! mountpoint -q /sys/fs/cgroup; then
+    mount -t cgroup2 cgroup2 /sys/fs/cgroup -o nsdelegate,memory_recursiveprot 2>/dev/null \
+        || mount -t cgroup2 cgroup2 /sys/fs/cgroup
+fi
+mkdir -p /sys/fs/cgroup/gulugulu.slice
+for ctrl in cpu memory pids io; do
+    if grep -qw "${ctrl}" /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+        printf '+%s\n' "${ctrl}" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+    fi
+    if grep -qw "${ctrl}" /sys/fs/cgroup/gulugulu.slice/cgroup.controllers 2>/dev/null; then
+        printf '+%s\n' "${ctrl}" > /sys/fs/cgroup/gulugulu.slice/cgroup.subtree_control 2>/dev/null || true
+    fi
+done
+
 mkdir -p /run/cages-empty /run/user/1000
+chmod 0755 /data /data/cages /workspace
 chmod 0555 /run/cages-empty
 chmod 0700 /run/user/1000
 chown 1000:1000 /run/user/1000 || true
@@ -43,7 +59,7 @@ fi
 # Bring up loopback only (Engine micro-VM runs with ZERO external/NAT NICs)
 ip link set lo up || true
 
-echo "[engine-init] headless kernel=$(uname -r) pagesize=$(getconf PAGESIZE) ready; starting gulugulu-engined"
+echo "[engine-init] headless kernel=$(uname -r) pagesize=$(getconf PAGESIZE) cgroupv2=gulugulu.slice ready; starting gulugulu-engined"
 
 # Replace shell with gulugulu-engined as PID 1
 exec /usr/local/bin/gulugulu-engined --pid1
