@@ -14,7 +14,7 @@ elif [[ "${1:-}" == "--ensure" ]]; then
 fi
 
 OUT_DIR="${1:-${REPO_ROOT}/.build/engine}"
-ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.1.0}"
+ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.2.0}"
 IMAGE_TAG="gulugulu-cage/engine-image-builder:${ENGINE_IMAGE_VERSION}"
 ARCHIVE_NAME="gulugulu-engine-arm64.tar.zst"
 ZSTD_LEVEL="${ZSTD_LEVEL:-19}"
@@ -73,6 +73,12 @@ except Exception as exc:
 
 if not manifest.get("headless", False):
     print("manifest.json is not a headless engine build (headless != true)")
+    sys.exit(1)
+
+components = manifest.get("components") or {}
+missing_components = [k for k in ("agy", "nodejs", "npm", "git", "ripgrep") if not str(components.get(k, "")).strip()]
+if missing_components:
+    print(f"manifest.json missing toolchain components: {missing_components}")
     sys.exit(1)
 
 expected_src_digest = str(manifest.get("sourceDigest", "")).lower()
@@ -277,8 +283,10 @@ with open(manifest_path, "w", encoding="utf-8") as mf:
 
 arch_mb_dec = archive_info["sizeBytes"] / 1_000_000.0
 arch_mib = archive_info["sizeBytes"] / (1024.0 * 1024.0)
+comps = manifest.get("components", {})
 print(f"    Source Digest  : {source_digest}")
 print(f"    Kernel Version : {manifest['kernelVersion']} (pageSize={manifest['pageSizeBytes']}B, headless=True)")
+print(f"    Toolchain      : agy={comps.get('agy')} | node={comps.get('nodejs')} (npm={comps.get('npm')}) | python3={comps.get('python3')} | git={comps.get('git')} | rg={comps.get('ripgrep')}")
 print(f"    Archive Size   : {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB / {archive_info['sizeBytes']} bytes)")
 print(f"    Archive SHA256 : {archive_info['sha256']}")
 print("    Top 10 Installed Packages (KB):")

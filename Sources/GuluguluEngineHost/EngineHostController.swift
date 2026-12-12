@@ -775,10 +775,24 @@ final class EngineHostController {
         }
         let argv = rawArgv.map { String(describing: $0) }
         let timeoutS = Self.extractDouble(from: params["timeout_s"]) ?? 8.0
+        var envOverrides: [String: String]? = nil
+        if let rawEnv = params["env"] as? [String: Any] {
+            var dict: [String: String] = [:]
+            for (k, v) in rawEnv {
+                dict[k] = String(describing: v)
+            }
+            envOverrides = dict
+        }
+        let cwd = params["cwd"] as? String
+        let user = params["user"] as? String
 
         let timed = try await vsockClient.execInCage(
             netns: resolvedNetns,
+            cageID: cageID,
             argv: argv,
+            environment: envOverrides,
+            workingDirectory: cwd,
+            user: user,
             timeoutSeconds: timeoutS,
             on: vm
         )

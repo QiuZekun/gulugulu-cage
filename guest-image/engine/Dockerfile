@@ -1,19 +1,92 @@
 # syntax=docker/dockerfile:1
-# Gulugulu Cage - Milestone 1 (v0.1, PRD v1.3) Pure Headless `gulugulu-engine` CLI Image Pipeline
+# Gulugulu Cage - Milestone 2 (v0.2, PRD v1.3) Pure Headless `gulugulu-engine` CLI & Toolchain Image Pipeline
 #
 # Reproducible multi-stage Debian Trixie arm64 headless micro-VM image:
-# - Stage 1 (`rootfs`): installs 16KB-page Linux 6.12 arm64 kernel (`linux-image-arm64-16k`, aligned
-#   with Apple Silicon pages for Virtio-Balloon reclamation), minimal systemd-free PID 1 (`engine-init`
-#   -> `gulugulu-engined`), static `hev-socks5-tunnel`, `nftables`, `iproute2`, `util-linux`, `tzdata`,
-#   `ca-certificates`, `curl`, `python3`, `procps`, `kmod`, and `mount` — with ZERO graphical, Wayland,
-#   browser, font, DBus, IME, or compiler packages.
-# - Stage 2 (`packager`): strips `/boot`, bare-metal DTBs, apt caches, docs/manpages/locales, and emits
-#   deterministic `vmlinuz`, `initrd.img`, `rootfs.ext4`, and package size metadata (~80-120 MB zstd).
+# - Stage 1 (`toolchain`): fetches and checksum-verifies official `linux_arm64` Antigravity CLI (`agy`),
+#   official Node.js LTS (`node` / `npm` / `npx` arm64), and static `hev-socks5-tunnel`, stripping headers/docs
+#   so zero staging archives or extraction tools leak into the runtime rootfs.
+# - Stage 2 (`rootfs`): installs 16KB-page Linux 6.12 arm64 kernel (`linux-image-arm64-16k`, aligned with
+#   Apple Silicon pages for Virtio-Balloon reclamation), minimal systemd-free PID 1 (`engine-init` ->
+#   `gulugulu-engined`), `agy` + Node LTS + Python 3 (`venv`/`pip`) + Git (`openssh-client`) + `ripgrep` (`rg`) +
+#   `jq`/`less`/`file`, per-cage `/data/cages/<id>/home` skeleton, and `/etc/profile` `/usr/local/bin` PATH —
+#   with ZERO graphical, Wayland, browser, font, DBus, IME, or compiler packages.
+# - Stage 3 (`packager`): strips `/boot`, bare-metal DTBs, apt caches, docs/manpages/locales, and emits
+#   deterministic `vmlinuz`, `initrd.img`, sparse `rootfs.ext4` (2048M), and package/component metadata.
 
-# Stage 1: Assemble minimal headless `gulugulu-engine` rootfs
+# Stage 1: Fetch & checksum-verify reproducible arm64 binaries (`agy`, Node.js LTS, `hev-socks5-tunnel`)
+FROM debian:trixie-slim AS toolchain
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        file \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Static hev-socks5-tunnel (v2.21.0 linux-arm64, MIT, SHA-256 verified)
+ARG HEV_VERSION=2.21.0
+ARG HEV_SHA256=06d08f6f9f14a7531b929a80db46e7157c7fbf71ea633bee7c6e2592b0af69ca
+RUN mkdir -p /opt/toolchain/bin /opt/toolchain/lib/node_modules \
+    && curl -fsSL -o /opt/toolchain/bin/hev-socks5-tunnel \
+        "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_VERSION}/hev-socks5-tunnel-linux-arm64" \
+    && printf '%s  /opt/toolchain/bin/hev-socks5-tunnel\n' "${HEV_SHA256}" | sha256sum -c - \
+    && chown 0:0 /opt/toolchain/bin/hev-socks5-tunnel \
+    && chmod 0755 /opt/toolchain/bin/hev-socks5-tunnel \
+    && file /opt/toolchain/bin/hev-socks5-tunnel | grep -q "ARM aarch64"
+
+# 2. Official Google Antigravity CLI (`agy` linux_arm64, pinned release + dual SHA-512 & SHA-256 verification)
+# Discovered via https://antigravity.google/cli/install.sh -> manifests/linux_arm64.json
+ARG AGY_VERSION=1.5.30
+ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-arm/cli_linux_arm64.tar.gz
+ARG AGY_SHA256=7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192
+ARG AGY_SHA512=9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83
+RUN curl -fsSL -o /tmp/agy.tar.gz "${AGY_URL}" \
+    && printf '%s  /tmp/agy.tar.gz\n' "${AGY_SHA256}" | sha256sum -c - \
+    && printf '%s  /tmp/agy.tar.gz\n' "${AGY_SHA512}" | sha512sum -c - \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+    && mv /tmp/antigravity /opt/toolchain/bin/agy \
+    && rm -f /tmp/agy.tar.gz \
+    && chown 0:0 /opt/toolchain/bin/agy \
+    && chmod 0755 /opt/toolchain/bin/agy \
+    && file /opt/toolchain/bin/agy | grep -q "ARM aarch64" \
+    && test "$(/opt/toolchain/bin/agy --version)" = "${AGY_VERSION}"
+
+# 3. Official Node.js LTS (`linux-arm64`, SHA-256 verified against nodejs.org SHASUMS256.txt, C++ headers/docs stripped)
+ARG NODE_VERSION=22.24.0
+ARG NODE_SHA256=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+RUN curl -fsSL -o /tmp/node.tar.xz \
+        "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+    && printf '%s  /tmp/node.tar.xz\n' "${NODE_SHA256}" | sha256sum -c - \
+    && mkdir -p /tmp/node-extract \
+    && tar -xJf /tmp/node.tar.xz -C /tmp/node-extract --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && mv /tmp/node-extract/bin/node /opt/toolchain/bin/node \
+    && mv /tmp/node-extract/lib/node_modules/npm /opt/toolchain/lib/node_modules/npm \
+    && rm -rf \
+        /tmp/node-extract \
+        /opt/toolchain/lib/node_modules/npm/docs \
+        /opt/toolchain/lib/node_modules/npm/man \
+    && ln -sf ../lib/node_modules/npm/bin/npm-cli.js /opt/toolchain/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /opt/toolchain/bin/npx \
+    && chown -R 0:0 /opt/toolchain \
+    && chmod 0755 \
+        /opt/toolchain/bin/node \
+        /opt/toolchain/lib/node_modules/npm/bin/npm-cli.js \
+        /opt/toolchain/lib/node_modules/npm/bin/npx-cli.js \
+    && file /opt/toolchain/bin/node | grep -q "ARM aarch64" \
+    && test "$(/opt/toolchain/bin/node --version)" = "v${NODE_VERSION}" \
+    && PATH="/opt/toolchain/bin:${PATH}" /opt/toolchain/bin/npm --version >/dev/null \
+    && PATH="/opt/toolchain/bin:${PATH}" /opt/toolchain/bin/npx --version >/dev/null
+
+# Stage 2: Assemble minimal headless `gulugulu-engine` rootfs
 FROM debian:trixie-slim AS rootfs
 
 ENV DEBIAN_FRONTEND=noninteractive
+ARG HEV_VERSION=2.21.0
+ARG AGY_VERSION=1.5.30
+ARG NODE_VERSION=22.24.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         linux-image-arm64-16k \
@@ -28,28 +101,68 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         python3 \
+        python3-venv \
+        python3-pip \
+        git \
+        openssh-client \
+        ripgrep \
+        jq \
+        less \
+        file \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root `cage` user (uid=1000, gid=1000) and replace /etc/{localtime,timezone,machine-id}
-# symlinks with regular files so per-cage mntns bind-mounts work cleanly for glibc/Python/Node/agy
+# Install shared read-only `/usr/local/bin/{agy,node,npm,npx,hev-socks5-tunnel}` toolchain
+COPY --from=toolchain /opt/toolchain/ /usr/local/
+
+# Create non-root `cage` user (uid=1000, gid=1000), configure global `/usr/local/bin` PATH in `/etc/profile`,
+# prepare `/etc/gulugulu/cage-home-skel` for per-cage `/data/cages/<id>/home` isolation, and replace
+# `/etc/{localtime,timezone,machine-id,resolv.conf}` with regular files for clean per-cage mntns bind-mounts.
 RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
-    && (id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -d /home/cage -s /bin/sh cage) \
+    && (id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -d /home/cage -s /bin/bash cage) \
+    && usermod -s /bin/bash cage \
+    && mkdir -p /etc/profile.d /etc/gulugulu/cage-home-skel/.gemini/antigravity-cli /etc/gulugulu/cage-home-skel/.gemini/config \
+    && printf 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n' > /etc/environment \
+    && printf '%s\n' \
+        '# Ensure /usr/local/bin (shared agy & Node.js LTS) is always first in PATH' \
+        'case ":${PATH:-}:" in' \
+        '    *:/usr/local/bin:*) ;;' \
+        '    *) PATH="/usr/local/bin:${PATH:-/usr/bin:/bin}" ;;' \
+        'esac' \
+        'export PATH' \
+        > /etc/profile.d/gulugulu-toolchain.sh \
+    && chmod 0644 /etc/environment /etc/profile.d/gulugulu-toolchain.sh \
+    && if ! grep -q '/usr/local/bin' /etc/profile 2>/dev/null; then \
+        printf '\n. /etc/profile.d/gulugulu-toolchain.sh\n' >> /etc/profile; \
+    fi \
+    && printf '%s\n' \
+        '# Gulugulu Cage isolated home profile' \
+        'if [ -f /etc/profile.d/gulugulu-toolchain.sh ]; then' \
+        '    . /etc/profile.d/gulugulu-toolchain.sh' \
+        'fi' \
+        'if [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ]; then' \
+        '    . "$HOME/.bashrc"' \
+        'fi' \
+        > /etc/gulugulu/cage-home-skel/.profile \
+    && printf '%s\n' \
+        '# Gulugulu Cage isolated bashrc' \
+        'if [ -f /etc/profile.d/gulugulu-toolchain.sh ]; then' \
+        '    . /etc/profile.d/gulugulu-toolchain.sh' \
+        'fi' \
+        > /etc/gulugulu/cage-home-skel/.bashrc \
+    && chmod 0644 /etc/gulugulu/cage-home-skel/.profile /etc/gulugulu/cage-home-skel/.bashrc \
+    && chmod 0700 /etc/gulugulu/cage-home-skel/.gemini /etc/gulugulu/cage-home-skel/.gemini/antigravity-cli /etc/gulugulu/cage-home-skel/.gemini/config \
+    && cp -a /etc/gulugulu/cage-home-skel/. /home/cage/ \
     && rm -f /etc/localtime /etc/timezone /etc/machine-id \
     && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime \
     && printf 'Etc/UTC\n' > /etc/timezone \
     && printf '00000000000000000000000000000000\n' > /etc/machine-id \
     && chmod 0644 /etc/localtime /etc/timezone /etc/machine-id \
-    && mkdir -p /data/cages /var/lib/cages /run/user/1000 \
-    && chown 1000:1000 /home/cage /run/user/1000
-
-# Install static hev-socks5-tunnel (v2.21.0 linux-arm64, MIT, SHA-256 verified)
-ARG HEV_VERSION=2.21.0
-ARG HEV_SHA256=06d08f6f9f14a7531b929a80db46e7157c7fbf71ea633bee7c6e2592b0af69ca
-RUN curl -fsSL -o /usr/local/bin/hev-socks5-tunnel \
-        "https://github.com/heiher/hev-socks5-tunnel/releases/download/${HEV_VERSION}/hev-socks5-tunnel-linux-arm64" \
-    && printf '%s  /usr/local/bin/hev-socks5-tunnel\n' "${HEV_SHA256}" | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/hev-socks5-tunnel
+    && mkdir -p /data/cages /var/lib/cages /run/user/1000 /run/cages-empty \
+    && chmod 0755 /data /data/cages \
+    && chmod 0555 /run/cages-empty \
+    && chmod 0700 /home/cage /run/user/1000 \
+    && chown -R 1000:1000 /home/cage /run/user/1000
 
 # Prune bare-metal hardware driver trees (GPU/Media/Sound/Wi-Fi/100GbE/Infiniband/USB/HID/Bluetooth)
 # unused by headless Apple Virtualization.framework micro-VMs, then regenerate clean depmod & lean initrd.img
@@ -95,9 +208,9 @@ COPY overlay/sbin/engine-init /sbin/engine-init
 COPY overlay/usr/local/bin/gulugulu-engined /usr/local/bin/gulugulu-engined
 RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined
 
-# Build-time validation of mandatory headless kernel modules, zoneinfo presets, zero GUI/IME/compiler bloat,
-# and export build metadata
-ARG ENGINE_IMAGE_VERSION=0.1.0
+# Build-time validation of mandatory headless kernel modules, zoneinfo presets, agy + developer toolchain,
+# zero GUI/IME/compiler bloat, and export build metadata
+ARG ENGINE_IMAGE_VERSION=0.2.0
 RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && for mod in \
         virtio_balloon \
@@ -121,6 +234,18 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && test -f /usr/share/zoneinfo/Europe/Istanbul \
     && test -f /usr/share/zoneinfo/Asia/Taipei \
     && test -f /etc/ssl/certs/ca-certificates.crt \
+    && test -x /usr/local/bin/agy \
+    && test -x /usr/local/bin/node \
+    && test -x /usr/local/bin/npm \
+    && test -x /usr/local/bin/npx \
+    && command -v git >/dev/null 2>&1 \
+    && command -v ssh >/dev/null 2>&1 \
+    && command -v rg >/dev/null 2>&1 \
+    && command -v jq >/dev/null 2>&1 \
+    && command -v less >/dev/null 2>&1 \
+    && command -v file >/dev/null 2>&1 \
+    && command -v pip3 >/dev/null 2>&1 \
+    && su - cage -c 'command -v agy | grep -qx "/usr/local/bin/agy" && agy --version >/dev/null && node --version >/dev/null && npm --version >/dev/null && git --version >/dev/null && rg --version >/dev/null' \
     && ! command -v sway >/dev/null 2>&1 \
     && ! command -v seatd >/dev/null 2>&1 \
     && ! command -v chromium >/dev/null 2>&1 \
@@ -128,17 +253,33 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && ! command -v dbus-daemon >/dev/null 2>&1 \
     && ! command -v wtype >/dev/null 2>&1 \
     && ! command -v gcc >/dev/null 2>&1 \
+    && ! command -v g++ >/dev/null 2>&1 \
+    && ! command -v cc >/dev/null 2>&1 \
+    && ! command -v clang >/dev/null 2>&1 \
     && ! test -e /usr/local/bin/cage-wl-secctx \
     && ! dpkg -s systemd-sysv >/dev/null 2>&1 \
     && dpkg-query -W -f='${Installed-Size}\t${Package}\t${Version}\n' | sort -nr | head -n 15 > /tmp/top-packages.txt \
-    && python3 - "${ENGINE_IMAGE_VERSION}" "${KVER}" "${HEV_VERSION}" <<'PY'
+    && python3 - "${ENGINE_IMAGE_VERSION}" "${KVER}" "${HEV_VERSION}" "${AGY_VERSION}" "${NODE_VERSION}" <<'PY'
 import json, subprocess, sys
 
-img_ver, kver, hev_ver = sys.argv[1:4]
+img_ver, kver, hev_ver, expected_agy_ver, expected_node_ver = sys.argv[1:6]
 
 def pkg_ver(name: str) -> str:
     p = subprocess.run(["dpkg-query", "-W", "-f=${Version}", name], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else "unknown"
+
+def cmd_out(argv: list[str]) -> str:
+    p = subprocess.run(argv, capture_output=True, text=True, check=True)
+    return p.stdout.strip()
+
+agy_ver = cmd_out(["/usr/local/bin/agy", "--version"]).splitlines()[0].strip()
+node_ver = cmd_out(["/usr/local/bin/node", "--version"]).splitlines()[0].strip().lstrip("v")
+npm_ver = cmd_out(["/usr/local/bin/npm", "--version"]).splitlines()[0].strip()
+
+if agy_ver != expected_agy_ver:
+    raise SystemExit(f"agy version mismatch: expected {expected_agy_ver}, got {agy_ver}")
+if node_ver != expected_node_ver:
+    raise SystemExit(f"node version mismatch: expected {expected_node_ver}, got {node_ver}")
 
 top_pkgs = []
 with open("/tmp/top-packages.txt", "r", encoding="utf-8") as f:
@@ -157,6 +298,11 @@ meta = {
     "kernelVersion": kver,
     "pageSizeBytes": 16384,
     "components": {
+        "agy": agy_ver,
+        "nodejs": node_ver,
+        "npm": npm_ver,
+        "git": pkg_ver("git"),
+        "ripgrep": pkg_ver("ripgrep"),
         "hevSocks5Tunnel": hev_ver,
         "nftables": pkg_ver("nftables"),
         "iproute2": pkg_ver("iproute2"),
@@ -174,7 +320,7 @@ with open("/tmp/engine-meta.json", "w", encoding="utf-8") as out:
     json.dump(meta, out, indent=2)
 PY
 
-# Stage 2: Prune non-runtime files & assemble deterministic sparse rootfs.ext4
+# Stage 3: Prune non-runtime files & assemble deterministic sparse rootfs.ext4 (2048M)
 FROM debian:trixie-slim AS packager
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -193,6 +339,11 @@ RUN mkdir -p /artifacts \
         /target-rootfs/boot/* \
         /target-rootfs/usr/lib/linux-image-* \
         /target-rootfs/tmp/* \
+        /target-rootfs/root/.cache \
+        /target-rootfs/root/.npm \
+        /target-rootfs/home/cage/.cache \
+        /target-rootfs/home/cage/.npm \
+        /target-rootfs/home/cage/.bash_history \
         /target-rootfs/var/cache/apt/* \
         /target-rootfs/var/lib/apt/lists/* \
         /target-rootfs/var/log/apt/* \
@@ -204,20 +355,25 @@ RUN mkdir -p /artifacts \
         /target-rootfs/usr/share/lintian/* \
         /target-rootfs/usr/share/locale/* \
         /target-rootfs/target-rootfs \
+    && rm -f /target-rootfs/etc/resolv.conf \
+    && touch /target-rootfs/etc/resolv.conf \
+    && chmod 0644 /target-rootfs/etc/resolv.conf \
     && find /target-rootfs -type d -name "__pycache__" -prune -exec rm -rf {} + \
     && mkdir -p \
         /target-rootfs/proc \
         /target-rootfs/sys \
         /target-rootfs/dev \
         /target-rootfs/run \
+        /target-rootfs/run/cages-empty \
         /target-rootfs/tmp \
         /target-rootfs/data/cages \
         /target-rootfs/var/lib/cages \
-    && du -sh /target-rootfs \
+    && chmod 0555 /target-rootfs/run/cages-empty \
+    && du -sh /target-rootfs /target-rootfs/usr/local /target-rootfs/usr/local/bin/agy \
     && mke2fs -t ext4 -q -F \
         -L gulugulu-engine \
         -U 00000000-0000-4000-8000-000000000101 \
         -E lazy_itable_init=0,lazy_journal_init=0 \
         -d /target-rootfs \
         /artifacts/rootfs.ext4 \
-        512M
+        2048M

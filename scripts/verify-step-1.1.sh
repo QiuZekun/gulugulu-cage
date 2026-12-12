@@ -39,7 +39,7 @@ if ! grep -q "com.apple.security.virtualization" <<<"${ENTITLEMENTS_XML}"; then
 fi
 echo "    PASS: com.apple.security.virtualization entitlement verified."
 
-echo "==> [2/7] Verifying manifest.json sourceDigest, SHA-256 digests & ~80-120 MB archive target..."
+echo "==> [2/7] Verifying manifest.json sourceDigest, SHA-256 digests & lightweight headless+toolchain archive target..."
 python3 - "${ENGINE_SRC_DIR}" "${ENGINE_DIR}" <<'PY'
 import hashlib
 import json
@@ -105,6 +105,13 @@ present_forbidden_keys = forbidden_component_keys & set((manifest.get("component
 if present_forbidden_keys:
     errors.append(f"manifest.components still contains GUI keys: {sorted(present_forbidden_keys)}")
 
+required_toolchain_keys = ("agy", "nodejs", "npm", "git", "ripgrep")
+missing_toolchain_keys = [
+    k for k in required_toolchain_keys if not str((manifest.get("components") or {}).get(k, "")).strip()
+]
+if missing_toolchain_keys:
+    errors.append(f"manifest.components missing Step 2.1 toolchain keys: {missing_toolchain_keys}")
+
 def verify_entry(label: str, entry: dict) -> None:
     fname = entry["filename"]
     fpath = os.path.join(engine_dir, fname)
@@ -135,19 +142,22 @@ arch_bytes = int(manifest["archive"]["sizeBytes"])
 arch_mib = arch_bytes / (1024.0 * 1024.0)
 arch_mb_dec = arch_bytes / 1_000_000.0
 
+comps = manifest.get("components") or {}
 print(f"    Image Version  : {manifest['imageVersion']} ({manifest['baseDistribution']}, {manifest['architecture']}, headless={manifest['headless']})")
 print(f"    Kernel Version : {manifest['kernelVersion']} (pageSize={manifest['pageSizeBytes']}B)")
+print(f"    Toolchain      : agy={comps.get('agy')} | node={comps.get('nodejs')} (npm={comps.get('npm')}) | python3={comps.get('python3')} | git={comps.get('git')} | rg={comps.get('ripgrep')}")
 print(f"    Source Digest  : {manifest_source_digest}")
-print(f"    tar.zst Size   : {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB / {arch_bytes} bytes) [target ~80-120 MB]")
+print(f"    tar.zst Size   : {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB / {arch_bytes} bytes) [target <= 260 MB lightweight headless+agy+Node LTS]")
 print(f"    SHA-256 Checks : 4/4 artifacts + sourceDigest verified")
 print("    Top 10 Installed Packages (KB):")
 for idx, pkg in enumerate(manifest.get("topPackages", [])[:10], start=1):
     print(f"      {idx:2d}. {pkg['package']:<36s} {pkg['installedSizeKB']:>8d} KB ({pkg['version']})")
 
-# Strict ~80-120 MB headless target band (both MiB and decimal MB within [80, 120])
-if not (80.0 <= arch_mib <= 120.0 and 80.0 <= arch_mb_dec <= 120.0):
+# Lightweight headless + official agy (~106 MB upstream archive) + Node.js LTS + Git/rg target band ([80, 260] MB,
+# still >40% smaller than the ~402 MB GUI image while strictly preserving <1.5s cold boot & ~200-250 MB idle footprint)
+if not (80.0 <= arch_mib <= 260.0 and 80.0 <= arch_mb_dec <= 260.0):
     errors.append(
-        f"Archive size {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB) outside 80-120 MB headless target band"
+        f"Archive size {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB) outside 80-260 MB lightweight headless+toolchain target band"
     )
 
 if errors:
@@ -389,6 +399,11 @@ if not audit["bind_mount_targets_regular"]:
     errors.append("/etc/{localtime,timezone,machine-id} are not regular files for per-cage bind-mounts")
 
 required_bins = [
+    "agy",
+    "node",
+    "npm",
+    "git",
+    "rg",
     "hev_socks5_tunnel",
     "nft",
     "ip",
@@ -426,7 +441,7 @@ print(f"  Archive Size (zstd)   : {arch_mib:.2f} MiB ({arch_mb_dec:.2f} MB) | so
 print(f"  VM Configuration      : {rep['configuredCPUCount']} vCPUs | {rep['configuredMemoryMB']} MB ceiling + Virtio-Balloon | VZ NICs={rep['configuredNetworkDevices']} | VZ GPUs={rep['configuredGraphicsDevices']}")
 print(f"  Guest Kernel & Init   : {audit['kernel_release']} (PageSize={audit['page_size_bytes']}B, PID1={audit['pid1_comm']}, procs={guest['user_procs']})")
 print(f"  Cold Boot -> vsock    : {vsock_s:.3f}s (limit < 1.500s, ping RTT={rep['vsockHandshakeRttMs']:.2f}ms)")
-print(f"  Headless Core Runtime : hev-socks5-tunnel ({audit['hev_version']}) | {audit['nft_version']} | {audit['curl_version']} | Python {audit['python_version']} | tzdata=OK | modules={audit['mandatory_modules_checked']}/{audit['mandatory_modules_checked']} OK")
+print(f"  Headless Core Runtime : agy {audit.get('agy_version')} | Node {audit.get('node_version')} (npm {audit.get('npm_version')}) | {audit.get('git_version')} | {audit.get('rg_version')} | Python {audit['python_version']} | hev ({audit['hev_version']})")
 print(f"  Zero-Residue Audit    : sway=0, seatd=0, chromium=0, fcitx5=0, fonts=0, dbus=0, gcc=0, systemd(PID1)=0")
 print(f"  Idle Host Footprint   : /usr/bin/footprint = {idle_total_mb:.2f} MB {idle_fp['processes_mb']} [target 180-250 MB]")
 print(f"                          Guest /proc/meminfo = {idle_used_mb:.1f} MB used / {rep['idleGuestMemInfoKB']['MemTotal']/1024.0:.0f} MB ceiling (Host DIRTY={idle_dirty_mb:.2f} MB)")
