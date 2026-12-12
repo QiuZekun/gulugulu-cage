@@ -96,7 +96,18 @@ public struct CageNetworkSlot: Sendable, Codable, Equatable {
             let sanitized = cageID.map { ch -> Character in
                 (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_")) ? ch : "-"
             }
-            defaultNetns = "netns-\(String(sanitized).prefix(24))"
+            let cleanStr = String(sanitized)
+            if cleanStr.count <= 20 {
+                defaultNetns = "netns-\(cleanStr)"
+            } else {
+                var fnv: UInt32 = 2166136261
+                for byte in cageID.utf8 {
+                    fnv ^= UInt32(byte)
+                    fnv &*= 16777619
+                }
+                let hex6 = String(format: "%06x", fnv & 0xFFFFFF)
+                defaultNetns = "netns-\(cleanStr.prefix(17))-\(hex6)"
+            }
         }
 
         let vsockPort = explicitVsockPort ?? UInt32(5101 + idx)

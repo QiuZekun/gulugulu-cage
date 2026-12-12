@@ -89,6 +89,92 @@ export interface CageKillSwitchResult {
   metrics?: Record<string, unknown>;
 }
 
+export interface StartCageContainerRpcParams {
+  cage_id: string;
+  timezone?: string;
+  locale?: string;
+  hostname?: string;
+  upstream_proxy?: string;
+  mock_region?: string;
+}
+
+export interface CageContainerCpuStat {
+  usage_usec: number;
+  user_usec: number;
+  system_usec: number;
+}
+
+export interface CageContainerStatusInfo {
+  ok?: boolean;
+  cage_id: string;
+  running: boolean;
+  data_persisted?: boolean;
+  anchor_pid: number | null;
+  cgroup_path: string | null;
+  frozen: number;
+  is_frozen: boolean;
+  populated?: number;
+  namespaces?: Record<string, string>;
+  namespace_inodes?: Record<string, number>;
+  root_namespaces?: Record<string, string>;
+  root_namespace_inodes?: Record<string, number>;
+  cpu_stat?: CageContainerCpuStat;
+  usage_usec?: number;
+  process_count?: number;
+  cgroup_pids?: number[];
+  machine_id?: string | null;
+  timezone?: string | null;
+  locale?: string | null;
+  hostname?: string | null;
+  home_dir?: string | null;
+  netns?: string | null;
+  tun_ipv4?: string | null;
+  gateway_ipv4?: string | null;
+  vsock_port?: number | null;
+  tunnel_pid?: number | null;
+  start_elapsed_ms?: number;
+  freeze_elapsed_ms?: number;
+  thaw_elapsed_ms?: number;
+  gateway?: CageGatewayEndpointInfo;
+}
+
+export interface DestroyCageContainerResult {
+  ok?: boolean;
+  cage_id: string;
+  destroyed: boolean;
+  was_frozen?: boolean;
+  purged_data: boolean;
+  data_preserved: boolean;
+  cgroup_removed?: boolean;
+  netns_removed?: boolean;
+  gateway_unbound?: boolean;
+}
+
+export interface CageExecRpcParams {
+  cage_id: string;
+  argv: string[];
+  netns?: string;
+  env?: Record<string, string>;
+  cwd?: string;
+  user?: string;
+  timeout_s?: number;
+}
+
+export interface CageExecRpcResult {
+  ok: boolean;
+  error?: string;
+  cage_id?: string | null;
+  netns?: string | null;
+  entered_anchor_pid?: number | null;
+  cgroup_path?: string | null;
+  in_five_namespaces?: boolean;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  elapsed_ms: number;
+  vsock_rtt_ms?: number;
+}
+
 export interface EngineStatusSnapshot {
   daemon_pid: number;
   socket_path: string;
@@ -434,6 +520,14 @@ export class EngineHostClient {
     return this.call<EngineStatusSnapshot>('engine.start', params as Record<string, unknown>, 20000);
   }
 
+  public async stopHeadlessVM(): Promise<{
+    vm_state: string;
+    vm_running: boolean;
+    bound_cages_preserved: string[];
+  }> {
+    return this.call('engine.stop', {}, 15000);
+  }
+
   public async sampleMemoryFootprint(params: {
     electronPids: number[];
     fallbackRssBytesByPid?: Record<string, number>;
@@ -519,6 +613,85 @@ export class EngineHostClient {
       cage_id: cageId,
       engaged
     });
+  }
+
+  public async startContainer(
+    params: StartCageContainerRpcParams
+  ): Promise<CageContainerStatusInfo> {
+    return this.call<CageContainerStatusInfo>(
+      'cage.start_container',
+      params as unknown as Record<string, unknown>,
+      20000
+    );
+  }
+
+  public async freezeContainer(
+    cageId: string,
+    timeoutSeconds = 5.0
+  ): Promise<CageContainerStatusInfo> {
+    return this.call<CageContainerStatusInfo>(
+      'cage.freeze',
+      { cage_id: cageId, timeout_s: timeoutSeconds },
+      Math.max(10000, Math.round(timeoutSeconds * 1000) + 5000)
+    );
+  }
+
+  public async thawContainer(
+    cageId: string,
+    timeoutSeconds = 5.0
+  ): Promise<CageContainerStatusInfo> {
+    return this.call<CageContainerStatusInfo>(
+      'cage.thaw',
+      { cage_id: cageId, timeout_s: timeoutSeconds },
+      Math.max(10000, Math.round(timeoutSeconds * 1000) + 5000)
+    );
+  }
+
+  public async getContainerStatus(cageId: string): Promise<CageContainerStatusInfo> {
+    return this.call<CageContainerStatusInfo>(
+      'cage.container_status',
+      { cage_id: cageId },
+      8000
+    );
+  }
+
+  /**
+   * Queries container status when the headless micro-VM is running, or returns `null`
+   * gracefully without throwing if the headless VM is stopped / unavailable.
+   */
+  public async tryGetContainerStatus(cageId: string): Promise<CageContainerStatusInfo | null> {
+    if (!this.rpcSocket || this.rpcSocket.destroyed || this.stopping) {
+      return null;
+    }
+    try {
+      return await this.getContainerStatus(cageId);
+    } catch {
+      return null;
+    }
+  }
+
+  public async destroyContainer(
+    cageId: string,
+    options: { purgeData?: boolean; unbindGateway?: boolean } = {}
+  ): Promise<DestroyCageContainerResult> {
+    return this.call<DestroyCageContainerResult>(
+      'cage.destroy_container',
+      {
+        cage_id: cageId,
+        purge_data: Boolean(options.purgeData),
+        unbind_gateway: Boolean(options.unbindGateway)
+      },
+      15000
+    );
+  }
+
+  public async execInCage(params: CageExecRpcParams): Promise<CageExecRpcResult> {
+    const timeoutMs = Math.max(10000, Math.round((params.timeout_s ?? 8) * 1000) + 5000);
+    return this.call<CageExecRpcResult>(
+      'cage.exec',
+      params as unknown as Record<string, unknown>,
+      timeoutMs
+    );
   }
 
   public async stop(): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }> {

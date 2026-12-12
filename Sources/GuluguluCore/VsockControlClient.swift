@@ -52,17 +52,27 @@ public struct GuestCageSetupSpec: Sendable, Codable, Equatable {
     public let vsock_port: Int
 
     public init(from binding: CageProxyBinding) {
-        let sanitized = binding.cageID.map { ch -> Character in
-            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")) ? ch : "-"
-        }
         self.cage_id = binding.cageID
         self.netns = binding.netns
-        self.temp_tun = "tun-\(String(sanitized).prefix(10))"
+        self.temp_tun = Self.makeUniqueTempTunName(cageID: binding.cageID, vsockPort: binding.vsockPort)
         self.tun_ipv4 = binding.tunIPv4
         self.tun_cidr = binding.tunCIDR
         self.gateway_ipv4 = binding.gatewayDNSIPv4
         self.bridge_port = Int(binding.bridgePort)
         self.vsock_port = Int(binding.vsockPort)
+    }
+
+    public static func makeUniqueTempTunName(cageID: String, vsockPort: UInt32) -> String {
+        if cageID == "cage-a" { return "tun-cage-a" }
+        if cageID == "cage-b" { return "tun-cage-b" }
+        let slot = max(0, Int(vsockPort) - 5101)
+        var fnv: UInt32 = 2166136261
+        for byte in cageID.utf8 {
+            fnv ^= UInt32(byte)
+            fnv &*= 16777619
+        }
+        let hex4 = String(format: "%04x", fnv & 0xFFFF)
+        return String("tun-\(slot)-\(hex4)".prefix(15))
     }
 
     public func asDictionary() -> [String: Any] {
@@ -76,6 +86,167 @@ public struct GuestCageSetupSpec: Sendable, Codable, Equatable {
             "bridge_port": bridge_port,
             "vsock_port": vsock_port
         ]
+    }
+}
+
+public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
+    public let cage_id: String
+    public let netns: String
+    public let temp_tun: String
+    public let tun_ipv4: String
+    public let tun_cidr: String
+    public let gateway_ipv4: String
+    public let bridge_port: Int
+    public let vsock_port: Int
+    public let timezone: String
+    public let locale: String
+    public let hostname: String?
+
+    public init(
+        from binding: CageProxyBinding,
+        timezone: String = "Etc/UTC",
+        locale: String = "en_US.UTF-8",
+        hostname: String? = nil
+    ) {
+        self.cage_id = binding.cageID
+        self.netns = binding.netns
+        self.temp_tun = GuestCageSetupSpec.makeUniqueTempTunName(
+            cageID: binding.cageID,
+            vsockPort: binding.vsockPort
+        )
+        self.tun_ipv4 = binding.tunIPv4
+        self.tun_cidr = binding.tunCIDR
+        self.gateway_ipv4 = binding.gatewayDNSIPv4
+        self.bridge_port = Int(binding.bridgePort)
+        self.vsock_port = Int(binding.vsockPort)
+        self.timezone = timezone
+        self.locale = locale
+        self.hostname = hostname
+    }
+
+    public func asDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "cage_id": cage_id,
+            "netns": netns,
+            "temp_tun": temp_tun,
+            "tun_ipv4": tun_ipv4,
+            "tun_cidr": tun_cidr,
+            "gateway_ipv4": gateway_ipv4,
+            "bridge_port": bridge_port,
+            "vsock_port": vsock_port,
+            "timezone": timezone,
+            "locale": locale
+        ]
+        if let hostname, !hostname.isEmpty {
+            dict["hostname"] = hostname
+        }
+        return dict
+    }
+}
+
+public struct GuestCageCPUStat: Sendable, Codable, Equatable {
+    public let usage_usec: Int64
+    public let user_usec: Int64
+    public let system_usec: Int64
+}
+
+public struct GuestCageContainerStatusResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let running: Bool
+    public let data_persisted: Bool?
+    public let anchor_pid: Int?
+    public let cgroup_path: String?
+    public let frozen: Int
+    public let is_frozen: Bool
+    public let populated: Int?
+    public let namespaces: [String: String]?
+    public let namespace_inodes: [String: UInt64]?
+    public let root_namespaces: [String: String]?
+    public let root_namespace_inodes: [String: UInt64]?
+    public let cpu_stat: GuestCageCPUStat?
+    public let usage_usec: Int64?
+    public let process_count: Int?
+    public let cgroup_pids: [Int]?
+    public let machine_id: String?
+    public let timezone: String?
+    public let locale: String?
+    public let hostname: String?
+    public let home_dir: String?
+    public let netns: String?
+    public let tun_ipv4: String?
+    public let gateway_ipv4: String?
+    public let vsock_port: Int?
+    public let tunnel_pid: Int?
+    public let ifaces: [String]?
+    public let routes: [String]?
+    public let nft_loaded: Bool?
+    public let start_elapsed_ms: Double?
+    public let freeze_elapsed_ms: Double?
+    public let thaw_elapsed_ms: Double?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.running = (try c.decodeIfPresent(Bool.self, forKey: .running)) ?? false
+        self.data_persisted = try c.decodeIfPresent(Bool.self, forKey: .data_persisted)
+        self.anchor_pid = try c.decodeIfPresent(Int.self, forKey: .anchor_pid)
+        self.cgroup_path = try c.decodeIfPresent(String.self, forKey: .cgroup_path)
+        self.frozen = (try c.decodeIfPresent(Int.self, forKey: .frozen)) ?? 0
+        self.is_frozen = (try c.decodeIfPresent(Bool.self, forKey: .is_frozen)) ?? false
+        self.populated = try c.decodeIfPresent(Int.self, forKey: .populated)
+        self.namespaces = try c.decodeIfPresent([String: String].self, forKey: .namespaces)
+        self.namespace_inodes = try c.decodeIfPresent([String: UInt64].self, forKey: .namespace_inodes)
+        self.root_namespaces = try c.decodeIfPresent([String: String].self, forKey: .root_namespaces)
+        self.root_namespace_inodes = try c.decodeIfPresent([String: UInt64].self, forKey: .root_namespace_inodes)
+        self.cpu_stat = try c.decodeIfPresent(GuestCageCPUStat.self, forKey: .cpu_stat)
+        self.usage_usec = try c.decodeIfPresent(Int64.self, forKey: .usage_usec)
+        self.process_count = try c.decodeIfPresent(Int.self, forKey: .process_count)
+        self.cgroup_pids = try c.decodeIfPresent([Int].self, forKey: .cgroup_pids)
+        self.machine_id = try c.decodeIfPresent(String.self, forKey: .machine_id)
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        self.locale = try c.decodeIfPresent(String.self, forKey: .locale)
+        self.hostname = try c.decodeIfPresent(String.self, forKey: .hostname)
+        self.home_dir = try c.decodeIfPresent(String.self, forKey: .home_dir)
+        self.netns = try c.decodeIfPresent(String.self, forKey: .netns)
+        self.tun_ipv4 = try c.decodeIfPresent(String.self, forKey: .tun_ipv4)
+        self.gateway_ipv4 = try c.decodeIfPresent(String.self, forKey: .gateway_ipv4)
+        self.vsock_port = try c.decodeIfPresent(Int.self, forKey: .vsock_port)
+        self.tunnel_pid = try c.decodeIfPresent(Int.self, forKey: .tunnel_pid)
+        self.ifaces = try c.decodeIfPresent([String].self, forKey: .ifaces)
+        self.routes = try c.decodeIfPresent([String].self, forKey: .routes)
+        self.nft_loaded = try c.decodeIfPresent(Bool.self, forKey: .nft_loaded)
+        self.start_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .start_elapsed_ms)
+        self.freeze_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .freeze_elapsed_ms)
+        self.thaw_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .thaw_elapsed_ms)
+    }
+}
+
+public struct GuestCageDestroyContainerResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let destroyed: Bool
+    public let was_frozen: Bool?
+    public let purged_data: Bool
+    public let data_preserved: Bool
+    public let cgroup_removed: Bool?
+    public let netns_removed: Bool?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.destroyed = (try c.decodeIfPresent(Bool.self, forKey: .destroyed)) ?? false
+        self.was_frozen = try c.decodeIfPresent(Bool.self, forKey: .was_frozen)
+        self.purged_data = (try c.decodeIfPresent(Bool.self, forKey: .purged_data)) ?? false
+        self.data_preserved = (try c.decodeIfPresent(Bool.self, forKey: .data_preserved)) ?? false
+        self.cgroup_removed = try c.decodeIfPresent(Bool.self, forKey: .cgroup_removed)
+        self.netns_removed = try c.decodeIfPresent(Bool.self, forKey: .netns_removed)
     }
 }
 
@@ -120,6 +291,9 @@ public struct GuestCageExecResponse: Sendable, Codable, Equatable {
     public let error: String?
     public let cage_id: String?
     public let netns: String?
+    public let entered_anchor_pid: Int?
+    public let cgroup_path: String?
+    public let in_five_namespaces: Bool?
     public let exit_code: Int?
     public let stdout: String?
     public let stderr: String?
@@ -632,6 +806,101 @@ public final class VsockControlClient {
         ).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "probe_gui_cages failed")
+        }
+        return res
+    }
+
+    public func startCageContainer(
+        spec: GuestCageStartContainerSpec,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageContainerStatusResponse {
+        var payload = spec.asDictionary()
+        payload["cmd"] = "cage_start_container"
+        let res = try await request(
+            payload,
+            on: vm,
+            as: GuestCageContainerStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_start_container failed")
+        }
+        return res
+    }
+
+    public func freezeCage(
+        cageID: String,
+        timeoutSeconds: Double = 5.0,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageContainerStatusResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_freeze",
+                "cage_id": cageID,
+                "timeout_s": timeoutSeconds
+            ],
+            on: vm,
+            as: GuestCageContainerStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_freeze failed")
+        }
+        return res
+    }
+
+    public func thawCage(
+        cageID: String,
+        timeoutSeconds: Double = 5.0,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageContainerStatusResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_thaw",
+                "cage_id": cageID,
+                "timeout_s": timeoutSeconds
+            ],
+            on: vm,
+            as: GuestCageContainerStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_thaw failed")
+        }
+        return res
+    }
+
+    public func cageContainerStatus(
+        cageID: String,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageContainerStatusResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_container_status",
+                "cage_id": cageID
+            ],
+            on: vm,
+            as: GuestCageContainerStatusResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_container_status failed")
+        }
+        return res
+    }
+
+    public func destroyCageContainer(
+        cageID: String,
+        purgeData: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageDestroyContainerResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_destroy",
+                "cage_id": cageID,
+                "purge_data": purgeData
+            ],
+            on: vm,
+            as: GuestCageDestroyContainerResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_destroy failed")
         }
         return res
     }

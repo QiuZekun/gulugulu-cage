@@ -109,6 +109,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         jq \
         less \
         file \
+        locales \
+    && rm -f /usr/lib/locale/locale-archive \
+    && for loc in en_US en_IN en_GB en_SG ja_JP tr_TR zh_TW zh_CN ko_KR de_DE fr_FR; do \
+        localedef --no-archive -i "${loc}" -f UTF-8 "${loc}.UTF-8"; \
+    done \
+    && rm -f /usr/lib/locale/locale-archive \
+    && python3 -c 'import hashlib, os; seen = {}; [((os.unlink(p), os.link(seen[h], p)) if h in seen else seen.setdefault(h, p)) for r, _, fs in os.walk("/usr/lib/locale") for f in sorted(fs) for p in [os.path.join(r, f)] if os.path.isfile(p) and not os.path.islink(p) for h in [hashlib.sha256(open(p, "rb").read()).hexdigest()]]' \
+    && apt-get purge -y locales \
+    && apt-get autoremove -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -158,8 +167,8 @@ RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
     && printf 'Etc/UTC\n' > /etc/timezone \
     && printf '00000000000000000000000000000000\n' > /etc/machine-id \
     && chmod 0644 /etc/localtime /etc/timezone /etc/machine-id \
-    && mkdir -p /data/cages /var/lib/cages /run/user/1000 /run/cages-empty \
-    && chmod 0755 /data /data/cages \
+    && mkdir -p /data/cages /var/lib/cages /run/user/1000 /run/cages-empty /workspace \
+    && chmod 0755 /data /data/cages /workspace \
     && chmod 0555 /run/cages-empty \
     && chmod 0700 /home/cage /run/user/1000 \
     && chown -R 1000:1000 /home/cage /run/user/1000
@@ -233,6 +242,9 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && test -f /usr/share/zoneinfo/Asia/Singapore \
     && test -f /usr/share/zoneinfo/Europe/Istanbul \
     && test -f /usr/share/zoneinfo/Asia/Taipei \
+    && ! test -e /usr/lib/locale/locale-archive \
+    && LC_ALL=en_IN.UTF-8 LANG=en_IN.UTF-8 python3 -c "import locale; assert locale.setlocale(locale.LC_ALL, '')" \
+    && LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 python3 -c "import locale; assert locale.setlocale(locale.LC_ALL, '')" \
     && test -f /etc/ssl/certs/ca-certificates.crt \
     && test -x /usr/local/bin/agy \
     && test -x /usr/local/bin/node \
@@ -354,6 +366,8 @@ RUN mkdir -p /artifacts \
         /target-rootfs/usr/share/info/* \
         /target-rootfs/usr/share/lintian/* \
         /target-rootfs/usr/share/locale/* \
+        /target-rootfs/usr/share/i18n/* \
+        /target-rootfs/usr/lib/locale/locale-archive \
         /target-rootfs/target-rootfs \
     && rm -f /target-rootfs/etc/resolv.conf \
     && touch /target-rootfs/etc/resolv.conf \
@@ -368,6 +382,8 @@ RUN mkdir -p /artifacts \
         /target-rootfs/tmp \
         /target-rootfs/data/cages \
         /target-rootfs/var/lib/cages \
+        /target-rootfs/workspace \
+    && chmod 0755 /target-rootfs/workspace \
     && chmod 0555 /target-rootfs/run/cages-empty \
     && du -sh /target-rootfs /target-rootfs/usr/local /target-rootfs/usr/local/bin/agy \
     && mke2fs -t ext4 -q -F \

@@ -1,26 +1,25 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -S
 """
-Gulugulu Engine v0.1 (PRD v1.3) - Headless CLI Micro-VM Bootstrap & Control Daemon (`gulugulu-engined`).
+Gulugulu Engine v0.2 (PRD v1.3) - Headless CLI Micro-VM Bootstrap & 5-Namespace Container Daemon (`gulugulu-engined`).
 
 Runs as minimal systemd-free PID 1 inside pure headless `gulugulu-engine`:
 1. Immediately binds AF_VSOCK port 5000 for sub-second host JSON-RPC control & telemetry;
 2. Zero graphical / Wayland / Sway / DRM / Chromium / fcitx5 dependencies or background threads;
-3. Provides Virtio-Balloon memory touch/release helpers, headless runtime component & zero-bloat
-   auditing (Step 1.1), and the per-cage `netns` / `tun0` / `hev-socks5-tunnel` / `nftables` /
-   `seccomp` (`AF_VSOCK` lockdown) zero-leak network isolation skeleton (Step 1.2 & Milestone 2).
+3. Orchestrates arbitrary `cage_id` 5-Namespace (`netns` + `mntns` + `utsns` + `pidns` + `ipcns`) hard-isolated
+   containers with ultra-lightweight zero-CPU `pidns` PID 1 Anchor processes, persistent `/data/cages/<id>/`
+   (`0700` `cage` `uid=1000` `home`, 32-hex `machine-id`, `timezone`, `resolv.conf`), per-cage `/30` `tun0` +
+   `hev-socks5-tunnel` + `RootToVsockBridge` + `nftables` + `AF_VSOCK` seccomp-bpf lockdown, and unified
+   `cgroup v2` (`/sys/fs/cgroup/gulugulu.slice/cage-<id>`) `cgroup.freeze` zero-CPU background freezing.
 """
 
 from __future__ import annotations
 
 import ctypes
 import errno
-import gc
-import grp
 import json
-import mmap
 import os
-import pwd
 import re
+import select
 import shutil
 import signal
 import socket
@@ -42,18 +41,32 @@ CAGE_UID = 1000
 CAGE_GID = 1000
 CAGE_HOME_SKEL_DIR = "/etc/gulugulu/cage-home-skel"
 CAGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MACHINE_ID_HEX_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+HOSTNAME_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+
+CGROUP_ROOT_DIR = "/sys/fs/cgroup"
+CGROUP_SLICE_DIR = "/sys/fs/cgroup/gulugulu.slice"
+ZONEINFO_ROOT = "/usr/share/zoneinfo"
 
 # Linux namespace & mount syscall constants
 CLONE_NEWNS = 0x00020000
+CLONE_NEWUTS = 0x04000000
+CLONE_NEWIPC = 0x08000000
+CLONE_NEWPID = 0x20000000
 CLONE_NEWNET = 0x40000000
+
 MS_RDONLY = 1
+MS_NOSUID = 2
+MS_NODEV = 4
+MS_NOEXEC = 8
 MS_REMOUNT = 32
 MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
 EM_AARCH64 = 183
 
-# Linux aarch64 seccomp-bpf constants (blocks direct AF_VSOCK inside cages)
+# Linux prctl & aarch64 seccomp-bpf constants (blocks direct AF_VSOCK inside cages)
+PR_SET_NAME = 15
 PR_SET_NO_NEW_PRIVS = 38
 PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
@@ -61,6 +74,8 @@ AUDIT_ARCH_AARCH64 = 0xC00000B7
 NR_SOCKET_AARCH64 = 198
 SECCOMP_RET_ALLOW = 0x7FFF0000
 SECCOMP_RET_ERRNO_EPERM = 0x00050000 | errno.EPERM
+
+FIVE_NS_NAMES = ("net", "mnt", "uts", "pid", "ipc")
 
 CORE_BOOT_MODULES = [
     "virtio_balloon",
@@ -119,8 +134,82 @@ DEFAULT_CAGES: list[dict[str, Any]] = [
     },
 ]
 
+
+class CageContainerRecord:
+    __slots__ = (
+        "cage_id",
+        "slot_index",
+        "netns",
+        "temp_tun",
+        "tun_ipv4",
+        "tun_cidr",
+        "gateway_ipv4",
+        "bridge_port",
+        "vsock_port",
+        "timezone",
+        "locale",
+        "hostname",
+        "machine_id",
+        "home_dir",
+        "cgroup_path",
+        "anchor_pid",
+        "anchor_starttime",
+        "ifaces",
+        "routes",
+        "nft_loaded",
+        "started_at_monotonic",
+    )
+
+    def __init__(
+        self,
+        *,
+        cage_id: str,
+        slot_index: int,
+        netns: str,
+        temp_tun: str,
+        tun_ipv4: str,
+        tun_cidr: str,
+        gateway_ipv4: str,
+        bridge_port: int,
+        vsock_port: int,
+        timezone: str,
+        locale: str,
+        hostname: str,
+        machine_id: str,
+        home_dir: str,
+        cgroup_path: str,
+        anchor_pid: int,
+        anchor_starttime: int,
+        ifaces: list[str],
+        routes: list[str],
+        nft_loaded: bool,
+        started_at_monotonic: float,
+    ) -> None:
+        self.cage_id = cage_id
+        self.slot_index = slot_index
+        self.netns = netns
+        self.temp_tun = temp_tun
+        self.tun_ipv4 = tun_ipv4
+        self.tun_cidr = tun_cidr
+        self.gateway_ipv4 = gateway_ipv4
+        self.bridge_port = bridge_port
+        self.vsock_port = vsock_port
+        self.timezone = timezone
+        self.locale = locale
+        self.hostname = hostname
+        self.machine_id = machine_id
+        self.home_dir = home_dir
+        self.cgroup_path = cgroup_path
+        self.anchor_pid = anchor_pid
+        self.anchor_starttime = anchor_starttime
+        self.ifaces = ifaces
+        self.routes = routes
+        self.nft_loaded = nft_loaded
+        self.started_at_monotonic = started_at_monotonic
+
+
 _mem_lock = threading.Lock()
-_held_buffers: list[mmap.mmap] = []
+_held_buffers: list[Any] = []
 
 _subproc_lock = threading.Lock()
 _active_short_subprocs = 0
@@ -128,6 +217,8 @@ _active_short_subprocs = 0
 _cage_lock = threading.Lock()
 _cage_bridges: dict[str, "RootToVsockBridge"] = {}
 _cage_tunnels: dict[str, subprocess.Popen[Any]] = {}
+_cage_containers: dict[str, CageContainerRecord] = {}
+_cage_net_slots: dict[str, int] = {}
 _netns_to_cage_id: dict[str, str] = {}
 _cage_id_to_netns: dict[str, str] = {}
 
@@ -146,38 +237,193 @@ def _load_ns_libc() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     libc.mount.restype = ctypes.c_int
+    libc.sethostname.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    libc.sethostname.restype = ctypes.c_int
     return libc
 
 
 _NS_LIBC = _load_ns_libc()
 
 
-def _checked_mount(source: bytes, target: bytes, flags: int) -> None:
-    if _NS_LIBC.mount(source, target, None, ctypes.c_ulong(flags), None) != 0:
+def _checked_mount(
+    source: bytes | None,
+    target: bytes,
+    flags: int,
+    fstype: bytes | None = None,
+    data: bytes | None = None,
+) -> None:
+    data_ptr = ctypes.c_char_p(data) if data is not None else None
+    rc = _NS_LIBC.mount(
+        source,
+        target,
+        fstype,
+        ctypes.c_ulong(flags),
+        ctypes.cast(data_ptr, ctypes.c_void_p) if data_ptr is not None else None,
+    )
+    if rc != 0:
         err = ctypes.get_errno()
+        src_s = source.decode("utf-8", "replace") if source else "none"
+        dst_s = target.decode("utf-8", "replace")
+        fs_s = fstype.decode("utf-8", "replace") if fstype else "none"
         raise OSError(
             err,
-            f"mount({source.decode('utf-8', 'replace')} -> {target.decode('utf-8', 'replace')}, flags=0x{flags:x}) failed: {os.strerror(err)}",
+            f"mount({src_s} -> {dst_s}, fstype={fs_s}, flags=0x{flags:x}) failed: {os.strerror(err)}",
         )
 
 
-def ensure_cage_home_dirs(cage_id: str) -> str:
-    """Initializes persistent `/data/cages/<id>/home` (`~/.gemini/antigravity-cli`) & private mntns staging dirs."""
-    if not CAGE_ID_PATTERN.match(cage_id):
+def validate_cage_id(cage_id: str) -> str:
+    cleaned = (cage_id or "").strip()
+    if not CAGE_ID_PATTERN.match(cleaned):
         raise ValueError(f"invalid cage_id {cage_id!r}")
+    return cleaned
+
+
+def validate_iana_timezone(raw_tz: str | None) -> str:
+    tz = (raw_tz or "").strip() or "Etc/UTC"
+    if tz.startswith("/") or ".." in tz.split("/"):
+        raise ValueError(f"invalid timezone {raw_tz!r}")
+    candidate = os.path.join(ZONEINFO_ROOT, tz)
+    real_root = os.path.realpath(ZONEINFO_ROOT)
+    real_candidate = os.path.realpath(candidate)
+    if (
+        not (real_candidate == real_root or real_candidate.startswith(real_root + "/"))
+        or not os.path.isfile(real_candidate)
+    ):
+        raise ValueError(f"unsupported or missing zoneinfo {tz!r}")
+    return tz
+
+
+def normalize_posix_utf8_locale(raw_locale: str | None) -> str:
+    val = (raw_locale or "").strip()
+    if not val:
+        return "en_US.UTF-8"
+    if val in ("C", "POSIX", "C.UTF-8", "C.utf8"):
+        return "C.UTF-8"
+    base = val.split(".", 1)[0].split("@", 1)[0].strip().replace("-", "_")
+    if not re.match(r"^[A-Za-z]{2,3}(_[A-Za-z0-9]{2,4})?$", base):
+        raise ValueError(f"invalid locale {raw_locale!r}")
+    parts = base.split("_", 1)
+    norm_base = f"{parts[0].lower()}_{parts[1].upper()}" if len(parts) == 2 else parts[0].lower()
+    return f"{norm_base}.UTF-8"
+
+
+def sanitize_cage_hostname(cage_id: str, explicit_hostname: str | None = None) -> str:
+    raw = (explicit_hostname or "").strip().lower()
+    if not raw:
+        base = HOSTNAME_CLEAN_RE.sub("-", cage_id.lower()).strip("-")
+        if not base:
+            base = "cage"
+        raw = base if base.startswith("cage-") else f"cage-{base}"
+    else:
+        raw = HOSTNAME_CLEAN_RE.sub("-", raw).strip("-")
+    if not raw:
+        raw = "gulugulu-cage"
+    return raw[:63].rstrip("-") or "gulugulu-cage"
+
+
+def _make_unique_netns_name(cage_id: str) -> str:
+    if cage_id == "cage-a":
+        return "netns-a"
+    if cage_id == "cage-b":
+        return "netns-b"
+    clean = re.sub(r"[^A-Za-z0-9_-]", "-", cage_id)
+    if len(clean) <= 20:
+        return f"netns-{clean}"
+    import hashlib
+
+    short_hash = hashlib.sha256(cage_id.encode("utf-8")).hexdigest()[:6]
+    return f"netns-{clean[:17]}-{short_hash}"
+
+
+def _make_unique_temp_tun_name(cage_id: str, slot_index: int) -> str:
+    # Linux IFNAMSIZ is 16 bytes (max 15 chars)
+    if cage_id == "cage-a":
+        return "tun-cage-a"
+    if cage_id == "cage-b":
+        return "tun-cage-b"
+    import hashlib
+
+    short_hash = hashlib.sha256(cage_id.encode("utf-8")).hexdigest()[:4]
+    return f"tun-{slot_index}-{short_hash}"[:15]
+
+
+def _read_or_create_persistent_machine_id(machine_id_path: str) -> str:
+    if os.path.isfile(machine_id_path):
+        try:
+            existing = open(machine_id_path, "r", encoding="utf-8").read().strip().lower()
+            if MACHINE_ID_HEX_PATTERN.match(existing) and existing != ("0" * 32):
+                os.chown(machine_id_path, 0, 0)
+                os.chmod(machine_id_path, 0o644)
+                return existing
+        except OSError:
+            pass
+
+    new_id = os.urandom(16).hex()
+    while new_id == ("0" * 32):
+        new_id = os.urandom(16).hex()
+
+    tmp_path = f"{machine_id_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as mf:
+        mf.write(f"{new_id}\n")
+        mf.flush()
+        os.fsync(mf.fileno())
+    os.chown(tmp_path, 0, 0)
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, machine_id_path)
+    return new_id
+
+
+def _atomic_write_root_file(path: str, content: str, mode: int = 0o644) -> None:
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chown(tmp_path, 0, 0)
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, path)
+
+
+def ensure_cage_persistent_state(
+    cage_id: str,
+    *,
+    timezone: str | None = None,
+    gateway_ipv4: str | None = None,
+) -> dict[str, str]:
+    """
+    Maintains persistent `/data/cages/<cage_id>/` state:
+    - `/data/cages/<cage_id>/home` (`0700`, `cage` `uid=1000:gid=1000`, `~/.gemini/antigravity-cli`)
+    - `/data/cages/<cage_id>/machine-id` (32 lowercase hex chars, generated once and persisted across destroy/start)
+    - `/data/cages/<cage_id>/timezone` (`<IANA_TZ>\\n`)
+    - `/data/cages/<cage_id>/resolv.conf` (`nameserver <gateway_ipv4>\\n...`)
+    Plus ephemeral `/run/cages/<cage_id>/{cages-mask,tmp,runtime,workspace}` staging dirs.
+    """
+    cid = validate_cage_id(cage_id)
 
     os.makedirs("/data/cages", exist_ok=True)
+    os.chown("/data/cages", 0, 0)
     os.chmod("/data/cages", 0o755)
+
+    os.makedirs("/workspace", exist_ok=True)
+    os.chown("/workspace", 0, 0)
+    os.chmod("/workspace", 0o755)
+
     os.makedirs("/run/cages-empty", exist_ok=True)
     os.chmod("/run/cages-empty", 0o555)
 
-    cage_root = f"/data/cages/{cage_id}"
+    cage_root = f"/data/cages/{cid}"
+    os.makedirs(cage_root, exist_ok=True)
+    # 0755 root:root so uid=1000 can traverse into 0700 `home`, while root-owned `machine-id` /
+    # `timezone` / `resolv.conf` inside `/data/cages/<cid>` cannot be unlinked or replaced by uid=1000.
+    os.chown(cage_root, 0, 0)
+    os.chmod(cage_root, 0o755)
+
     cage_home = f"{cage_root}/home"
     gemini_dir = f"{cage_home}/.gemini"
     agy_cfg_dir = f"{gemini_dir}/antigravity-cli"
     gemini_cfg_dir = f"{gemini_dir}/config"
 
-    for dpath in (cage_root, cage_home, gemini_dir, agy_cfg_dir, gemini_cfg_dir):
+    for dpath in (cage_home, gemini_dir, agy_cfg_dir, gemini_cfg_dir):
         os.makedirs(dpath, exist_ok=True)
         os.chown(dpath, CAGE_UID, CAGE_GID)
         os.chmod(dpath, 0o700)
@@ -191,11 +437,36 @@ def ensure_cage_home_dirs(cage_id: str) -> str:
                 os.chown(dst, CAGE_UID, CAGE_GID)
                 os.chmod(dst, 0o644)
 
-    run_cage_dir = f"/run/cages/{cage_id}"
+    machine_id_path = f"{cage_root}/machine-id"
+    machine_id = _read_or_create_persistent_machine_id(machine_id_path)
+
+    timezone_path = f"{cage_root}/timezone"
+    if timezone is not None:
+        tz_clean = validate_iana_timezone(timezone)
+        _atomic_write_root_file(timezone_path, f"{tz_clean}\n", mode=0o644)
+    elif not os.path.isfile(timezone_path):
+        _atomic_write_root_file(timezone_path, "Etc/UTC\n", mode=0o644)
+
+    resolv_path = f"{cage_root}/resolv.conf"
+    if gateway_ipv4 is not None:
+        _atomic_write_root_file(
+            resolv_path,
+            f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n",
+            mode=0o644,
+        )
+    elif not os.path.isfile(resolv_path):
+        _atomic_write_root_file(
+            resolv_path,
+            "nameserver 198.18.0.1\noptions timeout:1 attempts:1\n",
+            mode=0o644,
+        )
+
+    run_cage_dir = f"/run/cages/{cid}"
     mask_root = f"{run_cage_dir}/cages-mask"
-    mask_slot = f"{mask_root}/{cage_id}"
+    mask_slot = f"{mask_root}/{cid}"
     cage_tmp = f"{run_cage_dir}/tmp"
     cage_runtime = f"{run_cage_dir}/runtime"
+    cage_workspace = f"{run_cage_dir}/workspace"
 
     os.makedirs(mask_slot, exist_ok=True)
     os.chmod(mask_root, 0o755)
@@ -208,7 +479,272 @@ def ensure_cage_home_dirs(cage_id: str) -> str:
     os.chown(cage_runtime, CAGE_UID, CAGE_GID)
     os.chmod(cage_runtime, 0o700)
 
-    return cage_home
+    os.makedirs(cage_workspace, exist_ok=True)
+    os.chown(cage_workspace, 0, 0)
+    os.chmod(cage_workspace, 0o755)
+
+    return {
+        "cage_root": cage_root,
+        "home_dir": cage_home,
+        "machine_id": machine_id,
+        "machine_id_path": machine_id_path,
+        "timezone_path": timezone_path,
+        "resolv_path": resolv_path,
+        "run_cage_dir": run_cage_dir,
+        "mask_root": mask_root,
+        "mask_slot": mask_slot,
+        "runtime_dir": cage_runtime,
+        "workspace_dir": cage_workspace,
+    }
+
+
+def ensure_cage_home_dirs(cage_id: str) -> str:
+    return ensure_cage_persistent_state(cage_id)["home_dir"]
+
+
+# =============================================================================
+# Unified cgroup v2 (`gulugulu.slice/cage-<id>`) & `cgroup.freeze` Management
+# =============================================================================
+
+
+def ensure_cgroup_v2_slice() -> str:
+    os.makedirs(CGROUP_ROOT_DIR, exist_ok=True)
+    if not os.path.isfile(f"{CGROUP_ROOT_DIR}/cgroup.controllers"):
+        run_cmd(["mount", "-t", "cgroup2", "cgroup2", CGROUP_ROOT_DIR], check=False)
+
+    os.makedirs(CGROUP_SLICE_DIR, exist_ok=True)
+    for parent_dir in (CGROUP_ROOT_DIR, CGROUP_SLICE_DIR):
+        ctrls_file = f"{parent_dir}/cgroup.controllers"
+        sub_file = f"{parent_dir}/cgroup.subtree_control"
+        if os.path.isfile(ctrls_file) and os.path.isfile(sub_file):
+            try:
+                avail = set(open(ctrls_file, "r", encoding="utf-8").read().split())
+                enabled = set(open(sub_file, "r", encoding="utf-8").read().split())
+                for ctrl in ("cpu", "memory", "pids"):
+                    if ctrl in avail and ctrl not in enabled:
+                        try:
+                            with open(sub_file, "w", encoding="utf-8") as sf:
+                                sf.write(f"+{ctrl}\n")
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    return CGROUP_SLICE_DIR
+
+
+def cage_cgroup_path(cage_id: str) -> str:
+    cid = validate_cage_id(cage_id)
+    return f"{CGROUP_SLICE_DIR}/cage-{cid}"
+
+
+def read_cgroup_events(cg_dir: str) -> dict[str, int]:
+    out = {"populated": 0, "frozen": 0}
+    ev_path = f"{cg_dir}/cgroup.events"
+    if not os.path.isfile(ev_path):
+        return out
+    try:
+        with open(ev_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) == 2 and parts[0] in ("populated", "frozen"):
+                    out[parts[0]] = int(parts[1])
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def read_cgroup_cpu_stat(cg_dir: str) -> dict[str, int]:
+    out: dict[str, int] = {
+        "usage_usec": 0,
+        "user_usec": 0,
+        "system_usec": 0,
+    }
+    stat_path = f"{cg_dir}/cpu.stat"
+    if not os.path.isfile(stat_path):
+        return out
+    try:
+        with open(stat_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) == 2:
+                    try:
+                        out[parts[0]] = int(parts[1])
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def read_cgroup_pids(cg_dir: str) -> list[int]:
+    procs_path = f"{cg_dir}/cgroup.procs"
+    if not os.path.isfile(procs_path):
+        return []
+    pids: list[int] = []
+    try:
+        with open(procs_path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.isdigit():
+                    pids.append(int(s))
+    except OSError:
+        pass
+    return pids
+
+
+def _set_cgroup_freeze_and_wait(cg_dir: str, target_frozen: int, timeout_s: float = 5.0) -> float:
+    freeze_file = f"{cg_dir}/cgroup.freeze"
+    if not os.path.isfile(freeze_file):
+        raise RuntimeError(f"cgroup.freeze missing at {freeze_file}")
+
+    t0 = time.monotonic()
+    with open(freeze_file, "w", encoding="utf-8") as ff:
+        ff.write(f"{1 if target_frozen else 0}\n")
+
+    deadline = t0 + max(0.2, timeout_s)
+    while True:
+        events = read_cgroup_events(cg_dir)
+        # Note: an empty cgroup (populated == 0) immediately satisfies thaw or freeze transitions
+        if events["frozen"] == target_frozen or (events["populated"] == 0 and target_frozen == 0):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"timed out waiting for {cg_dir}/cgroup.events frozen={target_frozen} (got {events})"
+            )
+        time.sleep(0.001)
+
+    if target_frozen == 1:
+        # Synchronously flush per-CPU cgroup_rstat counters AFTER every task has scheduled off CPU
+        _ = read_cgroup_cpu_stat(cg_dir)
+
+    return round((time.monotonic() - t0) * 1000.0, 3)
+
+
+def _read_proc_stat_state_and_starttime(pid: int) -> tuple[str, int] | None:
+    try:
+        raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read().strip()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0 or rparen + 2 >= len(raw):
+        return None
+    fields = raw[rparen + 2 :].split()
+    # fields[0] is state (field 3), fields[19] is starttime (field 22)
+    if len(fields) < 20:
+        return None
+    try:
+        return fields[0], int(fields[19])
+    except ValueError:
+        return None
+
+
+def _is_anchor_alive(rec: CageContainerRecord) -> bool:
+    info = _read_proc_stat_state_and_starttime(rec.anchor_pid)
+    if info is None:
+        return False
+    state, starttime = info
+    if state in ("Z", "X"):
+        return False
+    return starttime == rec.anchor_starttime
+
+
+def _read_five_ns_links_and_inodes(pid: int) -> tuple[dict[str, str], dict[str, int]]:
+    links: dict[str, str] = {}
+    inodes: dict[str, int] = {}
+    for ns_name in FIVE_NS_NAMES:
+        ns_path = f"/proc/{pid}/ns/{ns_name}"
+        try:
+            link_txt = os.readlink(ns_path)
+            links[ns_name] = link_txt
+            m = re.search(r"\[(\d+)\]", link_txt)
+            if m:
+                inodes[ns_name] = int(m.group(1))
+            else:
+                inodes[ns_name] = int(os.stat(ns_path).st_ino)
+        except OSError:
+            links[ns_name] = ""
+            inodes[ns_name] = 0
+    return links, inodes
+
+
+def _cleanup_cgroup_processes_and_dir(cg_dir: str, anchor_pid: int | None = None) -> bool:
+    """Thaws (if frozen), terminates all processes inside `cg_dir`, reaps anchor, and removes `cg_dir`."""
+    was_frozen = False
+    if os.path.isdir(cg_dir):
+        ev = read_cgroup_events(cg_dir)
+        if ev.get("frozen", 0) == 1:
+            was_frozen = True
+            try:
+                _set_cgroup_freeze_and_wait(cg_dir, 0, timeout_s=2.0)
+            except Exception:
+                try:
+                    with open(f"{cg_dir}/cgroup.freeze", "w", encoding="utf-8") as ff:
+                        ff.write("0\n")
+                except OSError:
+                    pass
+
+        if anchor_pid and anchor_pid > 1:
+            try:
+                os.kill(anchor_pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+        # Brief grace window for pidns PID 1 SIGTERM handler to tear down pidns cleanly
+        grace_deadline = time.monotonic() + 0.25
+        while time.monotonic() < grace_deadline:
+            if anchor_pid and anchor_pid > 1:
+                try:
+                    os.waitpid(anchor_pid, os.WNOHANG)
+                except OSError:
+                    pass
+            if not read_cgroup_pids(cg_dir):
+                break
+            time.sleep(0.005)
+
+        # Force kill any survivors atomically via cgroup.kill (Linux 5.14+) + fallback per-PID SIGKILL
+        cg_kill_path = f"{cg_dir}/cgroup.kill"
+        for _ in range(3):
+            pids = read_cgroup_pids(cg_dir)
+            if not pids:
+                break
+            if os.path.isfile(cg_kill_path):
+                try:
+                    with open(cg_kill_path, "w", encoding="utf-8") as kf:
+                        kf.write("1\n")
+                except OSError:
+                    pass
+            for p in pids:
+                if p > 1:
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                    except OSError:
+                        pass
+            if anchor_pid and anchor_pid > 1:
+                try:
+                    os.waitpid(anchor_pid, os.WNOHANG)
+                except OSError:
+                    pass
+            time.sleep(0.01)
+
+        rm_deadline = time.monotonic() + 1.5
+        while os.path.isdir(cg_dir) and time.monotonic() < rm_deadline:
+            if anchor_pid and anchor_pid > 1:
+                try:
+                    os.waitpid(anchor_pid, os.WNOHANG)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(cg_dir)
+                break
+            except OSError:
+                time.sleep(0.01)
+
+    return was_frozen
+
+
+# =============================================================================
+# Seccomp-BPF (`AF_VSOCK` Lockdown) & Privilege Drop
+# =============================================================================
 
 
 class _SockFilter(ctypes.Structure):
@@ -249,6 +785,232 @@ def install_cage_seccomp_denying_vsock() -> None:
         raise OSError(err, f"prctl(PR_SET_SECCOMP) failed: {os.strerror(err)}")
 
 
+def _drop_to_cage_user() -> None:
+    os.setgroups([CAGE_GID])
+    os.setresgid(CAGE_GID, CAGE_GID, CAGE_GID)
+    os.setresuid(CAGE_UID, CAGE_UID, CAGE_UID)
+
+
+# =============================================================================
+# 5-Namespace Anchor Bootstrap (`--cage-bootstrap`) - Zero-CPU `pidns` PID 1
+# =============================================================================
+
+
+def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
+    """
+    Single-threaded helper spawned via `python3 -S /usr/local/bin/gulugulu-engined --cage-bootstrap <json>`:
+    1. Enters `<netns>` via `setns(CLONE_NEWNET)`;
+    2. Calls `unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID)` and `os.fork()`;
+    3. Parent places `child_pid` directly into `/sys/fs/cgroup/gulugulu.slice/cage-<id>/cgroup.procs`,
+       signals `cg_sync`, prints `{"anchor_pid": child_pid}` on stdout, and exits immediately (leaving
+       ZERO wrapper process in the cgroup);
+    4. Child (`pidns` PID 1) configures private `mntns` (`/proc`, `/tmp`, `/dev/shm`, `/etc/localtime`,
+       `/etc/timezone`, `/etc/machine-id`, `/etc/resolv.conf`, `/workspace`, `/home/cage`, sibling
+       `/data/cages/*` mask, `/usr/local/bin` RO), sets `utsns` hostname, drops to `cage` (`uid=1000`),
+       installs `AF_VSOCK` cBPF seccomp filter, notifies `ready_fd`, and sleeps in `signal.pause()`
+       reaping reparented orphans with 0.000% CPU overhead.
+    """
+    cfg = json.loads(raw_cfg)
+    cage_id: str = cfg["cage_id"]
+    netns: str = cfg["netns"]
+    timezone: str = cfg["timezone"]
+    hostname: str = cfg["hostname"]
+    cgroup_dir: str = cfg["cgroup_dir"]
+    ready_fd: int = int(cfg["ready_fd"])
+
+    cage_root = f"/data/cages/{cage_id}"
+    cage_home = f"{cage_root}/home"
+    machine_id_src = f"{cage_root}/machine-id"
+    timezone_src = f"{cage_root}/timezone"
+    resolv_src = f"{cage_root}/resolv.conf"
+    zoneinfo_src = f"{ZONEINFO_ROOT}/{timezone}"
+
+    run_cage_dir = f"/run/cages/{cage_id}"
+    mask_root = f"{run_cage_dir}/cages-mask"
+    mask_slot = f"{mask_root}/{cage_id}"
+    runtime_src = f"{run_cage_dir}/runtime"
+    workspace_src = f"{run_cage_dir}/workspace"
+
+    netns_path = f"/var/run/netns/{netns}"
+    ns_fd = os.open(netns_path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if _NS_LIBC.setns(ns_fd, CLONE_NEWNET) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"setns({netns}, CLONE_NEWNET) failed: {os.strerror(err)}")
+    finally:
+        os.close(ns_fd)
+
+    unshare_flags = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+    if _NS_LIBC.unshare(unshare_flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"unshare(mnt|uts|ipc|pid) failed: {os.strerror(err)}")
+
+    cg_sync_r, cg_sync_w = os.pipe()
+    child_pid = os.fork()
+    if child_pid > 0:
+        os.close(cg_sync_r)
+        os.close(ready_fd)
+        try:
+            with open(f"{cgroup_dir}/cgroup.procs", "w", encoding="utf-8") as cgf:
+                cgf.write(f"{child_pid}\n")
+            os.write(cg_sync_w, b"1")
+        except BaseException as exc:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            print(json.dumps({"ok": False, "error": f"cgroup_attach_failed:{exc}"}), flush=True)
+            os._exit(1)
+        finally:
+            os.close(cg_sync_w)
+
+        print(json.dumps({"ok": True, "anchor_pid": child_pid}), flush=True)
+        os._exit(0)
+
+    # Child process: PID 1 inside the newly created pidns!
+    os.close(cg_sync_w)
+    try:
+        devnull = os.open("/dev/null", os.O_RDWR)
+        for std_fd in (0, 1, 2):
+            if std_fd != ready_fd and std_fd != cg_sync_r:
+                os.dup2(devnull, std_fd)
+        if devnull > 2 and devnull != ready_fd and devnull != cg_sync_r:
+            os.close(devnull)
+        os.setsid()
+
+        sync_byte = os.read(cg_sync_r, 1)
+        os.close(cg_sync_r)
+        cg_sync_r = -1
+        if sync_byte != b"1":
+            raise RuntimeError("parent failed to attach anchor into cgroup.procs")
+
+        if os.getpid() != 1:
+            raise RuntimeError(f"expected pidns PID 1, got {os.getpid()}")
+
+        # 1. Isolate mount propagation & mount fresh /proc for this pidns
+        _checked_mount(b"none", b"/", MS_REC | MS_PRIVATE)
+        _checked_mount(b"proc", b"/proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, fstype=b"proc")
+
+        # 2. Isolated tmpfs /tmp and /dev/shm
+        _checked_mount(
+            b"tmpfs",
+            b"/tmp",
+            MS_NOSUID | MS_NODEV,
+            fstype=b"tmpfs",
+            data=b"mode=1777,size=128m",
+        )
+        _checked_mount(
+            b"tmpfs",
+            b"/dev/shm",
+            MS_NOSUID | MS_NODEV,
+            fstype=b"tmpfs",
+            data=b"mode=1777,size=128m",
+        )
+
+        # 3. Bind-mount per-cage /etc/{localtime,timezone,machine-id,resolv.conf} (remounted read-only)
+        for src_p, dst_p in (
+            (zoneinfo_src, "/etc/localtime"),
+            (timezone_src, "/etc/timezone"),
+            (machine_id_src, "/etc/machine-id"),
+            (resolv_src, "/etc/resolv.conf"),
+        ):
+            src_b = src_p.encode("utf-8")
+            dst_b = dst_p.encode("utf-8")
+            _checked_mount(src_b, dst_b, MS_BIND)
+            _checked_mount(src_b, dst_b, MS_BIND | MS_REMOUNT | MS_RDONLY)
+
+        # 4. Bind-mount per-cage runtime dir (/run/user/1000), empty /workspace, and /home/cage
+        if os.path.isdir("/run/user/1000"):
+            _checked_mount(runtime_src.encode("utf-8"), b"/run/user/1000", MS_BIND)
+        if os.path.isdir("/workspace"):
+            _checked_mount(workspace_src.encode("utf-8"), b"/workspace", MS_BIND)
+        if os.path.isdir("/home/cage"):
+            _checked_mount(cage_home.encode("utf-8"), b"/home/cage", MS_BIND)
+
+        # 5. Mask all sibling `/data/cages/*` directories so ONLY `/data/cages/<cage_id>` exists
+        _checked_mount(cage_root.encode("utf-8"), mask_slot.encode("utf-8"), MS_BIND)
+        _checked_mount(mask_root.encode("utf-8"), b"/data/cages", MS_BIND | MS_REC)
+
+        # 6. Mask privileged Root runtime/netns directories
+        for secret_dir in ("/run/cages", "/var/lib/cages", "/run/netns", "/etc/netns"):
+            if os.path.isdir(secret_dir) and os.path.isdir("/run/cages-empty"):
+                dst_b = secret_dir.encode("utf-8")
+                _checked_mount(b"/run/cages-empty", dst_b, MS_BIND)
+                _checked_mount(
+                    b"/run/cages-empty",
+                    dst_b,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                )
+
+        # 7. Share `/usr/local/bin` (`agy`, `node`, `npm`, `npx`) read-only
+        if os.path.isdir("/usr/local/bin"):
+            _checked_mount(b"/usr/local/bin", b"/usr/local/bin", MS_BIND)
+            _checked_mount(
+                b"/usr/local/bin",
+                b"/usr/local/bin",
+                MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
+            )
+
+        # 8. Lock isolated UTS hostname
+        host_b = hostname.encode("utf-8")
+        if _NS_LIBC.sethostname(host_b, len(host_b)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"sethostname({hostname!r}) failed: {os.strerror(err)}")
+
+        # 9. Set comm to `cage-anchor`, drop to `cage` (uid=1000, gid=1000), and lock seccomp AF_VSOCK
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(PR_SET_NAME, ctypes.c_char_p(b"cage-anchor"), 0, 0, 0)
+
+        _drop_to_cage_user()
+        os.chdir(cage_home)
+        install_cage_seccomp_denying_vsock()
+
+        # 10. Install explicit signal handlers (required for Linux pidns PID 1 SIGNAL_UNKILLABLE)
+        def _reap_orphans(_signum: int = 0, _frame: Any = None) -> None:
+            while True:
+                try:
+                    wpid, _ = os.waitpid(-1, os.WNOHANG)
+                    if wpid <= 0:
+                        break
+                except (ChildProcessError, OSError):
+                    break
+
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            os._exit(0)
+
+        signal.signal(signal.SIGCHLD, _reap_orphans)
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+        os.write(ready_fd, b'{"ok":true}\n')
+        os.close(ready_fd)
+        ready_fd = -1
+
+        # Zero-CPU idle loop: blocks inside kernel pause() until SIGCHLD or SIGTERM arrives
+        while True:
+            _reap_orphans()
+            signal.pause()
+    except BaseException as exc:
+        if cg_sync_r >= 0:
+            try:
+                os.close(cg_sync_r)
+            except OSError:
+                pass
+        if ready_fd >= 0:
+            try:
+                msg = json.dumps({"ok": False, "error": f"{type(exc).__name__}:{exc}"}) + "\n"
+                os.write(ready_fd, msg.encode("utf-8"))
+                os.close(ready_fd)
+            except OSError:
+                pass
+        os._exit(1)
+
+
+# =============================================================================
+# Subprocess Execution & Root PID 1 Orphan Reaper
+# =============================================================================
+
+
 def run_cmd(
     argv: list[str],
     *,
@@ -263,6 +1025,7 @@ def run_cmd(
     try:
         proc = subprocess.run(
             argv,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -286,7 +1049,7 @@ def _tracked_long_running_popens() -> list[subprocess.Popen[Any]]:
 
 
 def pid1_orphan_reaper_loop() -> None:
-    """Reaps reparented orphan zombies on PID 1 without racing active subprocess calls."""
+    """Reaps reparented orphan zombies on Root PID 1 without racing active subprocess calls."""
     while True:
         time.sleep(1.0)
         with _subproc_lock:
@@ -304,6 +1067,11 @@ def pid1_orphan_reaper_loop() -> None:
                         break
                 except (ChildProcessError, OSError):
                     break
+
+
+# =============================================================================
+# RootToVsockBridge & Per-Cage Network Layer (`netns` + `tun0` + `nftables`)
+# =============================================================================
 
 
 def _recv_exact(sock: socket.socket, count: int) -> bytes | None:
@@ -375,30 +1143,67 @@ class RootToVsockBridge:
 
     def __init__(self, cage_id: str, bridge_port: int, vsock_port: int) -> None:
         self.cage_id = cage_id
+        self.requested_bridge_port = bridge_port
         self.bridge_port = bridge_port
         self.vsock_port = vsock_port
         self._srv: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
         self._running = False
+        self._socks_lock = threading.Lock()
+        self._active_socks: set[socket.socket] = set()
 
     def start(self) -> None:
         if self._running:
             return
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.bridge_port))
+        # Always allocate a fresh kernel-assigned loopback port (0) so rapid destroy/recreate
+        # cycles can never race a prior bridge instance or TIME_WAIT socket.
+        srv.bind(("127.0.0.1", 0))
+        self.bridge_port = int(srv.getsockname()[1])
         srv.listen(128)
         self._srv = srv
         self._running = True
-        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
+        t = threading.Thread(target=self._accept_loop, args=(srv,), daemon=True)
+        self._accept_thread = t
+        t.start()
 
     def stop(self) -> None:
         self._running = False
-        if self._srv is not None:
+        srv = self._srv
+        self._srv = None
+        bound_port = self.bridge_port
+        if srv is not None:
             try:
-                self._srv.close()
+                srv.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._srv = None
+            # Poke loopback accept() in case the kernel did not wake the blocked accept4() thread on shutdown
+            if self._accept_thread is not None and self._accept_thread.is_alive() and bound_port > 0:
+                try:
+                    wake = socket.create_connection(("127.0.0.1", bound_port), timeout=0.05)
+                    wake.close()
+                except OSError:
+                    pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=0.3)
+            self._accept_thread = None
+        with self._socks_lock:
+            active = list(self._active_socks)
+            self._active_socks.clear()
+        for s in active:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def _accept_loop(self, srv: socket.socket) -> None:
         while self._running:
@@ -413,6 +1218,14 @@ class RootToVsockBridge:
 
     def _handle_client(self, client: socket.socket) -> None:
         vsock: socket.socket | None = None
+        with self._socks_lock:
+            if not self._running:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                return
+            self._active_socks.add(client)
         try:
             client.settimeout(5.0)
             greet_hdr = _recv_exact(client, 2)
@@ -427,6 +1240,8 @@ class RootToVsockBridge:
             host_ready = False
             try:
                 vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+                with self._socks_lock:
+                    self._active_socks.add(vsock)
                 vsock.settimeout(2.0)
                 vsock.connect((VMADDR_CID_HOST, self.vsock_port))
                 vsock.sendall(greet_bytes)
@@ -439,6 +1254,8 @@ class RootToVsockBridge:
 
             if not host_ready:
                 if vsock is not None:
+                    with self._socks_lock:
+                        self._active_socks.discard(vsock)
                     try:
                         vsock.close()
                     except OSError:
@@ -474,6 +1291,10 @@ class RootToVsockBridge:
             _pump(vsock, client)
             done_evt.wait(timeout=1.0)
         finally:
+            with self._socks_lock:
+                self._active_socks.discard(client)
+                if vsock is not None:
+                    self._active_socks.discard(vsock)
             try:
                 client.close()
             except OSError:
@@ -594,134 +1415,572 @@ def _terminate_popen(proc: subprocess.Popen[Any] | None, timeout_s: float = 1.0)
             pass
 
 
+def _allocate_or_resolve_network_slot_locked(spec: dict[str, Any]) -> dict[str, Any]:
+    """
+    Dynamically allocates a unique `/30` subnet (`198.18.<o2>.<o3+1/2>`), `bridge_port`, `netns`, and
+    `<=15`-char `temp_tun` for any arbitrary `cage_id` (while respecting explicit `CageProxyMultiplexer` fields).
+    """
+    cage_id = validate_cage_id(str(spec["cage_id"]))
+    vsock_port = int(spec["vsock_port"])
+
+    used_slots = {s for cid, s in _cage_net_slots.items() if cid != cage_id}
+    used_bridge_ports = {
+        b.bridge_port for cid, b in _cage_bridges.items() if cid != cage_id
+    }
+
+    if cage_id in _cage_net_slots:
+        slot_idx = _cage_net_slots[cage_id]
+    elif vsock_port >= 5101 and (vsock_port - 5101) not in used_slots:
+        slot_idx = vsock_port - 5101
+    else:
+        slot_idx = 0
+        while slot_idx in used_slots or (10801 + slot_idx) in used_bridge_ports:
+            slot_idx += 1
+
+    base = slot_idx * 4
+    octet2 = (base >> 8) & 0xFF
+    octet3 = base & 0xFF
+    default_gw = f"198.18.{octet2}.{octet3 + 1}"
+    default_tun = f"198.18.{octet2}.{octet3 + 2}"
+
+    netns = str(spec.get("netns") or "").strip() or _make_unique_netns_name(cage_id)
+    # Prevent accidental netns name collision across distinct long cage_ids
+    existing_owner = _netns_to_cage_id.get(netns)
+    if existing_owner and existing_owner != cage_id:
+        netns = _make_unique_netns_name(cage_id)
+
+    raw_temp_tun = str(spec.get("temp_tun") or "").strip()
+    if not raw_temp_tun or len(raw_temp_tun) > 15 or raw_temp_tun == "tun0":
+        temp_tun = _make_unique_temp_tun_name(cage_id, slot_idx)
+    elif cage_id not in ("cage-a", "cage-b"):
+        # Ensure dynamic cages never collide on a truncated 10-char prefix temp_tun
+        temp_tun = _make_unique_temp_tun_name(cage_id, slot_idx)
+    else:
+        temp_tun = raw_temp_tun
+
+    gateway_ipv4 = str(spec.get("gateway_ipv4") or "").strip() or default_gw
+    tun_ipv4 = str(spec.get("tun_ipv4") or "").strip() or default_tun
+    tun_cidr = str(spec.get("tun_cidr") or "").strip() or f"{tun_ipv4}/30"
+
+    req_bridge_port = int(spec.get("bridge_port") or (10801 + slot_idx))
+    if req_bridge_port in used_bridge_ports:
+        req_bridge_port = 10801 + slot_idx
+        while req_bridge_port in used_bridge_ports:
+            req_bridge_port += 1
+
+    _cage_net_slots[cage_id] = slot_idx
+    return {
+        "cage_id": cage_id,
+        "slot_index": slot_idx,
+        "netns": netns,
+        "temp_tun": temp_tun,
+        "gateway_ipv4": gateway_ipv4,
+        "tun_ipv4": tun_ipv4,
+        "tun_cidr": tun_cidr,
+        "bridge_port": req_bridge_port,
+        "vsock_port": vsock_port,
+    }
+
+
+def _provision_cage_netns_locked(
+    net_cfg: dict[str, Any],
+    *,
+    timezone: str | None = None,
+) -> tuple[dict[str, str], subprocess.Popen[Any], list[str], list[str], bool]:
+    """Sets up `RootToVsockBridge` + `hev-socks5-tunnel` + `netns` + `tun0` + `lo` + `nftables` for one cage."""
+    run_cmd(["modprobe", "-a", *NFT_MODULES], check=False)
+    os.makedirs("/run/cages", exist_ok=True)
+    os.makedirs("/etc/netns", exist_ok=True)
+
+    cage_id = net_cfg["cage_id"]
+    netns = net_cfg["netns"]
+    temp_tun = net_cfg["temp_tun"]
+    tun_cidr = net_cfg["tun_cidr"]
+    gateway_ipv4 = net_cfg["gateway_ipv4"]
+    bridge_port = int(net_cfg["bridge_port"])
+    vsock_port = int(net_cfg["vsock_port"])
+
+    old_tunnel = _cage_tunnels.pop(cage_id, None)
+    if old_tunnel is not None:
+        _terminate_popen(old_tunnel, timeout_s=1.0)
+
+    old_bridge = _cage_bridges.get(cage_id)
+    if old_bridge is not None and old_bridge.vsock_port != vsock_port:
+        old_bridge.stop()
+        _cage_bridges.pop(cage_id, None)
+
+    if cage_id not in _cage_bridges:
+        bridge = RootToVsockBridge(cage_id, bridge_port, vsock_port)
+        bridge.start()
+        _cage_bridges[cage_id] = bridge
+    active_bridge_port = _cage_bridges[cage_id].bridge_port
+    net_cfg["bridge_port"] = active_bridge_port
+
+    prev_netns = _cage_id_to_netns.get(cage_id)
+    if prev_netns and prev_netns != netns:
+        run_cmd(["ip", "netns", "del", prev_netns], check=False)
+        _netns_to_cage_id.pop(prev_netns, None)
+
+    pstate = ensure_cage_persistent_state(
+        cage_id,
+        timezone=timezone,
+        gateway_ipv4=gateway_ipv4,
+    )
+    cage_dir = pstate["run_cage_dir"]
+    _netns_to_cage_id[netns] = cage_id
+    _cage_id_to_netns[cage_id] = netns
+
+    run_cmd(["ip", "netns", "del", netns], check=False)
+    run_cmd(["ip", "link", "del", temp_tun], check=False)
+    run_cmd(["ip", "netns", "add", netns])
+
+    ns_etc = f"/etc/netns/{netns}"
+    os.makedirs(ns_etc, exist_ok=True)
+    shutil.copy2(pstate["resolv_path"], f"{ns_etc}/resolv.conf")
+
+    hev_conf_path = f"{cage_dir}/hev.yml"
+    hev_log_path = f"{cage_dir}/hev.log"
+    with open(hev_conf_path, "w", encoding="utf-8") as hf:
+        hf.write(build_hev_tunnel_conf(temp_tun, active_bridge_port, hev_log_path))
+
+    hev_proc = subprocess.Popen(
+        ["/usr/local/bin/hev-socks5-tunnel", hev_conf_path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _cage_tunnels[cage_id] = hev_proc
+
+    deadline = time.monotonic() + 3.0
+    while True:
+        flags_path = f"/sys/class/net/{temp_tun}/flags"
+        if os.path.exists(flags_path):
+            try:
+                with open(flags_path, "r", encoding="utf-8") as ff:
+                    flags_val = int(ff.read().strip(), 16)
+                if (flags_val & 0x1) != 0:
+                    break
+            except (OSError, ValueError):
+                pass
+        if hev_proc.poll() is not None:
+            err_txt = ""
+            try:
+                with open(hev_log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    err_txt = lf.read()
+            except OSError:
+                pass
+            raise RuntimeError(f"hev-socks5-tunnel for {cage_id} exited early: {err_txt}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {temp_tun} interface UP")
+        time.sleep(0.01)
+
+    run_cmd(["ip", "link", "set", temp_tun, "netns", netns])
+    run_cmd(["ip", "-n", netns, "link", "set", "lo", "up"])
+    run_cmd(["ip", "-n", netns, "link", "set", temp_tun, "name", "tun0"])
+    run_cmd(["ip", "-n", netns, "link", "set", "tun0", "mtu", "1500"])
+    run_cmd(["ip", "-n", netns, "addr", "add", tun_cidr, "dev", "tun0"])
+    run_cmd(["ip", "-n", netns, "link", "set", "tun0", "up"])
+    run_cmd(["ip", "-n", netns, "route", "replace", "default", "via", gateway_ipv4, "dev", "tun0"])
+
+    nft_conf_path = f"{cage_dir}/nftables.conf"
+    with open(nft_conf_path, "w", encoding="utf-8") as nf:
+        nf.write(build_cage_nftables_conf(gateway_ipv4))
+    run_cmd(["ip", "netns", "exec", netns, "nft", "-f", nft_conf_path])
+
+    ifaces_out = run_cmd(["ip", "-n", netns, "-o", "link", "show"]).stdout
+    ifaces = sorted(
+        line.split(":", 2)[1].strip().split("@")[0]
+        for line in ifaces_out.splitlines()
+        if ":" in line
+    )
+    routes = [
+        line.strip()
+        for line in run_cmd(["ip", "-n", netns, "route", "show"]).stdout.splitlines()
+        if line.strip()
+    ]
+    nft_ruleset = run_cmd(["ip", "netns", "exec", netns, "nft", "list", "ruleset"]).stdout
+    nft_loaded = "table inet cage_guard" in nft_ruleset
+
+    return pstate, hev_proc, ifaces, routes, nft_loaded
+
+
+def _teardown_single_cage_netns_locked(cage_id: str) -> bool:
+    old_tunnel = _cage_tunnels.pop(cage_id, None)
+    if old_tunnel is not None:
+        _terminate_popen(old_tunnel, timeout_s=1.0)
+
+    old_bridge = _cage_bridges.pop(cage_id, None)
+    if old_bridge is not None:
+        old_bridge.stop()
+
+    netns = _cage_id_to_netns.pop(cage_id, None)
+    if netns:
+        _netns_to_cage_id.pop(netns, None)
+        run_cmd(["ip", "netns", "del", netns], check=False)
+        shutil.rmtree(f"/etc/netns/{netns}", ignore_errors=True)
+
+    _cage_net_slots.pop(cage_id, None)
+    shutil.rmtree(f"/run/cages/{cage_id}", ignore_errors=True)
+    return not (netns and os.path.exists(f"/var/run/netns/{netns}"))
+
+
+# =============================================================================
+# Step 2.2: Dynamic 5-Namespace Container Orchestration & `cgroup.freeze` APIs
+# =============================================================================
+
+
+def _build_container_status_locked(cage_id: str) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    cg_dir = cage_cgroup_path(cid)
+    cage_root = f"/data/cages/{cid}"
+    data_persisted = os.path.isdir(cage_root)
+
+    root_ns_links, root_ns_inodes = _read_five_ns_links_and_inodes(1)
+
+    rec = _cage_containers.get(cid)
+    running = bool(rec is not None and _is_anchor_alive(rec))
+    if rec is not None and not running:
+        _cage_containers.pop(cid, None)
+        rec = None
+
+    events = read_cgroup_events(cg_dir) if os.path.isdir(cg_dir) else {"populated": 0, "frozen": 0}
+    cpu_stat = read_cgroup_cpu_stat(cg_dir) if os.path.isdir(cg_dir) else {
+        "usage_usec": 0,
+        "user_usec": 0,
+        "system_usec": 0,
+    }
+    cg_pids = read_cgroup_pids(cg_dir) if os.path.isdir(cg_dir) else []
+
+    if running and rec is not None:
+        ns_links, ns_inodes = _read_five_ns_links_and_inodes(rec.anchor_pid)
+        tunnel_proc = _cage_tunnels.get(cid)
+        tunnel_pid = tunnel_proc.pid if (tunnel_proc is not None and tunnel_proc.poll() is None) else None
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "running": True,
+            "data_persisted": data_persisted,
+            "anchor_pid": rec.anchor_pid,
+            "cgroup_path": rec.cgroup_path,
+            "frozen": int(events.get("frozen", 0)),
+            "is_frozen": bool(events.get("frozen", 0) == 1),
+            "populated": int(events.get("populated", 0)),
+            "namespaces": ns_links,
+            "namespace_inodes": ns_inodes,
+            "root_namespaces": root_ns_links,
+            "root_namespace_inodes": root_ns_inodes,
+            "cpu_stat": {
+                "usage_usec": int(cpu_stat.get("usage_usec", 0)),
+                "user_usec": int(cpu_stat.get("user_usec", 0)),
+                "system_usec": int(cpu_stat.get("system_usec", 0)),
+            },
+            "usage_usec": int(cpu_stat.get("usage_usec", 0)),
+            "process_count": len(cg_pids),
+            "cgroup_pids": cg_pids,
+            "machine_id": rec.machine_id,
+            "timezone": rec.timezone,
+            "locale": rec.locale,
+            "hostname": rec.hostname,
+            "home_dir": rec.home_dir,
+            "netns": rec.netns,
+            "tun_ipv4": rec.tun_ipv4,
+            "gateway_ipv4": rec.gateway_ipv4,
+            "vsock_port": rec.vsock_port,
+            "tunnel_pid": tunnel_pid,
+            "ifaces": rec.ifaces,
+            "routes": rec.routes,
+            "nft_loaded": rec.nft_loaded,
+        }
+
+    persisted_mid: str | None = None
+    persisted_tz: str | None = None
+    if data_persisted:
+        try:
+            persisted_mid = open(f"{cage_root}/machine-id", "r", encoding="utf-8").read().strip()
+        except OSError:
+            persisted_mid = None
+        try:
+            persisted_tz = open(f"{cage_root}/timezone", "r", encoding="utf-8").read().strip()
+        except OSError:
+            persisted_tz = None
+
+    return {
+        "ok": True,
+        "cage_id": cid,
+        "running": False,
+        "data_persisted": data_persisted,
+        "anchor_pid": None,
+        "cgroup_path": cg_dir,
+        "frozen": 0,
+        "is_frozen": False,
+        "populated": 0,
+        "namespaces": {},
+        "namespace_inodes": {},
+        "root_namespaces": root_ns_links,
+        "root_namespace_inodes": root_ns_inodes,
+        "cpu_stat": {
+            "usage_usec": 0,
+            "user_usec": 0,
+            "system_usec": 0,
+        },
+        "usage_usec": 0,
+        "process_count": 0,
+        "cgroup_pids": [],
+        "machine_id": persisted_mid,
+        "timezone": persisted_tz,
+        "locale": None,
+        "hostname": None,
+        "home_dir": f"{cage_root}/home" if data_persisted else None,
+        "netns": _cage_id_to_netns.get(cid),
+        "tun_ipv4": None,
+        "gateway_ipv4": None,
+        "vsock_port": None,
+        "tunnel_pid": None,
+        "ifaces": [],
+        "routes": [],
+        "nft_loaded": False,
+    }
+
+
+def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    cage_id = validate_cage_id(str(spec["cage_id"]))
+    if "vsock_port" not in spec or spec["vsock_port"] is None:
+        raise ValueError("missing required integer 'vsock_port' for cage_start_container")
+
+    timezone = validate_iana_timezone(spec.get("timezone"))
+    raw_locale = spec.get("locale") or spec.get("lang")
+    locale = normalize_posix_utf8_locale(str(raw_locale) if raw_locale is not None else None)
+    hostname = sanitize_cage_hostname(cage_id, spec.get("hostname"))
+
+    with _cage_lock:
+        ensure_cgroup_v2_slice()
+        cg_dir = cage_cgroup_path(cage_id)
+
+        # Cleanly tear down any prior active container instance for this cage_id while keeping /data/cages/<id>
+        prev = _cage_containers.pop(cage_id, None)
+        if prev is not None or os.path.isdir(cg_dir):
+            _cleanup_cgroup_processes_and_dir(cg_dir, prev.anchor_pid if prev else None)
+
+        net_cfg = _allocate_or_resolve_network_slot_locked(spec)
+        pstate, _hev_proc, ifaces, routes, nft_loaded = _provision_cage_netns_locked(
+            net_cfg,
+            timezone=timezone,
+        )
+
+        os.makedirs(cg_dir, exist_ok=True)
+
+        ready_r, ready_w = os.pipe()
+        boot_payload = json.dumps(
+            {
+                "cage_id": cage_id,
+                "netns": net_cfg["netns"],
+                "timezone": timezone,
+                "hostname": hostname,
+                "cgroup_dir": cg_dir,
+                "ready_fd": ready_w,
+            }
+        )
+        anchor_env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": pstate["home_dir"],
+            "USER": CAGE_USER,
+            "LOGNAME": CAGE_USER,
+            "SHELL": "/bin/bash",
+            "TERM": "xterm-256color",
+            "LANG": locale,
+            "LC_ALL": locale,
+            "TZ": timezone,
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+        }
+
+        try:
+            with _subproc_lock:
+                global _active_short_subprocs
+                _active_short_subprocs += 1
+            try:
+                boot_proc = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        "-S",
+                        "/usr/local/bin/gulugulu-engined",
+                        "--cage-bootstrap",
+                    ],
+                    input=boot_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    env=anchor_env,
+                    pass_fds=(ready_w,),
+                    check=False,
+                )
+            finally:
+                with _subproc_lock:
+                    _active_short_subprocs -= 1
+        finally:
+            os.close(ready_w)
+
+        ready_buf = bytearray()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                rem = max(0.05, deadline - time.monotonic())
+                rlist, _, _ = select.select([ready_r], [], [], rem)
+                if not rlist:
+                    break
+                chunk = os.read(ready_r, 4096)
+                if not chunk:
+                    break
+                ready_buf.extend(chunk)
+                if b"\n" in ready_buf:
+                    break
+        finally:
+            os.close(ready_r)
+
+        if boot_proc.returncode != 0:
+            _cleanup_cgroup_processes_and_dir(cg_dir, None)
+            _teardown_single_cage_netns_locked(cage_id)
+            raise RuntimeError(
+                f"cage bootstrap failed (rc={boot_proc.returncode}): {(boot_proc.stderr or boot_proc.stdout).strip()}"
+            )
+
+        boot_info = json.loads((boot_proc.stdout or "{}").strip() or "{}")
+        if not boot_info.get("ok") or not boot_info.get("anchor_pid"):
+            _cleanup_cgroup_processes_and_dir(cg_dir, None)
+            _teardown_single_cage_netns_locked(cage_id)
+            raise RuntimeError(f"invalid cage bootstrap output: {boot_proc.stdout!r}")
+
+        anchor_pid = int(boot_info["anchor_pid"])
+        ready_line = ready_buf.decode("utf-8", "replace").strip()
+        ready_obj = json.loads(ready_line) if ready_line else {"ok": False, "error": "empty_ready_pipe"}
+        if not ready_obj.get("ok"):
+            _cleanup_cgroup_processes_and_dir(cg_dir, anchor_pid)
+            _teardown_single_cage_netns_locked(cage_id)
+            raise RuntimeError(f"5-NS anchor initialization failed: {ready_obj.get('error')}")
+
+        stat_info = _read_proc_stat_state_and_starttime(anchor_pid)
+        if stat_info is None or stat_info[0] in ("Z", "X"):
+            _cleanup_cgroup_processes_and_dir(cg_dir, anchor_pid)
+            _teardown_single_cage_netns_locked(cage_id)
+            raise RuntimeError(f"5-NS anchor PID {anchor_pid} exited prematurely")
+
+        rec = CageContainerRecord(
+            cage_id=cage_id,
+            slot_index=net_cfg["slot_index"],
+            netns=net_cfg["netns"],
+            temp_tun=net_cfg["temp_tun"],
+            tun_ipv4=net_cfg["tun_ipv4"],
+            tun_cidr=net_cfg["tun_cidr"],
+            gateway_ipv4=net_cfg["gateway_ipv4"],
+            bridge_port=int(net_cfg["bridge_port"]),
+            vsock_port=int(net_cfg["vsock_port"]),
+            timezone=timezone,
+            locale=locale,
+            hostname=hostname,
+            machine_id=pstate["machine_id"],
+            home_dir=pstate["home_dir"],
+            cgroup_path=cg_dir,
+            anchor_pid=anchor_pid,
+            anchor_starttime=stat_info[1],
+            ifaces=ifaces,
+            routes=routes,
+            nft_loaded=nft_loaded,
+            started_at_monotonic=time.monotonic(),
+        )
+        _cage_containers[cage_id] = rec
+
+        status = _build_container_status_locked(cage_id)
+        status["start_elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        return status
+
+
+def freeze_cage_container(cage_id: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    with _cage_lock:
+        rec = _cage_containers.get(cid)
+        if rec is None or not _is_anchor_alive(rec):
+            _cage_containers.pop(cid, None)
+            return {"ok": False, "cage_id": cid, "running": False, "error": f"container_not_running:{cid}"}
+
+        elapsed_ms = _set_cgroup_freeze_and_wait(rec.cgroup_path, 1, timeout_s=timeout_s)
+        status = _build_container_status_locked(cid)
+        status["freeze_elapsed_ms"] = elapsed_ms
+        return status
+
+
+def thaw_cage_container(cage_id: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    with _cage_lock:
+        rec = _cage_containers.get(cid)
+        if rec is None or not _is_anchor_alive(rec):
+            _cage_containers.pop(cid, None)
+            return {"ok": False, "cage_id": cid, "running": False, "error": f"container_not_running:{cid}"}
+
+        elapsed_ms = _set_cgroup_freeze_and_wait(rec.cgroup_path, 0, timeout_s=timeout_s)
+        status = _build_container_status_locked(cid)
+        status["thaw_elapsed_ms"] = elapsed_ms
+        return status
+
+
+def get_cage_container_status(cage_id: str | None = None) -> dict[str, Any]:
+    with _cage_lock:
+        if cage_id is not None and str(cage_id).strip():
+            return _build_container_status_locked(str(cage_id).strip())
+        all_ids = sorted(_cage_containers.keys())
+        return {
+            "ok": True,
+            "containers": [_build_container_status_locked(cid) for cid in all_ids],
+        }
+
+
+def destroy_cage_container(cage_id: str, *, purge_data: bool = False) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    with _cage_lock:
+        rec = _cage_containers.pop(cid, None)
+        cg_dir = rec.cgroup_path if rec is not None else cage_cgroup_path(cid)
+        was_frozen = _cleanup_cgroup_processes_and_dir(cg_dir, rec.anchor_pid if rec else None)
+        netns_removed = _teardown_single_cage_netns_locked(cid)
+
+        cage_root = f"/data/cages/{cid}"
+        if purge_data:
+            shutil.rmtree(cage_root, ignore_errors=True)
+
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "destroyed": True,
+            "was_frozen": was_frozen,
+            "purged_data": bool(purge_data),
+            "data_preserved": (not purge_data) and os.path.isdir(cage_root),
+            "cgroup_removed": not os.path.exists(cg_dir),
+            "netns_removed": netns_removed,
+        }
+
+
+# =============================================================================
+# Legacy / Batch `setup_cages` & `teardown_cages` (Step 1.2 & Step 2.1 Compatible)
+# =============================================================================
+
+
 def setup_cages(specs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     target_specs = specs if specs else DEFAULT_CAGES
     with _cage_lock:
-        # Lazily load nftables modules so idle boot footprint stays ultra-low (~200 MB)
-        run_cmd(["modprobe", "-a", *NFT_MODULES], check=False)
-        os.makedirs("/run/cages", exist_ok=True)
-        os.makedirs("/etc/netns", exist_ok=True)
-
         cage_statuses: list[dict[str, Any]] = []
-
         for spec in target_specs:
-            cage_id = str(spec["cage_id"])
-            netns = str(spec["netns"])
-            temp_tun = str(spec.get("temp_tun", f"tun-{cage_id[:10]}"))
-            tun_cidr = str(spec["tun_cidr"])
-            tun_ipv4 = str(spec["tun_ipv4"])
-            gateway_ipv4 = str(spec["gateway_ipv4"])
-            bridge_port = int(spec["bridge_port"])
-            vsock_port = int(spec["vsock_port"])
-
-            old_tunnel = _cage_tunnels.pop(cage_id, None)
-            if old_tunnel is not None:
-                _terminate_popen(old_tunnel, timeout_s=1.0)
-
-            old_bridge = _cage_bridges.get(cage_id)
-            if old_bridge is not None and (
-                old_bridge.bridge_port != bridge_port or old_bridge.vsock_port != vsock_port
-            ):
-                old_bridge.stop()
-                _cage_bridges.pop(cage_id, None)
-
-            if cage_id not in _cage_bridges:
-                bridge = RootToVsockBridge(cage_id, bridge_port, vsock_port)
-                bridge.start()
-                _cage_bridges[cage_id] = bridge
-
-            cage_dir = f"/run/cages/{cage_id}"
-            os.makedirs(cage_dir, exist_ok=True)
-            cage_home = ensure_cage_home_dirs(cage_id)
-            _netns_to_cage_id[netns] = cage_id
-            _cage_id_to_netns[cage_id] = netns
-
-            run_cmd(["ip", "netns", "del", netns], check=False)
-            run_cmd(["ip", "link", "del", temp_tun], check=False)
-            run_cmd(["ip", "netns", "add", netns])
-
-            ns_etc = f"/etc/netns/{netns}"
-            os.makedirs(ns_etc, exist_ok=True)
-            with open(f"{ns_etc}/resolv.conf", "w", encoding="utf-8") as rf:
-                rf.write(f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n")
-
-            hev_conf_path = f"{cage_dir}/hev.yml"
-            hev_log_path = f"{cage_dir}/hev.log"
-            with open(hev_conf_path, "w", encoding="utf-8") as hf:
-                hf.write(build_hev_tunnel_conf(temp_tun, bridge_port, hev_log_path))
-
-            hev_proc = subprocess.Popen(
-                ["/usr/local/bin/hev-socks5-tunnel", hev_conf_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            _cage_tunnels[cage_id] = hev_proc
-
-            deadline = time.monotonic() + 3.0
-            while True:
-                flags_path = f"/sys/class/net/{temp_tun}/flags"
-                if os.path.exists(flags_path):
-                    try:
-                        with open(flags_path, "r", encoding="utf-8") as ff:
-                            flags_val = int(ff.read().strip(), 16)
-                        if (flags_val & 0x1) != 0:
-                            break
-                    except (OSError, ValueError):
-                        pass
-                if hev_proc.poll() is not None:
-                    err_txt = ""
-                    try:
-                        with open(hev_log_path, "r", encoding="utf-8", errors="replace") as lf:
-                            err_txt = lf.read()
-                    except OSError:
-                        pass
-                    raise RuntimeError(
-                        f"hev-socks5-tunnel for {cage_id} exited early: {err_txt}"
-                    )
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"timed out waiting for {temp_tun} interface UP")
-                time.sleep(0.01)
-
-            run_cmd(["ip", "link", "set", temp_tun, "netns", netns])
-            run_cmd(["ip", "-n", netns, "link", "set", "lo", "up"])
-            run_cmd(["ip", "-n", netns, "link", "set", temp_tun, "name", "tun0"])
-            run_cmd(["ip", "-n", netns, "link", "set", "tun0", "mtu", "1500"])
-            run_cmd(["ip", "-n", netns, "addr", "add", tun_cidr, "dev", "tun0"])
-            run_cmd(["ip", "-n", netns, "link", "set", "tun0", "up"])
-            run_cmd(
-                ["ip", "-n", netns, "route", "replace", "default", "via", gateway_ipv4, "dev", "tun0"]
-            )
-
-            nft_conf_path = f"{cage_dir}/nftables.conf"
-            with open(nft_conf_path, "w", encoding="utf-8") as nf:
-                nf.write(build_cage_nftables_conf(gateway_ipv4))
-            run_cmd(["ip", "netns", "exec", netns, "nft", "-f", nft_conf_path])
-
-            ifaces_out = run_cmd(["ip", "-n", netns, "-o", "link", "show"]).stdout
-            ifaces = [
-                line.split(":", 2)[1].strip().split("@")[0]
-                for line in ifaces_out.splitlines()
-                if ":" in line
-            ]
-            routes = [
-                line.strip()
-                for line in run_cmd(["ip", "-n", netns, "route", "show"]).stdout.splitlines()
-                if line.strip()
-            ]
-            nft_ruleset = run_cmd(["ip", "netns", "exec", netns, "nft", "list", "ruleset"]).stdout
-
+            net_cfg = _allocate_or_resolve_network_slot_locked(spec)
+            pstate, hev_proc, ifaces, routes, nft_loaded = _provision_cage_netns_locked(net_cfg)
             cage_statuses.append(
                 {
-                    "cage_id": cage_id,
-                    "netns": netns,
-                    "tun_ipv4": tun_ipv4,
-                    "gateway_ipv4": gateway_ipv4,
-                    "vsock_port": vsock_port,
+                    "cage_id": net_cfg["cage_id"],
+                    "netns": net_cfg["netns"],
+                    "tun_ipv4": net_cfg["tun_ipv4"],
+                    "gateway_ipv4": net_cfg["gateway_ipv4"],
+                    "vsock_port": net_cfg["vsock_port"],
                     "tunnel_pid": hev_proc.pid,
-                    "ifaces": sorted(ifaces),
+                    "ifaces": ifaces,
                     "routes": routes,
-                    "nft_loaded": "table inet cage_guard" in nft_ruleset,
-                    "home_dir": cage_home,
+                    "nft_loaded": nft_loaded,
+                    "home_dir": pstate["home_dir"],
                 }
             )
 
@@ -741,6 +2000,14 @@ def setup_cages(specs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
 
 def teardown_cages() -> dict[str, Any]:
     with _cage_lock:
+        for cid, rec in list(_cage_containers.items()):
+            _cleanup_cgroup_processes_and_dir(rec.cgroup_path, rec.anchor_pid)
+            _cage_containers.pop(cid, None)
+        if os.path.isdir(CGROUP_SLICE_DIR):
+            for entry in sorted(os.listdir(CGROUP_SLICE_DIR)):
+                sub_cg = os.path.join(CGROUP_SLICE_DIR, entry)
+                if os.path.isdir(sub_cg):
+                    _cleanup_cgroup_processes_and_dir(sub_cg, None)
         for cid, popen in list(_cage_tunnels.items()):
             _terminate_popen(popen, timeout_s=1.0)
             _cage_tunnels.pop(cid, None)
@@ -750,9 +2017,15 @@ def teardown_cages() -> dict[str, Any]:
         if os.path.isdir("/var/run/netns"):
             for ns_name in sorted(os.listdir("/var/run/netns")):
                 run_cmd(["ip", "netns", "del", ns_name], check=False)
+        _cage_net_slots.clear()
         _netns_to_cage_id.clear()
         _cage_id_to_netns.clear()
     return {"ok": True}
+
+
+# =============================================================================
+# `exec_in_cage` (5-Namespace Anchor `setns` + `cgroup v2` Primary Path) & Probes
+# =============================================================================
 
 
 def probe_root_zero_network(targets: list[str]) -> dict[str, Any]:
@@ -819,18 +2092,130 @@ def exec_in_cage(
     if not argv:
         return {"ok": False, "error": "empty_argv"}
 
-    resolved_cage_id = (cage_id or "").strip() or _netns_to_cage_id.get(netns)
+    cleaned_cid = (cage_id or "").strip()
+    cleaned_netns = (netns or "").strip()
+
+    with _cage_lock:
+        resolved_cage_id = cleaned_cid or _netns_to_cage_id.get(cleaned_netns)
+        if not cleaned_netns and resolved_cage_id:
+            cleaned_netns = _cage_id_to_netns.get(resolved_cage_id, "")
+        active_rec = _cage_containers.get(resolved_cage_id) if resolved_cage_id else None
+        if active_rec is not None and not _is_anchor_alive(active_rec):
+            if resolved_cage_id:
+                _cage_containers.pop(resolved_cage_id, None)
+            active_rec = None
+
+    run_as_root = as_user == "root"
+
+    # Primary Step 2.2 Path: Enter all 5 active namespaces (net+mnt+uts+ipc+pid) + dedicated cgroup v2
+    if active_rec is not None:
+        cg_events = read_cgroup_events(active_rec.cgroup_path)
+        if cg_events.get("frozen", 0) == 1:
+            return {
+                "ok": False,
+                "cage_id": active_rec.cage_id,
+                "netns": active_rec.netns,
+                "error": f"cage_frozen:{active_rec.cage_id}",
+            }
+
+        default_home = "/root" if run_as_root else active_rec.home_dir
+        child_env: dict[str, str] = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            if run_as_root
+            else "/usr/local/bin:/usr/bin:/bin",
+            "HOME": default_home,
+            "USER": "root" if run_as_root else CAGE_USER,
+            "LOGNAME": "root" if run_as_root else CAGE_USER,
+            "SHELL": "/bin/bash",
+            "LANG": active_rec.locale,
+            "LC_ALL": active_rec.locale,
+            "TZ": active_rec.timezone,
+            "TERM": "xterm-256color",
+        }
+        if not run_as_root:
+            child_env["XDG_RUNTIME_DIR"] = "/run/user/1000"
+        if env_overrides:
+            for k, v in env_overrides.items():
+                key_s = str(k)
+                val_s = str(v)
+                if key_s == "TZ" and val_s == "__UNSET__":
+                    child_env.pop("TZ", None)
+                else:
+                    child_env[key_s] = val_s
+
+        target_cwd = (cwd or "").strip() or child_env.get("HOME", default_home)
+        nsenter_bin = shutil.which("nsenter") or "/usr/bin/nsenter"
+        nsenter_argv = [
+            nsenter_bin,
+            f"--target={active_rec.anchor_pid}",
+            "--net",
+            "--mount",
+            "--uts",
+            "--ipc",
+            "--pid",
+            "--join-cgroup",
+            "--root",
+            f"--wdns={target_cwd}",
+            f"--setuid={0 if run_as_root else CAGE_UID}",
+            f"--setgid={0 if run_as_root else CAGE_GID}",
+            "--",
+            *argv,
+        ]
+        cg_procs_file = f"{active_rec.cgroup_path}/cgroup.procs"
+
+        def _enter_container_cgroup_and_seccomp() -> None:
+            with open(cg_procs_file, "w", encoding="utf-8") as cgf:
+                cgf.write(f"{os.getpid()}\n")
+            install_cage_seccomp_denying_vsock()
+
+        t0 = time.monotonic()
+        try:
+            proc = run_cmd(
+                nsenter_argv,
+                timeout_s=timeout_s,
+                check=False,
+                preexec_fn=_enter_container_cgroup_and_seccomp,
+                env=child_env,
+            )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return {
+                "ok": True,
+                "cage_id": active_rec.cage_id,
+                "netns": active_rec.netns,
+                "entered_anchor_pid": active_rec.anchor_pid,
+                "cgroup_path": active_rec.cgroup_path,
+                "in_five_namespaces": True,
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "elapsed_ms": round(elapsed_ms, 2),
+            }
+        except subprocess.TimeoutExpired as exc:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return {
+                "ok": True,
+                "cage_id": active_rec.cage_id,
+                "netns": active_rec.netns,
+                "entered_anchor_pid": active_rec.anchor_pid,
+                "cgroup_path": active_rec.cgroup_path,
+                "in_five_namespaces": True,
+                "exit_code": 124,
+                "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+                "stderr": f"timeout_after_{timeout_s}s",
+                "elapsed_ms": round(elapsed_ms, 2),
+            }
+
+    # Legacy Fallback Path (`cage.setup_netns` netns-only mode used by Step 1.2 & Step 2.1)
     cage_home = "/home/cage"
     if resolved_cage_id:
         cage_home = ensure_cage_home_dirs(resolved_cage_id)
 
-    netns_path = f"/var/run/netns/{netns}"
-    if not os.path.exists(netns_path):
-        return {"ok": False, "error": f"netns_not_found:{netns}"}
+    netns_path = f"/var/run/netns/{cleaned_netns}"
+    if not cleaned_netns or not os.path.exists(netns_path):
+        return {"ok": False, "error": f"netns_not_found:{cleaned_netns}"}
 
-    run_as_root = as_user == "root"
     default_home = "/root" if run_as_root else cage_home
-    child_env: dict[str, str] = {
+    child_env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         if run_as_root
         else "/usr/local/bin:/usr/bin:/bin",
@@ -849,7 +2234,7 @@ def exec_in_cage(
 
     target_cwd = (cwd or "").strip() or child_env.get("HOME", default_home)
 
-    ns_resolv = f"/etc/netns/{netns}/resolv.conf"
+    ns_resolv = f"/etc/netns/{cleaned_netns}/resolv.conf"
     has_ns_resolv = os.path.isfile(ns_resolv) and os.path.isfile("/etc/resolv.conf")
     ns_resolv_b = ns_resolv.encode("utf-8")
 
@@ -873,7 +2258,7 @@ def exec_in_cage(
         try:
             if _NS_LIBC.setns(ns_fd, CLONE_NEWNET) != 0:
                 err = ctypes.get_errno()
-                raise OSError(err, f"setns({netns}, CLONE_NEWNET) failed: {os.strerror(err)}")
+                raise OSError(err, f"setns({cleaned_netns}, CLONE_NEWNET) failed: {os.strerror(err)}")
         finally:
             os.close(ns_fd)
 
@@ -926,7 +2311,8 @@ def exec_in_cage(
         return {
             "ok": True,
             "cage_id": resolved_cage_id,
-            "netns": netns,
+            "netns": cleaned_netns,
+            "in_five_namespaces": False,
             "exit_code": proc.returncode,
             "stdout": proc.stdout,
             "stderr": proc.stderr,
@@ -937,7 +2323,8 @@ def exec_in_cage(
         return {
             "ok": True,
             "cage_id": resolved_cage_id,
-            "netns": netns,
+            "netns": cleaned_netns,
+            "in_five_namespaces": False,
             "exit_code": 124,
             "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
             "stderr": f"timeout_after_{timeout_s}s",
@@ -975,6 +2362,7 @@ finally:
 """
     srv_proc = subprocess.Popen(
         ["ip", "netns", "exec", listen_netns, "python3", "-c", listener_script],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1107,6 +2495,11 @@ print(json.dumps(out))
     return parsed
 
 
+# =============================================================================
+# Guest Memory, Telemetry & Engine Component Audit
+# =============================================================================
+
+
 def read_meminfo_kb() -> dict[str, int]:
     info: dict[str, int] = {}
     try:
@@ -1188,12 +2581,6 @@ def drop_caches() -> None:
         pass
 
 
-def _drop_to_cage_user() -> None:
-    os.setgroups([CAGE_GID])
-    os.setresgid(CAGE_GID, CAGE_GID, CAGE_GID)
-    os.setresuid(CAGE_UID, CAGE_UID, CAGE_UID)
-
-
 def _is_elf64_aarch64(path: str) -> bool:
     try:
         real = os.path.realpath(path)
@@ -1255,11 +2642,7 @@ def audit_engine_components() -> dict[str, Any]:
         key: bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
         for key, path in binaries.items()
     }
-    binary_paths = {
-        key: path
-        for key, path in binaries.items()
-        if path
-    }
+    binary_paths = {key: path for key, path in binaries.items() if path}
 
     elf_aarch64 = {
         "agy": _is_elf64_aarch64(binaries["agy"]),
@@ -1307,16 +2690,61 @@ def audit_engine_components() -> dict[str, Any]:
         for ln in ((hev_proc.stdout or "") + "\n" + (hev_proc.stderr or "")).splitlines()
         if ln.strip()
     ]
-    hev_ver_line = next((ln for ln in hev_lines if "version" in ln.lower()), hev_lines[0] if hev_lines else "")
+    hev_ver_line = next(
+        (ln for ln in hev_lines if "version" in ln.lower()),
+        hev_lines[0] if hev_lines else "",
+    )
     curl_proc = run_cmd([binaries["curl"], "--version"], timeout_s=4.0, check=False)
 
-    agy_proc = run_cmd([binaries["agy"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    node_proc = run_cmd([binaries["node"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    npm_proc = run_cmd([binaries["npm"], "--version"], timeout_s=6.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    py3_proc = run_cmd([binaries["python3"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    git_proc = run_cmd([binaries["git"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    rg_proc = run_cmd([binaries["rg"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
-    jq_proc = run_cmd([binaries["jq"], "--version"], timeout_s=4.0, check=False, preexec_fn=_drop_to_cage_user, env=cage_env)
+    agy_proc = run_cmd(
+        [binaries["agy"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    node_proc = run_cmd(
+        [binaries["node"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    npm_proc = run_cmd(
+        [binaries["npm"], "--version"],
+        timeout_s=6.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    py3_proc = run_cmd(
+        [binaries["python3"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    git_proc = run_cmd(
+        [binaries["git"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    rg_proc = run_cmd(
+        [binaries["rg"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
+    jq_proc = run_cmd(
+        [binaries["jq"], "--version"],
+        timeout_s=4.0,
+        check=False,
+        preexec_fn=_drop_to_cage_user,
+        env=cage_env,
+    )
 
     agy_shared_readonly_ok = False
     try:
@@ -1342,6 +2770,9 @@ def audit_engine_components() -> dict[str, Any]:
 
     cage_user_ok = False
     try:
+        import grp
+        import pwd
+
         pw = pwd.getpwnam(CAGE_USER)
         gr = grp.getgrnam(CAGE_USER)
         st_home = os.stat("/home/cage")
@@ -1404,7 +2835,9 @@ def audit_engine_components() -> dict[str, Any]:
         "agy_version": _first_nonempty_line(agy_proc.stdout or ""),
         "node_version": _first_nonempty_line(node_proc.stdout or ""),
         "npm_version": _first_nonempty_line(npm_proc.stdout or ""),
-        "python3_version": _first_nonempty_line((py3_proc.stdout or "") + "\n" + (py3_proc.stderr or "")),
+        "python3_version": _first_nonempty_line(
+            (py3_proc.stdout or "") + "\n" + (py3_proc.stderr or "")
+        ),
         "git_version": _first_nonempty_line(git_proc.stdout or ""),
         "rg_version": _first_nonempty_line(rg_proc.stdout or ""),
         "jq_version": _first_nonempty_line(jq_proc.stdout or ""),
@@ -1433,6 +2866,11 @@ def poweroff_system() -> None:
     except Exception as exc:
         print(f"[gulugulu-engined] reboot syscall failed: {exc}", flush=True)
         os._exit(0)
+
+
+# =============================================================================
+# AF_VSOCK Control RPC Dispatcher
+# =============================================================================
 
 
 def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -1472,6 +2910,30 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if cmd == "audit_engine_components":
             return reply(audit_engine_components())
 
+        if cmd == "cage_start_container":
+            spec = dict(req.get("spec")) if isinstance(req.get("spec"), dict) else dict(req)
+            return reply(start_cage_container(spec))
+
+        if cmd == "cage_freeze":
+            cage_id = str(req["cage_id"])
+            timeout_s = float(req.get("timeout_s", 5.0))
+            return reply(freeze_cage_container(cage_id, timeout_s=timeout_s))
+
+        if cmd == "cage_thaw":
+            cage_id = str(req["cage_id"])
+            timeout_s = float(req.get("timeout_s", 5.0))
+            return reply(thaw_cage_container(cage_id, timeout_s=timeout_s))
+
+        if cmd == "cage_container_status":
+            raw_cid = req.get("cage_id")
+            cage_id = str(raw_cid) if isinstance(raw_cid, str) and raw_cid.strip() else None
+            return reply(get_cage_container_status(cage_id))
+
+        if cmd == "cage_destroy":
+            cage_id = str(req["cage_id"])
+            purge_data = bool(req.get("purge_data", False))
+            return reply(destroy_cage_container(cage_id, purge_data=purge_data))
+
         if cmd == "setup_cages":
             raw_specs = req.get("cages")
             specs = list(raw_specs) if isinstance(raw_specs, list) and raw_specs else None
@@ -1485,7 +2947,7 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             return reply(probe_root_zero_network(targets))
 
         if cmd == "cage_exec":
-            netns = str(req["netns"])
+            netns = str(req.get("netns") or "")
             argv = [str(x) for x in req.get("argv", [])]
             timeout_s = float(req.get("timeout_s", 8.0))
             raw_cid = req.get("cage_id")
@@ -1512,16 +2974,27 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
 
         if cmd == "loopback_isolation_probe":
-            listen_ns = str(req.get("listen_netns", "netns-a"))
-            probe_ns = str(req.get("probe_netns", "netns-b"))
+            listen_ns = str(req.get("listen_netns") or "")
+            probe_ns = str(req.get("probe_netns") or "")
+            if not listen_ns and req.get("listen_cage_id"):
+                listen_ns = _cage_id_to_netns.get(str(req["listen_cage_id"]), "")
+            if not probe_ns and req.get("probe_cage_id"):
+                probe_ns = _cage_id_to_netns.get(str(req["probe_cage_id"]), "")
+            listen_ns = listen_ns or "netns-a"
+            probe_ns = probe_ns or "netns-b"
             port = int(req.get("port", 8910))
             return reply(probe_loopback_isolation(listen_ns, probe_ns, port))
 
         if cmd == "cage_security_probe":
-            netns = str(req.get("netns", "netns-a"))
+            netns = str(req.get("netns") or "")
+            if not netns and req.get("cage_id"):
+                netns = _cage_id_to_netns.get(str(req["cage_id"]), "")
+            netns = netns or "netns-a"
             return reply(probe_cage_security(netns))
 
         if cmd == "mem_touch":
+            import mmap
+
             mb = int(req.get("mb", 64))
             byte_len = max(1, mb) * 1024 * 1024
             buf = mmap.mmap(-1, byte_len, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
@@ -1541,6 +3014,8 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             )
 
         if cmd == "mem_release":
+            import gc
+
             with _mem_lock:
                 released_bytes = sum(len(b) for b in _held_buffers)
                 while _held_buffers:
@@ -1615,6 +3090,16 @@ def bind_vsock_server() -> socket.socket:
 
 
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--cage-bootstrap":
+        raw_payload = sys.argv[2] if len(sys.argv) >= 3 else sys.stdin.read()
+        run_cage_bootstrap_entrypoint(raw_payload)
+        return
+
+    try:
+        threading.stack_size(524288)
+    except (RuntimeError, ValueError):
+        pass
+
     is_pid1 = "--pid1" in sys.argv or os.getpid() == 1
     if is_pid1:
         signal.signal(signal.SIGTERM, lambda *_: poweroff_system())

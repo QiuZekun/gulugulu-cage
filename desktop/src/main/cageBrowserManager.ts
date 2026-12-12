@@ -36,7 +36,11 @@ import {
   profileToRegionPreset,
   type CageProfileStore
 } from './cageProfileStore';
-import type { CageGatewayEndpointInfo, EngineHostClient } from './engineHostClient';
+import type {
+  CageContainerStatusInfo,
+  CageGatewayEndpointInfo,
+  EngineHostClient
+} from './engineHostClient';
 
 interface ManagedTab {
   id: string;
@@ -63,6 +67,11 @@ export interface ManagedCage {
   hibernated: boolean;
   hibernatedTabUrls: string[];
   hibernatedActiveIndex: number;
+  containerRunning: boolean;
+  containerFrozen: boolean;
+  containerAnchorPid: number | null;
+  containerCgroupPath: string | null;
+  containerMachineId: string | null;
   preflightStatus: PreflightStatus;
   lastPreflight: PreflightResult | null;
   preflightPassedAtMs: number;
@@ -169,6 +178,11 @@ export class CageBrowserManager {
       hibernated: false,
       hibernatedTabUrls: [],
       hibernatedActiveIndex: 0,
+      containerRunning: false,
+      containerFrozen: false,
+      containerAnchorPid: null,
+      containerCgroupPath: null,
+      containerMachineId: null,
       preflightStatus: 'idle',
       lastPreflight: null,
       preflightPassedAtMs: 0,
@@ -327,6 +341,7 @@ export class CageBrowserManager {
       cage.preflightPassedAtMs = performance.now();
 
       await this.lockCageSessionWithUpstream(cage, upstreamProxy);
+      await this.syncContainerFreezeState(cage, 'thaw');
 
       if (cage.tabs.length === 0) {
         const openUrl = this.resolveInitialActivationUrl(cage, targetUrl);
@@ -574,6 +589,9 @@ export class CageBrowserManager {
       if (cage.session) {
         await cage.session.closeAllConnections().catch(() => {});
       }
+      await this.engineClient
+        .destroyContainer(cageId, { purgeData: true, unbindGateway: false })
+        .catch(() => {});
       if (cage.gateway) {
         await this.engineClient.unbindGateway(cageId).catch(() => {});
       }
@@ -674,9 +692,13 @@ export class CageBrowserManager {
     makeActive = true
   ): Promise<ManagedTab> {
     const cage = this.requireCage(cageId);
+    const wasHibernated = cage.hibernated;
     cage.hibernated = false;
     cage.hibernatedTabUrls = [];
     cage.hibernatedActiveIndex = 0;
+    if (wasHibernated || cage.containerFrozen) {
+      await this.syncContainerFreezeState(cage, 'thaw');
+    }
     if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
       const preflight = await this.activateCage(cageId, rawUrl);
       if (preflight.blocked || !preflight.ok) {
@@ -934,10 +956,107 @@ export class CageBrowserManager {
     return elapsedMs;
   }
 
+  private static toPosixUtf8Locale(bcp47Locale: string): string {
+    const trimmed = bcp47Locale.trim();
+    if (!trimmed) {
+      return 'en_US.UTF-8';
+    }
+    if (trimmed === 'C' || trimmed === 'POSIX' || trimmed.toUpperCase() === 'C.UTF-8') {
+      return 'C.UTF-8';
+    }
+    const base = trimmed.split('.')[0].replace(/-/g, '_');
+    const parts = base.split('_');
+    const normalized =
+      parts.length >= 2
+        ? `${parts[0].toLowerCase()}_${parts[1].toUpperCase()}`
+        : parts[0].toLowerCase();
+    return `${normalized}.UTF-8`;
+  }
+
+  private applyContainerStatusToCage(
+    cage: ManagedCage,
+    status: CageContainerStatusInfo | null
+  ): void {
+    if (!status || !status.running) {
+      cage.containerRunning = false;
+      cage.containerFrozen = false;
+      cage.containerAnchorPid = null;
+      cage.containerCgroupPath = status?.cgroup_path ?? null;
+      cage.containerMachineId = status?.machine_id ?? cage.containerMachineId;
+      return;
+    }
+    cage.containerRunning = true;
+    cage.containerFrozen = Boolean(status.is_frozen || status.frozen === 1);
+    cage.containerAnchorPid = status.anchor_pid ?? null;
+    cage.containerCgroupPath = status.cgroup_path ?? null;
+    cage.containerMachineId = status.machine_id ?? cage.containerMachineId;
+  }
+
+  /**
+   * Starts (or re-syncs) the headless 5-Namespace CLI container for `cageId` aligned with
+   * the cage's bound gateway (`vsock_port`), IANA timezone, and target country UTF-8 locale.
+   */
+  public async startCageContainer(cageId: CageId): Promise<CageContainerStatusInfo> {
+    await this.ensureCageSessionLocked(cageId);
+    const cage = this.requireCage(cageId);
+    const status = await this.engineClient.startContainer({
+      cage_id: cage.id,
+      timezone: cage.profile.timezone,
+      locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale)
+    });
+    this.applyContainerStatusToCage(cage, status);
+    this.emitState();
+    this.scheduleMemoryRefresh();
+    return status;
+  }
+
+  /**
+   * Synchronizes Electron view hibernation / wake with Guest `cgroup.freeze` (`cage.freeze` / `cage.thaw`):
+   * - If the headless micro-VM and target cage container are running, freezes or thaws the container
+   *   and updates `CageStateSnapshot` (`containerRunning`, `containerFrozen`);
+   * - If the headless micro-VM or container has not been started yet, degrades gracefully with zero error.
+   */
+  private async syncContainerFreezeState(
+    cage: ManagedCage,
+    action: 'freeze' | 'thaw'
+  ): Promise<void> {
+    const current = await this.engineClient.tryGetContainerStatus(cage.id);
+    if (!current || !current.running) {
+      this.applyContainerStatusToCage(cage, current);
+      return;
+    }
+
+    const currentlyFrozen = Boolean(current.is_frozen || current.frozen === 1);
+    if (action === 'freeze') {
+      if (currentlyFrozen) {
+        this.applyContainerStatusToCage(cage, current);
+        return;
+      }
+      try {
+        const frozen = await this.engineClient.freezeContainer(cage.id);
+        this.applyContainerStatusToCage(cage, frozen);
+      } catch {
+        this.applyContainerStatusToCage(cage, current);
+      }
+    } else {
+      if (!currentlyFrozen) {
+        this.applyContainerStatusToCage(cage, current);
+        return;
+      }
+      try {
+        const thawed = await this.engineClient.thawContainer(cage.id);
+        this.applyContainerStatusToCage(cage, thawed);
+      } catch {
+        this.applyContainerStatusToCage(cage, current);
+      }
+    }
+  }
+
   /**
    * Releases all `WebContentsView` instances for `cageId` so Chromium terminates the renderer
    * process to reclaim RAM, while preserving `persist:cage-<id>` login cookies, local storage,
-   * bound gateway, and open tab URLs for instant restoration.
+   * bound gateway, and open tab URLs — and synchronously freezes the cage's 5-NS headless container
+   * via `cgroup.freeze` when running (gracefully degrading if no headless container is running).
    */
   public async hibernateCage(cageId: CageId): Promise<void> {
     const cage = this.requireCage(cageId);
@@ -961,21 +1080,29 @@ export class CageBrowserManager {
     if (cage.session) {
       await cage.session.closeAllConnections().catch(() => {});
     }
+    await this.syncContainerFreezeState(cage, 'freeze');
     this.emitState();
     this.scheduleMemoryRefresh();
   }
 
   /**
-   * Wakes a hibernated cage and restores its previously open tab URLs with full CDP & proxy locks.
+   * Wakes a hibernated cage, thaws its headless 5-NS container via `cage.thaw` if frozen,
+   * and restores its previously open tab URLs with full CDP & proxy locks.
    */
   public async wakeCage(cageId: CageId): Promise<void> {
     const cage = this.requireCage(cageId);
     if (!cage.hibernated) {
+      if (cage.containerFrozen) {
+        await this.syncContainerFreezeState(cage, 'thaw');
+        this.emitState();
+      }
       if (cage.preflightStatus === 'idle') {
         await this.activateCage(cageId);
       }
       return;
     }
+
+    await this.syncContainerFreezeState(cage, 'thaw');
 
     const urlsToRestore =
       cage.hibernatedTabUrls.length > 0
@@ -1592,6 +1719,11 @@ export class CageBrowserManager {
       sessionLocked: cage.sessionLocked,
       hibernated: cage.hibernated,
       hibernatedTabCount: cage.hibernatedTabUrls.length,
+      containerRunning: cage.containerRunning,
+      containerFrozen: cage.containerFrozen,
+      containerAnchorPid: cage.containerAnchorPid,
+      containerCgroupPath: cage.containerCgroupPath,
+      containerMachineId: cage.containerMachineId,
       preflightStatus: cage.preflightStatus,
       lastPreflight: cage.lastPreflight,
       activeTabId: cage.activeTabId,

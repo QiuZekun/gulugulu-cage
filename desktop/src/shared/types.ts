@@ -269,6 +269,11 @@ export interface CageStateSnapshot {
   sessionLocked: boolean;
   hibernated: boolean;
   hibernatedTabCount: number;
+  containerRunning: boolean;
+  containerFrozen: boolean;
+  containerAnchorPid: number | null;
+  containerCgroupPath: string | null;
+  containerMachineId: string | null;
   preflightStatus: PreflightStatus;
   lastPreflight: PreflightResult | null;
   activeTabId: string;
