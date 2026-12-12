@@ -303,6 +303,9 @@ final class EngineHostController {
             let res = try await vsockClient.probeRootZeroNetwork(targets: targets, on: vm)
             return (try Self.encodeToJSONObject(res), false)
 
+        case "cage.preflight_probe":
+            return (try await handlePreflightProbe(params: params), false)
+
         case "cage.bind_gateway":
             return (try handleBindGateway(params: params), false)
 
@@ -495,6 +498,112 @@ final class EngineHostController {
 
     // MARK: - Cage Gateway & NetNS Handlers
 
+    private func resolveUpstreamProxyURL(cageID: String, params: [String: Any]) throws -> (rawURL: String, isMock: Bool) {
+        if let explicitURL = params["upstream_proxy"] as? String,
+           !explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = explicitURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if lower == "mock://in" {
+                guard let srvA = mockServerA else {
+                    throw EngineHostRPCError.invalidParams("mock://in is only available when --mock-proxies is enabled")
+                }
+                return (srvA.socks5URLString, true)
+            }
+            if lower == "mock://us" {
+                guard let srvB = mockServerB else {
+                    throw EngineHostRPCError.invalidParams("mock://us is only available when --mock-proxies is enabled")
+                }
+                return (srvB.socks5URLString, true)
+            }
+            if let srvA = mockServerA, trimmed.caseInsensitiveCompare(srvA.socks5URLString) == .orderedSame {
+                return (srvA.socks5URLString, true)
+            }
+            if let srvB = mockServerB, trimmed.caseInsensitiveCompare(srvB.socks5URLString) == .orderedSame {
+                return (srvB.socks5URLString, true)
+            }
+            // Any other explicit external socks5:// or http:// proxy is NEVER treated as mock,
+            // even when gulugulu-engine-host was started with --mock-proxies!
+            return (trimmed, false)
+        } else if options.mockProxies {
+            let mockRegion = (params["mock_region"] as? String)?.uppercased()
+            if mockRegion == "US" || (mockRegion == nil && cageID == "cage-b") {
+                guard let srvB = mockServerB else {
+                    throw EngineHostRPCError.internalError("Mock proxy B is not initialized")
+                }
+                return (srvB.socks5URLString, true)
+            } else {
+                guard let srvA = mockServerA else {
+                    throw EngineHostRPCError.internalError("Mock proxy A is not initialized")
+                }
+                return (srvA.socks5URLString, true)
+            }
+        } else {
+            throw EngineHostRPCError.invalidParams(
+                "Missing 'upstream_proxy' URL (socks5://[user:pass@]host:port or http://[user:pass@]host:port)"
+            )
+        }
+    }
+
+    private func handlePreflightProbe(params: [String: Any]) async throws -> Any {
+        let cageID = (params["cage_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCageID = (cageID?.isEmpty == false) ? cageID! : "draft-probe"
+
+        guard let expectedCountry = params["expected_country"] as? String,
+              !expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty ISO-2 string 'expected_country'")
+        }
+
+        let explicitProbeURL = params["probe_url"] as? String
+        let timeoutMs = Self.extractInt(from: params["timeout_ms"]) ?? 7000
+        let enforceKillSwitch = (params["enforce_kill_switch"] as? Bool) ?? true
+
+        let resolvedProxy: (rawURL: String, isMock: Bool)
+        do {
+            resolvedProxy = try resolveUpstreamProxyURL(cageID: resolvedCageID, params: params)
+        } catch {
+            let failed = PreflightProbeResult(
+                cageID: resolvedCageID,
+                ok: false,
+                blocked: true,
+                code: .invalidProxyConfig,
+                expectedCountry: expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                actualCountry: nil,
+                exitIP: nil,
+                city: nil,
+                asn: nil,
+                org: nil,
+                dnsPop: nil,
+                latencyMs: nil,
+                probeSource: nil,
+                redactedProxy: PreflightRegionGuard.redactRawURL((params["upstream_proxy"] as? String) ?? ""),
+                reason: error.localizedDescription,
+                checkedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            if enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
+                _ = try? proxyMux.setKillSwitch(engaged: true, forCage: resolvedCageID)
+            }
+            return try Self.encodeToJSONObject(failed)
+        }
+
+        let probeResult = await Task.detached(priority: .userInitiated) {
+            PreflightRegionGuard.probe(
+                cageID: resolvedCageID,
+                expectedCountry: expectedCountry,
+                rawProxyURL: resolvedProxy.rawURL,
+                mockMode: resolvedProxy.isMock,
+                explicitProbeURL: explicitProbeURL,
+                timeoutMs: timeoutMs
+            )
+        }.value
+
+        if probeResult.blocked, enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
+            _ = try? proxyMux.setKillSwitch(engaged: true, forCage: resolvedCageID)
+        }
+
+        return try Self.encodeToJSONObject(probeResult)
+    }
+
     private func handleBindGateway(params: [String: Any]) throws -> Any {
         guard let rawCageID = params["cage_id"] as? String,
               !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -502,34 +611,7 @@ final class EngineHostController {
             throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
         }
         let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let rawProxyURL: String
-        if let explicitURL = params["upstream_proxy"] as? String, !explicitURL.isEmpty {
-            if explicitURL.lowercased() == "mock://in", let srvA = mockServerA {
-                rawProxyURL = srvA.socks5URLString
-            } else if explicitURL.lowercased() == "mock://us", let srvB = mockServerB {
-                rawProxyURL = srvB.socks5URLString
-            } else {
-                rawProxyURL = explicitURL
-            }
-        } else if options.mockProxies {
-            let mockRegion = (params["mock_region"] as? String)?.uppercased()
-            if mockRegion == "US" || (mockRegion == nil && cageID == "cage-b") {
-                guard let srvB = mockServerB else {
-                    throw EngineHostRPCError.internalError("Mock proxy B is not initialized")
-                }
-                rawProxyURL = srvB.socks5URLString
-            } else {
-                guard let srvA = mockServerA else {
-                    throw EngineHostRPCError.internalError("Mock proxy A is not initialized")
-                }
-                rawProxyURL = srvA.socks5URLString
-            }
-        } else {
-            throw EngineHostRPCError.invalidParams(
-                "Missing 'upstream_proxy' URL (socks5://[user:pass@]host:port or http://[user:pass@]host:port)"
-            )
-        }
+        let rawProxyURL = try resolveUpstreamProxyURL(cageID: cageID, params: params).rawURL
 
         let endpoint = try UpstreamProxyEndpoint.parse(rawProxyURL)
         let netns = params["netns"] as? String

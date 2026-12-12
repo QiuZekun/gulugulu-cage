@@ -271,7 +271,13 @@ public enum CageProxyError: Error, LocalizedError {
         case .invalidCageID(let id):
             return "Invalid cage_id '\(id)' (must be non-empty)"
         case .invalidProxyURL(let url):
-            return "Invalid upstream proxy URL '\(url)' (expected socks5://[user:pass@]host:port or http://[user:pass@]host:port)"
+            let redacted: String
+            if let atIdx = url.lastIndex(of: "@"), let schemeRange = url.range(of: "://") {
+                redacted = "\(url[..<schemeRange.upperBound])***@\(url[url.index(after: atIdx)...])"
+            } else {
+                redacted = url
+            }
+            return "Invalid upstream proxy URL '\(redacted)' (expected socks5://[user:pass@]host:port or http://[user:pass@]host:port)"
         case .unsupportedProxyScheme(let scheme):
             return "Unsupported proxy scheme '\(scheme)' (supported: socks5, socks5h, http)"
         case .missingSocketDevice:

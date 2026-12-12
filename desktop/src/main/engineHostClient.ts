@@ -3,6 +3,47 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import type { PreflightFailureCode, PreflightResult } from '../shared/types';
+
+export interface PreflightProbeRpcParams {
+  cage_id: string;
+  expected_country: string;
+  upstream_proxy?: string;
+  probe_url?: string;
+  timeout_ms?: number;
+  enforce_kill_switch?: boolean;
+}
+
+interface RawPreflightProbeRpcResponse {
+  cage_id: string;
+  ok: boolean;
+  blocked: boolean;
+  is_mock?: boolean;
+  code: 'OK' | PreflightFailureCode;
+  expected_country: string;
+  actual_country: string | null;
+  exit_ip: string | null;
+  city: string | null;
+  asn: string | null;
+  org: string | null;
+  dns_pop: string | null;
+  latency_ms: number | null;
+  probe_source: string | null;
+  redacted_proxy: string;
+  reason: string;
+  checked_at: string;
+}
+
+export interface LocalMockProxyMetricsSnapshot {
+  boundPort: number;
+  isRunning: boolean;
+  acceptedConnections: number;
+  httpIdentityResponses: number;
+  preflightJsonRequests: number;
+  targetPageRequests: number;
+  tcpDnsQueries: number;
+  rejectedNonTcpCommands: number;
+}
 
 export interface BindGatewayParams {
   cage_id: string;
@@ -55,6 +96,8 @@ export interface EngineStatusSnapshot {
     enabled: boolean;
     cage_a_proxy_url?: string;
     cage_b_proxy_url?: string;
+    proxy_a_metrics?: LocalMockProxyMetricsSnapshot;
+    proxy_b_metrics?: LocalMockProxyMetricsSnapshot;
   };
 }
 
@@ -83,6 +126,7 @@ export class EngineHostClient {
   private readBuffer = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
+  private ioPumpInterval: NodeJS.Timeout | null = null;
   private stopping = false;
   public daemonPid: number | null = null;
   public socketModeOctal: string | null = null;
@@ -262,6 +306,7 @@ export class EngineHostClient {
     }
     this.pending.delete(parsed.id);
     clearTimeout(entry.timer);
+    this.syncIoPumpInterval();
 
     if (parsed.ok) {
       entry.resolve(parsed.result);
@@ -277,6 +322,28 @@ export class EngineHostClient {
       clearTimeout(entry.timer);
       entry.reject(err);
       this.pending.delete(id);
+    }
+    this.syncIoPumpInterval();
+  }
+
+  /**
+   * Electron's macOS NSApplication <-> libuv NodeBindingsMac kqueue integration can occasionally
+   * miss an edge-triggered AF_UNIX socket wakeup when BrowserWindow is hidden and another loopback
+   * socket closes in the same tick. Keeping a lightweight 20ms pump active ONLY while >=1 RPC is
+   * in-flight guarantees deterministic libuv I/O polling with zero idle CPU overhead.
+   */
+  private syncIoPumpInterval(): void {
+    if (this.pending.size > 0 && !this.stopping) {
+      if (!this.ioPumpInterval) {
+        this.ioPumpInterval = setInterval(() => {
+          if (this.pending.size === 0 || this.stopping) {
+            this.syncIoPumpInterval();
+          }
+        }, 20);
+      }
+    } else if (this.ioPumpInterval) {
+      clearInterval(this.ioPumpInterval);
+      this.ioPumpInterval = null;
     }
   }
 
@@ -302,6 +369,7 @@ export class EngineHostClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
+        this.syncIoPumpInterval();
         reject(new Error(`RPC '${method}' timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
@@ -311,11 +379,13 @@ export class EngineHostClient {
         reject,
         timer
       });
+      this.syncIoPumpInterval();
 
       sock.write(payload, 'utf8', (writeErr) => {
         if (writeErr) {
           clearTimeout(timer);
           this.pending.delete(reqId);
+          this.syncIoPumpInterval();
           reject(new Error(`Failed writing RPC '${method}': ${writeErr.message}`));
         }
       });
@@ -326,6 +396,34 @@ export class EngineHostClient {
     return this.call<EngineStatusSnapshot>('engine.status', {
       include_guest_ping: includeGuestPing
     });
+  }
+
+  public async preflightProbe(params: PreflightProbeRpcParams): Promise<PreflightResult> {
+    const timeoutMs = (params.timeout_ms ?? 7000) + 8000;
+    const raw = await this.call<RawPreflightProbeRpcResponse>(
+      'cage.preflight_probe',
+      params as unknown as Record<string, unknown>,
+      timeoutMs
+    );
+    return {
+      cageId: raw.cage_id,
+      ok: Boolean(raw.ok),
+      blocked: Boolean(raw.blocked),
+      isMock: Boolean(raw.is_mock),
+      code: raw.code,
+      expectedCountry: raw.expected_country,
+      actualCountry: raw.actual_country ?? null,
+      exitIp: raw.exit_ip ?? null,
+      city: raw.city ?? null,
+      asn: raw.asn ?? null,
+      org: raw.org ?? null,
+      dnsPop: raw.dns_pop ?? null,
+      latencyMs: typeof raw.latency_ms === 'number' ? raw.latency_ms : null,
+      probeSource: raw.probe_source ?? null,
+      redactedProxy: raw.redacted_proxy ?? '',
+      reason: raw.reason ?? '',
+      checkedAt: raw.checked_at ?? new Date().toISOString()
+    };
   }
 
   public async bindGateway(params: BindGatewayParams): Promise<CageGatewayEndpointInfo> {

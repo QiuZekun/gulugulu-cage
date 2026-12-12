@@ -408,6 +408,6 @@ enum GuluguluEngineHostMain {
             }
         }
 
-        dispatchMain()
+        RunLoop.main.run()
     }
 }
