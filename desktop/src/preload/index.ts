@@ -8,7 +8,8 @@ import type {
   ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds,
-  WorkbenchStateSnapshot
+  WorkbenchStateSnapshot,
+  WorkspaceMountInput
 } from '../shared/types';
 
 const api: GuluguluWorkbenchAPI = {
@@ -60,6 +61,13 @@ const api: GuluguluWorkbenchAPI = {
   deleteProfile: (cageId: CageId) => ipcRenderer.invoke('profiles:delete', cageId),
   testProxyPreflight: (input: DraftProxyProbeInput) =>
     ipcRenderer.invoke('profiles:test-proxy', input),
+
+  // Step 2.3: Native Authorized Workspace Directory Picker & Per-Cage VirtioFS Mount Sync IPCs
+  pickWorkspaceDirectory: () => ipcRenderer.invoke('profiles:pick-workspace-dir'),
+  addWorkspaceMount: (cageId: CageId, mount: WorkspaceMountInput) =>
+    ipcRenderer.invoke('profiles:add-workspace-mount', { cageId, mount }),
+  removeWorkspaceMount: (cageId: CageId, mountNameOrId: string) =>
+    ipcRenderer.invoke('profiles:remove-workspace-mount', { cageId, mountNameOrId }),
 
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: WorkbenchStateSnapshot) => {

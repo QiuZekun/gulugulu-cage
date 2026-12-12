@@ -21,10 +21,10 @@ mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
 mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mkdir -p /sys/fs/cgroup/gulugulu.slice
 
-mkdir -p /run/cages-empty /run/user/1000
+mkdir -p /run/cages-empty /run/gulugulu /run/gulugulu/virtiofs /run/gulugulu/cage-ws /run/user/1000
 chmod 0755 /data /data/cages /workspace
 chmod 0555 /run/cages-empty
-chmod 0700 /run/user/1000
+chmod 0700 /run/gulugulu /run/gulugulu/virtiofs /run/gulugulu/cage-ws /run/user/1000
 chown 1000:1000 /run/user/1000 || true
 
 hostname gulugulu-engine || true

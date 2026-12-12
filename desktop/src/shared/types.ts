@@ -131,6 +131,24 @@ export const CAGE_PRESETS: Record<'cage-a' | 'cage-b', CageRegionPreset> = {
 };
 
 /**
+ * Authorized macOS local project directory mounted exclusively into a specific cage's
+ * isolated `mntns` at `/workspace/<name>` via VirtioFS (`tag: "gulugulu-ws"`).
+ */
+export interface WorkspaceMount {
+  id: string;
+  name: string;
+  hostPath: string;
+  readOnly: boolean;
+}
+
+export interface WorkspaceMountInput {
+  id?: string;
+  name?: string;
+  hostPath: string;
+  readOnly?: boolean;
+}
+
+/**
  * Redacted proxy configuration DTO returned to renderer / IPC callers.
  * NEVER contains a plaintext proxy password or credential-bearing full URL.
  */
@@ -155,6 +173,7 @@ export interface CageProfileDTO {
   proxy: CageProfileProxyDTO;
   hasProxyPassword: boolean;
   redactedProxyUrl: string;
+  workspaceMounts: WorkspaceMount[];
   createdAt: string;
   updatedAt: string;
 }
@@ -186,6 +205,7 @@ export interface CreateCageProfileInput {
   acceptLanguage?: string;
   startUrl?: string;
   proxy: ProxyConfigInput;
+  workspaceMounts?: WorkspaceMountInput[];
 }
 
 export interface UpdateCageProfileInput {
@@ -197,6 +217,7 @@ export interface UpdateCageProfileInput {
   acceptLanguage?: string;
   startUrl?: string;
   proxy?: ProxyConfigInput;
+  workspaceMounts?: WorkspaceMountInput[];
 }
 
 export interface DraftProxyProbeInput {
@@ -360,6 +381,14 @@ export interface GuluguluWorkbenchAPI {
   updateProfile: (input: UpdateCageProfileInput) => Promise<CageProfileDTO>;
   deleteProfile: (cageId: CageId) => Promise<{ deletedId: CageId; ok: boolean }>;
   testProxyPreflight: (input: DraftProxyProbeInput) => Promise<PreflightResult>;
+
+  // Step 2.3: Native Authorized Workspace Directory Picker & Per-Cage VirtioFS Mount Sync IPCs
+  pickWorkspaceDirectory: () => Promise<{ hostPath: string; suggestedName: string } | null>;
+  addWorkspaceMount: (
+    cageId: CageId,
+    mount: WorkspaceMountInput
+  ) => Promise<CageProfileDTO>;
+  removeWorkspaceMount: (cageId: CageId, mountNameOrId: string) => Promise<CageProfileDTO>;
 
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => () => void;
   onFocusAddressBar: (callback: () => void) => () => void;

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,16 +9,22 @@ import type {
   DraftProxyProbeInput,
   ThemeMode,
   UpdateCageProfileInput,
-  ViewportBounds
+  ViewportBounds,
+  WorkspaceMountInput
 } from '../shared/types';
 import { CageBrowserManager } from './cageBrowserManager';
-import { CageProfileStore } from './cageProfileStore';
+import {
+  CageProfileStore,
+  sanitizeSuggestedMountName,
+  validateAndCanonicalizeWorkspaceHostPath
+} from './cageProfileStore';
 import { EngineHostClient } from './engineHostClient';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
 import { runStep15Verification } from './verifyStep15';
 import { runStep22ElectronVerification } from './verifyStep22Electron';
+import { runStep23ElectronVerification } from './verifyStep23Electron';
 
 interface CliOptions {
   liveMode: boolean;
@@ -26,6 +32,7 @@ interface CliOptions {
   verifyStep14: boolean;
   verifyStep15: boolean;
   verifyStep22Electron: boolean;
+  verifyStep23Electron: boolean;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -41,6 +48,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep14 = false;
   let verifyStep15 = false;
   let verifyStep22Electron = false;
+  let verifyStep23Electron = false;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -58,6 +66,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep15 = true;
     } else if (arg === '--verify-step-2.2-electron') {
       verifyStep22Electron = true;
+    } else if (arg === '--verify-step-2.3-electron') {
+      verifyStep23Electron = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -81,7 +91,12 @@ function parseCliOptions(argv: string[]): CliOptions {
     explicitKeychainPath = path.resolve(process.env.GULUGULU_KEYCHAIN_PATH.trim());
   }
 
-  const isVerifyMode = verifyStep13 || verifyStep14 || verifyStep15 || verifyStep22Electron;
+  const isVerifyMode =
+    verifyStep13 ||
+    verifyStep14 ||
+    verifyStep15 ||
+    verifyStep22Electron ||
+    verifyStep23Electron;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -116,6 +131,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep14,
     verifyStep15,
     verifyStep22Electron,
+    verifyStep23Electron,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -612,6 +628,47 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle('profiles:test-proxy', async (_event, input: DraftProxyProbeInput) => {
     return manager.testDraftProxyPreflight(input);
   });
+
+  // ===========================================================================
+  // Step 2.3: Native Authorized Workspace Directory Picker & VirtioFS Mount IPCs
+  // ===========================================================================
+  ipcMain.handle(
+    'profiles:pick-workspace-dir',
+    async (): Promise<{ hostPath: string; suggestedName: string } | null> => {
+      const win = mainWindow;
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: '选择授权挂载给此笼子的本地项目目录',
+        buttonLabel: '授权此目录',
+        properties: ['openDirectory', 'dontAddToRecent']
+      };
+      const picked =
+        win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, dialogOpts)
+          : await dialog.showOpenDialog(dialogOpts);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return null;
+      }
+      const canonicalPath = validateAndCanonicalizeWorkspaceHostPath(picked.filePaths[0]);
+      return {
+        hostPath: canonicalPath,
+        suggestedName: sanitizeSuggestedMountName(path.basename(canonicalPath))
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'profiles:add-workspace-mount',
+    async (_event, payload: { cageId: CageId; mount: WorkspaceMountInput }) => {
+      return manager.addCageWorkspaceMount(payload.cageId, payload.mount);
+    }
+  );
+
+  ipcMain.handle(
+    'profiles:remove-workspace-mount',
+    async (_event, payload: { cageId: CageId; mountNameOrId: string }) => {
+      return manager.removeCageWorkspaceMount(payload.cageId, payload.mountNameOrId);
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -653,7 +710,8 @@ async function bootstrap(): Promise<void> {
     cliOptions.verifyStep13 ||
     cliOptions.verifyStep14 ||
     cliOptions.verifyStep15 ||
-    cliOptions.verifyStep22Electron;
+    cliOptions.verifyStep22Electron ||
+    cliOptions.verifyStep23Electron;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -689,6 +747,15 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Pre-register any persisted per-cage VirtioFS workspace mounts before or after VM boot
+  await browserManager.syncAllPersistedWorkspacesWithEngine().catch((err) => {
+    console.warn(
+      `[gulugulu-desktop] Initial workspace mount sync warning: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  });
+
   // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs) in normal
   // desktop sessions and Step 1.5 full-stack verification when engine artifacts are deployed.
   if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
@@ -701,7 +768,11 @@ async function bootstrap(): Promise<void> {
         });
         browserManager.recordEngineBootStatus(vmStatus);
       } catch (err) {
-        if (cliOptions.verifyStep15 || cliOptions.verifyStep22Electron) {
+        if (
+          cliOptions.verifyStep15 ||
+          cliOptions.verifyStep22Electron ||
+          cliOptions.verifyStep23Electron
+        ) {
           throw err;
         }
         console.warn(
@@ -802,6 +873,34 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-2.2-electron] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep23Electron) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep23ElectronVerification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      profileStore,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-2.3-electron] PASS (mode=${report.mode}, inMounts=${JSON.stringify(report.guestIsolationAndSync.inVisibleWorkspaces)}, usMounts=${JSON.stringify(report.guestIsolationAndSync.usVisibleWorkspaces)}, modalRendered=${report.uiModalRendered.renderedRowForBeta})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-2.3-electron] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

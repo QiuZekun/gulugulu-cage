@@ -18,7 +18,8 @@ import {
   type ProxyConfigInput,
   type ProxyProtocol,
   type ThemeMode,
-  type WorkbenchStateSnapshot
+  type WorkbenchStateSnapshot,
+  type WorkspaceMount
 } from '../shared/types';
 
 const STORAGE_KEY_THEME = 'gulugulu.theme';
@@ -42,6 +43,7 @@ interface ProfileFormState {
   password: string;
   hasSavedKeychainPassword: boolean;
   clearSavedPassword: boolean;
+  workspaceMounts: WorkspaceMount[];
 }
 
 export function maskIpAddress(ip: string | null | undefined, masked: boolean): string {
@@ -185,7 +187,8 @@ function buildCreateFormState(liveMode: boolean): ProfileFormState {
     username: '',
     password: '',
     hasSavedKeychainPassword: false,
-    clearSavedPassword: false
+    clearSavedPassword: false,
+    workspaceMounts: []
   };
 }
 
@@ -210,7 +213,8 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
     username: profile.proxy.username ?? '',
     password: '',
     hasSavedKeychainPassword: profile.hasProxyPassword,
-    clearSavedPassword: false
+    clearSavedPassword: false,
+    workspaceMounts: (profile.workspaceMounts ?? []).map((m) => ({ ...m }))
   };
 }
 
@@ -491,6 +495,74 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const handlePickWorkspaceDirectory = async () => {
+    if (!modalForm) {
+      return;
+    }
+    setModalError(null);
+    try {
+      const picked = await window.gulugulu.pickWorkspaceDirectory();
+      if (!picked) {
+        return;
+      }
+      setModalForm((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        if (prev.workspaceMounts.some((m) => m.hostPath === picked.hostPath)) {
+          return prev;
+        }
+        const usedNames = new Set(prev.workspaceMounts.map((m) => m.name));
+        let mountName = picked.suggestedName || 'project';
+        let suffix = 2;
+        while (usedNames.has(mountName)) {
+          mountName = `${picked.suggestedName}-${suffix++}`.slice(0, 64);
+        }
+        const nextMount: WorkspaceMount = {
+          id: `ws-${Date.now().toString(36)}-${prev.workspaceMounts.length + 1}`,
+          name: mountName,
+          hostPath: picked.hostPath,
+          readOnly: false
+        };
+        return {
+          ...prev,
+          workspaceMounts: [...prev.workspaceMounts, nextMount]
+        };
+      });
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUpdateWorkspaceMountInModal = (
+    mountId: string,
+    patch: Partial<Pick<WorkspaceMount, 'name' | 'readOnly'>>
+  ) => {
+    setModalForm((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      return {
+        ...prev,
+        workspaceMounts: prev.workspaceMounts.map((m) =>
+          m.id === mountId ? { ...m, ...patch } : m
+        )
+      };
+    });
+  };
+
+  const handleRemoveWorkspaceMountInModal = (mountId: string) => {
+    setModalForm((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      return {
+        ...prev,
+        workspaceMounts: prev.workspaceMounts.filter((m) => m.id !== mountId)
+      };
+    });
+  };
+
   const handleSaveProfileModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!modalForm) {
@@ -500,6 +572,12 @@ export function App(): React.JSX.Element {
     setModalSaving(true);
     try {
       const proxyInput = buildProxyInputFromForm(modalForm);
+      const workspaceMountsInput = modalForm.workspaceMounts.map((m) => ({
+        id: m.id,
+        name: m.name.trim(),
+        hostPath: m.hostPath,
+        readOnly: m.readOnly
+      }));
       if (modalForm.mode === 'create') {
         const created = await window.gulugulu.createProfile({
           name: modalForm.name,
@@ -508,13 +586,26 @@ export function App(): React.JSX.Element {
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
           startUrl: modalForm.startUrl,
-          proxy: proxyInput
+          proxy: proxyInput,
+          workspaceMounts: workspaceMountsInput
         });
         setModalForm(null);
         const switched = await window.gulugulu.switchCage(created.id);
         setState(switched.state);
       } else if (modalForm.editId) {
         const targetId = modalForm.editId;
+        const existingProfile = state?.cages[targetId]?.profile;
+        const proxyUnchanged =
+          existingProfile !== undefined &&
+          modalForm.protocol === existingProfile.proxy.protocol &&
+          (modalForm.protocol === 'mock'
+            ? modalForm.mockRegion === existingProfile.proxy.host.toLowerCase()
+            : modalForm.host.trim() === existingProfile.proxy.host &&
+              Number(modalForm.port.trim()) === existingProfile.proxy.port &&
+              (modalForm.username.trim() || undefined) === existingProfile.proxy.username &&
+              modalForm.password.length === 0 &&
+              !modalForm.clearSavedPassword);
+
         await window.gulugulu.updateProfile({
           id: targetId,
           name: modalForm.name,
@@ -523,7 +614,8 @@ export function App(): React.JSX.Element {
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
           startUrl: modalForm.startUrl,
-          proxy: proxyInput
+          ...(proxyUnchanged ? {} : { proxy: proxyInput }),
+          workspaceMounts: workspaceMountsInput
         });
         setModalForm(null);
         const refreshed = await window.gulugulu.getInitialState();
@@ -1941,6 +2033,84 @@ export function App(): React.JSX.Element {
                         {modalProbeResult.reason}
                       </>
                     )}
+                  </div>
+                )}
+              </div>
+
+              <div className="form-section proxy-box" data-testid="modal-workspace-mounts-section">
+                <div className="proxy-box-header">
+                  <label className="form-label">
+                    3. 授权本地项目目录挂载（VirtioFS 仅挂载至本笼 /workspace/&lt;名称&gt;，跨笼物理隔离）
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="modal-add-workspace-btn"
+                    className="btn-probe"
+                    disabled={modalSaving}
+                    onClick={() => void handlePickWorkspaceDirectory()}
+                  >
+                    + 选择本地项目目录…
+                  </button>
+                </div>
+
+                {modalForm.workspaceMounts.length === 0 ? (
+                  <div className="workspace-empty-hint" data-testid="modal-workspace-empty">
+                    尚未授权任何宿主机目录（笼内 <code>/workspace</code> 为空，绝不暴露宿主机{' '}
+                    <code>~</code> 或 <code>~/.ssh</code>）。
+                  </div>
+                ) : (
+                  <div className="workspace-mount-list" data-testid="modal-workspace-list">
+                    {modalForm.workspaceMounts.map((ws) => (
+                      <div
+                        key={ws.id}
+                        className="workspace-mount-item"
+                        data-testid={`workspace-mount-row-${ws.name}`}
+                      >
+                        <div className="workspace-mount-paths">
+                          <div className="workspace-guest-row">
+                            <span className="workspace-prefix mono-text">/workspace/</span>
+                            <input
+                              type="text"
+                              className="form-input workspace-name-input mono-text"
+                              value={ws.name}
+                              onChange={(e) =>
+                                handleUpdateWorkspaceMountInModal(ws.id, { name: e.target.value })
+                              }
+                              pattern="^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                              title="单级安全目录名（字母、数字、.、_、-）"
+                              required
+                            />
+                          </div>
+                          <div className="workspace-host-path mono-text" title={ws.hostPath}>
+                            宿主机: {ws.hostPath}
+                          </div>
+                        </div>
+
+                        <div className="workspace-mount-controls">
+                          <label className="workspace-ro-toggle" title="双层强制只读（VZSharedDirectory + Guest RO bind-mount）">
+                            <input
+                              type="checkbox"
+                              checked={ws.readOnly}
+                              onChange={(e) =>
+                                handleUpdateWorkspaceMountInModal(ws.id, {
+                                  readOnly: e.target.checked
+                                })
+                              }
+                            />
+                            <span>只读</span>
+                          </label>
+                          <button
+                            type="button"
+                            data-testid={`workspace-remove-${ws.name}`}
+                            className="workspace-remove-btn"
+                            onClick={() => handleRemoveWorkspaceMountInModal(ws.id)}
+                            title="移除并卸载此目录"
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

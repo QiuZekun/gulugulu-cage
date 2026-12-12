@@ -169,6 +169,7 @@ final class EngineHostController {
     private var guestNetStatuses: [String: GuestCageNetStatus] = [:]
     private var activeContainerCages: Set<String> = []
     private var guestContainerStatuses: [String: GuestCageContainerStatusResponse] = [:]
+    private var workspaceMountsByCage: [String: [String: CageWorkspaceMountEntry]] = [:]
 
     init(options: EngineHostOptions) throws {
         self.options = options
@@ -281,6 +282,7 @@ final class EngineHostController {
         guestNetStatuses.removeAll()
         activeContainerCages.removeAll()
         guestContainerStatuses.removeAll()
+        workspaceMountsByCage.removeAll()
     }
 
     // MARK: - RPC Dispatch
@@ -347,6 +349,15 @@ final class EngineHostController {
 
         case "cage.destroy_container":
             return (try await handleDestroyContainer(params: params), false)
+
+        case "cage.mount_workspace":
+            return (try await handleMountWorkspace(params: params), false)
+
+        case "cage.unmount_workspace":
+            return (try await handleUnmountWorkspace(params: params), false)
+
+        case "cage.list_workspaces":
+            return (try await handleListWorkspaces(params: params), false)
 
         case "cage.exec":
             return (try await handleCageExec(params: params), false)
@@ -421,6 +432,17 @@ final class EngineHostController {
         self.activeRootfsURL = cfg.rootfsURL
 
         let manager = EngineVMManager(config: cfg)
+        var initialShares: [String: (url: URL, readOnly: Bool)] = [:]
+        for (_, mounts) in workspaceMountsByCage {
+            for (_, entry) in mounts {
+                initialShares[entry.share_key] = (
+                    url: URL(fileURLWithPath: entry.host_path, isDirectory: true),
+                    readOnly: entry.read_only
+                )
+            }
+        }
+        try manager.setInitialSharedDirectories(initialShares)
+
         let vm = try manager.buildVirtualMachine()
         guard manager.configuredNetworkDeviceCount == 0 else {
             throw EngineHostRPCError.internalError(
@@ -433,6 +455,7 @@ final class EngineHostController {
         self.guestNetStatuses.removeAll()
         self.activeContainerCages.removeAll()
         self.guestContainerStatuses.removeAll()
+        markAllWorkspacesGuestUnmounted()
 
         do {
             let bootInstant = try await manager.start()
@@ -490,6 +513,7 @@ final class EngineHostController {
         guestNetStatuses.removeAll()
         activeContainerCages.removeAll()
         guestContainerStatuses.removeAll()
+        markAllWorkspacesGuestUnmounted()
 
         return [
             "vm_state": "stopped",
@@ -705,11 +729,19 @@ final class EngineHostController {
         guard let cageID = params["cage_id"] as? String, !cageID.isEmpty else {
             throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
         }
+        if let cage = proxyMux.binding(forCage: cageID) {
+            _ = cage
+        }
         try proxyMux.unbindGateway(forCage: cageID)
         initializedNetnsCages.remove(cageID)
         guestNetStatuses.removeValue(forKey: cageID)
         activeContainerCages.remove(cageID)
         guestContainerStatuses.removeValue(forKey: cageID)
+        if let existingMounts = workspaceMountsByCage.removeValue(forKey: cageID),
+           let manager = vmManager {
+            let keys = Set(existingMounts.values.map(\.share_key))
+            try? manager.removeSharedDirectories(matching: keys)
+        }
         return [
             "cage_id": cageID,
             "unbound": true
@@ -832,21 +864,76 @@ final class EngineHostController {
         let rawHostname = (params["hostname"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hostname: String? = rawHostname.isEmpty ? nil : rawHostname
 
+        var registeredEntries: [CageWorkspaceMountEntry] = []
+        if var existingMap = workspaceMountsByCage[cageID] {
+            for mName in existingMap.keys.sorted() {
+                guard let oldEntry = existingMap[mName] else { continue }
+                let freshShareKey = try WorkspacePathGuard.makeShareKey(
+                    cageID: cageID,
+                    mountName: mName
+                )
+                if let manager = vmManager, oldEntry.share_key != freshShareKey {
+                    try? manager.removeSharedDirectory(shareKey: oldEntry.share_key)
+                }
+                let rotated = CageWorkspaceMountEntry(
+                    cageID: oldEntry.cage_id,
+                    mountName: oldEntry.mount_name,
+                    shareKey: freshShareKey,
+                    hostPath: oldEntry.host_path,
+                    guestPath: oldEntry.guest_path,
+                    readOnly: oldEntry.read_only,
+                    guestMounted: false
+                )
+                existingMap[mName] = rotated
+                registeredEntries.append(rotated)
+            }
+            workspaceMountsByCage[cageID] = existingMap
+        }
+        if let manager = vmManager {
+            for entry in registeredEntries {
+                try manager.upsertSharedDirectory(
+                    shareKey: entry.share_key,
+                    directoryURL: URL(fileURLWithPath: entry.host_path, isDirectory: true),
+                    readOnly: entry.read_only
+                )
+            }
+        }
+        let guestWorkspaceSpecs = registeredEntries.map {
+            GuestWorkspaceMountSpec(
+                mountName: $0.mount_name,
+                shareKey: $0.share_key,
+                readOnly: $0.read_only
+            )
+        }
+
         let spec = GuestCageStartContainerSpec(
             from: binding,
             timezone: timezone,
             locale: locale,
-            hostname: hostname
+            hostname: hostname,
+            workspaces: guestWorkspaceSpecs.isEmpty ? nil : guestWorkspaceSpecs
         )
         let resp = try await vsockClient.startCageContainer(spec: spec, on: vm)
         initializedNetnsCages.insert(cageID)
         activeContainerCages.insert(cageID)
         guestContainerStatuses[cageID] = resp
 
+        if var mountsMap = workspaceMountsByCage[cageID] {
+            let mountedByName = Dictionary(
+                uniqueKeysWithValues: (resp.workspaces ?? []).map { ($0.mount_name, $0.mounted) }
+            )
+            for (mName, var item) in mountsMap {
+                item.guest_mounted = mountedByName[mName] ?? true
+                mountsMap[mName] = item
+            }
+            workspaceMountsByCage[cageID] = mountsMap
+        }
+
         var dict = (try Self.encodeToJSONObject(resp) as? [String: Any]) ?? [:]
         if let ep = proxyMux.endpointInfo(forCage: cageID) {
             dict["gateway"] = try Self.encodeToJSONObject(ep)
         }
+        dict["workspace_mounts"] = try Self.encodeToJSONObject(sortedWorkspaceEntries(forCage: cageID))
         return dict
     }
 
@@ -915,6 +1002,7 @@ final class EngineHostController {
         let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
         let purgeData = (params["purge_data"] as? Bool) ?? false
         let unbindGateway = (params["unbind_gateway"] as? Bool) ?? false
+        let clearWorkspaces = (params["clear_workspaces"] as? Bool) ?? purgeData
 
         let resp = try await vsockClient.destroyCageContainer(
             cageID: cageID,
@@ -926,13 +1014,257 @@ final class EngineHostController {
         activeContainerCages.remove(cageID)
         guestContainerStatuses.removeValue(forKey: cageID)
 
+        if let existingMounts = workspaceMountsByCage[cageID], !existingMounts.isEmpty {
+            let shareKeys = Set(existingMounts.values.map(\.share_key))
+            // Detach active VirtioFS shares from Virtualization.framework as soon as the container stops
+            if let manager = vmManager {
+                try? manager.removeSharedDirectories(matching: shareKeys)
+            }
+            if clearWorkspaces {
+                workspaceMountsByCage.removeValue(forKey: cageID)
+            } else {
+                var preserved: [String: CageWorkspaceMountEntry] = [:]
+                for (mName, var item) in existingMounts {
+                    item.guest_mounted = false
+                    preserved[mName] = item
+                }
+                workspaceMountsByCage[cageID] = preserved
+            }
+        }
+
         if unbindGateway, proxyMux.endpointInfo(forCage: cageID) != nil {
             try? proxyMux.unbindGateway(forCage: cageID)
         }
 
         var dict = (try Self.encodeToJSONObject(resp) as? [String: Any]) ?? [:]
         dict["gateway_unbound"] = unbindGateway
+        dict["workspaces_cleared"] = clearWorkspaces
         return dict
+    }
+
+    // MARK: - Step 2.3: Per-Cage Isolated VirtioFS Workspace Mount Handlers
+
+    private func handleMountWorkspace(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        guard let rawMountName = params["mount_name"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'mount_name'")
+        }
+        guard let rawHostPath = params["host_path"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'host_path'")
+        }
+        let readOnly = (params["read_only"] as? Bool) ?? false
+
+        let cageID: String
+        let mountName: String
+        let shareKey: String
+        let guestPath: String
+        let canonicalHostURL: URL
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+            mountName = try WorkspacePathGuard.validateMountName(rawMountName)
+            shareKey = try WorkspacePathGuard.makeShareKey(cageID: cageID, mountName: mountName)
+            guestPath = try WorkspacePathGuard.guestWorkspacePath(mountName: mountName)
+            canonicalHostURL = try WorkspacePathGuard.validateAndCanonicalizeHostDirectory(rawHostPath)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        var cageMounts = workspaceMountsByCage[cageID] ?? [:]
+
+        // If replacing an existing mount_name under the same cage while VM is running, unmount old guest bind & remove old shareKey first
+        if let manager = vmManager,
+           let vm = manager.virtualMachine,
+           manager.stateDescription == "running" {
+            if let prior = cageMounts[mountName] {
+                if prior.guest_mounted {
+                    _ = try? await vsockClient.unmountCageWorkspace(
+                        cageID: cageID,
+                        mountName: mountName,
+                        on: vm
+                    )
+                }
+                if prior.share_key != shareKey {
+                    try? manager.removeSharedDirectory(shareKey: prior.share_key)
+                }
+            }
+            try manager.upsertSharedDirectory(
+                shareKey: shareKey,
+                directoryURL: canonicalHostURL,
+                readOnly: readOnly
+            )
+            let guestResp = try await vsockClient.mountCageWorkspace(
+                cageID: cageID,
+                mountName: mountName,
+                shareKey: shareKey,
+                readOnly: readOnly,
+                on: vm
+            )
+            let entry = CageWorkspaceMountEntry(
+                cageID: cageID,
+                mountName: mountName,
+                shareKey: shareKey,
+                hostPath: canonicalHostURL.path,
+                guestPath: guestResp.guest_path,
+                readOnly: readOnly,
+                guestMounted: guestResp.mounted
+            )
+            cageMounts[mountName] = entry
+            workspaceMountsByCage[cageID] = cageMounts
+            return [
+                "cage_id": entry.cage_id,
+                "mount_name": entry.mount_name,
+                "share_key": entry.share_key,
+                "host_path": entry.host_path,
+                "guest_path": entry.guest_path,
+                "read_only": entry.read_only,
+                "guest_mounted": entry.guest_mounted,
+                "container_running": guestResp.container_running ?? activeContainerCages.contains(cageID)
+            ]
+        } else {
+            // Pre-VM registration: validated & stored so engine.start + cage.start_container auto-attaches it
+            if let manager = vmManager {
+                if let prior = cageMounts[mountName], prior.share_key != shareKey {
+                    try? manager.removeSharedDirectory(shareKey: prior.share_key)
+                }
+                try manager.upsertSharedDirectory(
+                    shareKey: shareKey,
+                    directoryURL: canonicalHostURL,
+                    readOnly: readOnly
+                )
+            }
+            let entry = CageWorkspaceMountEntry(
+                cageID: cageID,
+                mountName: mountName,
+                shareKey: shareKey,
+                hostPath: canonicalHostURL.path,
+                guestPath: guestPath,
+                readOnly: readOnly,
+                guestMounted: false
+            )
+            cageMounts[mountName] = entry
+            workspaceMountsByCage[cageID] = cageMounts
+            return [
+                "cage_id": entry.cage_id,
+                "mount_name": entry.mount_name,
+                "share_key": entry.share_key,
+                "host_path": entry.host_path,
+                "guest_path": entry.guest_path,
+                "read_only": entry.read_only,
+                "guest_mounted": false,
+                "container_running": false
+            ]
+        }
+    }
+
+    private func handleUnmountWorkspace(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        guard let rawMountName = params["mount_name"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'mount_name'")
+        }
+
+        let cageID: String
+        let mountName: String
+        let shareKey: String
+        let guestPath: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+            mountName = try WorkspacePathGuard.validateMountName(rawMountName)
+            shareKey = try WorkspacePathGuard.makeShareKey(cageID: cageID, mountName: mountName)
+            guestPath = try WorkspacePathGuard.guestWorkspacePath(mountName: mountName)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        var guestUnmounted = false
+        // Always unmount inside Guest FIRST before removing the host VZSharedDirectory share!
+        if let manager = vmManager,
+           let vm = manager.virtualMachine,
+           manager.stateDescription == "running" {
+            let resp = try await vsockClient.unmountCageWorkspace(
+                cageID: cageID,
+                mountName: mountName,
+                on: vm
+            )
+            guestUnmounted = resp.unmounted
+        }
+
+        let removedEntry = workspaceMountsByCage[cageID]?.removeValue(forKey: mountName)
+        if workspaceMountsByCage[cageID]?.isEmpty == true {
+            workspaceMountsByCage.removeValue(forKey: cageID)
+        }
+
+        if let manager = vmManager {
+            try manager.removeSharedDirectory(shareKey: removedEntry?.share_key ?? shareKey)
+        }
+
+        return [
+            "cage_id": cageID,
+            "mount_name": mountName,
+            "share_key": removedEntry?.share_key ?? shareKey,
+            "guest_path": removedEntry?.guest_path ?? guestPath,
+            "unmounted": removedEntry != nil || guestUnmounted,
+            "guest_unmounted": guestUnmounted
+        ]
+    }
+
+    private func handleListWorkspaces(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        var entries = sortedWorkspaceEntries(forCage: cageID)
+        if let manager = vmManager,
+           let vm = manager.virtualMachine,
+           manager.stateDescription == "running",
+           let guestList = try? await vsockClient.listCageWorkspaces(cageID: cageID, on: vm) {
+            let liveByName = Dictionary(
+                uniqueKeysWithValues: guestList.workspaces.map { ($0.mount_name, $0.mounted) }
+            )
+            var updatedMap = workspaceMountsByCage[cageID] ?? [:]
+            for idx in entries.indices {
+                let mName = entries[idx].mount_name
+                if let isMounted = liveByName[mName] {
+                    entries[idx].guest_mounted = isMounted
+                    updatedMap[mName]?.guest_mounted = isMounted
+                } else {
+                    entries[idx].guest_mounted = false
+                    updatedMap[mName]?.guest_mounted = false
+                }
+            }
+            if !updatedMap.isEmpty {
+                workspaceMountsByCage[cageID] = updatedMap
+            }
+        }
+
+        return [
+            "cage_id": cageID,
+            "workspaces": try Self.encodeToJSONObject(entries)
+        ]
+    }
+
+    private func sortedWorkspaceEntries(forCage cageID: String) -> [CageWorkspaceMountEntry] {
+        guard let map = workspaceMountsByCage[cageID] else { return [] }
+        return map.values.sorted { $0.mount_name < $1.mount_name }
+    }
+
+    private func markAllWorkspacesGuestUnmounted() {
+        for (cid, var map) in workspaceMountsByCage {
+            for (mName, var item) in map {
+                item.guest_mounted = false
+                map[mName] = item
+            }
+            workspaceMountsByCage[cid] = map
+        }
     }
 
     private func handleCageExec(params: [String: Any]) async throws -> [String: Any] {
@@ -1148,6 +1480,7 @@ final class EngineHostController {
             if let metrics = proxyMux.metrics(forCage: ep.cageID) {
                 item["metrics"] = try Self.encodeToJSONObject(metrics)
             }
+            item["workspace_mounts"] = try Self.encodeToJSONObject(sortedWorkspaceEntries(forCage: ep.cageID))
             cagesList.append(item)
         }
 
@@ -1176,6 +1509,9 @@ final class EngineHostController {
             "configured_memory_mb": vmManager?.configuredMemorySizeMB ?? options.memoryMB,
             "configured_network_devices": vmManager?.configuredNetworkDeviceCount ?? 0,
             "configured_graphics_devices": vmManager?.configuredGraphicsDeviceCount ?? 0,
+            "configured_directory_sharing_devices": vmManager?.configuredDirectorySharingDeviceCount ?? 1,
+            "virtiofs_tag": EngineVMManager.workspaceVirtioFSTag,
+            "active_virtiofs_share_keys": vmManager?.activeSharedDirectoryKeys() ?? [],
             "balloon_target_mb": balloonMB,
             "phys_footprint": footprintSample.map(Self.formatFootprintDict) ?? NSNull(),
             "guest_status": try guestStatus.map { try Self.encodeToJSONObject($0) } ?? NSNull(),

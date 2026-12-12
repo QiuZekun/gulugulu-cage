@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   buildAcceptLanguage,
@@ -21,7 +22,9 @@ import {
   type CreateCageProfileInput,
   type ProxyConfigInput,
   type ProxyProtocol,
-  type UpdateCageProfileInput
+  type UpdateCageProfileInput,
+  type WorkspaceMount,
+  type WorkspaceMountInput
 } from '../shared/types';
 import type { KeychainSecretStore } from './keychainSecretStore';
 
@@ -45,6 +48,7 @@ interface StoredCageProfile {
   acceptLanguage: string;
   startUrl: string;
   proxy: StoredCageProfileProxy;
+  workspaceMounts: WorkspaceMount[];
   createdAt: string;
   updatedAt: string;
 }
@@ -62,6 +66,212 @@ interface ParsedProxyInput {
   passwordProvided: boolean;
   password?: string;
   clearPassword: boolean;
+}
+
+const MOUNT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function sanitizeSuggestedMountName(rawBaseName: string): string {
+  const cleaned = rawBaseName
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .replace(/-+$/g, '')
+    .slice(0, 64);
+  return cleaned && MOUNT_NAME_REGEX.test(cleaned) ? cleaned : 'project';
+}
+
+/**
+ * Validates and canonicalizes an authorized macOS workspace host directory on the desktop side
+ * (mirroring Swift `WorkspacePathGuard` defense-in-depth so dangerous roots like `/`, `/Users`,
+ * `$HOME`, `$HOME/.ssh`, `$HOME/Library`, `/System`, `/etc`, `/private` are rejected immediately).
+ */
+export function validateAndCanonicalizeWorkspaceHostPath(rawHostPath: string): string {
+  const trimmed = (rawHostPath ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Workspace hostPath must not be empty');
+  }
+  const homeDir = os.homedir();
+  const expanded =
+    trimmed === '~'
+      ? homeDir
+      : trimmed.startsWith('~/')
+        ? path.join(homeDir, trimmed.slice(2))
+        : trimmed;
+
+  if (!path.isAbsolute(expanded)) {
+    throw new Error(`Workspace hostPath '${rawHostPath}' must be an absolute path`);
+  }
+  if (!fs.existsSync(expanded)) {
+    throw new Error(`Workspace hostPath does not exist: ${expanded}`);
+  }
+  const canonicalPath = fs.realpathSync(expanded);
+  const st = fs.statSync(canonicalPath);
+  if (!st.isDirectory()) {
+    throw new Error(`Workspace hostPath is not a directory: ${canonicalPath}`);
+  }
+
+  const exactForbidden = new Set([
+    '/',
+    '/Users',
+    '/Users/Shared',
+    '/private',
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/private/var/folders'
+  ]);
+  const canonicalTmpRoot = fs.existsSync(os.tmpdir()) ? fs.realpathSync(os.tmpdir()) : os.tmpdir();
+  exactForbidden.add(canonicalTmpRoot);
+
+  if (exactForbidden.has(canonicalPath)) {
+    throw new Error(
+      `Security guardrail blocked mounting root/container directory '${canonicalPath}'; choose a specific project directory instead`
+    );
+  }
+
+  const forbiddenPrefixes = [
+    '/System',
+    '/etc',
+    '/private/etc',
+    '/Library',
+    '/Applications',
+    '/Volumes',
+    '/Network',
+    '/dev',
+    '/cores',
+    '/bin',
+    '/sbin',
+    '/usr',
+    '/opt',
+    '/private/var/db',
+    '/private/var/root',
+    '/private/var/run',
+    '/private/var/vm'
+  ];
+  for (const prefix of forbiddenPrefixes) {
+    if (canonicalPath === prefix || canonicalPath.startsWith(`${prefix}/`)) {
+      throw new Error(
+        `Security guardrail blocked mounting system directory '${canonicalPath}'`
+      );
+    }
+  }
+
+  if (canonicalPath.startsWith('/private/var/')) {
+    const segs = canonicalPath.split('/').filter(Boolean);
+    const isSafeVarFoldersSubdir =
+      canonicalPath.startsWith('/private/var/folders/') && segs.length >= 6;
+    if (!isSafeVarFoldersSubdir) {
+      throw new Error(
+        `Security guardrail blocked mounting macOS '/private/var' directory '${canonicalPath}'`
+      );
+    }
+  }
+
+  const homeCandidates = new Set<string>();
+  if (homeDir) {
+    homeCandidates.add(homeDir);
+    if (fs.existsSync(homeDir)) {
+      homeCandidates.add(fs.realpathSync(homeDir));
+    }
+  }
+  const pathParts = canonicalPath.split('/').filter(Boolean);
+  if (pathParts.length >= 2 && pathParts[0] === 'Users' && pathParts[1] !== 'Shared') {
+    homeCandidates.add(`/Users/${pathParts[1]}`);
+  }
+
+  const sensitiveHomeRels = [
+    '.ssh',
+    'Library',
+    '.gnupg',
+    '.aws',
+    '.kube',
+    '.config/gcloud',
+    '.gemini',
+    '.claude',
+    '.docker',
+    '.Trash'
+  ];
+
+  for (const homeRoot of homeCandidates) {
+    if (canonicalPath === homeRoot) {
+      throw new Error(
+        `Security guardrail blocked mounting user home directory '${homeRoot}' ($HOME); choose a specific project subfolder instead`
+      );
+    }
+    for (const rel of sensitiveHomeRels) {
+      const target = path.join(homeRoot, rel);
+      if (canonicalPath === target || canonicalPath.startsWith(`${target}/`)) {
+        throw new Error(
+          `Security guardrail blocked mounting sensitive directory '${target}'`
+        );
+      }
+    }
+  }
+
+  return canonicalPath;
+}
+
+export function normalizeWorkspaceMountsInput(
+  inputs: WorkspaceMountInput[] | undefined
+): WorkspaceMount[] {
+  if (!inputs || inputs.length === 0) {
+    return [];
+  }
+  const seenNames = new Set<string>();
+  const normalized: WorkspaceMount[] = [];
+
+  for (const raw of inputs) {
+    const canonicalHostPath = validateAndCanonicalizeWorkspaceHostPath(raw.hostPath);
+    const baseSuggested = sanitizeSuggestedMountName(path.basename(canonicalHostPath));
+    let mountName = (raw.name ?? '').trim() || baseSuggested;
+    if (!MOUNT_NAME_REGEX.test(mountName) || mountName.includes('/') || mountName === '..') {
+      throw new Error(
+        `Invalid workspace mount name '${mountName}' (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)`
+      );
+    }
+    if (seenNames.has(mountName)) {
+      throw new Error(`Duplicate workspace mount name '${mountName}' in the same cage`);
+    }
+    seenNames.add(mountName);
+    normalized.push({
+      id: (raw.id ?? '').trim() || `ws-${crypto.randomBytes(4).toString('hex')}`,
+      name: mountName,
+      hostPath: canonicalHostPath,
+      readOnly: Boolean(raw.readOnly)
+    });
+  }
+  return normalized;
+}
+
+function sanitizeStoredWorkspaceMountsOnLoad(rawList: unknown): WorkspaceMount[] {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  const out: WorkspaceMount[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const rec = item as Partial<WorkspaceMount>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const hostPath = typeof rec.hostPath === 'string' ? rec.hostPath.trim() : '';
+    if (!name || !hostPath || !MOUNT_NAME_REGEX.test(name) || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    out.push({
+      id:
+        typeof rec.id === 'string' && rec.id.trim()
+          ? rec.id.trim()
+          : `ws-${crypto.randomBytes(4).toString('hex')}`,
+      name,
+      hostPath,
+      readOnly: Boolean(rec.readOnly)
+    });
+  }
+  return out;
 }
 
 function strictEncodeUserInfo(value: string): string {
@@ -279,7 +489,10 @@ export class CageProfileStore {
               port: item.proxy.port,
               username: item.proxy.username,
               hasPassword: hasKeychainSecret
-            }
+            },
+            workspaceMounts: sanitizeStoredWorkspaceMountsOnLoad(
+              (item as Partial<StoredCageProfile>).workspaceMounts
+            )
           });
         }
         this.loaded = true;
@@ -379,6 +592,7 @@ export class CageProfileStore {
       DEFAULT_NURTURE_START_URL
     ).trim();
 
+    const normalizedWorkspaces = normalizeWorkspaceMountsInput(input.workspaceMounts);
     const parsedProxy = parseProxyConfigInput(input.proxy);
     let hasPassword = false;
     if (parsedProxy.protocol !== 'mock' && parsedProxy.passwordProvided && parsedProxy.password) {
@@ -407,6 +621,7 @@ export class CageProfileStore {
         ...(parsedProxy.username ? { username: parsedProxy.username } : {}),
         hasPassword
       },
+      workspaceMounts: normalizedWorkspaces,
       createdAt: now,
       updatedAt: now
     };
@@ -507,6 +722,11 @@ export class CageProfileStore {
       };
     }
 
+    const nextWorkspaceMounts =
+      input.workspaceMounts !== undefined
+        ? normalizeWorkspaceMountsInput(input.workspaceMounts)
+        : current.workspaceMounts;
+
     const updated: StoredCageProfile = {
       ...current,
       name: nextName,
@@ -519,6 +739,7 @@ export class CageProfileStore {
       acceptLanguage: nextAcceptLanguage,
       startUrl: nextStartUrl,
       proxy: nextProxy,
+      workspaceMounts: nextWorkspaceMounts,
       updatedAt: new Date().toISOString()
     };
 
@@ -613,6 +834,12 @@ export class CageProfileStore {
       },
       hasProxyPassword: stored.proxy.hasPassword,
       redactedProxyUrl: formatRedactedProxyUrl(stored.proxy, stored.proxy.hasPassword),
+      workspaceMounts: (stored.workspaceMounts ?? []).map((m) => ({
+        id: m.id,
+        name: m.name,
+        hostPath: m.hostPath,
+        readOnly: Boolean(m.readOnly)
+      })),
       createdAt: stored.createdAt,
       updatedAt: stored.updatedAt
     };
@@ -644,6 +871,12 @@ export class CageProfileStore {
           ...(p.proxy.username ? { username: p.proxy.username } : {}),
           hasPassword: Boolean(p.proxy.hasPassword)
         },
+        workspaceMounts: (p.workspaceMounts ?? []).map((m) => ({
+          id: m.id,
+          name: m.name,
+          hostPath: m.hostPath,
+          readOnly: Boolean(m.readOnly)
+        })),
         createdAt: p.createdAt,
         updatedAt: p.updatedAt
       };
