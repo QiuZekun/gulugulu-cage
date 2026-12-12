@@ -120,6 +120,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import selectors
 import socket
 import struct
 import subprocess
@@ -837,6 +838,281 @@ try:
     if after_unbind_c["rc"] == 0:
         errors.append(f"Unbound cage-c local port still accepted proxy requests: {after_unbind_c}")
 
+    # ------------------------------------------------------------------
+    # Phase E: High-Concurrency Keep-Alive Anti-Deadlock Stress Regression
+    #   1) Establish & hold 80 active Keep-Alive long connections (>> 64 macOS GCD global thread pool cap)
+    #   2) While all 80 remain alive, fire 20 concurrent new HTTP/HTTPS proxy requests -> ALL must succeed in <200ms (0 deadlock)
+    #   3) Trigger Kill Switch -> ALL 80 active Keep-Alive long connections must sever in <100ms!
+    # ------------------------------------------------------------------
+    ka_local_port = int(gw_a["local_proxy_port"])
+    ka_hold_count = 80
+    ka_burst_count = 20
+    ka_burst_budget_ms = 5000.0 if live_mode else 200.0
+
+    def recv_http_response(sock: socket.socket) -> tuple[bytes, bytes]:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("EOF before HTTP response headers completed")
+            buf += chunk
+        hdr_end = buf.index(b"\r\n\r\n") + 4
+        hdr_bytes = buf[:hdr_end]
+        body_bytes = buf[hdr_end:]
+        content_len = 0
+        is_head = False
+        for ln in hdr_bytes.decode("iso-8859-1", "replace").split("\r\n"):
+            if ln.lower().startswith("content-length:"):
+                content_len = int(ln.split(":", 1)[1].strip())
+        while len(body_bytes) < content_len:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("EOF before HTTP response body completed")
+            body_bytes += chunk
+        return hdr_bytes, body_bytes[:content_len]
+
+    def open_keepalive_long_conn(idx: int) -> socket.socket:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.settimeout(6.0 if live_mode else 2.5)
+        s.connect(("127.0.0.1", ka_local_port))
+        use_http_connect = (idx % 2 == 0)
+        dst_host = "1.1.1.1" if live_mode else "whoami.cage.test"
+        dst_port = 80
+
+        if use_http_connect:
+            connect_req = (
+                f"CONNECT {dst_host}:{dst_port} HTTP/1.1\r\n"
+                f"Host: {dst_host}:{dst_port}\r\n"
+                f"Proxy-Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            s.sendall(connect_req)
+            c_hdr, _ = recv_http_response(s)
+            if b" 200 " not in c_hdr.splitlines()[0]:
+                s.close()
+                raise RuntimeError(f"Keep-Alive CONNECT #{idx} rejected: {c_hdr!r}")
+        else:
+            host_b = dst_host.encode("ascii")
+            s.sendall(b"\x05\x01\x00")
+            if s.recv(2) != b"\x05\x00":
+                s.close()
+                raise RuntimeError(f"Keep-Alive SOCKS5 greeting #{idx} failed")
+            s.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack("!H", dst_port))
+            rep = s.recv(10)
+            if len(rep) < 2 or rep[1] != 0x00:
+                s.close()
+                raise RuntimeError(f"Keep-Alive SOCKS5 CONNECT #{idx} failed: {rep!r}")
+
+        if not live_mode:
+            s.sendall(
+                b"GET /json HTTP/1.1\r\n"
+                b"Host: whoami.cage.test\r\n"
+                b"Connection: keep-alive\r\n\r\n"
+            )
+            r_hdr, r_body = recv_http_response(s)
+            if b" 200 " not in r_hdr.splitlines()[0]:
+                s.close()
+                raise RuntimeError(f"Keep-Alive GET /json #{idx} bad status: {r_hdr!r}")
+            parsed_ka = json.loads(r_body.decode("utf-8"))
+            if parsed_ka.get("country") != "IN":
+                s.close()
+                raise RuntimeError(f"Keep-Alive #{idx} unexpected identity: {parsed_ka}")
+        else:
+            s.sendall(
+                b"HEAD / HTTP/1.1\r\n"
+                b"Host: 1.1.1.1\r\n"
+                b"Connection: keep-alive\r\n\r\n"
+            )
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = s.recv(1024)
+                if not chunk:
+                    s.close()
+                    raise RuntimeError(f"Live Keep-Alive HEAD #{idx} EOF")
+                buf += chunk
+        return s
+
+    keepalive_sockets: list[socket.socket] = []
+    ka_sel = selectors.DefaultSelector()
+    ka_burst_max_ms = -1.0
+    ka_burst_wall_ms = -1.0
+    ks80_sever_wall_ms = -1.0
+    ks80_severed_sessions = 0
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ka_open_pool:
+            ka_futs = [ka_open_pool.submit(open_keepalive_long_conn, idx) for idx in range(ka_hold_count)]
+            for idx, fut in enumerate(ka_futs):
+                try:
+                    keepalive_sockets.append(fut.result())
+                except Exception as exc:
+                    errors.append(f"Failed establishing Keep-Alive connection #{idx}/{ka_hold_count}: {exc}")
+
+        if len(keepalive_sockets) == ka_hold_count:
+            for idx, sk in enumerate(keepalive_sockets):
+                sk.setblocking(False)
+                ka_sel.register(sk, selectors.EVENT_READ, data=idx)
+
+            # Confirm 0 premature disconnects across all 80 Keep-Alive tunnels AND >=80 activeLocalSessions in engine
+            premature_events = ka_sel.select(timeout=0.0)
+            if premature_events:
+                errors.append(f"{len(premature_events)}/{ka_hold_count} Keep-Alive tunnels closed prematurely before burst")
+
+            ka_status = rpc.call("engine.status", {"include_guest_ping": False})
+            ka_cages = {c["cage_id"]: c for c in ka_status.get("cages", [])}
+            ka_active_local = int(ka_cages.get("cage-a", {}).get("metrics", {}).get("activeLocalSessions", 0))
+            if ka_active_local < ka_hold_count:
+                errors.append(
+                    f"Expected >= {ka_hold_count} activeLocalSessions on cage-a while holding Keep-Alive pool, got {ka_active_local}"
+                )
+
+            # Fire 20 concurrent new proxy requests (CONNECT tunnel + SOCKS5h tunnel + HTTP proxy forward) simultaneously!
+            burst_barrier = threading.Barrier(ka_burst_count)
+
+            def run_concurrent_burst_request(b_idx: int) -> dict:
+                burst_barrier.wait(timeout=3.0)
+                t0 = time.monotonic()
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.settimeout(5.0 if live_mode else 1.0)
+                try:
+                    s.connect(("127.0.0.1", ka_local_port))
+                    mode = b_idx % 3
+                    dst_host = "1.1.1.1" if live_mode else "whoami.cage.test"
+                    if mode == 0:
+                        # HTTPS/HTTP CONNECT tunnel
+                        s.sendall(
+                            f"CONNECT {dst_host}:80 HTTP/1.1\r\nHost: {dst_host}:80\r\n\r\n".encode("ascii")
+                        )
+                        ch, _ = recv_http_response(s)
+                        if b" 200 " not in ch.splitlines()[0]:
+                            return {"ok": False, "elapsed_ms": (time.monotonic() - t0) * 1000.0, "err": f"CONNECT {ch!r}"}
+                        if not live_mode:
+                            s.sendall(b"GET /json HTTP/1.1\r\nHost: whoami.cage.test\r\nConnection: close\r\n\r\n")
+                            rh, rb = recv_http_response(s)
+                            data = json.loads(rb.decode("utf-8"))
+                            ok = (b" 200 " in rh.splitlines()[0] and data.get("country") == "IN")
+                        else:
+                            s.sendall(b"HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+                            ok = bool(s.recv(512))
+                    elif mode == 1:
+                        # SOCKS5h tunnel
+                        hb = dst_host.encode("ascii")
+                        s.sendall(b"\x05\x01\x00")
+                        if s.recv(2) != b"\x05\x00":
+                            return {"ok": False, "elapsed_ms": (time.monotonic() - t0) * 1000.0, "err": "SOCKS5 greet"}
+                        s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", 80))
+                        rep = s.recv(10)
+                        if len(rep) < 2 or rep[1] != 0x00:
+                            return {"ok": False, "elapsed_ms": (time.monotonic() - t0) * 1000.0, "err": f"SOCKS5 {rep!r}"}
+                        if not live_mode:
+                            s.sendall(b"GET /json HTTP/1.1\r\nHost: whoami.cage.test\r\nConnection: close\r\n\r\n")
+                            rh, rb = recv_http_response(s)
+                            data = json.loads(rb.decode("utf-8"))
+                            ok = (b" 200 " in rh.splitlines()[0] and data.get("country") == "IN")
+                        else:
+                            s.sendall(b"HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+                            ok = bool(s.recv(512))
+                    else:
+                        # Plain HTTP proxy forward
+                        if not live_mode:
+                            s.sendall(
+                                b"GET http://whoami.cage.test/json HTTP/1.1\r\n"
+                                b"Host: whoami.cage.test\r\n"
+                                b"Connection: close\r\n\r\n"
+                            )
+                            rh, rb = recv_http_response(s)
+                            data = json.loads(rb.decode("utf-8"))
+                            ok = (b" 200 " in rh.splitlines()[0] and data.get("country") == "IN")
+                        else:
+                            s.sendall(
+                                b"HEAD http://1.1.1.1/ HTTP/1.1\r\n"
+                                b"Host: 1.1.1.1\r\n"
+                                b"Connection: close\r\n\r\n"
+                            )
+                            ok = bool(s.recv(512))
+                    return {"ok": ok, "elapsed_ms": (time.monotonic() - t0) * 1000.0, "err": None if ok else "bad payload"}
+                except Exception as exc:
+                    return {"ok": False, "elapsed_ms": (time.monotonic() - t0) * 1000.0, "err": str(exc)}
+                finally:
+                    s.close()
+
+            t_burst0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=ka_burst_count) as burst_pool:
+                burst_futs = [burst_pool.submit(run_concurrent_burst_request, i) for i in range(ka_burst_count)]
+                burst_results = [f.result() for f in burst_futs]
+            ka_burst_wall_ms = (time.monotonic() - t_burst0) * 1000.0
+            ka_burst_max_ms = max(r["elapsed_ms"] for r in burst_results)
+            burst_failures = [r for r in burst_results if not r["ok"]]
+
+            if burst_failures:
+                errors.append(
+                    f"High-concurrency anti-deadlock burst ({ka_burst_count} new reqs while {ka_hold_count} Keep-Alive active) had {len(burst_failures)} failures: {burst_failures[0]}"
+                )
+            if ka_burst_max_ms >= ka_burst_budget_ms:
+                errors.append(
+                    f"High-concurrency anti-deadlock burst max request latency {ka_burst_max_ms:.2f}ms exceeded < {ka_burst_budget_ms:.1f}ms budget (wall={ka_burst_wall_ms:.2f}ms)"
+                )
+
+            # Confirm all 80 Keep-Alive tunnels are STILL alive right after the 20-request burst
+            post_burst_premature = ka_sel.select(timeout=0.0)
+            if post_burst_premature:
+                errors.append(
+                    f"{len(post_burst_premature)}/{ka_hold_count} Keep-Alive tunnels dropped during 20-request concurrent burst"
+                )
+
+            # Trigger Kill Switch and assert ALL 80 active Keep-Alive tunnels sever in < 100ms!
+            remaining_ka_indices = set(range(ka_hold_count))
+            ks80_t0 = time.monotonic()
+            ks80_rpc_res = rpc.call("cage.set_kill_switch", {"cage_id": "cage-a", "engaged": True})
+            ks80_severed_sessions = int(ks80_rpc_res.get("severed_local_sessions", 0))
+
+            ks80_deadline = ks80_t0 + 1.5
+            while remaining_ka_indices and time.monotonic() < ks80_deadline:
+                wait_left = max(0.0, ks80_deadline - time.monotonic())
+                ready = ka_sel.select(timeout=min(0.05, wait_left))
+                for key, _ in ready:
+                    sk = key.fileobj
+                    idx = key.data
+                    severed_now = False
+                    try:
+                        chunk = sk.recv(1024)
+                        if not chunk:
+                            severed_now = True
+                    except OSError:
+                        severed_now = True
+                    if severed_now:
+                        try:
+                            ka_sel.unregister(sk)
+                        except Exception:
+                            pass
+                        remaining_ka_indices.discard(idx)
+
+            ks80_sever_wall_ms = (time.monotonic() - ks80_t0) * 1000.0
+            if remaining_ka_indices:
+                errors.append(
+                    f"Kill Switch left {len(remaining_ka_indices)}/{ka_hold_count} active Keep-Alive connections unsevered!"
+                )
+            elif ks80_sever_wall_ms >= 100.0:
+                errors.append(
+                    f"Kill Switch severing of {ka_hold_count} active Keep-Alive connections took {ks80_sever_wall_ms:.2f}ms (limit < 100.0ms)"
+                )
+            if ks80_severed_sessions < ka_hold_count:
+                errors.append(
+                    f"Expected Kill Switch to report >= {ka_hold_count} severed_local_sessions, got {ks80_rpc_res}"
+                )
+    finally:
+        try:
+            ka_sel.close()
+        except Exception:
+            pass
+        for sk in keepalive_sockets:
+            try:
+                sk.close()
+            except Exception:
+                pass
+        _ = rpc.call("cage.set_kill_switch", {"cage_id": "cage-a", "engaged": False})
+
     final_status = rpc.call("engine.status")
 
     # Host & Hypervisor IP Socket Zero-Leak Audit
@@ -889,6 +1165,14 @@ try:
             "max_new_host_http_reject_ms": max_ks_web_http_ms,
             "max_new_guest_netns_reject_ms": max_ks_guest_ms,
         },
+        "high_concurrency_anti_deadlock": {
+            "held_keepalive_connections": ka_hold_count,
+            "concurrent_new_requests": ka_burst_count,
+            "burst_max_request_ms": ka_burst_max_ms,
+            "burst_wall_ms": ka_burst_wall_ms,
+            "kill_switch_80_sever_wall_ms": ks80_sever_wall_ms,
+            "kill_switch_80_severed_local_sessions": ks80_severed_sessions,
+        },
         "vz_ip_sockets_count": len(vz_socks_routing) + len(vz_socks_ks),
         "host_routing_sockets_count": len(host_socks_routing),
         "host_ks_sockets_count": len(host_socks_ks),
@@ -911,6 +1195,7 @@ try:
     print(f"                          New requests physical block : Host SOCKS5 max={max_ks_web_socks_ms:.2f}ms | Host HTTP max={max_ks_web_http_ms:.2f}ms | Guest netns-a max={max_ks_guest_ms:.2f}ms (< 100.0ms)")
     print(f"                          Sibling Cage B continuity   : {len(ks_b_survivors)}/{len(ks_b_survivors)} Web+CLI requests + active stream 100% OK")
     print(f"  Hot Recovery & Swap   : Disengage A -> Web+CLI 100% restored | Dynamic upstream hot-swap (same local port) + cage-c unbind OK")
+    print(f"  kqueue Anti-Deadlock  : {ka_hold_count} Keep-Alive tunnels held (>64 GCD cap) + {ka_burst_count} concurrent new reqs max={ka_burst_max_ms:.2f}ms (wall={ka_burst_wall_ms:.2f}ms < {ka_burst_budget_ms:.0f}ms) | 80-conn Kill Switch sever={ks80_sever_wall_ms:.2f}ms (< 100.0ms)")
     print(f"  Socket Zero-Leak Audit: VZ hypervisor IP sockets=0 | gulugulu-engine-host non-proxy escape sockets=0")
     print("----------------------------------------------------------------------")
 
