@@ -22,7 +22,7 @@ ENGINE_DIR := .build/engine
 DESKTOP_DIR := desktop
 ELECTRON_BIN := $(DESKTOP_DIR)/node_modules/.bin/electron
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 clean clean-all
 
 all: ensure-engine build-engine-host build-desktop
 
@@ -115,6 +115,9 @@ verify-2.1: ensure-engine build-engine-host
 
 verify-2.2: ensure-engine build-engine-host build-desktop
 	./scripts/verify-step-2.2.sh $(VERIFY_ARGS)
+
+verify-2.3: ensure-engine build-engine-host build-desktop
+	./scripts/verify-step-2.3.sh $(VERIFY_ARGS)
 
 clean:
 	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) $(DESKTOP_DIR)/dist

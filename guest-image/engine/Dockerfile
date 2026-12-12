@@ -162,15 +162,20 @@ RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
     && chmod 0644 /etc/gulugulu/cage-home-skel/.profile /etc/gulugulu/cage-home-skel/.bashrc \
     && chmod 0700 /etc/gulugulu/cage-home-skel/.gemini /etc/gulugulu/cage-home-skel/.gemini/antigravity-cli /etc/gulugulu/cage-home-skel/.gemini/config \
     && cp -a /etc/gulugulu/cage-home-skel/. /home/cage/ \
+    && printf '%s\n' \
+        '[safe]' \
+        '	directory = /workspace/*' \
+        > /etc/gitconfig \
+    && chmod 0644 /etc/gitconfig \
     && rm -f /etc/localtime /etc/timezone /etc/machine-id \
     && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime \
     && printf 'Etc/UTC\n' > /etc/timezone \
     && printf '00000000000000000000000000000000\n' > /etc/machine-id \
     && chmod 0644 /etc/localtime /etc/timezone /etc/machine-id \
-    && mkdir -p /data/cages /var/lib/cages /run/user/1000 /run/cages-empty /workspace \
+    && mkdir -p /data/cages /var/lib/cages /run/gulugulu /run/user/1000 /run/cages-empty /workspace \
     && chmod 0755 /data /data/cages /workspace \
     && chmod 0555 /run/cages-empty \
-    && chmod 0700 /home/cage /run/user/1000 \
+    && chmod 0700 /home/cage /run/user/1000 /run/gulugulu \
     && chown -R 1000:1000 /home/cage /run/user/1000
 
 # Prune bare-metal hardware driver trees (GPU/Media/Sound/Wi-Fi/100GbE/Infiniband/USB/HID/Bluetooth)
@@ -379,12 +384,14 @@ RUN mkdir -p /artifacts \
         /target-rootfs/dev \
         /target-rootfs/run \
         /target-rootfs/run/cages-empty \
+        /target-rootfs/run/gulugulu \
         /target-rootfs/tmp \
         /target-rootfs/data/cages \
         /target-rootfs/var/lib/cages \
         /target-rootfs/workspace \
     && chmod 0755 /target-rootfs/workspace \
     && chmod 0555 /target-rootfs/run/cages-empty \
+    && chmod 0700 /target-rootfs/run/gulugulu \
     && du -sh /target-rootfs /target-rootfs/usr/local /target-rootfs/usr/local/bin/agy \
     && mke2fs -t ext4 -q -F \
         -L gulugulu-engine \

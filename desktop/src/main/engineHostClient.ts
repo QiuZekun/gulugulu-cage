@@ -148,6 +148,39 @@ export interface DestroyCageContainerResult {
   cgroup_removed?: boolean;
   netns_removed?: boolean;
   gateway_unbound?: boolean;
+  workspaces_cleared?: boolean;
+}
+
+export interface MountCageWorkspaceRpcParams {
+  cage_id: string;
+  mount_name: string;
+  host_path: string;
+  read_only?: boolean;
+}
+
+export interface CageWorkspaceMountRpcInfo {
+  cage_id: string;
+  mount_name: string;
+  share_key: string;
+  host_path: string;
+  guest_path: string;
+  read_only: boolean;
+  guest_mounted: boolean;
+  container_running?: boolean;
+}
+
+export interface UnmountCageWorkspaceRpcResult {
+  cage_id: string;
+  mount_name: string;
+  share_key: string;
+  guest_path: string;
+  unmounted: boolean;
+  guest_unmounted: boolean;
+}
+
+export interface ListCageWorkspacesRpcResult {
+  cage_id: string;
+  workspaces: CageWorkspaceMountRpcInfo[];
 }
 
 export interface CageExecRpcParams {
@@ -672,16 +705,56 @@ export class EngineHostClient {
 
   public async destroyContainer(
     cageId: string,
-    options: { purgeData?: boolean; unbindGateway?: boolean } = {}
+    options: { purgeData?: boolean; unbindGateway?: boolean; clearWorkspaces?: boolean } = {}
   ): Promise<DestroyCageContainerResult> {
     return this.call<DestroyCageContainerResult>(
       'cage.destroy_container',
       {
         cage_id: cageId,
         purge_data: Boolean(options.purgeData),
-        unbind_gateway: Boolean(options.unbindGateway)
+        unbind_gateway: Boolean(options.unbindGateway),
+        ...(options.clearWorkspaces !== undefined
+          ? { clear_workspaces: Boolean(options.clearWorkspaces) }
+          : {})
       },
       15000
+    );
+  }
+
+  public async mountWorkspace(
+    params: MountCageWorkspaceRpcParams
+  ): Promise<CageWorkspaceMountRpcInfo> {
+    return this.call<CageWorkspaceMountRpcInfo>(
+      'cage.mount_workspace',
+      {
+        cage_id: params.cage_id,
+        mount_name: params.mount_name,
+        host_path: params.host_path,
+        read_only: Boolean(params.read_only)
+      },
+      15000
+    );
+  }
+
+  public async unmountWorkspace(
+    cageId: string,
+    mountName: string
+  ): Promise<UnmountCageWorkspaceRpcResult> {
+    return this.call<UnmountCageWorkspaceRpcResult>(
+      'cage.unmount_workspace',
+      {
+        cage_id: cageId,
+        mount_name: mountName
+      },
+      15000
+    );
+  }
+
+  public async listWorkspaces(cageId: string): Promise<ListCageWorkspacesRpcResult> {
+    return this.call<ListCageWorkspacesRpcResult>(
+      'cage.list_workspaces',
+      { cage_id: cageId },
+      10000
     );
   }
 

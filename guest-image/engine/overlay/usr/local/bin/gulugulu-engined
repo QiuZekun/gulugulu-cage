@@ -48,6 +48,13 @@ CGROUP_ROOT_DIR = "/sys/fs/cgroup"
 CGROUP_SLICE_DIR = "/sys/fs/cgroup/gulugulu.slice"
 ZONEINFO_ROOT = "/usr/share/zoneinfo"
 
+VIRTIOFS_TAG = "gulugulu-ws"
+GULUGULU_RUN_ROOT = "/run/gulugulu"
+VIRTIOFS_ROOT_DIR = "/run/gulugulu/virtiofs"
+CAGE_WS_ROOT_DIR = "/run/gulugulu/cage-ws"
+WORKSPACE_MOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WORKSPACE_SHARE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+
 # Linux namespace & mount syscall constants
 CLONE_NEWNS = 0x00020000
 CLONE_NEWUTS = 0x04000000
@@ -63,6 +70,9 @@ MS_REMOUNT = 32
 MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
+MS_SLAVE = 1 << 19
+MS_SHARED = 1 << 20
+MNT_DETACH = 2
 EM_AARCH64 = 183
 
 # Linux prctl & aarch64 seccomp-bpf constants (blocks direct AF_VSOCK inside cages)
@@ -214,10 +224,22 @@ _held_buffers: list[Any] = []
 _subproc_lock = threading.Lock()
 _active_short_subprocs = 0
 
+class WorkspaceMountRecord:
+    __slots__ = ("cage_id", "mount_name", "share_key", "read_only")
+
+    def __init__(self, *, cage_id: str, mount_name: str, share_key: str, read_only: bool) -> None:
+        self.cage_id = cage_id
+        self.mount_name = mount_name
+        self.share_key = share_key
+        self.read_only = bool(read_only)
+
+
 _cage_lock = threading.Lock()
 _cage_bridges: dict[str, "RootToVsockBridge"] = {}
 _cage_tunnels: dict[str, subprocess.Popen[Any]] = {}
 _cage_containers: dict[str, CageContainerRecord] = {}
+_cage_workspaces: dict[str, dict[str, WorkspaceMountRecord]] = {}
+_virtiofs_root_mounted: bool = False
 _cage_net_slots: dict[str, int] = {}
 _netns_to_cage_id: dict[str, str] = {}
 _cage_id_to_netns: dict[str, str] = {}
@@ -237,6 +259,8 @@ def _load_ns_libc() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     libc.mount.restype = ctypes.c_int
+    libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.umount2.restype = ctypes.c_int
     libc.sethostname.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     libc.sethostname.restype = ctypes.c_int
     return libc
@@ -269,6 +293,283 @@ def _checked_mount(
             err,
             f"mount({src_s} -> {dst_s}, fstype={fs_s}, flags=0x{flags:x}) failed: {os.strerror(err)}",
         )
+
+
+def _checked_umount(target: bytes, flags: int = MNT_DETACH) -> None:
+    rc = _NS_LIBC.umount2(target, ctypes.c_int(flags))
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err in (errno.EINVAL, errno.ENOENT):
+            return
+        dst_s = target.decode("utf-8", "replace")
+        raise OSError(err, f"umount2({dst_s}, flags=0x{flags:x}) failed: {os.strerror(err)}")
+
+
+def _is_mountpoint_in_proc_mounts(target_path: str) -> bool:
+    norm = os.path.normpath(target_path)
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8") as mf:
+            for line in mf:
+                parts = line.split()
+                if len(parts) >= 2:
+                    # /proc/self/mounts encodes space as \040
+                    mp = parts[1].replace("\\040", " ")
+                    if mp == norm:
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_workspace_mount_name(mount_name: str) -> str:
+    cleaned = (mount_name or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not WORKSPACE_MOUNT_NAME_PATTERN.match(cleaned)
+    ):
+        raise ValueError(f"invalid workspace mount_name {mount_name!r}")
+    return cleaned
+
+
+def validate_workspace_share_key(share_key: str) -> str:
+    cleaned = (share_key or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not WORKSPACE_SHARE_KEY_PATTERN.match(cleaned)
+    ):
+        raise ValueError(f"invalid workspace share_key {share_key!r}")
+    return cleaned
+
+
+def _ensure_gulugulu_workspace_roots_locked() -> None:
+    os.makedirs(GULUGULU_RUN_ROOT, exist_ok=True)
+    os.chown(GULUGULU_RUN_ROOT, 0, 0)
+    os.chmod(GULUGULU_RUN_ROOT, 0o700)
+
+    os.makedirs(VIRTIOFS_ROOT_DIR, exist_ok=True)
+    if not _is_mountpoint_in_proc_mounts(VIRTIOFS_ROOT_DIR):
+        os.chown(VIRTIOFS_ROOT_DIR, 0, 0)
+        os.chmod(VIRTIOFS_ROOT_DIR, 0o700)
+
+    os.makedirs(CAGE_WS_ROOT_DIR, exist_ok=True)
+    os.chown(CAGE_WS_ROOT_DIR, 0, 0)
+    os.chmod(CAGE_WS_ROOT_DIR, 0o700)
+
+
+def _ensure_root_virtiofs_mounted_locked() -> None:
+    """
+    Mounts VirtioFS (`tag="gulugulu-ws"`) strictly in Root `mntns` at `/run/gulugulu/virtiofs` (`0700` parent).
+    Called lazily on the first workspace mount so zero `virtiofs` mount pages are faulted during pure idle boot.
+    """
+    global _virtiofs_root_mounted
+    _ensure_gulugulu_workspace_roots_locked()
+    if _virtiofs_root_mounted and _is_mountpoint_in_proc_mounts(VIRTIOFS_ROOT_DIR):
+        return
+    if _is_mountpoint_in_proc_mounts(VIRTIOFS_ROOT_DIR):
+        _virtiofs_root_mounted = True
+        return
+    _checked_mount(
+        VIRTIOFS_TAG.encode("utf-8"),
+        VIRTIOFS_ROOT_DIR.encode("utf-8"),
+        MS_NOSUID | MS_NODEV,
+        fstype=b"virtiofs",
+    )
+    _virtiofs_root_mounted = True
+
+
+def _ensure_cage_workspace_staging_shared_locked(cage_id: str) -> str:
+    """
+    Ensures per-cage Root staging directory `/run/gulugulu/cage-ws/<cage_id>` is a self-bind mount
+    with `MS_SHARED` peer-group propagation. Inside `<cage_id>`'s isolated `mntns`, this directory
+    is bind-mounted onto `/workspace` and converted to `MS_REC | MS_SLAVE` (strictly one-way:
+    Root -> Cage hot-mount/unmount propagates immediately, while Cage -> Root never leaks).
+    """
+    cid = validate_cage_id(cage_id)
+    _ensure_gulugulu_workspace_roots_locked()
+    stage_dir = f"{CAGE_WS_ROOT_DIR}/{cid}"
+    os.makedirs(stage_dir, exist_ok=True)
+    os.chown(stage_dir, 0, 0)
+    os.chmod(stage_dir, 0o755)
+
+    stage_b = stage_dir.encode("utf-8")
+    if not _is_mountpoint_in_proc_mounts(stage_dir):
+        _checked_mount(stage_b, stage_b, MS_BIND)
+    _checked_mount(b"none", stage_b, MS_SHARED)
+    return stage_dir
+
+
+def _bind_single_workspace_into_staging_locked(rec: WorkspaceMountRecord) -> str:
+    _ensure_root_virtiofs_mounted_locked()
+    stage_dir = _ensure_cage_workspace_staging_shared_locked(rec.cage_id)
+
+    src_dir = f"{VIRTIOFS_ROOT_DIR}/{rec.share_key}"
+    # Brief poll (up to 500ms) in case VZVirtioFileSystemDevice share update is still flushing across hypervisor bus
+    deadline = time.monotonic() + 0.5
+    while not os.path.isdir(src_dir) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if not os.path.isdir(src_dir):
+        raise FileNotFoundError(
+            f"VirtioFS share '{rec.share_key}' not visible under {VIRTIOFS_ROOT_DIR}"
+        )
+
+    dst_dir = f"{stage_dir}/{rec.mount_name}"
+    if _is_mountpoint_in_proc_mounts(dst_dir):
+        _checked_umount(dst_dir.encode("utf-8"), MNT_DETACH)
+
+    os.makedirs(dst_dir, exist_ok=True)
+
+    src_b = src_dir.encode("utf-8")
+    dst_b = dst_dir.encode("utf-8")
+    _checked_mount(src_b, dst_b, MS_BIND)
+    if rec.read_only:
+        _checked_mount(src_b, dst_b, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    return dst_dir
+
+
+def _unbind_single_workspace_from_staging_locked(cage_id: str, mount_name: str) -> bool:
+    cid = validate_cage_id(cage_id)
+    mname = validate_workspace_mount_name(mount_name)
+    stage_dir = f"{CAGE_WS_ROOT_DIR}/{cid}"
+    dst_dir = f"{stage_dir}/{mname}"
+    was_mounted = False
+    if _is_mountpoint_in_proc_mounts(dst_dir):
+        _checked_umount(dst_dir.encode("utf-8"), MNT_DETACH)
+        was_mounted = True
+    if os.path.isdir(dst_dir) and not _is_mountpoint_in_proc_mounts(dst_dir):
+        try:
+            os.rmdir(dst_dir)
+        except OSError:
+            pass
+    return was_mounted
+
+
+def _teardown_cage_workspace_staging_locked(cage_id: str, *, clear_records: bool = False) -> None:
+    cid = validate_cage_id(cage_id)
+    stage_dir = f"{CAGE_WS_ROOT_DIR}/{cid}"
+    if os.path.isdir(stage_dir):
+        # Unmount all child project bind-mounts first
+        try:
+            children = sorted(os.listdir(stage_dir))
+        except OSError:
+            children = []
+        for entry in children:
+            child_p = f"{stage_dir}/{entry}"
+            if _is_mountpoint_in_proc_mounts(child_p):
+                _checked_umount(child_p.encode("utf-8"), MNT_DETACH)
+            if os.path.isdir(child_p) and not _is_mountpoint_in_proc_mounts(child_p):
+                try:
+                    os.rmdir(child_p)
+                except OSError:
+                    pass
+        if _is_mountpoint_in_proc_mounts(stage_dir):
+            _checked_umount(stage_dir.encode("utf-8"), MNT_DETACH)
+        if os.path.isdir(stage_dir) and not _is_mountpoint_in_proc_mounts(stage_dir):
+            try:
+                os.rmdir(stage_dir)
+            except OSError:
+                pass
+    if clear_records:
+        _cage_workspaces.pop(cid, None)
+
+
+def _format_cage_workspaces_locked(cage_id: str) -> list[dict[str, Any]]:
+    cid = validate_cage_id(cage_id)
+    records = _cage_workspaces.get(cid, {})
+    stage_dir = f"{CAGE_WS_ROOT_DIR}/{cid}"
+    out: list[dict[str, Any]] = []
+    for mname in sorted(records.keys()):
+        rec = records[mname]
+        dst_dir = f"{stage_dir}/{rec.mount_name}"
+        out.append(
+            {
+                "cage_id": cid,
+                "mount_name": rec.mount_name,
+                "share_key": rec.share_key,
+                "guest_path": f"/workspace/{rec.mount_name}",
+                "read_only": rec.read_only,
+                "mounted": _is_mountpoint_in_proc_mounts(dst_dir),
+            }
+        )
+    return out
+
+
+def mount_cage_workspace(
+    cage_id: str,
+    mount_name: str,
+    share_key: str,
+    *,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    mname = validate_workspace_mount_name(mount_name)
+    skey = validate_workspace_share_key(share_key)
+    ro = bool(read_only)
+
+    with _cage_lock:
+        rec = WorkspaceMountRecord(
+            cage_id=cid,
+            mount_name=mname,
+            share_key=skey,
+            read_only=ro,
+        )
+        cage_map = _cage_workspaces.setdefault(cid, {})
+        cage_map[mname] = rec
+
+        active_container = _cage_containers.get(cid)
+        container_running = bool(active_container is not None and _is_anchor_alive(active_container))
+
+        mounted = False
+        if container_running:
+            _bind_single_workspace_into_staging_locked(rec)
+            mounted = _is_mountpoint_in_proc_mounts(f"{CAGE_WS_ROOT_DIR}/{cid}/{mname}")
+
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "mount_name": mname,
+            "share_key": skey,
+            "guest_path": f"/workspace/{mname}",
+            "read_only": ro,
+            "mounted": mounted,
+            "container_running": container_running,
+        }
+
+
+def unmount_cage_workspace(cage_id: str, mount_name: str) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    mname = validate_workspace_mount_name(mount_name)
+
+    with _cage_lock:
+        was_mounted = _unbind_single_workspace_from_staging_locked(cid, mname)
+        removed_rec = None
+        if cid in _cage_workspaces:
+            removed_rec = _cage_workspaces[cid].pop(mname, None)
+            if not _cage_workspaces[cid]:
+                _cage_workspaces.pop(cid, None)
+
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "mount_name": mname,
+            "guest_path": f"/workspace/{mname}",
+            "unmounted": bool(was_mounted or removed_rec is not None),
+        }
+
+
+def list_cage_workspaces(cage_id: str) -> dict[str, Any]:
+    cid = validate_cage_id(cage_id)
+    with _cage_lock:
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "workspaces": _format_cage_workspaces_locked(cid),
+        }
 
 
 def validate_cage_id(cage_id: str) -> str:
@@ -829,7 +1130,7 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
     mask_root = f"{run_cage_dir}/cages-mask"
     mask_slot = f"{mask_root}/{cage_id}"
     runtime_src = f"{run_cage_dir}/runtime"
-    workspace_src = f"{run_cage_dir}/workspace"
+    workspace_src = cfg.get("workspace_staging_dir") or f"{CAGE_WS_ROOT_DIR}/{cage_id}"
 
     netns_path = f"/var/run/netns/{netns}"
     ns_fd = os.open(netns_path, os.O_RDONLY | os.O_CLOEXEC)
@@ -887,8 +1188,45 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
         if os.getpid() != 1:
             raise RuntimeError(f"expected pidns PID 1, got {os.getpid()}")
 
-        # 1. Isolate mount propagation & mount fresh /proc for this pidns
-        _checked_mount(b"none", b"/", MS_REC | MS_PRIVATE)
+        # 1. Isolate mount propagation:
+        # First bind `/run/gulugulu/cage-ws/<cage_id>` (which is `MS_SHARED` in Root) onto `/workspace`
+        # BEFORE calling `mount("none", "/", MS_REC | MS_PRIVATE)`? Wait: `MS_REC | MS_PRIVATE` on `/`
+        # converts EVERY mount under `/` (including `/workspace`) to `MS_PRIVATE`!
+        # Instead, Linux kernel `pivot_root` / `mount_namespaces(7)` pattern:
+        #   - Convert `/` to `MS_REC | MS_SLAVE` first (so nothing inside this cage ever propagates OUT to Root),
+        #   - Bind-mount `workspace_src` (which is now an `MS_SLAVE` replica of Root's `MS_SHARED` peer group!)
+        #     onto `/workspace`,
+        #   - Convert every top-level subtree EXCEPT `/workspace` to `MS_REC | MS_PRIVATE`, and detach
+        #     `workspace_src` (`MNT_DETACH`) before masking `/run/gulugulu`!
+        _checked_mount(b"none", b"/", MS_REC | MS_SLAVE)
+        if os.path.isdir("/workspace") and os.path.isdir(workspace_src):
+            _checked_mount(workspace_src.encode("utf-8"), b"/workspace", MS_BIND | MS_REC)
+            _checked_mount(b"none", b"/workspace", MS_REC | MS_SLAVE)
+        # Detach any inherited mounts under `/run/gulugulu` & `/run/netns` and cut `/run` + `/dev` + `/sys`
+        # to `MS_REC | MS_PRIVATE` so zero sibling `netns` or `virtiofs` mount events ever propagate into
+        # this cage's `/proc/self/mountinfo` — ONLY `/workspace` stays a one-way `MS_SLAVE` of `workspace_src`!
+        # Detach any inherited mounts under `/run/gulugulu` & `/run/netns`:
+        # Convert each specific submount to `MS_PRIVATE` individually BEFORE `MNT_DETACH` so we NEVER
+        # disturb the shared->slave link between Root's `workspace_src` and this cage's `/workspace`!
+        if os.path.isdir(CAGE_WS_ROOT_DIR):
+            for entry in os.listdir(CAGE_WS_ROOT_DIR):
+                cand = f"{CAGE_WS_ROOT_DIR}/{entry}"
+                if _is_mountpoint_in_proc_mounts(cand):
+                    cand_b = cand.encode("utf-8")
+                    _checked_mount(b"none", cand_b, MS_REC | MS_PRIVATE)
+                    _checked_umount(cand_b, MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts(VIRTIOFS_ROOT_DIR):
+            vfs_b = VIRTIOFS_ROOT_DIR.encode("utf-8")
+            _checked_mount(b"none", vfs_b, MS_REC | MS_PRIVATE)
+            _checked_umount(vfs_b, MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts("/run/netns"):
+            _checked_mount(b"none", b"/run/netns", MS_REC | MS_PRIVATE)
+            _checked_umount(b"/run/netns", MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts("/run"):
+            _checked_mount(b"none", b"/run", MS_PRIVATE)
+        for priv_tree in (b"/dev", b"/sys"):
+            if _is_mountpoint_in_proc_mounts(priv_tree.decode("utf-8")):
+                _checked_mount(b"none", priv_tree, MS_REC | MS_PRIVATE)
         _checked_mount(b"proc", b"/proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, fstype=b"proc")
 
         # 2. Isolated tmpfs /tmp and /dev/shm
@@ -919,11 +1257,9 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
             _checked_mount(src_b, dst_b, MS_BIND)
             _checked_mount(src_b, dst_b, MS_BIND | MS_REMOUNT | MS_RDONLY)
 
-        # 4. Bind-mount per-cage runtime dir (/run/user/1000), empty /workspace, and /home/cage
+        # 4. Bind-mount per-cage runtime dir (/run/user/1000) and /home/cage (`/workspace` already bound as one-way MS_SLAVE above)
         if os.path.isdir("/run/user/1000"):
             _checked_mount(runtime_src.encode("utf-8"), b"/run/user/1000", MS_BIND)
-        if os.path.isdir("/workspace"):
-            _checked_mount(workspace_src.encode("utf-8"), b"/workspace", MS_BIND)
         if os.path.isdir("/home/cage"):
             _checked_mount(cage_home.encode("utf-8"), b"/home/cage", MS_BIND)
 
@@ -931,8 +1267,15 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
         _checked_mount(cage_root.encode("utf-8"), mask_slot.encode("utf-8"), MS_BIND)
         _checked_mount(mask_root.encode("utf-8"), b"/data/cages", MS_BIND | MS_REC)
 
-        # 6. Mask privileged Root runtime/netns directories
-        for secret_dir in ("/run/cages", "/var/lib/cages", "/run/netns", "/etc/netns"):
+        # 6. Mask privileged Root runtime/netns & VirtioFS staging directories (`/run/gulugulu` holds
+        # `/run/gulugulu/virtiofs` and `/run/gulugulu/cage-ws/*` — completely masked & inaccessible inside cages!)
+        for secret_dir in (
+            GULUGULU_RUN_ROOT,
+            "/run/cages",
+            "/var/lib/cages",
+            "/run/netns",
+            "/etc/netns",
+        ):
             if os.path.isdir(secret_dir) and os.path.isdir("/run/cages-empty"):
                 dst_b = secret_dir.encode("utf-8")
                 _checked_mount(b"/run/cages-empty", dst_b, MS_BIND)
@@ -1690,6 +2033,7 @@ def _build_container_status_locked(cage_id: str) -> dict[str, Any]:
             "ifaces": rec.ifaces,
             "routes": rec.routes,
             "nft_loaded": rec.nft_loaded,
+            "workspaces": _format_cage_workspaces_locked(cid),
         }
 
     persisted_mid: str | None = None
@@ -1739,6 +2083,7 @@ def _build_container_status_locked(cage_id: str) -> dict[str, Any]:
         "ifaces": [],
         "routes": [],
         "nft_loaded": False,
+        "workspaces": _format_cage_workspaces_locked(cid),
     }
 
 
@@ -1757,16 +2102,36 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
         ensure_cgroup_v2_slice()
         cg_dir = cage_cgroup_path(cage_id)
 
-        # Cleanly tear down any prior active container instance for this cage_id while keeping /data/cages/<id>
+        # Cleanly tear down any prior active container instance & old workspace staging mounts for this cage_id
+        # BEFORE binding fresh `spec.get("workspaces")` so `MS_BIND | MS_REC` onto `/workspace` captures every submount!
         prev = _cage_containers.pop(cage_id, None)
         if prev is not None or os.path.isdir(cg_dir):
             _cleanup_cgroup_processes_and_dir(cg_dir, prev.anchor_pid if prev else None)
+        _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
 
         net_cfg = _allocate_or_resolve_network_slot_locked(spec)
         pstate, _hev_proc, ifaces, routes, nft_loaded = _provision_cage_netns_locked(
             net_cfg,
             timezone=timezone,
         )
+
+        # Prepare per-cage `MS_SHARED` workspace staging directory & bind any pre-registered workspaces
+        raw_ws_specs = spec.get("workspaces")
+        if isinstance(raw_ws_specs, list):
+            cage_ws_map = _cage_workspaces.setdefault(cage_id, {})
+            for ws_item in raw_ws_specs:
+                if isinstance(ws_item, dict):
+                    mname = validate_workspace_mount_name(str(ws_item.get("mount_name", "")))
+                    skey = validate_workspace_share_key(str(ws_item.get("share_key", "")))
+                    ro = bool(ws_item.get("read_only", False))
+                    cage_ws_map[mname] = WorkspaceMountRecord(
+                        cage_id=cage_id,
+                        mount_name=mname,
+                        share_key=skey,
+                        read_only=ro,
+                    )
+
+        ws_stage_dir = _ensure_cage_workspace_staging_shared_locked(cage_id)
 
         os.makedirs(cg_dir, exist_ok=True)
 
@@ -1778,6 +2143,7 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
                 "timezone": timezone,
                 "hostname": hostname,
                 "cgroup_dir": cg_dir,
+                "workspace_staging_dir": ws_stage_dir,
                 "ready_fd": ready_w,
             }
         )
@@ -1839,6 +2205,7 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
 
         if boot_proc.returncode != 0:
             _cleanup_cgroup_processes_and_dir(cg_dir, None)
+            _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
             _teardown_single_cage_netns_locked(cage_id)
             raise RuntimeError(
                 f"cage bootstrap failed (rc={boot_proc.returncode}): {(boot_proc.stderr or boot_proc.stdout).strip()}"
@@ -1847,6 +2214,7 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
         boot_info = json.loads((boot_proc.stdout or "{}").strip() or "{}")
         if not boot_info.get("ok") or not boot_info.get("anchor_pid"):
             _cleanup_cgroup_processes_and_dir(cg_dir, None)
+            _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
             _teardown_single_cage_netns_locked(cage_id)
             raise RuntimeError(f"invalid cage bootstrap output: {boot_proc.stdout!r}")
 
@@ -1855,12 +2223,14 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
         ready_obj = json.loads(ready_line) if ready_line else {"ok": False, "error": "empty_ready_pipe"}
         if not ready_obj.get("ok"):
             _cleanup_cgroup_processes_and_dir(cg_dir, anchor_pid)
+            _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
             _teardown_single_cage_netns_locked(cage_id)
             raise RuntimeError(f"5-NS anchor initialization failed: {ready_obj.get('error')}")
 
         stat_info = _read_proc_stat_state_and_starttime(anchor_pid)
         if stat_info is None or stat_info[0] in ("Z", "X"):
             _cleanup_cgroup_processes_and_dir(cg_dir, anchor_pid)
+            _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
             _teardown_single_cage_netns_locked(cage_id)
             raise RuntimeError(f"5-NS anchor PID {anchor_pid} exited prematurely")
 
@@ -1888,6 +2258,18 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
             started_at_monotonic=time.monotonic(),
         )
         _cage_containers[cage_id] = rec
+
+        # Bind all pre-registered workspaces AFTER the anchor has subscribed `/workspace` as `MS_SLAVE`
+        # to `ws_stage_dir` (`MS_SHARED`) and cleanly detached `/run/gulugulu/cage-ws/*`!
+        try:
+            for ws_rec in list(_cage_workspaces.get(cage_id, {}).values()):
+                _bind_single_workspace_into_staging_locked(ws_rec)
+        except BaseException:
+            _cage_containers.pop(cage_id, None)
+            _cleanup_cgroup_processes_and_dir(cg_dir, anchor_pid)
+            _teardown_cage_workspace_staging_locked(cage_id, clear_records=False)
+            _teardown_single_cage_netns_locked(cage_id)
+            raise
 
         status = _build_container_status_locked(cage_id)
         status["start_elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
@@ -1939,6 +2321,7 @@ def destroy_cage_container(cage_id: str, *, purge_data: bool = False) -> dict[st
         rec = _cage_containers.pop(cid, None)
         cg_dir = rec.cgroup_path if rec is not None else cage_cgroup_path(cid)
         was_frozen = _cleanup_cgroup_processes_and_dir(cg_dir, rec.anchor_pid if rec else None)
+        _teardown_cage_workspace_staging_locked(cid, clear_records=bool(purge_data))
         netns_removed = _teardown_single_cage_netns_locked(cid)
 
         cage_root = f"/data/cages/{cid}"
@@ -2003,6 +2386,11 @@ def teardown_cages() -> dict[str, Any]:
         for cid, rec in list(_cage_containers.items()):
             _cleanup_cgroup_processes_and_dir(rec.cgroup_path, rec.anchor_pid)
             _cage_containers.pop(cid, None)
+        for cid in list(_cage_workspaces.keys()):
+            _teardown_cage_workspace_staging_locked(cid, clear_records=True)
+        if os.path.isdir(CAGE_WS_ROOT_DIR):
+            for entry in sorted(os.listdir(CAGE_WS_ROOT_DIR)):
+                _teardown_cage_workspace_staging_locked(entry, clear_records=True)
         if os.path.isdir(CGROUP_SLICE_DIR):
             for entry in sorted(os.listdir(CGROUP_SLICE_DIR)):
                 sub_cg = os.path.join(CGROUP_SLICE_DIR, entry)
@@ -2245,6 +2633,12 @@ def exec_in_cage(
         cage_mask_slot_b = f"/run/cages/{resolved_cage_id}/cages-mask/{resolved_cage_id}".encode("utf-8")
         cage_tmp_b = f"/run/cages/{resolved_cage_id}/tmp".encode("utf-8")
         cage_runtime_b = f"/run/cages/{resolved_cage_id}/runtime".encode("utf-8")
+        cage_ws_stage_dir = f"{CAGE_WS_ROOT_DIR}/{resolved_cage_id}"
+        cage_ws_stage_b = (
+            cage_ws_stage_dir.encode("utf-8")
+            if os.path.isdir(cage_ws_stage_dir)
+            else f"/run/cages/{resolved_cage_id}/workspace".encode("utf-8")
+        )
     else:
         cage_data_b = b""
         cage_home_b = b""
@@ -2252,6 +2646,7 @@ def exec_in_cage(
         cage_mask_slot_b = b""
         cage_tmp_b = b""
         cage_runtime_b = b""
+        cage_ws_stage_b = b""
 
     def _enter_cage_namespaces_and_drop_privs() -> None:
         ns_fd = os.open(netns_path, os.O_RDONLY | os.O_CLOEXEC)
@@ -2266,7 +2661,32 @@ def exec_in_cage(
             err = ctypes.get_errno()
             raise OSError(err, f"unshare(CLONE_NEWNS) failed: {os.strerror(err)}")
 
-        _checked_mount(b"none", b"/", MS_REC | MS_PRIVATE)
+        _checked_mount(b"none", b"/", MS_REC | MS_SLAVE)
+        if resolved_cage_id and os.path.isdir("/workspace") and cage_ws_stage_b:
+            _checked_mount(cage_ws_stage_b, b"/workspace", MS_BIND | MS_REC)
+            _checked_mount(b"none", b"/workspace", MS_REC | MS_SLAVE)
+        # Detach any inherited mounts under `/run/gulugulu` & `/run/netns`:
+        # Convert each specific submount to `MS_PRIVATE` individually BEFORE `MNT_DETACH` so we NEVER
+        # disturb the shared->slave link between Root's `workspace_src` and this cage's `/workspace`!
+        if os.path.isdir(CAGE_WS_ROOT_DIR):
+            for entry in os.listdir(CAGE_WS_ROOT_DIR):
+                cand = f"{CAGE_WS_ROOT_DIR}/{entry}"
+                if _is_mountpoint_in_proc_mounts(cand):
+                    cand_b = cand.encode("utf-8")
+                    _checked_mount(b"none", cand_b, MS_REC | MS_PRIVATE)
+                    _checked_umount(cand_b, MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts(VIRTIOFS_ROOT_DIR):
+            vfs_b = VIRTIOFS_ROOT_DIR.encode("utf-8")
+            _checked_mount(b"none", vfs_b, MS_REC | MS_PRIVATE)
+            _checked_umount(vfs_b, MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts("/run/netns"):
+            _checked_mount(b"none", b"/run/netns", MS_REC | MS_PRIVATE)
+            _checked_umount(b"/run/netns", MNT_DETACH)
+        if _is_mountpoint_in_proc_mounts("/run"):
+            _checked_mount(b"none", b"/run", MS_PRIVATE)
+        for priv_tree in (b"/dev", b"/sys"):
+            if _is_mountpoint_in_proc_mounts(priv_tree.decode("utf-8")):
+                _checked_mount(b"none", priv_tree, MS_REC | MS_PRIVATE)
 
         if has_ns_resolv:
             _checked_mount(ns_resolv_b, b"/etc/resolv.conf", MS_BIND)
@@ -2279,8 +2699,14 @@ def exec_in_cage(
             _checked_mount(cage_mask_root_b, b"/data/cages", MS_BIND | MS_REC)
             if os.path.isdir("/home/cage"):
                 _checked_mount(cage_home_b, b"/home/cage", MS_BIND)
-            if os.path.isdir("/run/cages") and os.path.isdir("/run/cages-empty"):
-                _checked_mount(b"/run/cages-empty", b"/run/cages", MS_BIND)
+            for secret_dir in (GULUGULU_RUN_ROOT, "/run/cages", "/var/lib/cages", "/run/netns", "/etc/netns"):
+                if os.path.isdir(secret_dir) and os.path.isdir("/run/cages-empty"):
+                    sec_b = secret_dir.encode("utf-8")
+                    _checked_mount(b"/run/cages-empty", sec_b, MS_BIND)
+        else:
+            if os.path.isdir(GULUGULU_RUN_ROOT) and os.path.isdir("/run/cages-empty"):
+                sec_b = GULUGULU_RUN_ROOT.encode("utf-8")
+                _checked_mount(b"/run/cages-empty", sec_b, MS_BIND)
 
         if os.path.isdir("/usr/local/bin"):
             _checked_mount(b"/usr/local/bin", b"/usr/local/bin", MS_BIND)
@@ -2933,6 +3359,29 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             cage_id = str(req["cage_id"])
             purge_data = bool(req.get("purge_data", False))
             return reply(destroy_cage_container(cage_id, purge_data=purge_data))
+
+        if cmd == "cage_mount_workspace":
+            cage_id = str(req["cage_id"])
+            mount_name = str(req["mount_name"])
+            share_key = str(req["share_key"])
+            read_only = bool(req.get("read_only", False))
+            return reply(
+                mount_cage_workspace(
+                    cage_id,
+                    mount_name,
+                    share_key,
+                    read_only=read_only,
+                )
+            )
+
+        if cmd == "cage_unmount_workspace":
+            cage_id = str(req["cage_id"])
+            mount_name = str(req["mount_name"])
+            return reply(unmount_cage_workspace(cage_id, mount_name))
+
+        if cmd == "cage_list_workspaces":
+            cage_id = str(req["cage_id"])
+            return reply(list_cage_workspaces(cage_id))
 
         if cmd == "setup_cages":
             raw_specs = req.get("cages")

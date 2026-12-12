@@ -89,6 +89,94 @@ public struct GuestCageSetupSpec: Sendable, Codable, Equatable {
     }
 }
 
+public struct GuestWorkspaceMountSpec: Sendable, Codable, Equatable {
+    public let mount_name: String
+    public let share_key: String
+    public let read_only: Bool
+
+    public init(mountName: String, shareKey: String, readOnly: Bool) {
+        self.mount_name = mountName
+        self.share_key = shareKey
+        self.read_only = readOnly
+    }
+
+    public func asDictionary() -> [String: Any] {
+        [
+            "mount_name": mount_name,
+            "share_key": share_key,
+            "read_only": read_only
+        ]
+    }
+}
+
+public struct GuestCageWorkspaceItem: Sendable, Codable, Equatable {
+    public let cage_id: String?
+    public let mount_name: String
+    public let share_key: String
+    public let guest_path: String
+    public let read_only: Bool
+    public let mounted: Bool
+}
+
+public struct GuestCageMountWorkspaceResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let mount_name: String
+    public let share_key: String
+    public let guest_path: String
+    public let read_only: Bool
+    public let mounted: Bool
+    public let container_running: Bool?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.mount_name = (try c.decodeIfPresent(String.self, forKey: .mount_name)) ?? ""
+        self.share_key = (try c.decodeIfPresent(String.self, forKey: .share_key)) ?? ""
+        self.guest_path = (try c.decodeIfPresent(String.self, forKey: .guest_path)) ?? ""
+        self.read_only = (try c.decodeIfPresent(Bool.self, forKey: .read_only)) ?? false
+        self.mounted = (try c.decodeIfPresent(Bool.self, forKey: .mounted)) ?? false
+        self.container_running = try c.decodeIfPresent(Bool.self, forKey: .container_running)
+    }
+}
+
+public struct GuestCageUnmountWorkspaceResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let mount_name: String
+    public let guest_path: String
+    public let unmounted: Bool
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.mount_name = (try c.decodeIfPresent(String.self, forKey: .mount_name)) ?? ""
+        self.guest_path = (try c.decodeIfPresent(String.self, forKey: .guest_path)) ?? ""
+        self.unmounted = (try c.decodeIfPresent(Bool.self, forKey: .unmounted)) ?? false
+    }
+}
+
+public struct GuestCageListWorkspacesResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let workspaces: [GuestCageWorkspaceItem]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.workspaces = (try c.decodeIfPresent([GuestCageWorkspaceItem].self, forKey: .workspaces)) ?? []
+    }
+}
+
 public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
     public let cage_id: String
     public let netns: String
@@ -101,12 +189,14 @@ public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
     public let timezone: String
     public let locale: String
     public let hostname: String?
+    public let workspaces: [GuestWorkspaceMountSpec]?
 
     public init(
         from binding: CageProxyBinding,
         timezone: String = "Etc/UTC",
         locale: String = "en_US.UTF-8",
-        hostname: String? = nil
+        hostname: String? = nil,
+        workspaces: [GuestWorkspaceMountSpec]? = nil
     ) {
         self.cage_id = binding.cageID
         self.netns = binding.netns
@@ -122,6 +212,7 @@ public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
         self.timezone = timezone
         self.locale = locale
         self.hostname = hostname
+        self.workspaces = workspaces
     }
 
     public func asDictionary() -> [String: Any] {
@@ -139,6 +230,9 @@ public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
         ]
         if let hostname, !hostname.isEmpty {
             dict["hostname"] = hostname
+        }
+        if let workspaces, !workspaces.isEmpty {
+            dict["workspaces"] = workspaces.map { $0.asDictionary() }
         }
         return dict
     }
@@ -185,6 +279,7 @@ public struct GuestCageContainerStatusResponse: Sendable, Codable, Equatable {
     public let start_elapsed_ms: Double?
     public let freeze_elapsed_ms: Double?
     public let thaw_elapsed_ms: Double?
+    public let workspaces: [GuestCageWorkspaceItem]?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -222,6 +317,7 @@ public struct GuestCageContainerStatusResponse: Sendable, Codable, Equatable {
         self.start_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .start_elapsed_ms)
         self.freeze_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .freeze_elapsed_ms)
         self.thaw_elapsed_ms = try c.decodeIfPresent(Double.self, forKey: .thaw_elapsed_ms)
+        self.workspaces = try c.decodeIfPresent([GuestCageWorkspaceItem].self, forKey: .workspaces)
     }
 }
 
@@ -901,6 +997,68 @@ public final class VsockControlClient {
         ).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "cage_destroy failed")
+        }
+        return res
+    }
+
+    public func mountCageWorkspace(
+        cageID: String,
+        mountName: String,
+        shareKey: String,
+        readOnly: Bool,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageMountWorkspaceResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_mount_workspace",
+                "cage_id": cageID,
+                "mount_name": mountName,
+                "share_key": shareKey,
+                "read_only": readOnly
+            ],
+            on: vm,
+            as: GuestCageMountWorkspaceResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_mount_workspace failed")
+        }
+        return res
+    }
+
+    public func unmountCageWorkspace(
+        cageID: String,
+        mountName: String,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageUnmountWorkspaceResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_unmount_workspace",
+                "cage_id": cageID,
+                "mount_name": mountName
+            ],
+            on: vm,
+            as: GuestCageUnmountWorkspaceResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_unmount_workspace failed")
+        }
+        return res
+    }
+
+    public func listCageWorkspaces(
+        cageID: String,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageListWorkspacesResponse {
+        let res = try await request(
+            [
+                "cmd": "cage_list_workspaces",
+                "cage_id": cageID
+            ],
+            on: vm,
+            as: GuestCageListWorkspacesResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "cage_list_workspaces failed")
         }
         return res
     }

@@ -97,6 +97,7 @@ public enum EngineVMError: Error, LocalizedError {
     case vmNotInitialized
     case missingBalloonDevice
     case missingGraphicsDisplay
+    case missingWorkspaceFileSystemDevice(String)
 
     public var errorDescription: String? {
         switch self {
@@ -111,6 +112,8 @@ public enum EngineVMError: Error, LocalizedError {
             return "VZVirtioTraditionalMemoryBalloonDevice is not attached"
         case .missingGraphicsDisplay:
             return "VZVirtioGraphicsDevice primary display scanout is not attached"
+        case .missingWorkspaceFileSystemDevice(let tag):
+            return "VZVirtioFileSystemDevice(tag: \"\(tag)\") is not attached"
         }
     }
 }
@@ -119,6 +122,8 @@ public enum EngineVMError: Error, LocalizedError {
 /// serial console log capture, and Virtio traditional memory balloon target control.
 @MainActor
 public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
+    public static let workspaceVirtioFSTag: String = WorkspacePathGuard.virtioFSTag
+
     @Published public private(set) var virtualMachine: VZVirtualMachine?
     @Published public private(set) var stateDescription: String = "stopped"
     @Published public private(set) var configuredCPUCount: Int = 0
@@ -126,11 +131,13 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
     @Published public private(set) var configuredNetworkDeviceCount: Int = 0
     @Published public private(set) var configuredGraphicsDeviceCount: Int = 0
     @Published public private(set) var configuredMemoryBalloonDeviceCount: Int = 0
+    @Published public private(set) var configuredDirectorySharingDeviceCount: Int = 0
     @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
     @Published public private(set) var consoleLines: [String] = []
 
     public let config: EngineVMConfiguration
 
+    private var sharedDirectoriesByKey: [String: VZSharedDirectory] = [:]
     private var consoleOutputReadPipe: Pipe?
     private var consoleInputWritePipe: Pipe?
     private var bootInstant: ContinuousClock.Instant?
@@ -203,6 +210,14 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         // Virtio traditional memory balloon for dynamic host RAM reclamation
         vzConfig.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         self.configuredMemoryBalloonDeviceCount = vzConfig.memoryBalloonDevices.count
+
+        // Single VirtioFS workspace sharing device (`tag: "gulugulu-ws"`) backed by `VZMultipleDirectoryShare`
+        // so per-cage authorized host directories can be dynamically added/removed at runtime without rebooting the VM.
+        try VZVirtioFileSystemDeviceConfiguration.validateTag(Self.workspaceVirtioFSTag)
+        let workspaceFSConfig = VZVirtioFileSystemDeviceConfiguration(tag: Self.workspaceVirtioFSTag)
+        workspaceFSConfig.share = VZMultipleDirectoryShare(directories: self.sharedDirectoriesByKey)
+        vzConfig.directorySharingDevices = [workspaceFSConfig]
+        self.configuredDirectorySharingDeviceCount = vzConfig.directorySharingDevices.count
 
         // Headless by default in v1.3 (`enableGraphics = false`); optional Virtio-GPU + input peripherals
         // are attached only for legacy Step 0.3 Spike GUI regression tests.
@@ -289,6 +304,66 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
             return nil
         }
         return balloon.targetVirtualMachineMemorySize / (1024 * 1024)
+    }
+
+    // MARK: - Dynamic VirtioFS (`gulugulu-ws`) Share Management
+
+    public func setInitialSharedDirectories(_ entries: [String: (url: URL, readOnly: Bool)]) throws {
+        var next: [String: VZSharedDirectory] = [:]
+        for (key, spec) in entries {
+            try VZMultipleDirectoryShare.validateName(key)
+            next[key] = VZSharedDirectory(url: spec.url, readOnly: spec.readOnly)
+        }
+        self.sharedDirectoriesByKey = next
+        if self.virtualMachine != nil {
+            try syncVirtioFileSystemShare()
+        }
+    }
+
+    public func upsertSharedDirectory(shareKey: String, directoryURL: URL, readOnly: Bool) throws {
+        try VZMultipleDirectoryShare.validateName(shareKey)
+        self.sharedDirectoriesByKey[shareKey] = VZSharedDirectory(url: directoryURL, readOnly: readOnly)
+        if self.virtualMachine != nil {
+            try syncVirtioFileSystemShare()
+        }
+    }
+
+    public func removeSharedDirectory(shareKey: String) throws {
+        guard self.sharedDirectoriesByKey.removeValue(forKey: shareKey) != nil else {
+            return
+        }
+        if self.virtualMachine != nil {
+            try syncVirtioFileSystemShare()
+        }
+    }
+
+    public func removeSharedDirectories(matching keys: Set<String>) throws {
+        var changed = false
+        for k in keys {
+            if self.sharedDirectoriesByKey.removeValue(forKey: k) != nil {
+                changed = true
+            }
+        }
+        if changed && self.virtualMachine != nil {
+            try syncVirtioFileSystemShare()
+        }
+    }
+
+    public func activeSharedDirectoryKeys() -> [String] {
+        self.sharedDirectoriesByKey.keys.sorted()
+    }
+
+    private func syncVirtioFileSystemShare() throws {
+        guard let vm = self.virtualMachine else {
+            throw EngineVMError.vmNotInitialized
+        }
+        guard let fsDevice = vm.directorySharingDevices
+            .compactMap({ $0 as? VZVirtioFileSystemDevice })
+            .first(where: { $0.tag == Self.workspaceVirtioFSTag })
+        else {
+            throw EngineVMError.missingWorkspaceFileSystemDevice(Self.workspaceVirtioFSTag)
+        }
+        fsDevice.share = VZMultipleDirectoryShare(directories: self.sharedDirectoriesByKey)
     }
 
     public func appendConsoleLine(_ line: String) {

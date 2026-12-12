@@ -30,7 +30,9 @@ import {
   type ThemeMode,
   type UpdateCageProfileInput,
   type ViewportBounds,
-  type WorkbenchStateSnapshot
+  type WorkbenchStateSnapshot,
+  type WorkspaceMount,
+  type WorkspaceMountInput
 } from '../shared/types';
 import {
   profileToRegionPreset,
@@ -531,6 +533,7 @@ export class CageBrowserManager {
     if (!this.activeCageId) {
       this.activeCageId = created.id;
     }
+    await this.reconcileCageWorkspaceMountsWithEngine(created.id, [], created.workspaceMounts);
     this.emitState();
     return created;
   }
@@ -552,6 +555,14 @@ export class CageBrowserManager {
 
     cage.profile = updated;
     cage.preset = profileToRegionPreset(updated);
+
+    if (input.workspaceMounts !== undefined) {
+      await this.reconcileCageWorkspaceMountsWithEngine(
+        updated.id,
+        prev.workspaceMounts,
+        updated.workspaceMounts
+      );
+    }
 
     if (securityCriticalChanged) {
       this.teardownCageTabs(cage);
@@ -589,8 +600,15 @@ export class CageBrowserManager {
       if (cage.session) {
         await cage.session.closeAllConnections().catch(() => {});
       }
+      for (const ws of cage.profile.workspaceMounts) {
+        await this.engineClient.unmountWorkspace(cageId, ws.name).catch(() => {});
+      }
       await this.engineClient
-        .destroyContainer(cageId, { purgeData: true, unbindGateway: false })
+        .destroyContainer(cageId, {
+          purgeData: true,
+          unbindGateway: false,
+          clearWorkspaces: true
+        })
         .catch(() => {});
       if (cage.gateway) {
         await this.engineClient.unbindGateway(cageId).catch(() => {});
@@ -999,6 +1017,7 @@ export class CageBrowserManager {
   public async startCageContainer(cageId: CageId): Promise<CageContainerStatusInfo> {
     await this.ensureCageSessionLocked(cageId);
     const cage = this.requireCage(cageId);
+    await this.syncAllProfileWorkspaceMountsToEngine(cage.id);
     const status = await this.engineClient.startContainer({
       cage_id: cage.id,
       timezone: cage.profile.timezone,
@@ -1008,6 +1027,118 @@ export class CageBrowserManager {
     this.emitState();
     this.scheduleMemoryRefresh();
     return status;
+  }
+
+  /**
+   * Synchronizes all persisted `CageProfile.workspaceMounts` across every cage into
+   * `gulugulu-engine-host` (safe to call right after `gulugulu-engine-host` starts).
+   */
+  public async syncAllPersistedWorkspacesWithEngine(): Promise<void> {
+    for (const cid of this.cageOrder) {
+      await this.syncAllProfileWorkspaceMountsToEngine(cid);
+    }
+  }
+
+  public async syncAllProfileWorkspaceMountsToEngine(cageId: CageId): Promise<void> {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return;
+    }
+    for (const ws of cage.profile.workspaceMounts) {
+      await this.engineClient.mountWorkspace({
+        cage_id: cage.id,
+        mount_name: ws.name,
+        host_path: ws.hostPath,
+        read_only: ws.readOnly
+      });
+    }
+  }
+
+  public async addCageWorkspaceMount(
+    cageId: CageId,
+    mountInput: WorkspaceMountInput
+  ): Promise<CageProfileDTO> {
+    const cage = this.requireCage(cageId);
+    const prevMounts = cage.profile.workspaceMounts;
+    const updated = await this.profileStore.updateProfile({
+      id: cageId,
+      workspaceMounts: [...prevMounts, mountInput]
+    });
+    const added = updated.workspaceMounts.find(
+      (m) => !prevMounts.some((old) => old.name === m.name)
+    );
+    try {
+      if (added) {
+        await this.engineClient.mountWorkspace({
+          cage_id: cageId,
+          mount_name: added.name,
+          host_path: added.hostPath,
+          read_only: added.readOnly
+        });
+      }
+    } catch (err) {
+      // Roll back persisted profile mount if EngineHost guardrail rejected it
+      await this.profileStore.updateProfile({
+        id: cageId,
+        workspaceMounts: prevMounts
+      });
+      throw err;
+    }
+    cage.profile = updated;
+    this.emitState();
+    return updated;
+  }
+
+  public async removeCageWorkspaceMount(
+    cageId: CageId,
+    mountNameOrId: string
+  ): Promise<CageProfileDTO> {
+    const cage = this.requireCage(cageId);
+    const target = cage.profile.workspaceMounts.find(
+      (m) => m.name === mountNameOrId || m.id === mountNameOrId
+    );
+    if (!target) {
+      return cage.profile;
+    }
+    await this.engineClient.unmountWorkspace(cageId, target.name);
+    const remaining = cage.profile.workspaceMounts.filter((m) => m.name !== target.name);
+    const updated = await this.profileStore.updateProfile({
+      id: cageId,
+      workspaceMounts: remaining
+    });
+    cage.profile = updated;
+    this.emitState();
+    return updated;
+  }
+
+  private async reconcileCageWorkspaceMountsWithEngine(
+    cageId: CageId,
+    previousMounts: WorkspaceMount[],
+    nextMounts: WorkspaceMount[]
+  ): Promise<void> {
+    const nextByName = new Map(nextMounts.map((m) => [m.name, m]));
+    const prevByName = new Map(previousMounts.map((m) => [m.name, m]));
+
+    // 1. Unmount removed or changed mounts first
+    for (const prev of previousMounts) {
+      const next = nextByName.get(prev.name);
+      if (!next || next.hostPath !== prev.hostPath || next.readOnly !== prev.readOnly) {
+        await this.engineClient.unmountWorkspace(cageId, prev.name);
+      }
+    }
+
+    // 2. Mount newly added or updated mounts
+    for (const next of nextMounts) {
+      const prev = prevByName.get(next.name);
+      if (!prev || prev.hostPath !== next.hostPath || prev.readOnly !== next.readOnly) {
+        await this.engineClient.mountWorkspace({
+          cage_id: cageId,
+          mount_name: next.name,
+          host_path: next.hostPath,
+          read_only: next.readOnly
+        });
+      }
+    }
   }
 
   /**
