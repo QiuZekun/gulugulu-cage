@@ -4,6 +4,49 @@ export type CageId = string;
 
 export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 
+export type ThemeMode = 'dark' | 'light';
+
+export type CageContextAction =
+  | 'edit'
+  | 'retry-preflight'
+  | 'hibernate'
+  | 'wake'
+  | 'toggle-kill-switch'
+  | 'delete';
+
+export interface HostMemoryFootprintSnapshot {
+  electronPids: number[];
+  electronProcessCount: number;
+  electronPhysFootprintBytes: number;
+  electronPhysFootprintMB: number;
+  electronResidentBytes: number;
+  electronResidentMB: number;
+  daemonPid: number;
+  daemonPhysFootprintBytes: number;
+  daemonPhysFootprintMB: number;
+  vmServicePid: number | null;
+  vmServicePhysFootprintBytes: number;
+  vmServicePhysFootprintMB: number;
+  vmRunning: boolean;
+  vmState: string;
+  totalPhysFootprintBytes: number;
+  totalPhysFootprintMB: number;
+  totalPhysFootprintGB: number;
+  totalResidentBytes: number;
+  totalResidentMB: number;
+  budgetLimitMB: number;
+  withinBudget: boolean;
+  sampledAt: string;
+}
+
+export interface EngineRuntimeStatus {
+  daemonPid: number | null;
+  vmState: string;
+  vmRunning: boolean;
+  coldBootSeconds: number | null;
+  activeGatewayCount: number;
+}
+
 export interface BookmarkPreset {
   id: string;
   label: string;
@@ -224,6 +267,8 @@ export interface CageStateSnapshot {
   upstreamEndpoint: string;
   killSwitchEngaged: boolean;
   sessionLocked: boolean;
+  hibernated: boolean;
+  hibernatedTabCount: number;
   preflightStatus: PreflightStatus;
   lastPreflight: PreflightResult | null;
   activeTabId: string;
@@ -237,6 +282,8 @@ export interface ViewportBounds {
   y: number;
   width: number;
   height: number;
+  rightInset?: number;
+  bottomInset?: number;
 }
 
 export interface FindInPageState {
@@ -258,6 +305,8 @@ export interface WorkbenchStateSnapshot {
   bookmarks: BookmarkPreset[];
   regionPresets: RegionPreset[];
   findInPage: FindInPageState;
+  engineRuntime: EngineRuntimeStatus;
+  memoryFootprint: HostMemoryFootprintSnapshot | null;
   cages: Record<CageId, CageStateSnapshot>;
 }
 
@@ -284,6 +333,21 @@ export interface GuluguluWorkbenchAPI {
   findInPage: (query: string, forward?: boolean, findNext?: boolean) => Promise<void>;
   closeFindInPage: () => Promise<void>;
 
+  // Step 1.5: Multi-cage view hibernation, tab reordering, telemetry & theme polish IPCs
+  hibernateCage: (cageId: CageId) => Promise<WorkbenchStateSnapshot>;
+  wakeCage: (cageId: CageId) => Promise<WorkbenchStateSnapshot>;
+  reorderTabs: (
+    fromIndex: number,
+    toIndex: number,
+    cageId?: CageId
+  ) => Promise<WorkbenchStateSnapshot>;
+  refreshLatency: (
+    cageId?: CageId
+  ) => Promise<{ latencyMs: number | null; state: WorkbenchStateSnapshot }>;
+  getMemoryFootprint: () => Promise<HostMemoryFootprintSnapshot>;
+  setThemeBackground: (theme: ThemeMode) => Promise<void>;
+  showCageContextMenu: (cageId: CageId) => Promise<CageContextAction | null>;
+
   // CageProfile CRUD & Region Presets IPCs (Step 1.4)
   listRegionPresets: () => Promise<RegionPreset[]>;
   listProfiles: () => Promise<CageProfileDTO[]>;
@@ -295,4 +359,5 @@ export interface GuluguluWorkbenchAPI {
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => () => void;
   onFocusAddressBar: (callback: () => void) => () => void;
   onToggleFindBar: (callback: (visible: boolean) => void) => () => void;
+  onToggleSidebar: (callback: () => void) => () => void;
 }

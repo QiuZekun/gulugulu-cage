@@ -1,4 +1,5 @@
 import {
+  app,
   BrowserWindow,
   session,
   WebContentsView,
@@ -19,11 +20,14 @@ import {
   type CageStateSnapshot,
   type CreateCageProfileInput,
   type DraftProxyProbeInput,
+  type EngineRuntimeStatus,
   type FindInPageState,
   type GateAuditRecord,
+  type HostMemoryFootprintSnapshot,
   type PreflightResult,
   type PreflightStatus,
   type TabSnapshot,
+  type ThemeMode,
   type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchStateSnapshot
@@ -56,6 +60,9 @@ export interface ManagedCage {
   proxyRules: string;
   killSwitchEngaged: boolean;
   sessionLocked: boolean;
+  hibernated: boolean;
+  hibernatedTabUrls: string[];
+  hibernatedActiveIndex: number;
   preflightStatus: PreflightStatus;
   lastPreflight: PreflightResult | null;
   preflightPassedAtMs: number;
@@ -97,13 +104,23 @@ export class CageBrowserManager {
   private modalOverlayOpen = false;
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
+  private themeMode: ThemeMode = 'dark';
 
   private viewportBounds: ViewportBounds = {
-    x: 0,
-    y: 148,
-    width: 1280,
-    height: 752
+    x: 240,
+    y: 116,
+    width: 1140,
+    height: 756
   };
+  private viewportRightInset = 0;
+  private viewportBottomInset = 28;
+
+  private memoryFootprint: HostMemoryFootprintSnapshot | null = null;
+  private memoryPollTimer: NodeJS.Timeout | null = null;
+  private memorySampleInFlight: Promise<HostMemoryFootprintSnapshot> | null = null;
+  private vmState = 'stopped';
+  private vmRunning = false;
+  private coldBootSeconds: number | null = null;
 
   private findInPageState: FindInPageState = {
     visible: false,
@@ -133,6 +150,8 @@ export class CageBrowserManager {
     this.mainWindow.on('resize', () => {
       this.reclampViewportToWindow();
     });
+
+    this.startMemoryPolling();
   }
 
   private createManagedCageEntry(profile: CageProfileDTO): ManagedCage {
@@ -147,6 +166,9 @@ export class CageBrowserManager {
       proxyRules: '',
       killSwitchEngaged: false,
       sessionLocked: false,
+      hibernated: false,
+      hibernatedTabUrls: [],
+      hibernatedActiveIndex: 0,
       preflightStatus: 'idle',
       lastPreflight: null,
       preflightPassedAtMs: 0,
@@ -233,6 +255,9 @@ export class CageBrowserManager {
     cage.activationPromise = (async () => {
       // Gate-before-Mount: detach any active view & sever any prior tabs before probing.
       this.teardownCageTabs(cage);
+      cage.hibernated = false;
+      cage.hibernatedTabUrls = [];
+      cage.hibernatedActiveIndex = 0;
       cage.sessionLocked = false;
       cage.preflightStatus = 'checking';
       if (this.activeCageId === cageId) {
@@ -314,6 +339,7 @@ export class CageBrowserManager {
         this.mountActiveTabView();
       }
       this.emitState();
+      this.scheduleMemoryRefresh();
       return preflight;
     })();
 
@@ -329,6 +355,9 @@ export class CageBrowserManager {
     preflight: PreflightResult
   ): Promise<void> {
     this.teardownCageTabs(cage);
+    cage.hibernated = false;
+    cage.hibernatedTabUrls = [];
+    cage.hibernatedActiveIndex = 0;
     cage.preflightStatus = 'blocked';
     cage.lastPreflight = preflight;
     cage.killSwitchEngaged = true;
@@ -645,6 +674,9 @@ export class CageBrowserManager {
     makeActive = true
   ): Promise<ManagedTab> {
     const cage = this.requireCage(cageId);
+    cage.hibernated = false;
+    cage.hibernatedTabUrls = [];
+    cage.hibernatedActiveIndex = 0;
     if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
       const preflight = await this.activateCage(cageId, rawUrl);
       if (preflight.blocked || !preflight.ok) {
@@ -685,7 +717,7 @@ export class CageBrowserManager {
       }
     });
 
-    view.setBackgroundColor('#0d1117');
+    view.setBackgroundColor(this.themeMode === 'light' ? '#f6f7f9' : '#090b10');
     const wc = view.webContents;
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
     wc.setUserAgent(this.spoofedUserAgent);
@@ -889,15 +921,163 @@ export class CageBrowserManager {
 
   /**
    * Switches active cage and automatically runs Pre-flight Region Guard if the target cage
-   * has not been activated yet (`preflightStatus === 'idle'`).
+   * has not been activated yet (`preflightStatus === 'idle'`), or wakes a hibernated cage.
    */
   public async switchCageAndActivateIfIdle(cageId: CageId): Promise<number> {
     const cage = this.requireCage(cageId);
     const elapsedMs = this.switchCage(cageId);
-    if (cage.preflightStatus === 'idle') {
+    if (cage.hibernated) {
+      await this.wakeCage(cageId);
+    } else if (cage.preflightStatus === 'idle') {
       await this.activateCage(cageId);
     }
     return elapsedMs;
+  }
+
+  /**
+   * Releases all `WebContentsView` instances for `cageId` so Chromium terminates the renderer
+   * process to reclaim RAM, while preserving `persist:cage-<id>` login cookies, local storage,
+   * bound gateway, and open tab URLs for instant restoration.
+   */
+  public async hibernateCage(cageId: CageId): Promise<void> {
+    const cage = this.requireCage(cageId);
+    if (cage.preflightStatus !== 'passed' || cage.hibernated) {
+      return;
+    }
+
+    const activeIdx = Math.max(
+      0,
+      cage.tabs.findIndex((t) => t.id === cage.activeTabId)
+    );
+    const savedUrls = cage.tabs.map((t) => t.url || this.getDefaultHomeUrl(cage.id));
+    cage.hibernatedTabUrls = savedUrls.length > 0 ? savedUrls : [this.getDefaultHomeUrl(cage.id)];
+    cage.hibernatedActiveIndex = activeIdx;
+    cage.hibernated = true;
+
+    this.teardownCageTabs(cage);
+    if (this.activeCageId === cageId) {
+      this.unmountCurrentView();
+    }
+    if (cage.session) {
+      await cage.session.closeAllConnections().catch(() => {});
+    }
+    this.emitState();
+    this.scheduleMemoryRefresh();
+  }
+
+  /**
+   * Wakes a hibernated cage and restores its previously open tab URLs with full CDP & proxy locks.
+   */
+  public async wakeCage(cageId: CageId): Promise<void> {
+    const cage = this.requireCage(cageId);
+    if (!cage.hibernated) {
+      if (cage.preflightStatus === 'idle') {
+        await this.activateCage(cageId);
+      }
+      return;
+    }
+
+    const urlsToRestore =
+      cage.hibernatedTabUrls.length > 0
+        ? [...cage.hibernatedTabUrls]
+        : [this.getDefaultHomeUrl(cage.id)];
+    const targetActiveIdx = Math.min(
+      Math.max(0, cage.hibernatedActiveIndex),
+      urlsToRestore.length - 1
+    );
+
+    cage.hibernated = false;
+    cage.hibernatedTabUrls = [];
+    cage.hibernatedActiveIndex = 0;
+
+    if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+      const pf = await this.activateCage(cageId, urlsToRestore[targetActiveIdx]);
+      if (pf.ok && !pf.blocked && urlsToRestore.length > 1) {
+        for (let i = 0; i < urlsToRestore.length; i++) {
+          if (i !== targetActiveIdx) {
+            await this.createTabInternal(cage, urlsToRestore[i], false);
+          }
+        }
+      }
+      return;
+    }
+
+    const restoredTabs: ManagedTab[] = [];
+    for (let i = 0; i < urlsToRestore.length; i++) {
+      const tab = await this.createTabInternal(
+        cage,
+        urlsToRestore[i],
+        i === targetActiveIdx
+      );
+      restoredTabs.push(tab);
+    }
+    const chosen = restoredTabs[targetActiveIdx] ?? restoredTabs[0];
+    if (chosen) {
+      cage.activeTabId = chosen.id;
+    }
+    if (this.activeCageId === cageId) {
+      this.mountActiveTabView();
+    }
+    this.emitState();
+    this.scheduleMemoryRefresh();
+  }
+
+  public reorderTabs(
+    fromIndex: number,
+    toIndex: number,
+    cageId: CageId = this.activeCageId
+  ): void {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return;
+    }
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= cage.tabs.length ||
+      toIndex >= cage.tabs.length ||
+      fromIndex === toIndex
+    ) {
+      return;
+    }
+    const [moved] = cage.tabs.splice(fromIndex, 1);
+    cage.tabs.splice(toIndex, 0, moved);
+    this.emitState();
+  }
+
+  public async refreshLatency(cageId: CageId = this.activeCageId): Promise<number | null> {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return null;
+    }
+    if (cage.preflightStatus !== 'passed') {
+      const pf = await this.activateCage(cageId);
+      return pf.latencyMs;
+    }
+    let upstreamProxy: string;
+    try {
+      upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+    } catch {
+      return cage.lastPreflight?.latencyMs ?? null;
+    }
+    const probe = await this.engineClient.preflightProbe({
+      cage_id: cageId,
+      expected_country: cage.profile.countryCode,
+      upstream_proxy: upstreamProxy,
+      enforce_kill_switch: false
+    });
+    if (probe.blocked || !probe.ok || probe.actualCountry !== cage.profile.countryCode) {
+      await this.enforceCircuitBreakerBlock(cage, {
+        ...probe,
+        ok: false,
+        blocked: true,
+        code: probe.code === 'OK' ? 'COUNTRY_MISMATCH' : probe.code
+      });
+      return null;
+    }
+    cage.lastPreflight = probe;
+    this.emitState();
+    return probe.latencyMs;
   }
 
   public switchCageByIndex(zeroBasedIndex: number): void {
@@ -1046,6 +1226,93 @@ export class CageBrowserManager {
     this.emitState();
   }
 
+  public setThemeBackground(theme: ThemeMode): void {
+    this.themeMode = theme;
+    const bgHex = theme === 'light' ? '#f6f7f9' : '#090b10';
+    if (!this.mainWindow.isDestroyed()) {
+      this.mainWindow.setBackgroundColor(bgHex);
+    }
+    for (const cage of this.cages.values()) {
+      for (const tab of cage.tabs) {
+        if (!tab.view.webContents.isDestroyed()) {
+          tab.view.setBackgroundColor(bgHex);
+        }
+      }
+    }
+  }
+
+  public recordEngineBootStatus(status: {
+    vm_state: string;
+    vm_running: boolean;
+    cold_boot_seconds?: number | null;
+  }): void {
+    this.vmState = status.vm_state;
+    this.vmRunning = status.vm_running;
+    if (typeof status.cold_boot_seconds === 'number') {
+      this.coldBootSeconds = status.cold_boot_seconds;
+    }
+    this.emitState();
+    this.scheduleMemoryRefresh(50);
+  }
+
+  private startMemoryPolling(): void {
+    this.scheduleMemoryRefresh(120);
+    this.memoryPollTimer = setInterval(() => {
+      void this.sampleMemoryFootprint().catch(() => {});
+    }, 3000);
+    this.memoryPollTimer.unref();
+  }
+
+  private scheduleMemoryRefresh(delayMs = 280): void {
+    const t = setTimeout(() => {
+      void this.sampleMemoryFootprint().catch(() => {});
+    }, delayMs);
+    t.unref();
+  }
+
+  public async sampleMemoryFootprint(): Promise<HostMemoryFootprintSnapshot> {
+    if (this.memorySampleInFlight) {
+      return this.memorySampleInFlight;
+    }
+    this.memorySampleInFlight = (async () => {
+      const metrics = app.getAppMetrics();
+      const electronPids: number[] = [];
+      const fallbackRssBytesByPid: Record<string, number> = {};
+      for (const m of metrics) {
+        if (typeof m.pid === 'number' && m.pid > 0) {
+          electronPids.push(m.pid);
+          const workingSetKB = m.memory?.workingSetSize ?? 0;
+          if (workingSetKB > 0) {
+            fallbackRssBytesByPid[String(m.pid)] = Math.round(workingSetKB * 1024);
+          }
+        }
+      }
+      const snapshot = await this.engineClient.sampleMemoryFootprint({
+        electronPids,
+        fallbackRssBytesByPid
+      });
+      this.vmRunning = snapshot.vmRunning;
+      this.vmState = snapshot.vmState;
+
+      const prevMB = this.memoryFootprint?.totalPhysFootprintMB ?? -100;
+      const prevRunning = this.memoryFootprint?.vmRunning;
+      this.memoryFootprint = snapshot;
+      if (
+        Math.abs(snapshot.totalPhysFootprintMB - prevMB) >= 1.5 ||
+        prevRunning !== snapshot.vmRunning
+      ) {
+        this.emitState();
+      }
+      return snapshot;
+    })();
+
+    try {
+      return await this.memorySampleInFlight;
+    } finally {
+      this.memorySampleInFlight = null;
+    }
+  }
+
   public setModalOverlayOpen(open: boolean): void {
     if (this.modalOverlayOpen === open) {
       return;
@@ -1055,16 +1322,39 @@ export class CageBrowserManager {
   }
 
   public setViewportBounds(bounds: ViewportBounds): void {
-    const clean: ViewportBounds = {
-      x: Math.max(0, Math.round(bounds.x)),
-      y: Math.max(0, Math.round(bounds.y)),
-      width: Math.max(0, Math.round(bounds.width)),
-      height: Math.max(0, Math.round(bounds.height))
-    };
+    const contentBounds = !this.mainWindow.isDestroyed()
+      ? this.mainWindow.getContentBounds()
+      : null;
+
+    const x = Math.max(0, Math.round(bounds.x));
+    const y = Math.max(0, Math.round(bounds.y));
+    const maxW = contentBounds ? Math.max(0, contentBounds.width - x) : Math.max(0, Math.round(bounds.width));
+    const maxH = contentBounds ? Math.max(0, contentBounds.height - y) : Math.max(0, Math.round(bounds.height));
+
+    const width = Math.min(maxW, Math.max(0, Math.round(bounds.width)));
+    const height = Math.min(maxH, Math.max(0, Math.round(bounds.height)));
+
+    if (typeof bounds.rightInset === 'number' && Number.isFinite(bounds.rightInset)) {
+      this.viewportRightInset = Math.max(0, Math.round(bounds.rightInset));
+    } else if (contentBounds) {
+      this.viewportRightInset = Math.max(0, contentBounds.width - (x + width));
+    }
+
+    if (typeof bounds.bottomInset === 'number' && Number.isFinite(bounds.bottomInset)) {
+      this.viewportBottomInset = Math.max(0, Math.round(bounds.bottomInset));
+    } else if (contentBounds) {
+      this.viewportBottomInset = Math.max(0, contentBounds.height - (y + height));
+    }
+
+    const clean: ViewportBounds = { x, y, width, height };
     this.viewportBounds = clean;
     if (this.mountedView) {
       this.mountedView.setBounds(clean);
     }
+  }
+
+  public getViewportBounds(): ViewportBounds {
+    return { ...this.viewportBounds };
   }
 
   private reclampViewportToWindow(): void {
@@ -1072,10 +1362,10 @@ export class CageBrowserManager {
       return;
     }
     const contentBounds = this.mainWindow.getContentBounds();
-    const x = this.viewportBounds.x;
-    const y = this.viewportBounds.y;
-    const width = Math.max(0, contentBounds.width - x);
-    const height = Math.max(0, contentBounds.height - y);
+    const x = Math.min(contentBounds.width, Math.max(0, this.viewportBounds.x));
+    const y = Math.min(contentBounds.height, Math.max(0, this.viewportBounds.y));
+    const width = Math.max(0, contentBounds.width - x - this.viewportRightInset);
+    const height = Math.max(0, contentBounds.height - y - this.viewportBottomInset);
     this.viewportBounds = { x, y, width, height };
     if (this.mountedView) {
       this.mountedView.setBounds(this.viewportBounds);
@@ -1104,8 +1394,12 @@ export class CageBrowserManager {
       return;
     }
     const activeCage = this.cages.get(this.activeCageId);
-    if (!activeCage || activeCage.preflightStatus !== 'passed') {
-      // Strictly never mount a WebContentsView unless Pre-flight Region Guard passed!
+    if (
+      !activeCage ||
+      activeCage.preflightStatus !== 'passed' ||
+      activeCage.hibernated
+    ) {
+      // Strictly never mount a WebContentsView unless Pre-flight Region Guard passed and view is awake!
       this.unmountCurrentView();
       return;
     }
@@ -1232,9 +1526,22 @@ export class CageBrowserManager {
 
   public getSnapshot(): WorkbenchStateSnapshot {
     const cagesRecord: Record<CageId, CageStateSnapshot> = {};
+    let activeGatewayCount = 0;
     for (const cid of this.cageOrder) {
+      const cage = this.cages.get(cid);
+      if (cage?.gateway && cage.preflightStatus === 'passed') {
+        activeGatewayCount += 1;
+      }
       cagesRecord[cid] = this.serializeCage(cid);
     }
+
+    const engineRuntime: EngineRuntimeStatus = {
+      daemonPid: this.engineClient.daemonPid,
+      vmState: this.vmState,
+      vmRunning: this.vmRunning,
+      coldBootSeconds: this.coldBootSeconds,
+      activeGatewayCount
+    };
 
     return {
       liveMode: this.liveMode,
@@ -1248,6 +1555,8 @@ export class CageBrowserManager {
       bookmarks: PRESET_BOOKMARKS,
       regionPresets: [...REGION_PRESETS],
       findInPage: { ...this.findInPageState },
+      engineRuntime,
+      memoryFootprint: this.memoryFootprint,
       cages: cagesRecord
     };
   }
@@ -1281,6 +1590,8 @@ export class CageBrowserManager {
       upstreamEndpoint: cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
       killSwitchEngaged: cage.killSwitchEngaged,
       sessionLocked: cage.sessionLocked,
+      hibernated: cage.hibernated,
+      hibernatedTabCount: cage.hibernatedTabUrls.length,
       preflightStatus: cage.preflightStatus,
       lastPreflight: cage.lastPreflight,
       activeTabId: cage.activeTabId,
@@ -1297,6 +1608,10 @@ export class CageBrowserManager {
   }
 
   public dispose(): void {
+    if (this.memoryPollTimer) {
+      clearInterval(this.memoryPollTimer);
+      this.memoryPollTimer = null;
+    }
     this.unmountCurrentView();
     for (const cage of this.cages.values()) {
       this.teardownCageTabs(cage);

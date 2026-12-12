@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  CageContextAction,
   CageId,
   CreateCageProfileInput,
   DraftProxyProbeInput,
   GuluguluWorkbenchAPI,
+  ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds,
   WorkbenchStateSnapshot
@@ -34,6 +36,19 @@ const api: GuluguluWorkbenchAPI = {
   findInPage: (query: string, forward = true, findNext = false) =>
     ipcRenderer.invoke('workbench:find-in-page', { query, forward, findNext }),
   closeFindInPage: () => ipcRenderer.invoke('workbench:close-find-in-page'),
+
+  // Step 1.5: Multi-cage view hibernation, tab reordering, telemetry & theme polish IPCs
+  hibernateCage: (cageId: CageId) => ipcRenderer.invoke('workbench:hibernate-cage', { cageId }),
+  wakeCage: (cageId: CageId) => ipcRenderer.invoke('workbench:wake-cage', { cageId }),
+  reorderTabs: (fromIndex: number, toIndex: number, cageId?: CageId) =>
+    ipcRenderer.invoke('workbench:reorder-tabs', { fromIndex, toIndex, cageId }),
+  refreshLatency: (cageId?: CageId) =>
+    ipcRenderer.invoke('workbench:refresh-latency', { cageId }),
+  getMemoryFootprint: () => ipcRenderer.invoke('workbench:get-memory-footprint'),
+  setThemeBackground: (theme: ThemeMode) =>
+    ipcRenderer.invoke('workbench:set-theme-background', theme),
+  showCageContextMenu: (cageId: CageId): Promise<CageContextAction | null> =>
+    ipcRenderer.invoke('workbench:show-cage-context-menu', { cageId }),
 
   // Step 1.4: CageProfile CRUD & Region Presets & Pre-flight Speed Test IPCs
   listRegionPresets: () => ipcRenderer.invoke('profiles:presets'),
@@ -69,6 +84,14 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.on('workbench:toggle-find-bar', handler);
     return () => {
       ipcRenderer.removeListener('workbench:toggle-find-bar', handler);
+    };
+  },
+
+  onToggleSidebar: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on('workbench:toggle-sidebar', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:toggle-sidebar', handler);
     };
   }
 };

@@ -1,19 +1,29 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   countryCodeToFlag,
   DEFAULT_NURTURE_START_URL,
   getRegionPreset,
-  REGION_PRESETS
+  isSupportedMockRegion,
+  REGION_PRESETS,
+  type SupportedMockRegion
 } from '../shared/regionPresets';
 import {
   MOCK_INSPECT_URL,
+  type CageContextAction,
   type CageId,
   type CageProfileDTO,
+  type CageStateSnapshot,
+  type HostMemoryFootprintSnapshot,
   type PreflightResult,
   type ProxyConfigInput,
   type ProxyProtocol,
+  type ThemeMode,
   type WorkbenchStateSnapshot
 } from '../shared/types';
+
+const STORAGE_KEY_THEME = 'gulugulu.theme';
+const STORAGE_KEY_SIDEBAR_COLLAPSED = 'gulugulu.sidebarCollapsed';
+const STORAGE_KEY_IP_MASKED = 'gulugulu.ipMasked';
 
 interface ProfileFormState {
   mode: 'create' | 'edit';
@@ -25,7 +35,7 @@ interface ProfileFormState {
   acceptLanguage: string;
   startUrl: string;
   protocol: ProxyProtocol;
-  mockRegion: 'in' | 'us';
+  mockRegion: SupportedMockRegion;
   host: string;
   port: string;
   username: string;
@@ -34,11 +44,133 @@ interface ProfileFormState {
   clearSavedPassword: boolean;
 }
 
+export function maskIpAddress(ip: string | null | undefined, masked: boolean): string {
+  if (!ip) {
+    return '—';
+  }
+  const trimmed = ip.trim();
+  if (!masked) {
+    return trimmed;
+  }
+  const v4Parts = trimmed.split('.');
+  if (v4Parts.length === 4) {
+    return `${v4Parts[0]}.${v4Parts[1]}.xx.xx`;
+  }
+  if (trimmed.includes(':')) {
+    const v6Parts = trimmed.split(':').filter((p) => p.length > 0);
+    if (v6Parts.length >= 2) {
+      return `${v6Parts[0]}:${v6Parts[1]}:xxxx:xxxx`;
+    }
+    return 'xxxx:xxxx';
+  }
+  return trimmed;
+}
+
+export function formatTargetTimezoneClock(timezone: string, nowMs: number): string {
+  try {
+    const d = new Date(nowMs);
+    const weekday = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: timezone,
+      weekday: 'short'
+    }).format(d);
+    const hms = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).format(d);
+    return `${timezone} ${weekday} ${hms}`;
+  } catch {
+    return `${timezone} --:--:--`;
+  }
+}
+
+function formatMemoryShort(mem: HostMemoryFootprintSnapshot | null | undefined): string {
+  if (!mem || mem.totalPhysFootprintMB <= 0) {
+    return '采样中…';
+  }
+  if (mem.totalPhysFootprintMB >= 1024) {
+    return `${(mem.totalPhysFootprintMB / 1024).toFixed(2)} GB`;
+  }
+  return `${Math.round(mem.totalPhysFootprintMB)} MB`;
+}
+
+function formatMemoryTooltip(mem: HostMemoryFootprintSnapshot | null | undefined): string {
+  if (!mem) {
+    return '正在采样 Electron 进程树 + gulugulu-engine-host + 无头微内核底座物理内存…';
+  }
+  const vmPart = mem.vmRunning
+    ? `无头 Linux 微内核 VM: ${mem.vmServicePhysFootprintMB.toFixed(1)} MB`
+    : '无头 Linux 微内核 VM: 待命 (0 MB)';
+  return [
+    `整机总物理内存 (phys_footprint): ${mem.totalPhysFootprintMB.toFixed(1)} MB (${mem.totalPhysFootprintGB.toFixed(2)} GB / 2.50 GB 红线)`,
+    `Electron 进程树 (${mem.electronProcessCount} 进程): ${mem.electronPhysFootprintMB.toFixed(1)} MB`,
+    `gulugulu-engine-host 守护进程: ${mem.daemonPhysFootprintMB.toFixed(1)} MB`,
+    vmPart
+  ].join(' · ');
+}
+
+function resolveCageStatusVisual(cage: CageStateSnapshot): {
+  dotClass: 'online' | 'hibernated' | 'blocked' | 'cut' | 'checking' | 'idle';
+  badgeIcon: string;
+  shortLabel: string;
+} {
+  if (cage.preflightStatus === 'blocked') {
+    return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '熔断阻断' };
+  }
+  if (cage.preflightStatus === 'checking') {
+    return { dotClass: 'checking', badgeIcon: '🟡', shortLabel: '预检中…' };
+  }
+  if (cage.preflightStatus === 'passed') {
+    if (cage.killSwitchEngaged) {
+      return { dotClass: 'cut', badgeIcon: '✂️', shortLabel: '已断流' };
+    }
+    if (cage.hibernated) {
+      return { dotClass: 'hibernated', badgeIcon: '🌙', shortLabel: '已休眠' };
+    }
+    return { dotClass: 'online', badgeIcon: '🟢', shortLabel: '已锁定在线' };
+  }
+  return { dotClass: 'idle', badgeIcon: '⚪', shortLabel: '未启动' };
+}
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_THEME);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'dark';
+}
+
+function readInitialBoolean(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === 'true') {
+      return true;
+    }
+    if (raw === 'false') {
+      return false;
+    }
+  } catch {
+    // Ignore
+  }
+  return fallback;
+}
+
+function toMockRegionForCountry(countryCode: string): SupportedMockRegion {
+  const lower = countryCode.trim().toLowerCase();
+  return isSupportedMockRegion(lower) ? lower : 'in';
+}
+
 function buildCreateFormState(liveMode: boolean): ProfileFormState {
   const inPreset = getRegionPreset('IN') ?? REGION_PRESETS[0];
   return {
     mode: 'create',
-    name: `${inPreset.flag} ${inPreset.countryNameZh}养号笼`,
+    name: `${inPreset.countryNameZh}主力号`,
     countryCode: inPreset.countryCode,
     timezone: inPreset.defaultTimezone,
     locale: inPreset.locale,
@@ -57,6 +189,7 @@ function buildCreateFormState(liveMode: boolean): ProfileFormState {
 
 function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
   const isMock = profile.proxy.protocol === 'mock';
+  const rawMock = profile.proxy.host.toLowerCase();
   return {
     mode: 'edit',
     editId: profile.id,
@@ -67,7 +200,9 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
     acceptLanguage: profile.acceptLanguage,
     startUrl: profile.startUrl,
     protocol: profile.proxy.protocol,
-    mockRegion: profile.proxy.host.toLowerCase() === 'us' ? 'us' : 'in',
+    mockRegion: isSupportedMockRegion(rawMock)
+      ? rawMock
+      : toMockRegionForCountry(profile.countryCode),
     host: isMock ? '127.0.0.1' : profile.proxy.host,
     port: isMock ? '1080' : String(profile.proxy.port),
     username: profile.proxy.username ?? '',
@@ -103,6 +238,17 @@ function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
 
 export function App(): React.JSX.Element {
   const [state, setState] = useState<WorkbenchStateSnapshot | null>(null);
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readInitialBoolean(STORAGE_KEY_SIDEBAR_COLLAPSED, false)
+  );
+  const [ipMasked, setIpMasked] = useState<boolean>(() =>
+    readInitialBoolean(STORAGE_KEY_IP_MASKED, true)
+  );
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+  const [refreshingLatency, setRefreshingLatency] = useState<boolean>(false);
+  const [dragTabIndex, setDragTabIndex] = useState<number | null>(null);
+
   const [addressInput, setAddressInput] = useState<string>('');
   const [addressFocused, setAddressFocused] = useState<boolean>(false);
   const [findVisible, setFindVisible] = useState<boolean>(false);
@@ -119,17 +265,63 @@ export function App(): React.JSX.Element {
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Sync theme attribute to root HTML & native Electron window/view backgrounds
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(STORAGE_KEY_THEME, theme);
+    } catch {
+      // Ignore
+    }
+    void window.gulugulu.setThemeBackground(theme).catch(() => {});
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_SIDEBAR_COLLAPSED, String(sidebarCollapsed));
+    } catch {
+      // Ignore
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_IP_MASKED, String(ipMasked));
+    } catch {
+      // Ignore
+    }
+  }, [ipMasked]);
+
+  // 1-second ticker for real-time target country IANA clock in bottom status bar
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const syncViewportBounds = useCallback(() => {
     const el = viewportRef.current;
     if (!el) {
       return;
     }
     const rect = el.getBoundingClientRect();
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    const x = Math.max(0, Math.round(rect.left));
+    const y = Math.max(0, Math.round(rect.top));
+    const width = Math.max(0, Math.round(rect.width));
+    const height = Math.max(0, Math.round(rect.height));
+    const rightInset = Math.max(0, Math.round(winW - (rect.left + rect.width)));
+    const bottomInset = Math.max(0, Math.round(winH - (rect.top + rect.height)));
+
     void window.gulugulu.setViewportBounds({
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height)
+      x,
+      y,
+      width,
+      height,
+      rightInset,
+      bottomInset
     });
   }, []);
 
@@ -163,11 +355,16 @@ export function App(): React.JSX.Element {
       }
     });
 
+    const unsubSidebar = window.gulugulu.onToggleSidebar(() => {
+      setSidebarCollapsed((prev) => !prev);
+    });
+
     return () => {
       mounted = false;
       unsubState();
       unsubFocusUrl();
       unsubFind();
+      unsubSidebar();
     };
   }, []);
 
@@ -192,6 +389,11 @@ export function App(): React.JSX.Element {
     }
   }, [activeTab?.id, activeTab?.url, activeCage?.id, addressFocused]);
 
+  // Immediate layout-phase viewport synchronization whenever sidebar/findbar/state changes
+  useLayoutEffect(() => {
+    syncViewportBounds();
+  }, [syncViewportBounds, sidebarCollapsed, findVisible, Boolean(state), activeCage?.id]);
+
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) {
@@ -207,19 +409,19 @@ export function App(): React.JSX.Element {
       observer.disconnect();
       window.removeEventListener('resize', syncViewportBounds);
     };
-  }, [syncViewportBounds, findVisible, Boolean(state)]);
+  }, [syncViewportBounds]);
 
-  const openCreateModal = () => {
+  const openCreateModal = useCallback(() => {
     setModalError(null);
     setModalProbeResult(null);
     setModalForm(buildCreateFormState(Boolean(state?.liveMode)));
-  };
+  }, [state?.liveMode]);
 
-  const openEditModal = (profile: CageProfileDTO) => {
+  const openEditModal = useCallback((profile: CageProfileDTO) => {
     setModalError(null);
     setModalProbeResult(null);
     setModalForm(buildEditFormState(profile));
-  };
+  }, []);
 
   const closeModal = () => {
     setModalForm(null);
@@ -240,10 +442,12 @@ export function App(): React.JSX.Element {
       if (!prev) {
         return prev;
       }
-      const nextMockRegion: 'in' | 'us' = countryCode === 'US' ? 'us' : 'in';
+      const nextMockRegion = toMockRegionForCountry(countryCode);
       const shouldUpdateName =
         prev.mode === 'create' &&
-        (prev.name.endsWith('养号笼') || prev.name.trim() === '');
+        (prev.name.endsWith('主力号') ||
+          prev.name.endsWith('养号笼') ||
+          prev.name.trim() === '');
       const nextStartUrl =
         prev.protocol !== 'mock'
           ? prev.startUrl && !prev.startUrl.toLowerCase().includes('whoami.cage.test')
@@ -253,9 +457,7 @@ export function App(): React.JSX.Element {
       return {
         ...prev,
         countryCode: preset.countryCode,
-        name: shouldUpdateName
-          ? `${preset.flag} ${preset.countryNameZh}养号笼`
-          : prev.name,
+        name: shouldUpdateName ? `${preset.countryNameZh}主力号` : prev.name,
         timezone: preset.defaultTimezone,
         locale: preset.locale,
         acceptLanguage: preset.acceptLanguage,
@@ -332,6 +534,12 @@ export function App(): React.JSX.Element {
     }
   };
 
+  const handleDeleteCage = useCallback(async (cageId: CageId) => {
+    await window.gulugulu.deleteProfile(cageId);
+    const refreshed = await window.gulugulu.getInitialState();
+    setState(refreshed);
+  }, []);
+
   const handleDeleteProfileInModal = async () => {
     if (!modalForm || modalForm.mode !== 'edit' || !modalForm.editId) {
       return;
@@ -339,10 +547,8 @@ export function App(): React.JSX.Element {
     setModalError(null);
     setModalSaving(true);
     try {
-      await window.gulugulu.deleteProfile(modalForm.editId);
+      await handleDeleteCage(modalForm.editId);
       setModalForm(null);
-      const refreshed = await window.gulugulu.getInitialState();
-      setState(refreshed);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -355,13 +561,64 @@ export function App(): React.JSX.Element {
     setState(res.state);
   };
 
-  const handleRetryPreflight = async (cageId: CageId) => {
+  const handleRetryPreflight = useCallback(async (cageId: CageId) => {
     setRetryingCageId(cageId);
     try {
       const res = await window.gulugulu.retryPreflight(cageId);
       setState(res.state);
     } finally {
       setRetryingCageId(null);
+    }
+  }, []);
+
+  const handleHibernateToggle = useCallback(async (cage: CageStateSnapshot) => {
+    if (cage.hibernated) {
+      const next = await window.gulugulu.wakeCage(cage.id);
+      setState(next);
+    } else if (cage.preflightStatus === 'passed') {
+      const next = await window.gulugulu.hibernateCage(cage.id);
+      setState(next);
+    }
+  }, []);
+
+  const handleCageContextMenu = useCallback(
+    async (e: React.MouseEvent, cage: CageStateSnapshot) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const action: CageContextAction | null = await window.gulugulu.showCageContextMenu(cage.id);
+      if (!action) {
+        return;
+      }
+      if (action === 'edit') {
+        openEditModal(cage.profile);
+      } else if (action === 'retry-preflight') {
+        await handleRetryPreflight(cage.id);
+      } else if (action === 'hibernate') {
+        const next = await window.gulugulu.hibernateCage(cage.id);
+        setState(next);
+      } else if (action === 'wake') {
+        const next = await window.gulugulu.wakeCage(cage.id);
+        setState(next);
+      } else if (action === 'toggle-kill-switch') {
+        const next = await window.gulugulu.setKillSwitch(cage.id, !cage.killSwitchEngaged);
+        setState(next);
+      } else if (action === 'delete') {
+        await handleDeleteCage(cage.id);
+      }
+    },
+    [openEditModal, handleRetryPreflight, handleDeleteCage]
+  );
+
+  const handleRefreshLatency = async () => {
+    if (!activeCage || refreshingLatency) {
+      return;
+    }
+    setRefreshingLatency(true);
+    try {
+      const res = await window.gulugulu.refreshLatency(activeCage.id);
+      setState(res.state);
+    } finally {
+      setRefreshingLatency(false);
     }
   };
 
@@ -402,7 +659,8 @@ export function App(): React.JSX.Element {
   const presets = state?.regionPresets?.length ? state.regionPresets : REGION_PRESETS;
   const activePresetMeta = modalForm ? getRegionPreset(modalForm.countryCode) : undefined;
   const cageIds = state?.cageOrder ?? [];
-  const isBrowserActive = activeCage?.preflightStatus === 'passed';
+  const isBrowserActive =
+    activeCage?.preflightStatus === 'passed' && !activeCage.hibernated;
   const isActiveCageMock = activeCage
     ? typeof activeCage.lastPreflight?.isMock === 'boolean'
       ? activeCage.lastPreflight.isMock
@@ -414,575 +672,961 @@ export function App(): React.JSX.Element {
       : 'LIVE PROXY'
     : 'OFFLINE MOCK';
 
+  const rawExitIp = activeCage?.lastPreflight?.exitIp ?? null;
+  const displayExitIp = useMemo(() => maskIpAddress(rawExitIp, ipMasked), [rawExitIp, ipMasked]);
+  const targetClockText = useMemo(
+    () =>
+      activeCage
+        ? formatTargetTimezoneClock(activeCage.profile.timezone, clockNowMs)
+        : 'UTC --:--:--',
+    [activeCage?.profile.timezone, clockNowMs]
+  );
+
+  const mem = state?.memoryFootprint ?? null;
+  const memShortText = formatMemoryShort(mem);
+  const memTooltip = formatMemoryTooltip(mem);
+  const engineBaseMB = mem
+    ? mem.daemonPhysFootprintMB + mem.vmServicePhysFootprintMB
+    : null;
+
+  const onlineCageCount = cageIds.filter((id) => {
+    const c = state?.cages[id];
+    return c && c.preflightStatus === 'passed' && !c.killSwitchEngaged;
+  }).length;
+
   return (
-    <div className="workbench-shell">
-      <header className="workbench-chrome">
-        {/* Row 1: macOS Titlebar + Dynamic Cage Switcher + Profile Actions + Region Lock HUD */}
-        <div className="titlebar-row">
-          <div className="titlebar-left">
-            <span className="brand-title">Gulugulu Cage</span>
-            <span
-              data-testid="active-cage-mode-badge"
-              className={`mode-badge ${!isActiveCageMock ? 'live' : 'mock'}`}
-              title={
-                !isActiveCageMock
-                  ? '当前笼子已绑定真实外部代理（走真实公网 GeoIP 预检与真实启动页）'
-                  : '当前笼子使用内置离线回环 Mock 代理（0 外网连接）'
-              }
+    <div className={`workbench-layout ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+      {/* =====================================================================
+          1. Left Multi-Account Cages Sidebar (Arc / Linear Minimalist Rail)
+         ===================================================================== */}
+      {!sidebarCollapsed && (
+        <aside className="workbench-sidebar" data-testid="workbench-sidebar">
+          <div className="sidebar-traffic-header">
+            <div className="sidebar-brand">
+              <span className="brand-glyph">◈</span>
+              <span className="brand-wordmark">Gulugulu</span>
+            </div>
+            <button
+              type="button"
+              data-testid="sidebar-toggle-btn"
+              className="icon-ghost-btn"
+              onClick={() => setSidebarCollapsed(true)}
+              title="收起账号笼子侧边栏 (⌘B)"
+              aria-label="收起侧边栏"
             >
-              {activeModeBadgeLabel}
+              ⇤
+            </button>
+          </div>
+
+          <div className="sidebar-section-bar">
+            <span className="sidebar-section-title">账号笼子</span>
+            <span className="sidebar-section-count" title="当前在线锁区笼子数 / 总配置数">
+              {onlineCageCount} / {cageIds.length} 在线
             </span>
           </div>
 
-          <div className="cage-switcher-wrap">
-            <div className="cage-switcher" role="tablist" aria-label="Account Cages">
-              {cageIds.map((cid) => {
-                const cage = state?.cages[cid];
-                if (!cage) {
-                  return null;
-                }
-                const isActive = state?.activeCageId === cid;
-                const pfStatus = cage.preflightStatus;
-                const isDanger = pfStatus === 'blocked' || cage.killSwitchEngaged;
-                const dotClass = isDanger
-                  ? 'danger'
-                  : pfStatus === 'checking'
-                    ? 'checking'
-                    : pfStatus === 'passed'
-                      ? 'ok'
-                      : 'idle';
+          <div className="sidebar-cage-list" role="tablist" aria-label="Google Account Cages">
+            {cageIds.map((cid, index) => {
+              const cage = state?.cages[cid];
+              if (!cage) {
+                return null;
+              }
+              const isActive = state?.activeCageId === cid;
+              const statusVis = resolveCageStatusVisual(cage);
+              const shortcutNum = index < 9 ? `⌘${index + 1}` : null;
 
-                return (
-                  <button
-                    key={cid}
-                    type="button"
-                    data-testid={`cage-switch-${cid}`}
-                    className={`cage-btn ${isActive ? 'active' : ''} ${isDanger ? 'killed' : ''}`}
-                    onClick={() => void handleCageSwitch(cid)}
-                    title={`${cage.profile.flag} ${cage.profile.name} (${cage.profile.countryCode}) · ${cage.partition} · ${cage.profile.redactedProxyUrl}`}
+              return (
+                <div
+                  key={cid}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={isActive}
+                  data-testid={`cage-switch-${cid}`}
+                  className={`sidebar-cage-card ${isActive ? 'active' : ''} status-${statusVis.dotClass}`}
+                  onClick={() => void handleCageSwitch(cid)}
+                  onContextMenu={(e) => void handleCageContextMenu(e, cage)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleCageSwitch(cid);
+                    }
+                  }}
+                  title={`${cage.profile.flag} ${cage.profile.name} (${cage.profile.countryCode}) · ${statusVis.shortLabel}\n分区: ${cage.partition}\n代理: ${cage.profile.redactedProxyUrl}\n右键打开更多操作`}
+                >
+                  <div className="cage-card-top">
+                    <span className="cage-card-flag">{cage.profile.flag}</span>
+                    <span className="cage-card-name">{cage.profile.name}</span>
+                    {shortcutNum && <span className="cage-card-shortcut">{shortcutNum}</span>}
+
+                    <div
+                      className="cage-card-quick-actions"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {(cage.preflightStatus === 'passed' || cage.hibernated) && (
+                        <button
+                          type="button"
+                          data-testid={`cage-hibernate-${cid}`}
+                          className="card-mini-btn"
+                          onClick={() => void handleHibernateToggle(cage)}
+                          title={
+                            cage.hibernated
+                              ? '唤醒并恢复该笼浏览器视图'
+                              : '一键释放休眠该笼浏览器视图（省内存，保留登录态）'
+                          }
+                        >
+                          {cage.hibernated ? '⚡' : '🌙'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid={`cage-preflight-${cid}`}
+                        className="card-mini-btn"
+                        onClick={() => void handleRetryPreflight(cid)}
+                        title="重新执行锁区预检"
+                      >
+                        ↻
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`cage-edit-${cid}`}
+                        className="card-mini-btn"
+                        onClick={() => openEditModal(cage.profile)}
+                        title="编辑代理与锁区配置"
+                      >
+                        ⚙
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="cage-card-meta">
+                    <span className="cage-status-inline">
+                      <span className={`cage-dot ${statusVis.dotClass}`} />
+                      <span className="cage-status-text">{statusVis.shortLabel}</span>
+                    </span>
+                    <span className="cage-proto-tags">
+                      <span className="cage-tag">{cage.profile.countryCode}</span>
+                      <span className="cage-tag subtle">
+                        {cage.profile.proxy.protocol.toUpperCase()}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="sidebar-footer">
+            <button
+              type="button"
+              data-testid="new-cage-btn"
+              className="new-cage-primary-btn"
+              onClick={openCreateModal}
+              title="新建 Google 账号锁区笼子（国家预设模板 + Keychain 账密托管）"
+            >
+              <span>＋</span>
+              <span>新建谷歌笼子</span>
+            </button>
+
+            <div
+              className="engine-mini-card"
+              data-testid="engine-status-card"
+              title={memTooltip}
+            >
+              <div className="engine-mini-row">
+                <span className="engine-mini-title">
+                  <span
+                    className={`cage-dot ${state?.engineRuntime?.vmRunning ? 'online' : 'checking'}`}
+                  />
+                  <span>
+                    {state?.engineRuntime?.vmRunning
+                      ? '无头微内核底座在线'
+                      : '宿主机零泄漏网关就绪'}
+                  </span>
+                </span>
+                <span className="engine-mini-val">
+                  {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '—'}
+                </span>
+              </div>
+              <div className="engine-mini-sub">
+                <span>
+                  {state?.engineRuntime?.activeGatewayCount ?? 0} 独立隧道
+                </span>
+                {state?.lastSwitchLatencyMs !== null &&
+                  state?.lastSwitchLatencyMs !== undefined && (
+                    <span>瞬切 {state.lastSwitchLatencyMs.toFixed(1)}ms</span>
+                  )}
+              </div>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* =====================================================================
+          Right Main Column: Top HUD & Browser Chrome + 120fps Viewport + Statusbar
+         ===================================================================== */}
+      <div className="workbench-main-col">
+        <header className="workbench-topbar" data-testid="workbench-topbar">
+          {/* Row 1: Region Lock HUD (Security Posture Bar) */}
+          <div
+            className={`hud-row ${sidebarCollapsed ? 'with-traffic-padding' : ''}`}
+            data-testid="hud-row"
+          >
+            <div className="hud-left">
+              {sidebarCollapsed && (
+                <button
+                  type="button"
+                  data-testid="sidebar-expand-btn"
+                  className="icon-ghost-btn"
+                  onClick={() => setSidebarCollapsed(false)}
+                  title="展开账号笼子侧边栏 (⌘B)"
+                  aria-label="展开侧边栏"
+                >
+                  ⇥
+                </button>
+              )}
+
+              {activeCage ? (
+                <>
+                  <div
+                    data-testid="region-lock-hud"
+                    className={`hud-shield-pill ${
+                      activeCage.preflightStatus === 'blocked'
+                        ? 'danger'
+                        : activeCage.killSwitchEngaged
+                          ? 'cut'
+                          : activeCage.preflightStatus === 'checking'
+                            ? 'checking'
+                            : activeCage.hibernated
+                              ? 'hibernated'
+                              : activeCage.preflightStatus === 'passed'
+                                ? 'locked'
+                                : 'idle'
+                    }`}
+                    title={`隔离分区: ${activeCage.partition} | 绑定代理: ${activeCage.profile.redactedProxyUrl}`}
                   >
-                    <span className="cage-flag">{cage.profile.flag}</span>
-                    <span className="cage-label">{cage.profile.name}</span>
-                    <span className={`status-dot ${dotClass}`} />
-                  </button>
-                );
-              })}
+                    {activeCage.preflightStatus === 'blocked' ? (
+                      <>
+                        <span>🚨 锁区熔断红盾</span>
+                        <span className="hud-sep">·</span>
+                        <span>{activeCage.lastPreflight?.code ?? 'BLOCKED'}</span>
+                      </>
+                    ) : activeCage.preflightStatus === 'checking' ? (
+                      <span>🔄 Pre-flight 出口预检中…</span>
+                    ) : activeCage.killSwitchEngaged ? (
+                      <>
+                        <span>✂️ 断流警示</span>
+                        <span className="hud-sep">·</span>
+                        <span>0 直连回退</span>
+                      </>
+                    ) : activeCage.hibernated ? (
+                      <>
+                        <span>
+                          🌙 {activeCage.profile.flag} {activeCage.profile.countryName}
+                        </span>
+                        <span className="hud-sep">·</span>
+                        <span>视图已休眠</span>
+                      </>
+                    ) : activeCage.preflightStatus === 'passed' ? (
+                      <span>
+                        🛡️ {activeCage.profile.flag} {activeCage.profile.countryName} Locked
+                      </span>
+                    ) : (
+                      <span>
+                        ⚪ {activeCage.profile.flag} {activeCage.profile.countryName} 待激活
+                      </span>
+                    )}
+                  </div>
 
-              <button
-                type="button"
-                data-testid="new-cage-btn"
-                className="cage-action-btn"
-                onClick={openCreateModal}
-                title="新建 Google 账号锁区笼子（内置国家预设 + Keychain 账密托管）"
+                  {rawExitIp && (
+                    <button
+                      type="button"
+                      data-testid="hud-ip-mask-btn"
+                      className="hud-meta-pill interactive"
+                      onClick={() => setIpMasked((prev) => !prev)}
+                      title={
+                        ipMasked
+                          ? '当前已脱敏打码（方便录屏/截图分享），点击切换显示完整出口 IP'
+                          : '当前显示完整出口 IP，点击一键打码脱敏'
+                      }
+                    >
+                      <span className="mono-text" data-testid="hud-exit-ip-text">
+                        {displayExitIp}
+                      </span>
+                      <span className="mask-eye-tag">{ipMasked ? '打码' : '完整'}</span>
+                    </button>
+                  )}
+
+                  <span
+                    className="hud-meta-pill"
+                    data-testid="hud-timezone"
+                    title={`CDP & 会话锁定 IANA 时区 (${activeCage.profile.locale})`}
+                  >
+                    <span>🕒</span>
+                    <span className="mono-text">{activeCage.profile.timezone}</span>
+                  </span>
+
+                  <span
+                    data-testid="active-cage-mode-badge"
+                    className={`mode-badge ${!isActiveCageMock ? 'live' : 'mock'}`}
+                    title={
+                      !isActiveCageMock
+                        ? '真实外部代理模式'
+                        : '内置离线回环 Mock 代理模式（0 外网连接）'
+                    }
+                  >
+                    {activeModeBadgeLabel}
+                  </span>
+                </>
+              ) : (
+                <span className="hud-empty-title">Gulugulu Cage · 请新建或选择账号笼子</span>
+              )}
+            </div>
+
+            <div className="hud-right">
+              <div
+                className={`hud-meta-pill memory-pill ${
+                  mem && !mem.withinBudget ? 'over-budget' : ''
+                }`}
+                data-testid="hud-total-memory"
+                title={memTooltip}
               >
-                + 新建
-              </button>
+                <span className="mem-label">RAM</span>
+                <span className="mono-text">{memShortText}</span>
+              </div>
+
+              {activeCage && activeCage.preflightStatus === 'passed' && (
+                <button
+                  type="button"
+                  data-testid="hud-kill-switch-btn"
+                  className={`hud-ks-btn ${activeCage.killSwitchEngaged ? 'engaged' : ''}`}
+                  onClick={() =>
+                    void window.gulugulu
+                      .setKillSwitch(activeCage.id, !activeCage.killSwitchEngaged)
+                      .then(setState)
+                  }
+                  title="物理级 Kill Switch：一键切断/恢复当前笼子代理网关与全部活跃连接（0 直连回退）"
+                >
+                  {activeCage.killSwitchEngaged ? '🔌 恢复联网' : '✂️ Kill Switch'}
+                </button>
+              )}
 
               {activeCage && (
                 <button
                   type="button"
                   data-testid="edit-active-cage-btn"
-                  className="cage-action-btn"
+                  className="icon-ghost-btn"
                   onClick={() => openEditModal(activeCage.profile)}
-                  title="编辑当前笼子代理配置、时区与 Keychain 账密"
+                  title="编辑当前笼子代理与时区配置"
+                  aria-label="编辑当前笼子配置"
                 >
-                  ⚙️ 配置
+                  ⚙
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="theme-toggle-btn"
+                className="icon-ghost-btn"
+                onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                title={theme === 'dark' ? '切换至极简亮色主题' : '切换至极简暗色主题'}
+                aria-label="切换亮暗主题"
+              >
+                {theme === 'dark' ? '☀' : '☾'}
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Multi-Tab Strip (Supports +, Close, Switch & Drag-to-Reorder) */}
+          <div className="tabstrip-row" data-testid="browser-tabstrip">
+            <div className="tabs-scroll">
+              {activeCage?.tabs.map((tab, idx) => {
+                const isTabActive = tab.id === activeCage.activeTabId;
+                return (
+                  <div
+                    key={tab.id}
+                    draggable
+                    data-testid={`browser-tab-${idx}`}
+                    className={`tab-pill ${isTabActive ? 'active' : ''} ${
+                      dragTabIndex === idx ? 'dragging' : ''
+                    }`}
+                    onDragStart={(e) => {
+                      setDragTabIndex(idx);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (dragTabIndex !== null && dragTabIndex !== idx) {
+                        void window.gulugulu.reorderTabs(dragTabIndex, idx).then(setState);
+                      }
+                      setDragTabIndex(null);
+                    }}
+                    onDragEnd={() => setDragTabIndex(null)}
+                    onClick={() => void window.gulugulu.switchTab(tab.id).then(setState)}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        void window.gulugulu.closeTab(tab.id).then(setState);
+                      }
+                    }}
+                    title={tab.url}
+                  >
+                    <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
+                      {tab.isLoading ? '◌' : activeCage.profile.flag}
+                    </span>
+                    <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
+                    <button
+                      type="button"
+                      className="tab-close-btn"
+                      aria-label="Close Tab"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void window.gulugulu.closeTab(tab.id).then(setState);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+
+              {isBrowserActive && (
+                <button
+                  type="button"
+                  data-testid="new-tab-btn"
+                  className="new-tab-icon-btn"
+                  title="在当前笼子内新建标签页 (⌘T)"
+                  onClick={() => void window.gulugulu.createTab().then(setState)}
+                >
+                  +
                 </button>
               )}
             </div>
-
-            {state?.lastSwitchLatencyMs !== null && state?.lastSwitchLatencyMs !== undefined && (
-              <span className="switch-latency" title="Last native WebContentsView switch latency">
-                ⚡ {state.lastSwitchLatencyMs.toFixed(2)}ms
-              </span>
-            )}
           </div>
 
-          <div className="hud-and-kill">
-            {activeCage && (
-              <div
-                data-testid="region-lock-hud"
-                className={`region-hud-pill ${
-                  activeCage.preflightStatus === 'blocked' || activeCage.killSwitchEngaged
-                    ? 'danger'
-                    : activeCage.preflightStatus === 'checking'
-                      ? 'checking'
-                      : 'locked'
-                }`}
-                title={`Partition: ${activeCage.partition} | Proxy: ${activeCage.profile.redactedProxyUrl}`}
-              >
-                {activeCage.preflightStatus === 'blocked' ? (
-                  <>
-                    <span>🚨 锁区熔断拦截</span>
-                    <span className="hud-sep">·</span>
-                    <span>{activeCage.lastPreflight?.code ?? 'BLOCKED'}</span>
-                  </>
-                ) : activeCage.preflightStatus === 'checking' ? (
-                  <>
-                    <span>🔄 Pre-flight 出口预检中…</span>
-                  </>
-                ) : activeCage.killSwitchEngaged ? (
-                  <>
-                    <span>⛔ Kill Switch 断网熔断中</span>
-                    <span className="hud-sep">·</span>
-                    <span>0 直连回退</span>
-                  </>
-                ) : (
-                  <>
-                    <span>
-                      🛡️ {activeCage.profile.flag} {activeCage.profile.countryCode} Locked
-                    </span>
-                    {activeCage.lastPreflight?.exitIp && (
-                      <>
-                        <span className="hud-sep">·</span>
-                        <span>{activeCage.lastPreflight.exitIp}</span>
-                      </>
-                    )}
-                    {activeCage.lastPreflight?.latencyMs !== null &&
-                      activeCage.lastPreflight?.latencyMs !== undefined && (
-                        <>
-                          <span className="hud-sep">·</span>
-                          <span>⚡ {activeCage.lastPreflight.latencyMs.toFixed(0)}ms</span>
-                        </>
-                      )}
-                    <span className="hud-sep">·</span>
-                    <span>{activeCage.profile.timezone}</span>
-                  </>
-                )}
-              </div>
-            )}
-
-            {activeCage && activeCage.preflightStatus === 'passed' && (
-              <div className="kill-switch-group">
-                <button
-                  type="button"
-                  className={`ks-btn ${activeCage.killSwitchEngaged ? 'engaged' : ''}`}
-                  onClick={() =>
-                    void window.gulugulu.setKillSwitch(
-                      activeCage.id,
-                      !activeCage.killSwitchEngaged
-                    )
-                  }
-                  title="物理级切断/恢复当前笼子本地代理网关与浏览器连接池"
-                >
-                  {activeCage.killSwitchEngaged ? '🔌 恢复联网' : '✂️ 物理断流'}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Row 2: Active Cage Multi-Tab Strip */}
-        <div className="tabstrip-row">
-          <div className="tabs-scroll">
-            {activeCage?.tabs.map((tab) => {
-              const isTabActive = tab.id === activeCage.activeTabId;
-              return (
-                <div
-                  key={tab.id}
-                  className={`tab-item ${isTabActive ? 'active' : ''}`}
-                  onClick={() => void window.gulugulu.switchTab(tab.id)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault();
-                      void window.gulugulu.closeTab(tab.id);
-                    }
-                  }}
-                  title={tab.url}
-                >
-                  <span className={`tab-indicator ${tab.isLoading ? 'loading' : ''}`}>
-                    {tab.isLoading ? '◌' : activeCage.profile.flag}
-                  </span>
-                  <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
-                  <button
-                    type="button"
-                    className="tab-close"
-                    aria-label="Close Tab"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void window.gulugulu.closeTab(tab.id);
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
-            {isBrowserActive && (
+          {/* Row 3: Streamlined Navigation + Centered Omnibox + Compact 4 Nurture Bookmarks */}
+          <div className="browser-control-row" data-testid="browser-control-row">
+            <div className="nav-btn-group">
               <button
                 type="button"
-                className="new-tab-btn"
-                title="在当前笼子内新建标签页 (Cmd+T)"
-                onClick={() => void window.gulugulu.createTab()}
+                className="nav-icon-btn"
+                disabled={!isBrowserActive || !activeTab?.canGoBack}
+                onClick={() => void window.gulugulu.goBack().then(setState)}
+                title="后退 (⌘[)"
               >
-                +
+                ←
               </button>
-            )}
-          </div>
-        </div>
-
-        {/* Row 3: Navigation Controls + Omnibox Address Bar */}
-        <div className="navbar-row">
-          <div className="nav-buttons">
-            <button
-              type="button"
-              className="nav-icon-btn"
-              disabled={!isBrowserActive || !activeTab?.canGoBack}
-              onClick={() => void window.gulugulu.goBack()}
-              title="后退 (Cmd+[ / Cmd+Left)"
-            >
-              ←
-            </button>
-            <button
-              type="button"
-              className="nav-icon-btn"
-              disabled={!isBrowserActive || !activeTab?.canGoForward}
-              onClick={() => void window.gulugulu.goForward()}
-              title="前进 (Cmd+] / Cmd+Right)"
-            >
-              →
-            </button>
-            <button
-              type="button"
-              className="nav-icon-btn"
-              disabled={!isBrowserActive}
-              onClick={() => void window.gulugulu.reload()}
-              title="刷新 (Cmd+R)"
-            >
-              ↻
-            </button>
-          </div>
-
-          <form className="omnibox-form" onSubmit={(e) => void handleAddressSubmit(e)}>
-            <span className="partition-tag" title="独立持久化浏览器会话分区">
-              🔒 {activeCage?.partition ?? 'persist:cage'}
-            </span>
-            <input
-              ref={addressInputRef}
-              type="text"
-              className="omnibox-input"
-              disabled={!isBrowserActive}
-              value={addressInput}
-              onChange={(e) => setAddressInput(e.target.value)}
-              onFocus={(e) => {
-                setAddressFocused(true);
-                e.currentTarget.select();
-              }}
-              onBlur={() => setAddressFocused(false)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder={
-                isBrowserActive
-                  ? '输入网址或搜索词（支持 macOS 原生中文输入法，Cmd+L 聚焦）'
-                  : 'Pre-flight 锁区预检通过前已锁定浏览器导航（目标网页 0 请求发出）'
-              }
-              spellCheck={false}
-            />
-            {activeTab?.lastError && (
-              <span className="nav-error-pill" title={activeTab.lastError}>
-                已阻断 / 连接失败
-              </span>
-            )}
-          </form>
-        </div>
-
-        {/* Row 4: 4 Preset Anti-Drift Bookmarks Bar */}
-        <div className="bookmarks-row">
-          <span className="bookmarks-caption">养号快捷栏</span>
-          <div className="bookmarks-list">
-            {(state?.bookmarks ?? []).map((bm) => (
               <button
-                key={bm.id}
                 type="button"
-                className="bookmark-chip"
+                className="nav-icon-btn"
+                disabled={!isBrowserActive || !activeTab?.canGoForward}
+                onClick={() => void window.gulugulu.goForward().then(setState)}
+                title="前进 (⌘])"
+              >
+                →
+              </button>
+              <button
+                type="button"
+                className="nav-icon-btn"
                 disabled={!isBrowserActive}
-                onClick={(e) => void handleBookmarkClick(bm.url, e.metaKey)}
-                onAuxClick={(e) => {
-                  if (e.button === 1 && isBrowserActive) {
-                    e.preventDefault();
-                    void handleBookmarkClick(bm.url, true);
+                onClick={() => void window.gulugulu.reload().then(setState)}
+                title="刷新 (⌘R)"
+              >
+                ↻
+              </button>
+            </div>
+
+            <form className="omnibox-capsule" onSubmit={(e) => void handleAddressSubmit(e)}>
+              <span
+                className="partition-lock-chip"
+                data-testid="omnibox-partition-badge"
+                title={`独立持久化会话分区: ${activeCage?.partition ?? 'persist:cage'}`}
+              >
+                🔒 {activeCage ? activeCage.id : 'isolated'}
+              </span>
+              <input
+                ref={addressInputRef}
+                type="text"
+                data-testid="omnibox-input"
+                className="omnibox-input"
+                disabled={!isBrowserActive}
+                value={addressInput}
+                onChange={(e) => setAddressInput(e.target.value)}
+                onFocus={(e) => {
+                  setAddressFocused(true);
+                  e.currentTarget.select();
+                }}
+                onBlur={() => setAddressFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.currentTarget.blur();
                   }
                 }}
-                title={`${bm.url}（点击打开，Cmd+点击在同笼新标签页打开）`}
-              >
-                <span className="bm-icon">{bm.icon}</span>
-                <span>{bm.label}</span>
-              </button>
-            ))}
+                placeholder={
+                  isBrowserActive
+                    ? '输入网址或搜索词（120fps Metal · macOS 原生输入法 · ⌘L）'
+                    : '锁区预检通过并唤醒视图后可安全访问网页'
+                }
+                spellCheck={false}
+              />
+              {activeTab?.lastError && (
+                <span className="omnibox-err-tag" title={activeTab.lastError}>
+                  已断流
+                </span>
+              )}
+            </form>
 
-            {isActiveCageMock && (
-              <>
-                <span className="bookmarks-divider" />
+            <div className="bookmarks-compact-bar" data-testid="preset-bookmarks-bar">
+              {(state?.bookmarks ?? []).map((bm) => (
+                <button
+                  key={bm.id}
+                  type="button"
+                  data-testid={`bookmark-${bm.id}`}
+                  data-bookmark-url={bm.url}
+                  className="bookmark-pill"
+                  disabled={!isBrowserActive}
+                  onClick={(e) => void handleBookmarkClick(bm.url, e.metaKey)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && isBrowserActive) {
+                      e.preventDefault();
+                      void handleBookmarkClick(bm.url, true);
+                    }
+                  }}
+                  title={`${bm.label} — ${bm.url}（⌘+点击在新标签页打开）`}
+                >
+                  <span className="bm-icon">{bm.icon}</span>
+                  <span>{bm.label}</span>
+                </button>
+              ))}
+
+              {isActiveCageMock && (
                 <button
                   type="button"
-                  className="bookmark-chip mock-chip"
+                  data-testid="bookmark-mock-selftest"
+                  className="bookmark-pill mock-pill"
                   disabled={!isBrowserActive}
                   onClick={(e) => void handleBookmarkClick(MOCK_INSPECT_URL, e.metaKey)}
-                  title={`${MOCK_INSPECT_URL}（离线 Mock 模式内置六维锁区自检页）`}
+                  title={`${MOCK_INSPECT_URL}（离线六维锁区自检页）`}
                 >
-                  <span className="bm-icon">🧪</span>
-                  <span>离线锁区自检页</span>
+                  <span>🧪</span>
+                  <span>自检</span>
                 </button>
-              </>
-            )}
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* Optional Row 5: Cmd+F Find-in-Page Bar */}
-        {findVisible && (
-          <div className="findbar-row">
-            <span className="find-label">页内查找</span>
-            <input
-              ref={findInputRef}
-              type="text"
-              className="find-input"
-              value={findQuery}
-              onChange={(e) => handleFindChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void window.gulugulu.findInPage(findQuery, !e.shiftKey, true);
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  handleCloseFind();
-                }
-              }}
-              placeholder="输入查找内容（Enter 下一个，Shift+Enter 上一个，Esc 关闭）"
-            />
-            <span className="find-count">
-              {state?.findInPage.matches
-                ? `${state.findInPage.activeMatchOrdinal} / ${state.findInPage.matches}`
-                : findQuery
-                  ? '0 / 0'
-                  : ''}
-            </span>
-            <button
-              type="button"
-              className="nav-icon-btn small"
-              onClick={() => void window.gulugulu.findInPage(findQuery, false, true)}
-              title="上一个匹配"
-            >
-              ↑
-            </button>
-            <button
-              type="button"
-              className="nav-icon-btn small"
-              onClick={() => void window.gulugulu.findInPage(findQuery, true, true)}
-              title="下一个匹配"
-            >
-              ↓
-            </button>
-            <button
-              type="button"
-              className="nav-icon-btn small"
-              onClick={handleCloseFind}
-              title="关闭查找 (Esc)"
-            >
-              ×
-            </button>
-          </div>
-        )}
-      </header>
+          {/* Optional Find-in-Page Bar (Cmd+F) */}
+          {findVisible && (
+            <div className="findbar-row" data-testid="find-in-page-bar">
+              <span className="find-label">页内查找</span>
+              <input
+                ref={findInputRef}
+                type="text"
+                className="find-input"
+                value={findQuery}
+                onChange={(e) => handleFindChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void window.gulugulu.findInPage(findQuery, !e.shiftKey, true);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    handleCloseFind();
+                  }
+                }}
+                placeholder="输入查找关键词（Enter 下一个，Shift+Enter 上一个，Esc 关闭）"
+              />
+              <span className="find-count">
+                {state?.findInPage.matches
+                  ? `${state.findInPage.activeMatchOrdinal} / ${state.findInPage.matches}`
+                  : findQuery
+                    ? '0 / 0'
+                    : ''}
+              </span>
+              <button
+                type="button"
+                className="nav-icon-btn small"
+                onClick={() => void window.gulugulu.findInPage(findQuery, false, true)}
+                title="上一个"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="nav-icon-btn small"
+                onClick={() => void window.gulugulu.findInPage(findQuery, true, true)}
+                title="下一个"
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="nav-icon-btn small"
+                onClick={handleCloseFind}
+                title="关闭 (Esc)"
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </header>
 
-      {/* Main Viewport Anchor: hosts native WebContentsView when PASSED, or Pre-flight Guard UI when checking/blocked */}
-      <main ref={viewportRef} className="browser-viewport">
-        {!activeCage && state && (
-          <div className="guard-stage">
-            <div className="guard-card neutral">
-              <div className="guard-badge neutral">READY TO CREATE</div>
-              <h2>尚未配置任何 Google 锁区账号笼子</h2>
-              <p className="guard-desc">
-                点击下方按钮选择目标国家模板（🇮🇳 印度 / 🇺🇸 美国 / 🇯🇵 日本等），自动锁定标准 IANA
-                时区、语言与独立会话分区。
-              </p>
-              <div className="guard-actions">
-                <button type="button" className="btn-primary" onClick={openCreateModal}>
-                  + 新建首个 Google 锁区笼子
-                </button>
+        {/* ===================================================================
+            Main 120fps WebContentsView Viewport Anchor
+           =================================================================== */}
+        <main
+          ref={viewportRef}
+          className="browser-viewport"
+          data-testid="browser-viewport"
+        >
+          {!activeCage && state && (
+            <div className="guard-stage">
+              <div className="guard-card neutral">
+                <div className="guard-badge neutral">READY TO CREATE</div>
+                <h2>尚未配置任何 Google 锁区账号笼子</h2>
+                <p className="guard-desc">
+                  点击左侧「＋ 新建谷歌笼子」或下方按钮选择目标国家预设模板（🇮🇳 印度 / 🇺🇸 美国 /
+                  🇯🇵 日本 / 🇸🇬 新加坡等），自动锁定标准 IANA 时区、Locale 与独立持久化分区。
+                </p>
+                <div className="guard-actions">
+                  <button type="button" className="btn-primary" onClick={openCreateModal}>
+                    ＋ 新建首个谷歌笼子
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {activeCage && activeCage.preflightStatus === 'checking' && (
-          <div className="guard-stage" data-testid="preflight-checking-panel">
-            <div className="guard-card checking">
-              <div className="guard-badge checking">PRE-FLIGHT REGION GUARD · CHECKING</div>
-              <h2>
-                🔄 正在对「{activeCage.profile.flag} {activeCage.profile.name}」执行启动前锁区预检…
-              </h2>
-              <p className="guard-desc">
-                正在纯经绑定代理（<code>{activeCage.profile.redactedProxyUrl}</code>）实测出口
-                IP、归属国家 ISO-2、ASN 类型与 RTT 延迟。校验通过前保持网关阻断，目标网页{' '}
-                <strong>0 字节请求发出</strong>。
-              </p>
-            </div>
-          </div>
-        )}
-
-        {activeCage && activeCage.preflightStatus === 'idle' && (
-          <div className="guard-stage" data-testid="preflight-idle-panel">
-            <div className="guard-card neutral">
-              <div className="guard-badge neutral">GATE-BEFORE-MOUNT · STANDBY</div>
-              <h2>
-                {activeCage.profile.flag} {activeCage.profile.name} 待启动预检
-              </h2>
-              <p className="guard-desc">
-                目标锁区国家：<strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
-                <code>{activeCage.profile.timezone}</code> · 代理{' '}
-                <code>{activeCage.profile.redactedProxyUrl}</code>
-              </p>
-              <div className="guard-actions">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => void handleRetryPreflight(activeCage.id)}
-                >
-                  🛡️ 启动锁区一致性预检并打开浏览器
-                </button>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => openEditModal(activeCage.profile)}
-                >
-                  ⚙️ 修改代理配置
-                </button>
+          {activeCage && activeCage.preflightStatus === 'checking' && (
+            <div className="guard-stage" data-testid="preflight-checking-panel">
+              <div className="guard-card checking">
+                <div className="guard-badge checking">PRE-FLIGHT REGION GUARD · CHECKING</div>
+                <h2>
+                  🔄 正在对「{activeCage.profile.flag} {activeCage.profile.name}」执行锁区预检…
+                </h2>
+                <p className="guard-desc">
+                  正在经绑定代理（<code>{activeCage.profile.redactedProxyUrl}</code>）实测出口
+                  IP、国家代码、ASN 与延迟。校验通过前目标业务网页{' '}
+                  <strong>0 字节请求发出</strong>。
+                </p>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {activeCage && activeCage.preflightStatus === 'blocked' && (
-          <div className="guard-stage blocked-backdrop" data-testid="preflight-circuit-breaker">
-            <div className="circuit-breaker-card">
-              <div className="cb-header">
-                <div className="cb-icon">🚨</div>
-                <div className="cb-title-block">
-                  <div className="cb-pill-row">
-                    <span className="cb-code-badge" data-testid="cb-error-code">
-                      {activeCage.lastPreflight?.code ?? 'BLOCKED'}
-                    </span>
-                    <span className="cb-shield-tag">
-                      Pre-flight Region Guard · 启动前锁区一致性熔断器已触发
-                    </span>
-                  </div>
-                  <h2 className="cb-heading">
-                    已紧急拦截「{activeCage.profile.flag} {activeCage.profile.name}」启动，严禁脏流量出网！
+          {activeCage && activeCage.preflightStatus === 'idle' && (
+            <div className="guard-stage" data-testid="preflight-idle-panel">
+              <div className="guard-card neutral">
+                <div className="guard-badge neutral">GATE-BEFORE-MOUNT · STANDBY</div>
+                <h2>
+                  {activeCage.profile.flag} {activeCage.profile.name} 待启动锁区预检
+                </h2>
+                <p className="guard-desc">
+                  目标国家：<strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
+                  <code>{activeCage.profile.timezone}</code> · 代理{' '}
+                  <code>{activeCage.profile.redactedProxyUrl}</code>
+                </p>
+                <div className="guard-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void handleRetryPreflight(activeCage.id)}
+                  >
+                    🛡️ 启动锁区预检并挂载浏览器
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => openEditModal(activeCage.profile)}
+                  >
+                    ⚙ 修改代理配置
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeCage &&
+            activeCage.preflightStatus === 'passed' &&
+            activeCage.hibernated && (
+              <div className="guard-stage" data-testid="cage-hibernated-panel">
+                <div className="guard-card neutral">
+                  <div className="guard-badge neutral">MEMORY SAVER · HIBERNATED</div>
+                  <h2>
+                    🌙 「{activeCage.profile.flag} {activeCage.profile.name}」浏览器视图已休眠省内存
                   </h2>
-                </div>
-              </div>
-
-              <div className="cb-reason-box" data-testid="cb-failure-reason">
-                {activeCage.lastPreflight?.reason ??
-                  '代理出口国家与目标锁区国不一致或代理无法连接，已立即熔断阻断。'}
-              </div>
-
-              <div className="cb-compare-grid">
-                <div className="cb-compare-box expected">
-                  <div className="cb-box-label">期望锁区目标（Expected Target Lock）</div>
-                  <div className="cb-country-main" data-testid="cb-expected-country">
-                    <span className="cb-big-flag">{activeCage.profile.flag}</span>
-                    <span>
-                      {activeCage.profile.countryName} ({activeCage.profile.countryCode})
-                    </span>
-                  </div>
-                  <div className="cb-meta-list">
-                    <div>
-                      <span>锁定 IANA 时区：</span>
-                      <code>{activeCage.profile.timezone}</code>
-                    </div>
-                    <div>
-                      <span>锁定语言 / Locale：</span>
-                      <code>{activeCage.profile.locale}</code>
-                    </div>
-                    <div>
-                      <span>隔离浏览器分区：</span>
-                      <code>{activeCage.partition}</code>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="cb-compare-box actual">
-                  <div className="cb-box-label">代理实测出口（Measured Proxy Exit）</div>
-                  <div className="cb-country-main danger-text" data-testid="cb-actual-country">
-                    {activeCage.lastPreflight?.actualCountry ? (
-                      <>
-                        <span className="cb-big-flag">
-                          {countryCodeToFlag(activeCage.lastPreflight.actualCountry)}
-                        </span>
-                        <span>
-                          实测出口国：{activeCage.lastPreflight.actualCountry}（与{' '}
-                          {activeCage.profile.countryCode} 冲突）
-                        </span>
-                      </>
-                    ) : (
-                      <span>❌ 未能建立有效代理出口连接</span>
-                    )}
-                  </div>
-                  <div className="cb-meta-list">
-                    <div>
-                      <span>实测出口 IP：</span>
-                      <code data-testid="cb-exit-ip">
-                        {activeCage.lastPreflight?.exitIp ?? 'N/A（代理不可达/认证失败）'}
-                      </code>
-                    </div>
-                    <div>
-                      <span>ASN / 运营商组织：</span>
-                      <code data-testid="cb-exit-asn">
-                        {activeCage.lastPreflight?.org ||
-                          activeCage.lastPreflight?.asn ||
-                          (activeCage.lastPreflight?.city ?? 'N/A')}
-                      </code>
-                    </div>
-                    <div>
-                      <span>绑定代理 / 探测 RTT：</span>
-                      <code>
-                        {activeCage.lastPreflight?.redactedProxy ||
-                          activeCage.profile.redactedProxyUrl}
-                        {activeCage.lastPreflight?.latencyMs !== null &&
-                        activeCage.lastPreflight?.latencyMs !== undefined
-                          ? ` (${activeCage.lastPreflight.latencyMs.toFixed(1)} ms)`
-                          : ''}
-                      </code>
-                    </div>
+                  <p className="guard-desc">
+                    已释放该笼 Chromium 渲染进程内存，独立会话分区{' '}
+                    <code>{activeCage.partition}</code> 的登录态 Cookie、LocalStorage 与{' '}
+                    <strong>{activeCage.hibernatedTabCount || 1} 个标签页上下文</strong>完整保留。
+                  </p>
+                  <div className="guard-actions">
+                    <button
+                      type="button"
+                      data-testid="wake-hibernated-cage-btn"
+                      className="btn-primary"
+                      onClick={() =>
+                        void window.gulugulu.wakeCage(activeCage.id).then(setState)
+                      }
+                    >
+                      ⚡ 立即唤醒恢复浏览器视图
+                    </button>
                   </div>
                 </div>
               </div>
+            )}
 
-              <div className="cb-zero-leak-banner">
-                🔒 <strong>零泄漏铁律保护已确认：</strong>
-                本笼网关已保持物理阻断（<code>Kill Switch = ON</code>），未挂载任何{' '}
-                <code>WebContentsView</code>，目标业务网页 <strong>0 请求发出</strong>，0 宿主机直连回退。
-              </div>
+          {activeCage && activeCage.preflightStatus === 'blocked' && (
+            <div className="guard-stage blocked-backdrop" data-testid="preflight-circuit-breaker">
+              <div className="circuit-breaker-card">
+                <div className="cb-header">
+                  <div className="cb-icon">🚨</div>
+                  <div className="cb-title-block">
+                    <div className="cb-pill-row">
+                      <span className="cb-code-badge" data-testid="cb-error-code">
+                        {activeCage.lastPreflight?.code ?? 'BLOCKED'}
+                      </span>
+                      <span className="cb-shield-tag">
+                        Pre-flight Region Guard · 启动前锁区一致性熔断器已触发
+                      </span>
+                    </div>
+                    <h2 className="cb-heading">
+                      已紧急拦截「{activeCage.profile.flag} {activeCage.profile.name}」启动，严禁脏流量出网！
+                    </h2>
+                  </div>
+                </div>
 
-              <div className="cb-actions">
-                <button
-                  type="button"
-                  data-testid="circuit-breaker-edit-btn"
-                  className="btn-danger-primary"
-                  onClick={() => openEditModal(activeCage.profile)}
-                >
-                  ⚙️ 修改代理配置
-                </button>
-                <button
-                  type="button"
-                  data-testid="circuit-breaker-retry-btn"
-                  className="btn-secondary"
-                  disabled={retryingCageId === activeCage.id}
-                  onClick={() => void handleRetryPreflight(activeCage.id)}
-                >
-                  {retryingCageId === activeCage.id ? '🔄 正在重新预检…' : '🔄 重新预检'}
-                </button>
+                <div className="cb-reason-box" data-testid="cb-failure-reason">
+                  {activeCage.lastPreflight?.reason ??
+                    '代理出口国家与目标锁区国不一致或代理无法连接，已立即熔断阻断。'}
+                </div>
+
+                <div className="cb-compare-grid">
+                  <div className="cb-compare-box expected">
+                    <div className="cb-box-label">期望锁区目标（Expected Target Lock）</div>
+                    <div className="cb-country-main" data-testid="cb-expected-country">
+                      <span className="cb-big-flag">{activeCage.profile.flag}</span>
+                      <span>
+                        {activeCage.profile.countryName} ({activeCage.profile.countryCode})
+                      </span>
+                    </div>
+                    <div className="cb-meta-list">
+                      <div>
+                        <span>锁定 IANA 时区：</span>
+                        <code>{activeCage.profile.timezone}</code>
+                      </div>
+                      <div>
+                        <span>锁定语言 / Locale：</span>
+                        <code>{activeCage.profile.locale}</code>
+                      </div>
+                      <div>
+                        <span>隔离浏览器分区：</span>
+                        <code>{activeCage.partition}</code>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="cb-compare-box actual">
+                    <div className="cb-box-label">代理实测出口（Measured Proxy Exit）</div>
+                    <div className="cb-country-main danger-text" data-testid="cb-actual-country">
+                      {activeCage.lastPreflight?.actualCountry ? (
+                        <>
+                          <span className="cb-big-flag">
+                            {countryCodeToFlag(activeCage.lastPreflight.actualCountry)}
+                          </span>
+                          <span>
+                            实测出口国：{activeCage.lastPreflight.actualCountry}（与{' '}
+                            {activeCage.profile.countryCode} 冲突）
+                          </span>
+                        </>
+                      ) : (
+                        <span>❌ 未能建立有效代理出口连接</span>
+                      )}
+                    </div>
+                    <div className="cb-meta-list">
+                      <div>
+                        <span>实测出口 IP：</span>
+                        <code data-testid="cb-exit-ip">
+                          {activeCage.lastPreflight?.exitIp ?? 'N/A（代理不可达/认证失败）'}
+                        </code>
+                      </div>
+                      <div>
+                        <span>ASN / 运营商组织：</span>
+                        <code data-testid="cb-exit-asn">
+                          {activeCage.lastPreflight?.org ||
+                            activeCage.lastPreflight?.asn ||
+                            (activeCage.lastPreflight?.city ?? 'N/A')}
+                        </code>
+                      </div>
+                      <div>
+                        <span>绑定代理 / 探测 RTT：</span>
+                        <code>
+                          {activeCage.lastPreflight?.redactedProxy ||
+                            activeCage.profile.redactedProxyUrl}
+                          {activeCage.lastPreflight?.latencyMs !== null &&
+                          activeCage.lastPreflight?.latencyMs !== undefined
+                            ? ` (${activeCage.lastPreflight.latencyMs.toFixed(1)} ms)`
+                            : ''}
+                        </code>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="cb-zero-leak-banner">
+                  🔒 <strong>零泄漏铁律保护已确认：</strong>
+                  本笼网关已保持物理阻断（<code>Kill Switch = ON</code>），未挂载任何{' '}
+                  <code>WebContentsView</code>，目标业务网页 <strong>0 请求发出</strong>，0 宿主机直连回退。
+                </div>
+
+                <div className="cb-actions">
+                  <button
+                    type="button"
+                    data-testid="circuit-breaker-edit-btn"
+                    className="btn-danger-primary"
+                    onClick={() => openEditModal(activeCage.profile)}
+                  >
+                    ⚙ 修改代理配置
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="circuit-breaker-retry-btn"
+                    className="btn-secondary"
+                    disabled={retryingCageId === activeCage.id}
+                    onClick={() => void handleRetryPreflight(activeCage.id)}
+                  >
+                    {retryingCageId === activeCage.id ? '🔄 正在重新预检…' : '🔄 重新预检'}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </main>
+          )}
+        </main>
 
-      {/* New / Edit CageProfile Modal */}
+        {/* ===================================================================
+            3. Bottom Real-Time Status Bar (28px Slim Telemetry Strip)
+           =================================================================== */}
+        <footer className="workbench-statusbar" data-testid="workbench-statusbar">
+          <div className="statusbar-left">
+            <span className="status-segment" data-testid="status-proxy-connection">
+              {!activeCage ? (
+                <>
+                  <span className="cage-dot idle" />
+                  <span>无活跃笼子</span>
+                </>
+              ) : activeCage.preflightStatus === 'blocked' ? (
+                <>
+                  <span className="cage-dot blocked" />
+                  <span>熔断阻断 ({activeCage.lastPreflight?.code ?? 'BLOCKED'})</span>
+                </>
+              ) : activeCage.preflightStatus === 'checking' ? (
+                <>
+                  <span className="cage-dot checking" />
+                  <span>出口预检探测中…</span>
+                </>
+              ) : activeCage.killSwitchEngaged ? (
+                <>
+                  <span className="cage-dot cut" />
+                  <span>Kill Switch 已物理断流</span>
+                </>
+              ) : activeCage.hibernated ? (
+                <>
+                  <span className="cage-dot hibernated" />
+                  <span>视图休眠省内存中 ({activeCage.profile.proxy.protocol.toUpperCase()})</span>
+                </>
+              ) : activeCage.preflightStatus === 'passed' ? (
+                <>
+                  <span className="cage-dot online" />
+                  <span>
+                    隧道在线 ({activeCage.profile.proxy.protocol.toUpperCase()} · 127.0.0.1:
+                    {activeCage.localProxyPort})
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="cage-dot idle" />
+                  <span>待启动预检</span>
+                </>
+              )}
+            </span>
+
+            <span className="status-divider" />
+
+            <button
+              type="button"
+              data-testid="status-exit-ip"
+              className="status-segment interactive"
+              onClick={() => setIpMasked((prev) => !prev)}
+              title="点击切换出口 IP 打码脱敏 / 完整显示"
+            >
+              <span>{activeCage?.profile.flag ?? '🌐'}</span>
+              <span className="mono-text">{displayExitIp}</span>
+              {activeCage?.lastPreflight?.actualCountry && (
+                <span className="status-muted">
+                  ·{' '}
+                  {[
+                    activeCage.lastPreflight.city,
+                    activeCage.lastPreflight.actualCountry,
+                    activeCage.lastPreflight.asn
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
+                </span>
+              )}
+            </button>
+
+            <span className="status-divider" />
+
+            <button
+              type="button"
+              data-testid="status-proxy-latency"
+              className="status-segment interactive"
+              disabled={!activeCage || refreshingLatency}
+              onClick={() => void handleRefreshLatency()}
+              title="代理实测 RTT 延迟（点击实时重测延迟）"
+            >
+              <span>⚡</span>
+              <span className="mono-text">
+                {refreshingLatency
+                  ? '测速中…'
+                  : activeCage?.lastPreflight?.latencyMs !== null &&
+                      activeCage?.lastPreflight?.latencyMs !== undefined
+                    ? `${Math.max(1, Math.round(activeCage.lastPreflight.latencyMs))} ms`
+                    : '— ms'}
+              </span>
+            </button>
+          </div>
+
+          <div className="statusbar-right">
+            <span
+              className="status-segment"
+              data-testid="status-target-clock"
+              title="按当前笼子锁定 IANA 时区实时跳动的目标国本地时钟"
+            >
+              <span>🕒</span>
+              <span className="mono-text">{targetClockText}</span>
+            </span>
+
+            <span className="status-divider" />
+
+            <span
+              className={`status-segment ${mem && !mem.withinBudget ? 'danger-text' : ''}`}
+              data-testid="status-total-memory"
+              title={memTooltip}
+            >
+              <span>内存</span>
+              <span className="mono-text">{memShortText}</span>
+              <span className="status-muted">/ 2.5 GB</span>
+            </span>
+          </div>
+        </footer>
+      </div>
+
+      {/* =====================================================================
+          New / Edit CageProfile Modal (Hides WebContentsView while open)
+         ===================================================================== */}
       {modalForm && (
         <div className="modal-overlay" data-testid="profile-modal">
           <div className="modal-panel">
@@ -990,7 +1634,7 @@ export function App(): React.JSX.Element {
               <h3>
                 {modalForm.mode === 'create'
                   ? '✨ 新建 Google 锁区养号笼子'
-                  : `⚙️ 编辑笼子配置 — ${modalForm.name}`}
+                  : `⚙ 编辑笼子配置 — ${modalForm.name}`}
               </h3>
               <button
                 type="button"
@@ -1004,7 +1648,9 @@ export function App(): React.JSX.Element {
 
             <form className="modal-body" onSubmit={(e) => void handleSaveProfileModal(e)}>
               <div className="form-section">
-                <label className="form-label">1. 选择目标锁区国家/地区预设模板（自动匹配时区与 Locale）</label>
+                <label className="form-label">
+                  1. 选择目标锁区国家/地区预设模板（自动匹配标准 IANA 时区与 Locale）
+                </label>
                 <div className="preset-grid">
                   {presets.map((p) => {
                     const selected = modalForm.countryCode === p.countryCode;
@@ -1027,15 +1673,13 @@ export function App(): React.JSX.Element {
 
               <div className="form-row-2col">
                 <div className="form-field">
-                  <label className="form-label">笼子名称</label>
+                  <label className="form-label">账号笼子名称</label>
                   <input
                     type="text"
                     className="form-input"
                     value={modalForm.name}
-                    onChange={(e) =>
-                      setModalForm({ ...modalForm, name: e.target.value })
-                    }
-                    placeholder="如：🇮🇳 印度 Gemini Ultra 主力号"
+                    onChange={(e) => setModalForm({ ...modalForm, name: e.target.value })}
+                    placeholder="如：印度 Gemini Ultra 主力号"
                     required
                   />
                 </div>
@@ -1045,9 +1689,7 @@ export function App(): React.JSX.Element {
                     type="text"
                     className="form-input"
                     value={modalForm.startUrl}
-                    onChange={(e) =>
-                      setModalForm({ ...modalForm, startUrl: e.target.value })
-                    }
+                    onChange={(e) => setModalForm({ ...modalForm, startUrl: e.target.value })}
                     placeholder="https://gemini.google.com/app"
                     required
                   />
@@ -1063,9 +1705,7 @@ export function App(): React.JSX.Element {
                     type="text"
                     className="form-input"
                     value={modalForm.timezone}
-                    onChange={(e) =>
-                      setModalForm({ ...modalForm, timezone: e.target.value })
-                    }
+                    onChange={(e) => setModalForm({ ...modalForm, timezone: e.target.value })}
                     placeholder="Asia/Kolkata"
                     required
                   />
@@ -1092,9 +1732,7 @@ export function App(): React.JSX.Element {
                       type="text"
                       className="form-input locale-short"
                       value={modalForm.locale}
-                      onChange={(e) =>
-                        setModalForm({ ...modalForm, locale: e.target.value })
-                      }
+                      onChange={(e) => setModalForm({ ...modalForm, locale: e.target.value })}
                       placeholder="en-IN"
                       required
                     />
@@ -1171,7 +1809,9 @@ export function App(): React.JSX.Element {
 
                   {modalForm.protocol === 'mock' ? (
                     <div className="form-field host-col">
-                      <label className="form-sublabel">内置离线 Mock 节点（可故意选错国测试红灯熔断）</label>
+                      <label className="form-sublabel">
+                        内置离线 Mock 节点（支持多国并发自检，选异国可测试红灯熔断）
+                      </label>
                       <select
                         className="form-select"
                         value={modalForm.mockRegion}
@@ -1179,12 +1819,18 @@ export function App(): React.JSX.Element {
                           setModalProbeResult(null);
                           setModalForm({
                             ...modalForm,
-                            mockRegion: e.target.value as 'in' | 'us'
+                            mockRegion: e.target.value as SupportedMockRegion
                           });
                         }}
                       >
-                        <option value="in">🇮🇳 mock://in — 印度孟买 (103.21.244.10 · AS45609)</option>
-                        <option value="us">🇺🇸 mock://us — 美国洛杉矶 (104.28.14.20 · AS13335)</option>
+                        {REGION_PRESETS.map((p) => {
+                          const code = p.countryCode.toLowerCase();
+                          return (
+                            <option key={code} value={code}>
+                              {p.flag} mock://{code} — {p.countryNameZh} ({p.expectedMockIp ?? 'Mock'})
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
                   ) : (
@@ -1238,9 +1884,7 @@ export function App(): React.JSX.Element {
                       />
                     </div>
                     <div className="form-field">
-                      <label className="form-sublabel">
-                        代理密码（🔐 macOS Keychain 加密存储）
-                      </label>
+                      <label className="form-sublabel">代理密码（🔐 macOS Keychain 加密托管）</label>
                       <input
                         type="password"
                         className="form-input"
@@ -1310,7 +1954,7 @@ export function App(): React.JSX.Element {
                       disabled={modalSaving}
                       onClick={() => void handleDeleteProfileInModal()}
                     >
-                      🗑️ 删除此笼子（含 Keychain 凭证）
+                      🗑 删除此笼子（含 Keychain 凭证）
                     </button>
                   )}
                 </div>

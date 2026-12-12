@@ -163,6 +163,7 @@ final class EngineHostController {
 
     private var mockServerA: LocalMockSocksServer?
     private var mockServerB: LocalMockSocksServer?
+    private var extraMockServers: [String: LocalMockSocksServer] = [:]
 
     private var initializedNetnsCages: Set<String> = []
     private var guestNetStatuses: [String: GuestCageNetStatus] = [:]
@@ -259,6 +260,10 @@ final class EngineHostController {
         mockServerB?.stop()
         mockServerA = nil
         mockServerB = nil
+        for (_, srv) in extraMockServers {
+            srv.stop()
+        }
+        extraMockServers.removeAll()
 
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
@@ -281,6 +286,9 @@ final class EngineHostController {
         case "engine.status", "engine.ping", "daemon.ping":
             let includeGuest = (params["include_guest_ping"] as? Bool) ?? true
             return (try await buildStatusSnapshot(includeGuestPing: includeGuest), false)
+
+        case "engine.memory_footprint":
+            return (try handleMemoryFootprint(params: params), false)
 
         case "engine.start":
             return (try await handleEngineStart(params: params), false)
@@ -498,22 +506,51 @@ final class EngineHostController {
 
     // MARK: - Cage Gateway & NetNS Handlers
 
+    private func ensureExtraMockServer(regionCode: String) throws -> LocalMockSocksServer {
+        let upper = regionCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if upper == "IN" {
+            guard let srvA = mockServerA else {
+                throw EngineHostRPCError.invalidParams("mock://in is only available when --mock-proxies is enabled")
+            }
+            return srvA
+        }
+        if upper == "US" {
+            guard let srvB = mockServerB else {
+                throw EngineHostRPCError.invalidParams("mock://us is only available when --mock-proxies is enabled")
+            }
+            return srvB
+        }
+        guard options.mockProxies else {
+            throw EngineHostRPCError.invalidParams(
+                "mock://\(upper.lowercased()) is only available when --mock-proxies is enabled"
+            )
+        }
+        if let existing = extraMockServers[upper] {
+            return existing
+        }
+        guard let identity = MockProxyIdentity.forRegionCode(upper) else {
+            throw EngineHostRPCError.invalidParams("Unsupported built-in mock proxy region '\(regionCode)'")
+        }
+        let server = LocalMockSocksServer(identity: identity)
+        let port = try server.start()
+        extraMockServers[upper] = server
+        fputs(
+            "[gulugulu-engine-host] Started on-demand mock proxy \(upper)=\(server.socks5URLString) (127.0.0.1:\(port))\n",
+            stderr
+        )
+        return server
+    }
+
     private func resolveUpstreamProxyURL(cageID: String, params: [String: Any]) throws -> (rawURL: String, isMock: Bool) {
         if let explicitURL = params["upstream_proxy"] as? String,
            !explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let trimmed = explicitURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = trimmed.lowercased()
-            if lower == "mock://in" {
-                guard let srvA = mockServerA else {
-                    throw EngineHostRPCError.invalidParams("mock://in is only available when --mock-proxies is enabled")
-                }
-                return (srvA.socks5URLString, true)
-            }
-            if lower == "mock://us" {
-                guard let srvB = mockServerB else {
-                    throw EngineHostRPCError.invalidParams("mock://us is only available when --mock-proxies is enabled")
-                }
-                return (srvB.socks5URLString, true)
+            if lower.hasPrefix("mock://") {
+                let regionPart = String(lower.dropFirst("mock://".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let srv = try ensureExtraMockServer(regionCode: regionPart)
+                return (srv.socks5URLString, true)
             }
             if let srvA = mockServerA, trimmed.caseInsensitiveCompare(srvA.socks5URLString) == .orderedSame {
                 return (srvA.socks5URLString, true)
@@ -521,12 +558,19 @@ final class EngineHostController {
             if let srvB = mockServerB, trimmed.caseInsensitiveCompare(srvB.socks5URLString) == .orderedSame {
                 return (srvB.socks5URLString, true)
             }
+            for (_, srv) in extraMockServers where trimmed.caseInsensitiveCompare(srv.socks5URLString) == .orderedSame {
+                return (srv.socks5URLString, true)
+            }
             // Any other explicit external socks5:// or http:// proxy is NEVER treated as mock,
             // even when gulugulu-engine-host was started with --mock-proxies!
             return (trimmed, false)
         } else if options.mockProxies {
             let mockRegion = (params["mock_region"] as? String)?.uppercased()
-            if mockRegion == "US" || (mockRegion == nil && cageID == "cage-b") {
+            if let mockRegion, !mockRegion.isEmpty {
+                let srv = try ensureExtraMockServer(regionCode: mockRegion)
+                return (srv.socks5URLString, true)
+            }
+            if cageID == "cage-b" {
                 guard let srvB = mockServerB else {
                     throw EngineHostRPCError.internalError("Mock proxy B is not initialized")
                 }
@@ -777,6 +821,57 @@ final class EngineHostController {
     }
 
     // MARK: - Status Builder & Helpers
+
+    private func handleMemoryFootprint(params: [String: Any]) throws -> [String: Any] {
+        var electronPIDs: [Int32] = []
+        if let rawList = params["electron_pids"] as? [Any] {
+            for item in rawList {
+                if let pid = Self.extractInt(from: item), pid > 0, pid <= Int(Int32.max) {
+                    electronPIDs.append(Int32(pid))
+                }
+            }
+        }
+
+        var fallbackMap: [Int32: UInt64] = [:]
+        if let rawFallback = params["fallback_rss_bytes_by_pid"] as? [String: Any] {
+            for (k, v) in rawFallback {
+                if let pid = Int32(k), pid > 0, let bytes = Self.extractUInt64(from: v) {
+                    fallbackMap[pid] = bytes
+                }
+            }
+        }
+
+        let stateDesc = vmManager?.stateDescription ?? "stopped"
+        let isRunning = (stateDesc == "running" && vmManager?.virtualMachine != nil)
+        let sample = try MemoryFootprintProbe.sampleSystemFootprint(
+            electronPIDs: electronPIDs,
+            fallbackResidentBytesByPID: fallbackMap,
+            rootfsURL: isRunning ? activeRootfsURL : nil,
+            vmRunning: isRunning
+        )
+
+        return [
+            "electron_pids": sample.electronPIDs.map(Int.init),
+            "electron_process_count": sample.electronProcessCount,
+            "electron_phys_footprint_bytes": sample.electronPhysFootprintBytes,
+            "electron_phys_footprint_mb": sample.electronPhysFootprintMB,
+            "electron_resident_bytes": sample.electronResidentSizeBytes,
+            "electron_resident_mb": sample.electronResidentSizeMB,
+            "daemon_pid": Int(sample.daemonPID),
+            "daemon_phys_footprint_bytes": sample.daemonPhysFootprintBytes,
+            "daemon_phys_footprint_mb": sample.daemonPhysFootprintMB,
+            "vm_service_pid": sample.vmServicePID.map { Int($0) as Any } ?? NSNull(),
+            "vm_service_phys_footprint_bytes": sample.vmServicePhysFootprintBytes,
+            "vm_service_phys_footprint_mb": sample.vmServicePhysFootprintMB,
+            "vm_running": sample.vmRunning,
+            "vm_state": stateDesc,
+            "total_phys_footprint_bytes": sample.totalPhysFootprintBytes,
+            "total_phys_footprint_mb": sample.totalPhysFootprintMB,
+            "total_resident_bytes": sample.totalResidentSizeBytes,
+            "total_resident_mb": sample.totalResidentSizeMB,
+            "sampled_at": ISO8601DateFormatter().string(from: Date())
+        ]
+    }
 
     private func requireRunningVM() throws -> VZVirtualMachine {
         guard let manager = vmManager,

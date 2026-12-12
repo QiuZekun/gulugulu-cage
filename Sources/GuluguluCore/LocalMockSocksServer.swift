@@ -53,6 +53,108 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         asn: "AS13335",
         org: "AS13335 Cloudflare, Inc."
     )
+
+    public static let japanProxy = MockProxyIdentity(
+        cageRoute: "proxy-jp",
+        country: "JP",
+        ip: "133.242.18.30",
+        dnsPop: "TYO-Japan",
+        resolvedTargetIPv4: "198.18.100.30",
+        city: "Tokyo",
+        asn: "AS9370",
+        org: "AS9370 SAKURA Internet Inc."
+    )
+
+    public static let singaporeProxy = MockProxyIdentity(
+        cageRoute: "proxy-sg",
+        country: "SG",
+        ip: "103.6.84.40",
+        dnsPop: "SIN-Singapore",
+        resolvedTargetIPv4: "198.18.100.40",
+        city: "Singapore",
+        asn: "AS45090",
+        org: "AS45090 Singtel Fibre"
+    )
+
+    public static let turkeyProxy = MockProxyIdentity(
+        cageRoute: "proxy-tr",
+        country: "TR",
+        ip: "88.255.42.50",
+        dnsPop: "IST-Turkey",
+        resolvedTargetIPv4: "198.18.100.50",
+        city: "Istanbul",
+        asn: "AS9121",
+        org: "AS9121 Turk Telekom"
+    )
+
+    public static let taiwanProxy = MockProxyIdentity(
+        cageRoute: "proxy-tw",
+        country: "TW",
+        ip: "114.32.16.60",
+        dnsPop: "TPE-Taiwan",
+        resolvedTargetIPv4: "198.18.100.60",
+        city: "Taipei",
+        asn: "AS3462",
+        org: "AS3462 Chunghwa Telecom"
+    )
+
+    public static let ukProxy = MockProxyIdentity(
+        cageRoute: "proxy-gb",
+        country: "GB",
+        ip: "81.2.69.70",
+        dnsPop: "LON-UnitedKingdom",
+        resolvedTargetIPv4: "198.18.100.70",
+        city: "London",
+        asn: "AS2856",
+        org: "AS2856 British Telecommunications PLC"
+    )
+
+    public static let koreaProxy = MockProxyIdentity(
+        cageRoute: "proxy-kr",
+        country: "KR",
+        ip: "211.234.64.80",
+        dnsPop: "ICN-SouthKorea",
+        resolvedTargetIPv4: "198.18.100.80",
+        city: "Seoul",
+        asn: "AS4766",
+        org: "AS4766 Korea Telecom"
+    )
+
+    public static let germanyProxy = MockProxyIdentity(
+        cageRoute: "proxy-de",
+        country: "DE",
+        ip: "80.150.12.90",
+        dnsPop: "FRA-Germany",
+        resolvedTargetIPv4: "198.18.100.90",
+        city: "Frankfurt",
+        asn: "AS3320",
+        org: "AS3320 Deutsche Telekom AG"
+    )
+
+    public static func forRegionCode(_ rawCode: String) -> MockProxyIdentity? {
+        switch rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "IN":
+            return .indiaProxyA
+        case "US":
+            return .usProxyB
+        case "JP":
+            return .japanProxy
+        case "SG":
+            return .singaporeProxy
+        case "TR":
+            return .turkeyProxy
+        case "TW":
+            return .taiwanProxy
+        case "GB":
+            return .ukProxy
+        case "KR":
+            return .koreaProxy
+        case "DE":
+            return .germanyProxy
+        default:
+            return nil
+        }
+    }
 }
 
 public struct LocalMockProxyMetrics: Sendable, Codable, Equatable {
@@ -533,11 +635,33 @@ public final class LocalMockSocksServer: @unchecked Sendable {
     }
 
     private func buildSelfTestHTML() -> String {
-        let flag = identity.country == "IN" ? "🇮🇳" : (identity.country == "US" ? "🇺🇸" : "🌐")
-        let accent = identity.country == "IN" ? "#ff9933" : "#3b82f6"
-        let regionTitle = identity.country == "IN"
-            ? "Cage A — India Locked Environment (孟买锁区笼)"
-            : "Cage B — United States Locked Environment (美西锁区笼)"
+        let meta: (flag: String, accent: String, title: String) = {
+            switch identity.country {
+            case "IN":
+                return ("🇮🇳", "#f59e0b", "India Locked Environment · 孟买锁区笼")
+            case "US":
+                return ("🇺🇸", "#3b82f6", "United States Locked Environment · 美西锁区笼")
+            case "JP":
+                return ("🇯🇵", "#ec4899", "Japan Locked Environment · 东京锁区笼")
+            case "SG":
+                return ("🇸🇬", "#10b981", "Singapore Locked Environment · 新加坡锁区笼")
+            case "TR":
+                return ("🇹🇷", "#ef4444", "Turkey Locked Environment · 伊斯坦布尔锁区笼")
+            case "TW":
+                return ("🇹🇼", "#06b6d4", "Taiwan Locked Environment · 台北锁区笼")
+            case "GB":
+                return ("🇬🇧", "#6366f1", "United Kingdom Locked Environment · 伦敦锁区笼")
+            case "KR":
+                return ("🇰🇷", "#8b5cf6", "South Korea Locked Environment · 首尔锁区笼")
+            case "DE":
+                return ("🇩🇪", "#eab308", "Germany Locked Environment · 法兰克福锁区笼")
+            default:
+                return ("🌐", "#3b82f6", "\(identity.country) Locked Environment")
+            }
+        }()
+        let flag = meta.flag
+        let accent = meta.accent
+        let regionTitle = meta.title
 
         return """
         <!doctype html>

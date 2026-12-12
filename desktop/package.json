@@ -11,7 +11,8 @@
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
     "start": "electron .",
     "verify:1.3": "electron . --verify-step-1.3",
-    "verify:1.4": "electron . --verify-step-1.4"
+    "verify:1.4": "electron . --verify-step-1.4",
+    "verify:1.5": "electron . --verify-step-1.5"
   },
   "dependencies": {
     "react": "^19.0.0",
