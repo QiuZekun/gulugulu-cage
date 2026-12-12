@@ -3,7 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import type { PreflightFailureCode, PreflightResult } from '../shared/types';
+import type {
+  HostMemoryFootprintSnapshot,
+  PreflightFailureCode,
+  PreflightResult
+} from '../shared/types';
 
 export interface PreflightProbeRpcParams {
   cage_id: string;
@@ -91,6 +95,8 @@ export interface EngineStatusSnapshot {
   engine_dir: string;
   vm_state: string;
   vm_running: boolean;
+  cold_boot_seconds?: number | null;
+  vsock_ping_rtt_ms?: number | null;
   cages: Array<Record<string, unknown>>;
   mock_proxies: {
     enabled: boolean;
@@ -99,6 +105,28 @@ export interface EngineStatusSnapshot {
     proxy_a_metrics?: LocalMockProxyMetricsSnapshot;
     proxy_b_metrics?: LocalMockProxyMetricsSnapshot;
   };
+}
+
+interface RawMemoryFootprintRpcResponse {
+  electron_pids: number[];
+  electron_process_count: number;
+  electron_phys_footprint_bytes: number;
+  electron_phys_footprint_mb: number;
+  electron_resident_bytes: number;
+  electron_resident_mb: number;
+  daemon_pid: number;
+  daemon_phys_footprint_bytes: number;
+  daemon_phys_footprint_mb: number;
+  vm_service_pid: number | null;
+  vm_service_phys_footprint_bytes: number;
+  vm_service_phys_footprint_mb: number;
+  vm_running: boolean;
+  vm_state: string;
+  total_phys_footprint_bytes: number;
+  total_phys_footprint_mb: number;
+  total_resident_bytes: number;
+  total_resident_mb: number;
+  sampled_at: string;
 }
 
 export interface EngineHostClientOptions {
@@ -396,6 +424,55 @@ export class EngineHostClient {
     return this.call<EngineStatusSnapshot>('engine.status', {
       include_guest_ping: includeGuestPing
     });
+  }
+
+  public async startHeadlessVM(params: {
+    ephemeral_rootfs?: boolean;
+    balloon_target_mb?: number;
+    memory_mb?: number;
+  } = { ephemeral_rootfs: true, balloon_target_mb: 384 }): Promise<EngineStatusSnapshot> {
+    return this.call<EngineStatusSnapshot>('engine.start', params as Record<string, unknown>, 20000);
+  }
+
+  public async sampleMemoryFootprint(params: {
+    electronPids: number[];
+    fallbackRssBytesByPid?: Record<string, number>;
+    budgetLimitMB?: number;
+  }): Promise<HostMemoryFootprintSnapshot> {
+    const budgetLimitMB = params.budgetLimitMB ?? 2560;
+    const raw = await this.call<RawMemoryFootprintRpcResponse>(
+      'engine.memory_footprint',
+      {
+        electron_pids: params.electronPids,
+        fallback_rss_bytes_by_pid: params.fallbackRssBytesByPid ?? {}
+      },
+      5000
+    );
+    const totalMB = Number(raw.total_phys_footprint_mb ?? 0);
+    return {
+      electronPids: Array.isArray(raw.electron_pids) ? raw.electron_pids : [],
+      electronProcessCount: Number(raw.electron_process_count ?? 0),
+      electronPhysFootprintBytes: Number(raw.electron_phys_footprint_bytes ?? 0),
+      electronPhysFootprintMB: Number(Number(raw.electron_phys_footprint_mb ?? 0).toFixed(2)),
+      electronResidentBytes: Number(raw.electron_resident_bytes ?? 0),
+      electronResidentMB: Number(Number(raw.electron_resident_mb ?? 0).toFixed(2)),
+      daemonPid: Number(raw.daemon_pid ?? this.daemonPid ?? 0),
+      daemonPhysFootprintBytes: Number(raw.daemon_phys_footprint_bytes ?? 0),
+      daemonPhysFootprintMB: Number(Number(raw.daemon_phys_footprint_mb ?? 0).toFixed(2)),
+      vmServicePid: typeof raw.vm_service_pid === 'number' ? raw.vm_service_pid : null,
+      vmServicePhysFootprintBytes: Number(raw.vm_service_phys_footprint_bytes ?? 0),
+      vmServicePhysFootprintMB: Number(Number(raw.vm_service_phys_footprint_mb ?? 0).toFixed(2)),
+      vmRunning: Boolean(raw.vm_running),
+      vmState: raw.vm_state || 'stopped',
+      totalPhysFootprintBytes: Number(raw.total_phys_footprint_bytes ?? 0),
+      totalPhysFootprintMB: Number(totalMB.toFixed(2)),
+      totalPhysFootprintGB: Number((totalMB / 1024).toFixed(3)),
+      totalResidentBytes: Number(raw.total_resident_bytes ?? 0),
+      totalResidentMB: Number(Number(raw.total_resident_mb ?? 0).toFixed(2)),
+      budgetLimitMB,
+      withinBudget: totalMB <= budgetLimitMB,
+      sampledAt: raw.sampled_at || new Date().toISOString()
+    };
   }
 
   public async preflightProbe(params: PreflightProbeRpcParams): Promise<PreflightResult> {

@@ -3,9 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  CageContextAction,
   CageId,
   CreateCageProfileInput,
   DraftProxyProbeInput,
+  ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds
 } from '../shared/types';
@@ -15,11 +17,13 @@ import { EngineHostClient } from './engineHostClient';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
+import { runStep15Verification } from './verifyStep15';
 
 interface CliOptions {
   liveMode: boolean;
   verifyStep13: boolean;
   verifyStep14: boolean;
+  verifyStep15: boolean;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -33,6 +37,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let liveMode = false;
   let verifyStep13 = false;
   let verifyStep14 = false;
+  let verifyStep15 = false;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -46,6 +51,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep13 = true;
     } else if (arg === '--verify-step-1.4') {
       verifyStep14 = true;
+    } else if (arg === '--verify-step-1.5') {
+      verifyStep15 = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -69,7 +76,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     explicitKeychainPath = path.resolve(process.env.GULUGULU_KEYCHAIN_PATH.trim());
   }
 
-  const isVerifyMode = verifyStep13 || verifyStep14;
+  const isVerifyMode = verifyStep13 || verifyStep14 || verifyStep15;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -102,6 +109,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     liveMode,
     verifyStep13,
     verifyStep14,
+    verifyStep15,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -191,12 +199,22 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
     }
   };
 
-  const sendOpenFindBar = () => {
+  const sendToggleSidebar = () => {
     if (!win.isDestroyed()) {
-      win.webContents.focus();
-      win.webContents.send('workbench:toggle-find-bar', true);
+      win.webContents.send('workbench:toggle-sidebar');
     }
   };
+
+  const cageShortcutItems: Electron.MenuItemConstructorOptions[] = Array.from(
+    { length: 9 },
+    (_unused, idx) => ({
+      label: `Switch to Account Cage #${idx + 1}`,
+      accelerator: `CmdOrCtrl+${idx + 1}`,
+      click: () => {
+        manager.switchCageByIndex(idx);
+      }
+    })
+  );
 
   const template: Electron.MenuItemConstructorOptions[] = [
     {
@@ -238,34 +256,7 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           }
         },
         { type: 'separator' },
-        {
-          label: 'Switch to 1st Account Cage',
-          accelerator: 'CmdOrCtrl+1',
-          click: () => {
-            manager.switchCageByIndex(0);
-          }
-        },
-        {
-          label: 'Switch to 2nd Account Cage',
-          accelerator: 'CmdOrCtrl+2',
-          click: () => {
-            manager.switchCageByIndex(1);
-          }
-        },
-        {
-          label: 'Switch to 3rd Account Cage',
-          accelerator: 'CmdOrCtrl+3',
-          click: () => {
-            manager.switchCageByIndex(2);
-          }
-        },
-        {
-          label: 'Switch to 4th Account Cage',
-          accelerator: 'CmdOrCtrl+4',
-          click: () => {
-            manager.switchCageByIndex(3);
-          }
-        }
+        ...cageShortcutItems
       ]
     },
     {
@@ -283,9 +274,26 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           label: 'Find in Page…',
           accelerator: 'CmdOrCtrl+F',
           click: () => {
-            sendOpenFindBar();
+            if (!win.isDestroyed()) {
+              win.webContents.focus();
+              win.webContents.send('workbench:toggle-find-bar', true);
+            }
           }
         }
+      ]
+    },
+    {
+      label: 'View',
+      submenu: [
+        {
+          label: 'Toggle Account Cages Sidebar',
+          accelerator: 'CmdOrCtrl+B',
+          click: () => {
+            sendToggleSidebar();
+          }
+        },
+        { type: 'separator' },
+        { role: 'togglefullscreen' }
       ]
     },
     {
@@ -460,6 +468,122 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   });
 
   // ===========================================================================
+  // Step 1.5: Hibernation, Tab Drag Reorder, Memory Accounting & Context Menu
+  // ===========================================================================
+  ipcMain.handle('workbench:hibernate-cage', async (_event, payload: { cageId: CageId }) => {
+    await manager.hibernateCage(payload.cageId);
+    return manager.getSnapshot();
+  });
+
+  ipcMain.handle('workbench:wake-cage', async (_event, payload: { cageId: CageId }) => {
+    await manager.wakeCage(payload.cageId);
+    return manager.getSnapshot();
+  });
+
+  ipcMain.handle(
+    'workbench:reorder-tabs',
+    (_event, payload: { fromIndex: number; toIndex: number; cageId?: CageId }) => {
+      manager.reorderTabs(
+        payload.fromIndex,
+        payload.toIndex,
+        payload.cageId ?? manager.getActiveCageId()
+      );
+      return manager.getSnapshot();
+    }
+  );
+
+  ipcMain.handle('workbench:refresh-latency', async (_event, payload?: { cageId?: CageId }) => {
+    const latencyMs = await manager.refreshLatency(
+      payload?.cageId ?? manager.getActiveCageId()
+    );
+    return {
+      latencyMs,
+      state: manager.getSnapshot()
+    };
+  });
+
+  ipcMain.handle('workbench:get-memory-footprint', async () => {
+    return manager.sampleMemoryFootprint();
+  });
+
+  ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemeMode) => {
+    manager.setThemeBackground(theme === 'light' ? 'light' : 'dark');
+  });
+
+  ipcMain.handle(
+    'workbench:show-cage-context-menu',
+    async (_event, payload: { cageId: CageId }): Promise<CageContextAction | null> => {
+      const cage = manager.findManagedCage(payload.cageId);
+      const win = mainWindow;
+      if (!cage || !win || win.isDestroyed()) {
+        return null;
+      }
+
+      return new Promise<CageContextAction | null>((resolve) => {
+        let chosen: CageContextAction | null = null;
+        const canHibernate = cage.preflightStatus === 'passed' && !cage.hibernated;
+        const canWake = cage.hibernated;
+        const canToggleKill = cage.preflightStatus === 'passed';
+
+        const menu = Menu.buildFromTemplate([
+          {
+            label: `${cage.profile.flag} ${cage.profile.name} (${cage.profile.countryCode})`,
+            enabled: false
+          },
+          { type: 'separator' },
+          {
+            label: '编辑代理与时区配置…',
+            click: () => {
+              chosen = 'edit';
+            }
+          },
+          {
+            label: '重新执行锁区一致性预检',
+            click: () => {
+              chosen = 'retry-preflight';
+            }
+          },
+          canWake
+            ? {
+                label: '唤醒并恢复浏览器视图',
+                click: () => {
+                  chosen = 'wake';
+                }
+              }
+            : {
+                label: '释放休眠浏览器视图（省内存）',
+                enabled: canHibernate,
+                click: () => {
+                  chosen = 'hibernate';
+                }
+              },
+          {
+            label: cage.killSwitchEngaged ? '恢复笼子联网（关闭 Kill Switch）' : '物理断流（开启 Kill Switch）',
+            enabled: canToggleKill,
+            click: () => {
+              chosen = 'toggle-kill-switch';
+            }
+          },
+          { type: 'separator' },
+          {
+            label: '删除此谷歌笼子…',
+            click: () => {
+              chosen = 'delete';
+            }
+          }
+        ]);
+
+        menu.popup({
+          window: win,
+          callback: () => {
+            resolve(chosen);
+          }
+        });
+      });
+    }
+  );
+
+  // ===========================================================================
   // Step 1.4: CageProfile CRUD, Presets & Draft Proxy Preflight IPCs
   // ===========================================================================
   ipcMain.handle('profiles:presets', () => manager.profileStore.getRegionPresets());
@@ -519,7 +643,8 @@ async function bootstrap(): Promise<void> {
   });
   await engineClient.start();
 
-  const isVerifyMode = cliOptions.verifyStep13 || cliOptions.verifyStep14;
+  const isVerifyMode =
+    cliOptions.verifyStep13 || cliOptions.verifyStep14 || cliOptions.verifyStep15;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -529,8 +654,8 @@ async function bootstrap(): Promise<void> {
     minWidth: 960,
     minHeight: 640,
     show: !isVerifyMode,
-    backgroundColor: '#090d14',
-    title: 'Gulugulu Cage — 120fps Region-Locked Browser Workbench',
+    backgroundColor: '#090b10',
+    title: 'Gulugulu Cage',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 15 },
     webPreferences: {
@@ -538,7 +663,8 @@ async function bootstrap(): Promise<void> {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      spellcheck: false
+      spellcheck: false,
+      backgroundThrottling: !isVerifyMode
     }
   });
 
@@ -553,6 +679,30 @@ async function bootstrap(): Promise<void> {
       }
     }
   });
+
+  // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs) in normal
+  // desktop sessions and Step 1.5 full-stack verification when engine artifacts are deployed.
+  if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
+    const rootfsPath = path.join(engineDir, 'rootfs.ext4');
+    if (fs.existsSync(rootfsPath)) {
+      try {
+        const vmStatus = await engineClient.startHeadlessVM({
+          ephemeral_rootfs: true,
+          balloon_target_mb: 384
+        });
+        browserManager.recordEngineBootStatus(vmStatus);
+      } catch (err) {
+        if (cliOptions.verifyStep15) {
+          throw err;
+        }
+        console.warn(
+          `[gulugulu-desktop] Headless micro-VM optional boot skipped: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
+  }
 
   registerIpcHandlers(browserManager);
   buildNativeMacMenu(browserManager, mainWindow);
@@ -588,6 +738,34 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-1.4] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep15) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep15Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      profileStore,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-1.5] PASS (mode=${report.mode}, 4-cage switch P99=${report.fourCageSwitch.p99Ms.toFixed(3)}ms, totalMemory=${report.memoryRedline.totalPhysFootprintMB.toFixed(1)}MB <= ${report.memoryRedline.budgetLimitMB}MB, geometryAligned=${report.viewportGeometry.allCasesAligned})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-1.5] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

@@ -35,6 +35,54 @@ public struct HostMemorySample: Sendable, Codable, Equatable {
     }
 }
 
+/// Complete whole-machine memory accounting across Electron's process tree,
+/// `gulugulu-engine-host`, and Apple's `com.apple.Virtualization.VirtualMachine` hypervisor service.
+public struct HostSystemMemorySample: Sendable, Codable, Equatable {
+    public let electronPIDs: [Int32]
+    public let electronProcessCount: Int
+    public let electronPhysFootprintBytes: UInt64
+    public let electronResidentSizeBytes: UInt64
+    public let daemonPID: Int32
+    public let daemonPhysFootprintBytes: UInt64
+    public let daemonResidentSizeBytes: UInt64
+    public let vmServicePID: Int32?
+    public let vmServicePhysFootprintBytes: UInt64
+    public let vmServiceResidentSizeBytes: UInt64
+    public let vmRunning: Bool
+
+    public var totalPhysFootprintBytes: UInt64 {
+        electronPhysFootprintBytes + daemonPhysFootprintBytes + vmServicePhysFootprintBytes
+    }
+
+    public var totalResidentSizeBytes: UInt64 {
+        electronResidentSizeBytes + daemonResidentSizeBytes + vmServiceResidentSizeBytes
+    }
+
+    public var electronPhysFootprintMB: Double {
+        Double(electronPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var electronResidentSizeMB: Double {
+        Double(electronResidentSizeBytes) / (1024.0 * 1024.0)
+    }
+
+    public var daemonPhysFootprintMB: Double {
+        Double(daemonPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var vmServicePhysFootprintMB: Double {
+        Double(vmServicePhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var totalPhysFootprintMB: Double {
+        Double(totalPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var totalResidentSizeMB: Double {
+        Double(totalResidentSizeBytes) / (1024.0 * 1024.0)
+    }
+}
+
 public enum MemoryFootprintProbe {
     /// Samples Mach `task_vm_info.phys_footprint` of the current host app AND
     /// `ri_phys_footprint` (`proc_pid_rusage`) of the backing `Virtualization.framework`
@@ -57,6 +105,53 @@ public enum MemoryFootprintProbe {
             vmServicePID: vzPid,
             vmServicePhysFootprintBytes: vzFootprint,
             vmServiceResidentSizeBytes: vzResident
+        )
+    }
+
+    /// Samples `ri_phys_footprint` (`proc_pid_rusage`) across all unique PIDs in Electron's process tree,
+    /// `gulugulu-engine-host` itself, and any running `com.apple.Virtualization.VirtualMachine` XPC process.
+    public static func sampleSystemFootprint(
+        electronPIDs: [Int32],
+        fallbackResidentBytesByPID: [Int32: UInt64] = [:],
+        rootfsURL: URL? = nil,
+        vmRunning: Bool = false
+    ) throws -> HostSystemMemorySample {
+        let engineSample = try sampleEngineFootprint(rootfsURL: vmRunning ? rootfsURL : nil)
+        let myPID = getpid()
+        let vzPID = engineSample.vmServicePID
+
+        var seen = Set<Int32>()
+        var sampledPIDs: [Int32] = []
+        var electronFootprint: UInt64 = 0
+        var electronResident: UInt64 = 0
+
+        for pid in electronPIDs {
+            guard pid > 0, pid != myPID, pid != vzPID else { continue }
+            guard seen.insert(pid).inserted else { continue }
+
+            if let usage = sampleProcessRusage(pid: pid) {
+                sampledPIDs.append(pid)
+                electronFootprint += usage.physFootprint
+                electronResident += usage.residentSize
+            } else if let fallbackBytes = fallbackResidentBytesByPID[pid], fallbackBytes > 0 {
+                sampledPIDs.append(pid)
+                electronFootprint += fallbackBytes
+                electronResident += fallbackBytes
+            }
+        }
+
+        return HostSystemMemorySample(
+            electronPIDs: sampledPIDs,
+            electronProcessCount: sampledPIDs.count,
+            electronPhysFootprintBytes: electronFootprint,
+            electronResidentSizeBytes: electronResident,
+            daemonPID: myPID,
+            daemonPhysFootprintBytes: engineSample.appPhysFootprintBytes,
+            daemonResidentSizeBytes: engineSample.appResidentSizeBytes,
+            vmServicePID: vzPID,
+            vmServicePhysFootprintBytes: engineSample.vmServicePhysFootprintBytes,
+            vmServiceResidentSizeBytes: engineSample.vmServiceResidentSizeBytes,
+            vmRunning: vmRunning
         )
     }
 

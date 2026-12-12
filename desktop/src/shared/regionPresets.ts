@@ -70,7 +70,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'ja-JP',
     cdpLocale: 'ja_JP',
     acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://jp',
+    expectedMockIp: '133.242.18.30',
+    expectedMockDnsPop: 'TYO-Japan'
   },
   {
     countryCode: 'SG',
@@ -82,7 +85,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'en-SG',
     cdpLocale: 'en_SG',
     acceptLanguage: 'en-SG,en;q=0.9,zh-SG;q=0.8',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://sg',
+    expectedMockIp: '103.6.84.40',
+    expectedMockDnsPop: 'SIN-Singapore'
   },
   {
     countryCode: 'TR',
@@ -94,7 +100,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'tr-TR',
     cdpLocale: 'tr_TR',
     acceptLanguage: 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://tr',
+    expectedMockIp: '88.255.42.50',
+    expectedMockDnsPop: 'IST-Turkey'
   },
   {
     countryCode: 'TW',
@@ -106,7 +115,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'zh-TW',
     cdpLocale: 'zh_TW',
     acceptLanguage: 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://tw',
+    expectedMockIp: '114.32.16.60',
+    expectedMockDnsPop: 'TPE-Taiwan'
   },
   {
     countryCode: 'GB',
@@ -118,7 +130,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'en-GB',
     cdpLocale: 'en_GB',
     acceptLanguage: 'en-GB,en;q=0.9',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://gb',
+    expectedMockIp: '81.2.69.70',
+    expectedMockDnsPop: 'LON-UnitedKingdom'
   },
   {
     countryCode: 'KR',
@@ -130,7 +145,10 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'ko-KR',
     cdpLocale: 'ko_KR',
     acceptLanguage: 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://kr',
+    expectedMockIp: '211.234.64.80',
+    expectedMockDnsPop: 'ICN-SouthKorea'
   },
   {
     countryCode: 'DE',
@@ -142,9 +160,30 @@ export const REGION_PRESETS: readonly RegionPreset[] = [
     locale: 'de-DE',
     cdpLocale: 'de_DE',
     acceptLanguage: 'de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7',
-    defaultStartUrl: DEFAULT_NURTURE_START_URL
+    defaultStartUrl: DEFAULT_NURTURE_START_URL,
+    defaultMockProxy: 'mock://de',
+    expectedMockIp: '80.150.12.90',
+    expectedMockDnsPop: 'FRA-Germany'
   }
 ] as const;
+
+export const SUPPORTED_MOCK_REGIONS = [
+  'in',
+  'us',
+  'jp',
+  'sg',
+  'tr',
+  'tw',
+  'gb',
+  'kr',
+  'de'
+] as const;
+
+export type SupportedMockRegion = (typeof SUPPORTED_MOCK_REGIONS)[number];
+
+export function isSupportedMockRegion(value: string): value is SupportedMockRegion {
+  return (SUPPORTED_MOCK_REGIONS as readonly string[]).includes(value.trim().toLowerCase());
+}
 
 const PRESET_MAP: ReadonlyMap<string, RegionPreset> = new Map(
   REGION_PRESETS.map((preset) => [preset.countryCode.toUpperCase(), preset])

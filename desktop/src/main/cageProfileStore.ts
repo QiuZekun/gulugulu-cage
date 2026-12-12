@@ -6,8 +6,10 @@ import {
   countryCodeToFlag,
   DEFAULT_NURTURE_START_URL,
   getRegionPreset,
+  isSupportedMockRegion,
   isValidIanaTimezone,
   REGION_PRESETS,
+  SUPPORTED_MOCK_REGIONS,
   toCdpLocale,
   type RegionPreset
 } from '../shared/regionPresets';
@@ -133,8 +135,13 @@ export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput
   if (input.proxyUrl && input.proxyUrl.trim()) {
     const raw = input.proxyUrl.trim();
     const lower = raw.toLowerCase();
-    if (lower === 'mock://in' || lower === 'mock://us') {
-      const region = lower.slice('mock://'.length);
+    if (lower.startsWith('mock://')) {
+      const region = lower.slice('mock://'.length).replace(/\/+$/, '');
+      if (!isSupportedMockRegion(region)) {
+        throw new Error(
+          `Unsupported built-in mock proxy region '${region}' (expected one of: ${SUPPORTED_MOCK_REGIONS.join(', ')})`
+        );
+      }
       return {
         protocol: 'mock',
         host: region,
@@ -188,8 +195,10 @@ export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput
   const protocol: ProxyProtocol = input.protocol ?? 'socks5';
   if (protocol === 'mock') {
     const mockHost = (input.host ?? 'in').trim().toLowerCase();
-    if (mockHost !== 'in' && mockHost !== 'us') {
-      throw new Error(`Unsupported built-in mock proxy region '${mockHost}' (expected 'in' or 'us')`);
+    if (!isSupportedMockRegion(mockHost)) {
+      throw new Error(
+        `Unsupported built-in mock proxy region '${mockHost}' (expected one of: ${SUPPORTED_MOCK_REGIONS.join(', ')})`
+      );
     }
     return {
       protocol: 'mock',
