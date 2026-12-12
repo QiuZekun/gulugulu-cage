@@ -110,9 +110,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         less \
         file \
         locales \
+    && rm -f /usr/lib/locale/locale-archive \
     && for loc in en_US en_IN en_GB en_SG ja_JP tr_TR zh_TW zh_CN ko_KR de_DE fr_FR; do \
-        localedef -i "${loc}" -f UTF-8 "${loc}.UTF-8"; \
+        localedef --no-archive -i "${loc}" -f UTF-8 "${loc}.UTF-8"; \
     done \
+    && rm -f /usr/lib/locale/locale-archive \
+    && python3 -c 'import hashlib, os; seen = {}; [((os.unlink(p), os.link(seen[h], p)) if h in seen else seen.setdefault(h, p)) for r, _, fs in os.walk("/usr/lib/locale") for f in sorted(fs) for p in [os.path.join(r, f)] if os.path.isfile(p) and not os.path.islink(p) for h in [hashlib.sha256(open(p, "rb").read()).hexdigest()]]' \
+    && apt-get purge -y locales \
+    && apt-get autoremove -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -237,6 +242,7 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && test -f /usr/share/zoneinfo/Asia/Singapore \
     && test -f /usr/share/zoneinfo/Europe/Istanbul \
     && test -f /usr/share/zoneinfo/Asia/Taipei \
+    && ! test -e /usr/lib/locale/locale-archive \
     && LC_ALL=en_IN.UTF-8 LANG=en_IN.UTF-8 python3 -c "import locale; assert locale.setlocale(locale.LC_ALL, '')" \
     && LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 python3 -c "import locale; assert locale.setlocale(locale.LC_ALL, '')" \
     && test -f /etc/ssl/certs/ca-certificates.crt \
@@ -361,6 +367,7 @@ RUN mkdir -p /artifacts \
         /target-rootfs/usr/share/lintian/* \
         /target-rootfs/usr/share/locale/* \
         /target-rootfs/usr/share/i18n/* \
+        /target-rootfs/usr/lib/locale/locale-archive \
         /target-rootfs/target-rootfs \
     && rm -f /target-rootfs/etc/resolv.conf \
     && touch /target-rootfs/etc/resolv.conf \

@@ -3,6 +3,8 @@
 set -eu
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 
 mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys  || mount -t sysfs sysfs /sys
@@ -14,20 +16,10 @@ mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
 mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=64m
 mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
 
-# Mount unified cgroup v2 hierarchy & create gulugulu.slice with cpu/memory/pids controllers enabled
-if ! mountpoint -q /sys/fs/cgroup; then
-    mount -t cgroup2 cgroup2 /sys/fs/cgroup -o nsdelegate,memory_recursiveprot 2>/dev/null \
-        || mount -t cgroup2 cgroup2 /sys/fs/cgroup
-fi
+# Mount unified cgroup v2 hierarchy & pre-create gulugulu.slice
+# (cpu/memory/pids subtree controllers are enabled on demand when cage containers start so idle kernel slab stays minimal; io is omitted)
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mkdir -p /sys/fs/cgroup/gulugulu.slice
-for ctrl in cpu memory pids io; do
-    if grep -qw "${ctrl}" /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
-        printf '+%s\n' "${ctrl}" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
-    fi
-    if grep -qw "${ctrl}" /sys/fs/cgroup/gulugulu.slice/cgroup.controllers 2>/dev/null; then
-        printf '+%s\n' "${ctrl}" > /sys/fs/cgroup/gulugulu.slice/cgroup.subtree_control 2>/dev/null || true
-    fi
-done
 
 mkdir -p /run/cages-empty /run/user/1000
 chmod 0755 /data /data/cages /workspace
@@ -61,5 +53,10 @@ ip link set lo up || true
 
 echo "[engine-init] headless kernel=$(uname -r) pagesize=$(getconf PAGESIZE) cgroupv2=gulugulu.slice ready; starting gulugulu-engined"
 
-# Replace shell with gulugulu-engined as PID 1
+# Drop one-shot init/modprobe page cache so PID 1 reuses already-faulted guest physical pages
+sync
+printf '3\n' > /proc/sys/vm/drop_caches 2>/dev/null || true
+
+# Replace shell with gulugulu-engined as PID 1 (strictly C.UTF-8 so zero country locale files are faulted in at idle)
+export LC_ALL=C.UTF-8 LANG=C.UTF-8
 exec /usr/local/bin/gulugulu-engined --pid1
