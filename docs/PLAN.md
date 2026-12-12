@@ -75,7 +75,7 @@
 
 > **交付价值**：把 **Google Antigravity CLI (`agy`)** 关进无头微内核的同源五重 Namespace 笼子里，通过 `xterm.js` 与宿主机 `WebContentsView` 无缝联动，实现**「一次网页登录，终端一键回跳同笼浏览器授权，直接安全改 Mac 本地代码」**！
 
-- [ ] **Step 2.1：无头引擎镜像集成 `agy` CLI 与核心开发工具链**
+- [x] **Step 2.1：无头引擎镜像集成 `agy` CLI 与核心开发工具链**
   - 在无头 `gulugulu-engine` 镜像只读共享层预装官方 `linux_arm64` 版 **Antigravity CLI (`agy`)**、Node.js LTS、Python 3、Git、ripgrep（所有账号共享同一份二进制物理内存页，每个笼子的 `~/.gemini/antigravity-cli` 配置与凭证独立落盘于各自 `/data/cages/<id>/home`）。
   - **验收标准**：笼内执行 `agy --version` 秒级响应，镜像压缩体积仍严格保持在轻量区间，笼子 A 与笼子 B 的 `agy` 凭证目录完全隔离。
 

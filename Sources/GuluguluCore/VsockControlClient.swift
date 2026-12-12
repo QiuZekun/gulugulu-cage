@@ -89,6 +89,7 @@ public struct GuestCageNetStatus: Sendable, Codable, Equatable {
     public let ifaces: [String]
     public let routes: [String]
     public let nft_loaded: Bool
+    public let home_dir: String?
 }
 
 public struct GuestSetupCagesResponse: Sendable, Codable, Equatable {
@@ -117,6 +118,7 @@ public struct GuestRootNetProbeResponse: Sendable, Codable, Equatable {
 public struct GuestCageExecResponse: Sendable, Codable, Equatable {
     public let ok: Bool
     public let error: String?
+    public let cage_id: String?
     public let netns: String?
     public let exit_code: Int?
     public let stdout: String?
@@ -337,6 +339,18 @@ public struct EngineComponentAuditResponse: Sendable, Codable, Equatable {
     public let forbidden_absent: [String: Bool]
     public let all_forbidden_absent: Bool
     public let executables: [String: Bool]
+    public let binary_paths: [String: String]
+    public let elf_aarch64: [String: Bool]
+    public let all_elf_aarch64: Bool
+    public let agy_version: String
+    public let node_version: String
+    public let npm_version: String
+    public let python3_version: String
+    public let git_version: String
+    public let rg_version: String
+    public let jq_version: String?
+    public let agy_shared_readonly_ok: Bool
+    public let profile_path_has_usr_local_bin: Bool
     public let nft_version: String
     public let hev_version: String
     public let curl_version: String
@@ -658,17 +672,34 @@ public final class VsockControlClient {
 
     public func execInCage(
         netns: String,
+        cageID: String? = nil,
         argv: [String],
+        environment: [String: String]? = nil,
+        workingDirectory: String? = nil,
+        user: String? = nil,
         timeoutSeconds: Double = 8.0,
         on vm: VZVirtualMachine
     ) async throws -> VsockTimedResult<GuestCageExecResponse> {
+        var payload: [String: Any] = [
+            "cmd": "cage_exec",
+            "netns": netns,
+            "argv": argv,
+            "timeout_s": timeoutSeconds
+        ]
+        if let cageID, !cageID.isEmpty {
+            payload["cage_id"] = cageID
+        }
+        if let environment, !environment.isEmpty {
+            payload["env"] = environment
+        }
+        if let workingDirectory, !workingDirectory.isEmpty {
+            payload["cwd"] = workingDirectory
+        }
+        if let user, !user.isEmpty {
+            payload["user"] = user
+        }
         let res = try await request(
-            [
-                "cmd": "cage_exec",
-                "netns": netns,
-                "argv": argv,
-                "timeout_s": timeoutSeconds
-            ],
+            payload,
             on: vm,
             as: GuestCageExecResponse.self
         )

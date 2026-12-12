@@ -23,6 +23,11 @@ public struct EngineBootArtifactsManifest: Sendable, Codable, Equatable {
 }
 
 public struct EngineComponentsManifest: Sendable, Codable, Equatable {
+    public let agy: String
+    public let nodejs: String
+    public let npm: String
+    public let git: String
+    public let ripgrep: String
     public let hevSocks5Tunnel: String
     public let nftables: String
     public let iproute2: String
