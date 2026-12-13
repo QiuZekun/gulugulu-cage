@@ -32,6 +32,11 @@ from typing import Any
 
 VSOCK_CONTROL_PORT = 5000
 VSOCK_PTY_PORT = 5001
+VSOCK_HOST_EVENT_PORT = 5002
+VSOCK_OAUTH_CALLBACK_PORT = 5003
+SO_PEERCRED_OPT = getattr(socket, "SO_PEERCRED", 17)
+CAGE_OPEN_URL_MOUNT_DIR = "/run/gulugulu-cage"
+CAGE_BROWSER_BIN = "/usr/local/bin/gulugulu-open-url"
 
 PTY_FRAME_DATA = 0x01
 PTY_FRAME_RESIZE = 0x02
@@ -292,6 +297,7 @@ _next_pty_seq = 0
 
 _cage_lock = threading.Lock()
 _cage_bridges: dict[str, "RootToVsockBridge"] = {}
+_cage_open_url_servers: dict[str, "CageOpenUrlServer"] = {}
 _cage_tunnels: dict[str, subprocess.Popen[Any]] = {}
 _cage_containers: dict[str, CageContainerRecord] = {}
 _cage_workspaces: dict[str, dict[str, WorkspaceMountRecord]] = {}
@@ -767,6 +773,9 @@ def ensure_cage_persistent_state(
 
     os.makedirs("/run/cages-empty", exist_ok=True)
     os.chmod("/run/cages-empty", 0o555)
+    os.makedirs(CAGE_OPEN_URL_MOUNT_DIR, exist_ok=True)
+    os.chown(CAGE_OPEN_URL_MOUNT_DIR, 0, 0)
+    os.chmod(CAGE_OPEN_URL_MOUNT_DIR, 0o555)
 
     cage_root = f"/data/cages/{cid}"
     os.makedirs(cage_root, exist_ok=True)
@@ -824,6 +833,7 @@ def ensure_cage_persistent_state(
     cage_tmp = f"{run_cage_dir}/tmp"
     cage_runtime = f"{run_cage_dir}/runtime"
     cage_workspace = f"{run_cage_dir}/workspace"
+    cage_open_url_dir = f"{run_cage_dir}/open-url"
 
     os.makedirs(mask_slot, exist_ok=True)
     os.chmod(mask_root, 0o755)
@@ -840,6 +850,10 @@ def ensure_cage_persistent_state(
     os.chown(cage_workspace, 0, 0)
     os.chmod(cage_workspace, 0o755)
 
+    os.makedirs(cage_open_url_dir, exist_ok=True)
+    os.chown(cage_open_url_dir, 0, 0)
+    os.chmod(cage_open_url_dir, 0o755)
+
     return {
         "cage_root": cage_root,
         "home_dir": cage_home,
@@ -852,6 +866,7 @@ def ensure_cage_persistent_state(
         "mask_slot": mask_slot,
         "runtime_dir": cage_runtime,
         "workspace_dir": cage_workspace,
+        "open_url_dir": cage_open_url_dir,
     }
 
 
@@ -1186,6 +1201,7 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
     mask_root = f"{run_cage_dir}/cages-mask"
     mask_slot = f"{mask_root}/{cage_id}"
     runtime_src = f"{run_cage_dir}/runtime"
+    open_url_src = f"{run_cage_dir}/open-url"
     workspace_src = cfg.get("workspace_staging_dir") or f"{CAGE_WS_ROOT_DIR}/{cage_id}"
 
     netns_path = f"/var/run/netns/{netns}"
@@ -1313,9 +1329,19 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
             _checked_mount(src_b, dst_b, MS_BIND)
             _checked_mount(src_b, dst_b, MS_BIND | MS_REMOUNT | MS_RDONLY)
 
-        # 4. Bind-mount per-cage runtime dir (/run/user/1000) and /home/cage (`/workspace` already bound as one-way MS_SLAVE above)
+        # 4. Bind-mount per-cage runtime dir (/run/user/1000), private OAuth open-url channel
+        # (/run/gulugulu-cage/open-url.sock), and /home/cage (`/workspace` already bound as one-way MS_SLAVE above)
         if os.path.isdir("/run/user/1000"):
             _checked_mount(runtime_src.encode("utf-8"), b"/run/user/1000", MS_BIND)
+        if os.path.isdir(CAGE_OPEN_URL_MOUNT_DIR) and os.path.isdir(open_url_src):
+            open_url_dst_b = CAGE_OPEN_URL_MOUNT_DIR.encode("utf-8")
+            open_url_src_b = open_url_src.encode("utf-8")
+            _checked_mount(open_url_src_b, open_url_dst_b, MS_BIND)
+            _checked_mount(
+                open_url_src_b,
+                open_url_dst_b,
+                MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            )
         if os.path.isdir("/home/cage"):
             _checked_mount(cage_home.encode("utf-8"), b"/home/cage", MS_BIND)
 
@@ -1816,6 +1842,247 @@ def _terminate_popen(proc: subprocess.Popen[Any] | None, timeout_s: float = 1.0)
             pass
 
 
+class CageOpenUrlServer:
+    """
+    Per-cage isolated Unix Domain Socket listener (`/run/cages/<cage_id>/open-url/open-url.sock`),
+    bind-mounted exclusively into `<cage_id>`'s `mntns` at `/run/gulugulu-cage/open-url.sock`.
+
+    Enforces `SO_PEERCRED` (`uid == 1000` / `0`) AND `cgroup v2` / `netns` inode membership
+    before forwarding `http(s)://` URLs to `gulugulu-engine-host` over `AF_VSOCK` (`2:5002`),
+    preserving 100% `AF_VSOCK` seccomp-bpf lockdown inside cage containers.
+    """
+
+    def __init__(self, cage_id: str, open_url_dir: str) -> None:
+        self.cage_id = cage_id
+        self.open_url_dir = open_url_dir
+        self.sock_path = os.path.join(open_url_dir, "open-url.sock")
+        self._srv: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._running = False
+
+    def start(self) -> None:
+        if self._running:
+            return
+        os.makedirs(self.open_url_dir, exist_ok=True)
+        os.chown(self.open_url_dir, 0, 0)
+        os.chmod(self.open_url_dir, 0o755)
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chown(self.sock_path, 0, CAGE_GID)
+        os.chmod(self.sock_path, 0o660)
+        srv.listen(32)
+        self._srv = srv
+        self._running = True
+        t = threading.Thread(target=self._accept_loop, args=(srv,), daemon=True)
+        self._accept_thread = t
+        t.start()
+
+    def stop(self) -> None:
+        self._running = False
+        srv = self._srv
+        self._srv = None
+        if srv is not None:
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            if self._accept_thread is not None and self._accept_thread.is_alive():
+                try:
+                    wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    wake.settimeout(0.05)
+                    wake.connect(self.sock_path)
+                    wake.close()
+                except OSError:
+                    pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=0.3)
+            self._accept_thread = None
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        while self._running:
+            try:
+                client, _ = srv.accept()
+                threading.Thread(
+                    target=self._handle_client, args=(client,), daemon=True
+                ).start()
+            except OSError:
+                if not self._running:
+                    break
+                time.sleep(0.01)
+
+    def _verify_peer_belongs_to_cage(self, peer_pid: int, peer_uid: int) -> tuple[bool, str]:
+        if peer_uid not in (CAGE_UID, 0):
+            return False, f"unauthorized_uid:{peer_uid}"
+        if peer_pid <= 1:
+            return False, f"invalid_peer_pid:{peer_pid}"
+
+        with _cage_lock:
+            rec = _cage_containers.get(self.cage_id)
+            anchor_pid = rec.anchor_pid if (rec is not None and _is_anchor_alive(rec)) else 0
+            netns = _cage_id_to_netns.get(self.cage_id, "")
+
+        try:
+            peer_net_ino = os.stat(f"/proc/{peer_pid}/ns/net").st_ino
+        except OSError as exc:
+            return False, f"peer_proc_vanished:{exc}"
+
+        if anchor_pid > 1:
+            try:
+                cg_raw = open(f"/proc/{peer_pid}/cgroup", "r", encoding="utf-8").read()
+                anchor_net_ino = os.stat(f"/proc/{anchor_pid}/ns/net").st_ino
+            except OSError as exc:
+                return False, f"anchor_ns_stat_failed:{exc}"
+            if peer_net_ino != anchor_net_ino:
+                return False, "peer_netns_mismatch"
+            expected_cg_suffix = f"/cage-{self.cage_id}"
+            if not any(
+                line.strip().endswith(expected_cg_suffix)
+                or f"{expected_cg_suffix}/" in line
+                for line in cg_raw.splitlines()
+            ):
+                return False, "peer_cgroup_mismatch"
+            return True, ""
+
+        if netns and os.path.exists(f"/var/run/netns/{netns}"):
+            try:
+                expected_net_ino = os.stat(f"/var/run/netns/{netns}").st_ino
+            except OSError as exc:
+                return False, f"netns_stat_failed:{exc}"
+            if peer_net_ino != expected_net_ino:
+                return False, "peer_netns_mismatch"
+            return True, ""
+
+        return False, "cage_not_active"
+
+    def _handle_client(self, client: socket.socket) -> None:
+        def _reply(obj: dict[str, Any]) -> None:
+            try:
+                client.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+        try:
+            client.settimeout(5.0)
+            try:
+                raw_cred = client.getsockopt(socket.SOL_SOCKET, SO_PEERCRED_OPT, 12)
+                peer_pid, peer_uid, peer_gid = struct.unpack("iii", raw_cred[:12])
+            except OSError as exc:
+                _reply({"ok": False, "error": f"peercred_failed:{exc}"})
+                return
+
+            allowed, reason = self._verify_peer_belongs_to_cage(peer_pid, peer_uid)
+            if not allowed:
+                _reply({"ok": False, "error": f"peer_verification_failed:{reason}"})
+                return
+
+            buf = bytearray()
+            while b"\n" not in buf and len(buf) < 16384:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+
+            if not buf:
+                _reply({"ok": False, "error": "empty_request"})
+                return
+
+            raw_line = bytes(buf).splitlines()[0].decode("utf-8", "replace").strip()
+            try:
+                req = json.loads(raw_line)
+            except ValueError as exc:
+                _reply({"ok": False, "error": f"invalid_json:{exc}"})
+                return
+
+            url = str(req.get("url") or "").strip()
+            lower_url = url.lower()
+            if (
+                not url
+                or len(url) > 8192
+                or any(ch in url for ch in ("\r", "\n", "\x00"))
+                or not (lower_url.startswith("http://") or lower_url.startswith("https://"))
+            ):
+                _reply({"ok": False, "error": "invalid_or_disallowed_url"})
+                return
+
+            event_payload = (
+                json.dumps(
+                    {
+                        "event": "cage.open_url",
+                        "cage_id": self.cage_id,
+                        "url": url,
+                        "peer_pid": int(peer_pid),
+                        "peer_uid": int(peer_uid),
+                        "peer_gid": int(peer_gid),
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+
+            vsock: socket.socket | None = None
+            try:
+                vsock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+                vsock.settimeout(6.0)
+                vsock.connect((VMADDR_CID_HOST, VSOCK_HOST_EVENT_PORT))
+                vsock.sendall(event_payload)
+                hbuf = bytearray()
+                while b"\n" not in hbuf and len(hbuf) < 16384:
+                    hchunk = vsock.recv(4096)
+                    if not hchunk:
+                        break
+                    hbuf.extend(hchunk)
+                hline = bytes(hbuf).splitlines()[0].decode("utf-8", "replace").strip() if hbuf else ""
+                host_resp = json.loads(hline) if hline else {"ok": False, "error": "empty_host_ack"}
+            except Exception as exc:
+                _reply({"ok": False, "error": f"host_event_push_failed:{exc}"})
+                return
+            finally:
+                if vsock is not None:
+                    try:
+                        vsock.close()
+                    except OSError:
+                        pass
+
+            if not isinstance(host_resp, dict) or not host_resp.get("ok"):
+                _reply(
+                    {
+                        "ok": False,
+                        "error": str(
+                            (host_resp.get("error") if isinstance(host_resp, dict) else None)
+                            or "host_rejected_open_url"
+                        ),
+                    }
+                )
+                return
+
+            _reply(
+                {
+                    "ok": True,
+                    "cage_id": self.cage_id,
+                    "callback_port": host_resp.get("callback_port"),
+                }
+            )
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
 def _allocate_or_resolve_network_slot_locked(spec: dict[str, Any]) -> dict[str, Any]:
     """
     Dynamically allocates a unique `/30` subnet (`198.18.<o2>.<o3+1/2>`), `bridge_port`, `netns`, and
@@ -1928,6 +2195,12 @@ def _provision_cage_netns_locked(
         gateway_ipv4=gateway_ipv4,
     )
     cage_dir = pstate["run_cage_dir"]
+    old_open_url_srv = _cage_open_url_servers.pop(cage_id, None)
+    if old_open_url_srv is not None:
+        old_open_url_srv.stop()
+    open_url_srv = CageOpenUrlServer(cage_id, pstate["open_url_dir"])
+    open_url_srv.start()
+    _cage_open_url_servers[cage_id] = open_url_srv
     _netns_to_cage_id[netns] = cage_id
     _cage_id_to_netns[cage_id] = netns
 
@@ -2006,6 +2279,10 @@ def _provision_cage_netns_locked(
 
 
 def _teardown_single_cage_netns_locked(cage_id: str) -> bool:
+    old_open_url_srv = _cage_open_url_servers.pop(cage_id, None)
+    if old_open_url_srv is not None:
+        old_open_url_srv.stop()
+
     old_tunnel = _cage_tunnels.pop(cage_id, None)
     if old_tunnel is not None:
         _terminate_popen(old_tunnel, timeout_s=1.0)
@@ -2216,6 +2493,7 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
             "LANG": locale,
             "LC_ALL": locale,
             "TZ": timezone,
+            "BROWSER": CAGE_BROWSER_BIN,
             "XDG_RUNTIME_DIR": "/run/user/1000",
         }
 
@@ -2457,6 +2735,9 @@ def teardown_cages() -> dict[str, Any]:
                 sub_cg = os.path.join(CGROUP_SLICE_DIR, entry)
                 if os.path.isdir(sub_cg):
                     _cleanup_cgroup_processes_and_dir(sub_cg, None)
+        for cid, open_srv in list(_cage_open_url_servers.items()):
+            open_srv.stop()
+            _cage_open_url_servers.pop(cid, None)
         for cid, popen in list(_cage_tunnels.items()):
             _terminate_popen(popen, timeout_s=1.0)
             _cage_tunnels.pop(cid, None)
@@ -2580,6 +2861,7 @@ def exec_in_cage(
             "LC_ALL": active_rec.locale,
             "TZ": active_rec.timezone,
             "TERM": "xterm-256color",
+            "BROWSER": CAGE_BROWSER_BIN,
         }
         if not run_as_root:
             child_env["XDG_RUNTIME_DIR"] = "/run/user/1000"
@@ -2674,6 +2956,7 @@ def exec_in_cage(
         "SHELL": "/bin/bash",
         "LANG": "C.UTF-8",
         "TERM": "xterm-256color",
+        "BROWSER": CAGE_BROWSER_BIN,
     }
     if not run_as_root:
         child_env["XDG_RUNTIME_DIR"] = "/run/user/1000"
@@ -2694,6 +2977,10 @@ def exec_in_cage(
         cage_mask_slot_b = f"/run/cages/{resolved_cage_id}/cages-mask/{resolved_cage_id}".encode("utf-8")
         cage_tmp_b = f"/run/cages/{resolved_cage_id}/tmp".encode("utf-8")
         cage_runtime_b = f"/run/cages/{resolved_cage_id}/runtime".encode("utf-8")
+        cage_open_url_dir = f"/run/cages/{resolved_cage_id}/open-url"
+        cage_open_url_b = (
+            cage_open_url_dir.encode("utf-8") if os.path.isdir(cage_open_url_dir) else b""
+        )
         cage_ws_stage_dir = f"{CAGE_WS_ROOT_DIR}/{resolved_cage_id}"
         cage_ws_stage_b = (
             cage_ws_stage_dir.encode("utf-8")
@@ -2707,6 +2994,7 @@ def exec_in_cage(
         cage_mask_slot_b = b""
         cage_tmp_b = b""
         cage_runtime_b = b""
+        cage_open_url_b = b""
         cage_ws_stage_b = b""
 
     def _enter_cage_namespaces_and_drop_privs() -> None:
@@ -2756,6 +3044,14 @@ def exec_in_cage(
             _checked_mount(cage_tmp_b, b"/tmp", MS_BIND)
             if os.path.isdir("/run/user/1000"):
                 _checked_mount(cage_runtime_b, b"/run/user/1000", MS_BIND)
+            if os.path.isdir(CAGE_OPEN_URL_MOUNT_DIR) and cage_open_url_b:
+                open_url_dst_b = CAGE_OPEN_URL_MOUNT_DIR.encode("utf-8")
+                _checked_mount(cage_open_url_b, open_url_dst_b, MS_BIND)
+                _checked_mount(
+                    cage_open_url_b,
+                    open_url_dst_b,
+                    MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                )
             _checked_mount(cage_data_b, cage_mask_slot_b, MS_BIND)
             _checked_mount(cage_mask_root_b, b"/data/cages", MS_BIND | MS_REC)
             if os.path.isdir("/home/cage"):
@@ -3105,6 +3401,8 @@ def audit_engine_components() -> dict[str, Any]:
 
     binaries = {
         "agy": "/usr/local/bin/agy",
+        "xdg_open": "/usr/local/bin/xdg-open",
+        "gulugulu_open_url": "/usr/local/bin/gulugulu-open-url",
         "node": "/usr/local/bin/node",
         "npm": "/usr/local/bin/npm",
         "npx": "/usr/local/bin/npx",
@@ -3391,6 +3689,8 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     "dev_dri": os.path.exists("/dev/dri/card0"),
                     "user_procs": count_userland_procs(),
                     "pty_vsock_port": VSOCK_PTY_PORT,
+                    "host_event_vsock_port": VSOCK_HOST_EVENT_PORT,
+                    "oauth_callback_vsock_port": VSOCK_OAUTH_CALLBACK_PORT,
                     "active_pty_sessions": count_active_pty_sessions(),
                     "meminfo_kb": read_meminfo_kb(),
                 }
@@ -3956,6 +4256,7 @@ def serve_pty_client(conn: socket.socket) -> None:
             "LANG": locale,
             "LC_ALL": locale,
             "TZ": timezone,
+            "BROWSER": CAGE_BROWSER_BIN,
             "XDG_RUNTIME_DIR": "/run/user/1000",
         }
         if isinstance(raw_env, dict):
@@ -4291,6 +4592,273 @@ def serve_pty_client(conn: socket.socket) -> None:
                 pass
 
 
+# =============================================================================
+# Step 2.5: Strictly Scoped Per-Cage Loopback OAuth Callback Bridge (`AF_VSOCK:5003`)
+# =============================================================================
+
+
+def run_netns_loopback_dial_entrypoint(raw_cfg: str) -> None:
+    """
+    Short-lived single-threaded helper (`--netns-loopback-dial`) that:
+    1. Enters ONLY `<netns>` (`setns(CLONE_NEWNET)`),
+    2. Drops privileges to `cage` (`uid=1000:gid=1000`) and installs `AF_VSOCK` seccomp-bpf,
+    3. Connects `AF_INET` TCP strictly to `127.0.0.1:<port>` inside `<netns>`,
+    4. Passes the connected socket FD back to Root `gulugulu-engined` via `SCM_RIGHTS` and exits immediately.
+    """
+    import array
+
+    cfg = json.loads(raw_cfg)
+    netns = str(cfg["netns"])
+    port = int(cfg["port"])
+    ipc_fd = int(cfg["ipc_fd"])
+
+    ipc_sock = socket.socket(fileno=ipc_fd)
+    tcp_sock: socket.socket | None = None
+    try:
+        netns_path = f"/var/run/netns/{netns}"
+        ns_fd = os.open(netns_path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            if _NS_LIBC.setns(ns_fd, CLONE_NEWNET) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, f"setns({netns}, CLONE_NEWNET) failed: {os.strerror(err)}")
+        finally:
+            os.close(ns_fd)
+
+        _drop_to_cage_user()
+        install_cage_seccomp_denying_vsock()
+
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        tcp_sock.settimeout(3.0)
+        tcp_sock.connect(("127.0.0.1", port))
+        tcp_sock.settimeout(None)
+
+        fds = array.array("i", [tcp_sock.fileno()])
+        msg = (json.dumps({"ok": True}) + "\n").encode("utf-8")
+        ipc_sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+        os._exit(0)
+    except BaseException as exc:
+        err_no = getattr(exc, "errno", None) or -1
+        err_msg = (
+            json.dumps(
+                {
+                    "ok": False,
+                    "errno": int(err_no),
+                    "error": f"{type(exc).__name__}:{exc}",
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+        try:
+            ipc_sock.sendall(err_msg)
+        except OSError:
+            pass
+        os._exit(1)
+    finally:
+        if tcp_sock is not None:
+            try:
+                tcp_sock.close()
+            except OSError:
+                pass
+        try:
+            ipc_sock.close()
+        except OSError:
+            pass
+
+
+def _dial_cage_netns_loopback(netns: str, port: int) -> tuple[socket.socket | None, str]:
+    global _active_short_subprocs
+    import array
+
+    parent_ipc, child_ipc = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    target_sock: socket.socket | None = None
+    try:
+        parent_ipc.settimeout(5.0)
+        dial_payload = json.dumps(
+            {
+                "netns": netns,
+                "port": int(port),
+                "ipc_fd": child_ipc.fileno(),
+            }
+        )
+        with _subproc_lock:
+            _active_short_subprocs += 1
+        try:
+            proc = subprocess.Popen(
+                [
+                    "/usr/bin/python3",
+                    "-S",
+                    "/usr/local/bin/gulugulu-engined",
+                    "--netns-loopback-dial",
+                    dial_payload,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(child_ipc.fileno(),),
+            )
+            child_ipc.close()
+            child_ipc = None  # type: ignore[assignment]
+
+            fds = array.array("i")
+            msg, ancdata, _flags, _addr = parent_ipc.recvmsg(
+                4096,
+                socket.CMSG_LEN(fds.itemsize),
+            )
+            proc.wait(timeout=3.0)
+        finally:
+            with _subproc_lock:
+                _active_short_subprocs -= 1
+
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                fds.frombytes(
+                    cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)]
+                )
+        if len(fds) >= 1 and fds[0] >= 0:
+            target_sock = socket.socket(fileno=int(fds[0]))
+            return target_sock, ""
+
+        raw_txt = (msg or b"").decode("utf-8", "replace").strip()
+        if raw_txt:
+            try:
+                parsed = json.loads(raw_txt.splitlines()[0])
+                return None, str(parsed.get("error") or "loopback_connect_failed")
+            except ValueError:
+                return None, raw_txt
+        return None, "loopback_connect_failed"
+    except Exception as exc:
+        if target_sock is not None:
+            try:
+                target_sock.close()
+            except OSError:
+                pass
+        return None, f"{type(exc).__name__}:{exc}"
+    finally:
+        if child_ipc is not None:
+            try:
+                child_ipc.close()
+            except OSError:
+                pass
+        try:
+            parent_ipc.close()
+        except OSError:
+            pass
+
+
+def serve_oauth_loopback_client(conn: socket.socket) -> None:
+    """
+    Handles an allowlisted Host -> Guest OAuth loopback callback stream over `AF_VSOCK:5003`:
+    1. Reads `{"cage_id": "<id>", "port": <1024..65535>}\\n`;
+    2. Verifies `<cage_id>` is active (and not frozen) and dials `127.0.0.1:<port>` strictly inside `<cage_id>`'s `netns`;
+    3. Replies `{"ok": true}\\n` and splices the HTTP callback request & response HTML bidirectionally.
+    """
+    target_sock: socket.socket | None = None
+
+    def _send_err(err: str) -> None:
+        try:
+            conn.settimeout(2.0)
+            conn.sendall((json.dumps({"ok": False, "error": err}) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+    try:
+        conn.settimeout(5.0)
+        buf = bytearray()
+        while b"\n" not in buf:
+            if len(buf) >= 8192:
+                _send_err("handshake_too_large")
+                return
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf.extend(chunk)
+
+        nl_idx = buf.index(b"\n")
+        raw_line = bytes(buf[:nl_idx]).decode("utf-8", "replace").strip()
+        rx_tail = bytes(buf[nl_idx + 1 :])
+
+        try:
+            req = json.loads(raw_line)
+            cage_id = validate_cage_id(str(req.get("cage_id") or ""))
+            port = int(req.get("port") or 0)
+        except Exception as exc:
+            _send_err(f"invalid_handshake:{exc}")
+            return
+
+        if not (1024 <= port <= 65535):
+            _send_err(f"disallowed_callback_port:{port}")
+            return
+
+        with _cage_lock:
+            active_rec = _cage_containers.get(cage_id)
+            if active_rec is not None and not _is_anchor_alive(active_rec):
+                _cage_containers.pop(cage_id, None)
+                active_rec = None
+            if active_rec is not None:
+                ev = read_cgroup_events(active_rec.cgroup_path)
+                if ev.get("frozen", 0) == 1:
+                    _send_err(f"cage_frozen:{cage_id}")
+                    return
+                netns = active_rec.netns
+            else:
+                netns = _cage_id_to_netns.get(cage_id, "")
+
+        if not netns or not os.path.exists(f"/var/run/netns/{netns}"):
+            _send_err(f"cage_netns_not_running:{cage_id}")
+            return
+
+        target_sock, dial_err = _dial_cage_netns_loopback(netns, port)
+        if target_sock is None:
+            _send_err(f"cage_loopback_dial_failed:{dial_err}")
+            return
+
+        conn.sendall(
+            (json.dumps({"ok": True, "cage_id": cage_id, "port": port}) + "\n").encode(
+                "utf-8"
+            )
+        )
+        conn.settimeout(None)
+        target_sock.settimeout(None)
+
+        if rx_tail:
+            target_sock.sendall(rx_tail)
+
+        done_evt = threading.Event()
+
+        def _pump(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    data = src.recv(32768)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                done_evt.set()
+
+        t = threading.Thread(target=_pump, args=(conn, target_sock), daemon=True)
+        t.start()
+        _pump(target_sock, conn)
+        t.join(timeout=5.0)
+        done_evt.wait(timeout=1.0)
+    finally:
+        if target_sock is not None:
+            try:
+                target_sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def bind_vsock_server(port: int = VSOCK_CONTROL_PORT) -> socket.socket:
     last_err: Exception | None = None
     for _ in range(100):
@@ -4312,6 +4880,11 @@ def main() -> None:
         run_cage_bootstrap_entrypoint(raw_payload)
         return
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "--netns-loopback-dial":
+        raw_payload = sys.argv[2] if len(sys.argv) >= 3 else sys.stdin.read()
+        run_netns_loopback_dial_entrypoint(raw_payload)
+        return
+
     try:
         threading.stack_size(524288)
     except (RuntimeError, ValueError):
@@ -4325,12 +4898,13 @@ def main() -> None:
 
     control_srv = bind_vsock_server(VSOCK_CONTROL_PORT)
     pty_srv = bind_vsock_server(VSOCK_PTY_PORT)
+    oauth_cb_srv = bind_vsock_server(VSOCK_OAUTH_CALLBACK_PORT)
     print(
-        f"[gulugulu-engined] headless daemon listening on AF_VSOCK control={VSOCK_CONTROL_PORT} pty={VSOCK_PTY_PORT} (uptime={read_uptime_s():.3f}s)",
+        f"[gulugulu-engined] headless daemon listening on AF_VSOCK control={VSOCK_CONTROL_PORT} pty={VSOCK_PTY_PORT} oauth_cb={VSOCK_OAUTH_CALLBACK_PORT} (uptime={read_uptime_s():.3f}s)",
         flush=True,
     )
 
-    listen_sockets = [control_srv, pty_srv]
+    listen_sockets = [control_srv, pty_srv, oauth_cb_srv]
     while True:
         try:
             readable, _, _ = select.select(listen_sockets, [], [])
@@ -4338,8 +4912,12 @@ def main() -> None:
                 conn, _addr = ready_srv.accept()
                 if ready_srv is control_srv:
                     threading.Thread(target=serve_client, args=(conn,), daemon=True).start()
-                else:
+                elif ready_srv is pty_srv:
                     threading.Thread(target=serve_pty_client, args=(conn,), daemon=True).start()
+                else:
+                    threading.Thread(
+                        target=serve_oauth_loopback_client, args=(conn,), daemon=True
+                    ).start()
         except InterruptedError:
             continue
         except Exception as exc:

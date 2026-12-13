@@ -102,6 +102,7 @@ declare global {
       listMountedSessionIds: () => string[];
       selectAllAndGetText: (sessionId: string) => string;
       clearTerminal: (sessionId: string) => boolean;
+      clickTextInViewport: (sessionId: string, needle: string) => Promise<boolean>;
     };
   }
 }
@@ -425,6 +426,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           scrollback: 5000,
           macOptionIsMeta: true,
           allowProposedApi: true,
+          linkHandler: {
+            activate: (_ev, uri) => {
+              openLinkRef.current(session.cageId, uri);
+            }
+          },
           theme: themeRef.current === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME
         });
 
@@ -618,6 +624,64 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             return false;
           }
           inst.term.clear();
+          return true;
+        },
+        clickTextInViewport: async (
+          sessionId: string,
+          needle: string
+        ): Promise<boolean> => {
+          const inst = instancesRef.current.get(sessionId);
+          if (!inst || !needle) {
+            return false;
+          }
+          const screenEl = inst.hostEl.querySelector('.xterm-screen') as HTMLElement | null;
+          if (!screenEl) {
+            return false;
+          }
+          const rect = screenEl.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) {
+            return false;
+          }
+
+          const buf = inst.term.buffer.active;
+          const ydisp = buf.viewportY;
+          let targetCol = -1;
+          let targetViewportRow = -1;
+          for (let vRow = inst.term.rows - 1; vRow >= 0; vRow--) {
+            const line = buf.getLine(ydisp + vRow);
+            if (!line) {
+              continue;
+            }
+            const txt = line.translateToString(false);
+            const idx = txt.indexOf(needle);
+            if (idx >= 0) {
+              targetCol = idx + Math.min(1, needle.length - 1);
+              targetViewportRow = vRow;
+              break;
+            }
+          }
+          if (targetCol < 0 || targetViewportRow < 0) {
+            return false;
+          }
+
+          const cellW = rect.width / Math.max(1, inst.term.cols);
+          const cellH = rect.height / Math.max(1, inst.term.rows);
+          const clientX = Math.round(rect.left + (targetCol + 0.5) * cellW);
+          const clientY = Math.round(rect.top + (targetViewportRow + 0.5) * cellH);
+          const evInit: MouseEventInit = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            clientX,
+            clientY,
+            button: 0,
+            buttons: 1
+          };
+
+          screenEl.dispatchEvent(new MouseEvent('mousemove', { ...evInit, buttons: 0 }));
+          await new Promise((r) => setTimeout(r, 35));
+          screenEl.dispatchEvent(new MouseEvent('mousedown', evInit));
+          screenEl.dispatchEvent(new MouseEvent('mouseup', { ...evInit, buttons: 0 }));
           return true;
         }
       };

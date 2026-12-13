@@ -1,0 +1,4 @@
+#!/bin/sh
+# Gulugulu Cage - Isolated Guest `xdg-open` wrapper routing OAuth & web URLs
+# strictly to the calling cage's own macOS host `WebContentsView`.
+exec /usr/local/bin/gulugulu-open-url "$@"

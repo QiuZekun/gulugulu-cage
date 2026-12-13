@@ -31,6 +31,8 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let dev_dri: Bool
     public let user_procs: Int
     public let pty_vsock_port: Int?
+    public let host_event_vsock_port: Int?
+    public let oauth_callback_vsock_port: Int?
     public let active_pty_sessions: Int?
     public let meminfo_kb: GuestMemInfoKB
 }
@@ -676,6 +678,8 @@ private final class VsockConnectionBox: @unchecked Sendable {
 public final class VsockControlClient {
     public static let defaultControlPort: UInt32 = 5000
     public static let defaultPtyPort: UInt32 = 5001
+    public static let defaultGuestEventPort: UInt32 = 5002
+    public static let defaultOAuthLoopbackPort: UInt32 = 5003
 
     private let port: UInt32
     private var persistentVMID: ObjectIdentifier?

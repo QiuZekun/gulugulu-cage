@@ -241,6 +241,22 @@ public struct CageKillSwitchResult: Sendable, Codable, Equatable {
     }
 }
 
+public struct CageOAuthCallbackGrant: Sendable, Codable, Equatable {
+    public let cageID: String
+    public let port: UInt16
+    public let ttlSeconds: Double
+    public let remainingHits: Int
+    public let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case cageID = "cage_id"
+        case port
+        case ttlSeconds = "ttl_seconds"
+        case remainingHits = "remaining_hits"
+        case expiresAt = "expires_at"
+    }
+}
+
 public struct CageGatewayMetrics: Sendable, Codable, Equatable {
     public let cageID: String
     public let localProxyHost: String
@@ -261,7 +277,11 @@ public struct CageGatewayMetrics: Sendable, Codable, Equatable {
     public let localHttpForwardRequests: Int
     public let rejectedLocalUdpAssociateRequests: Int
     public let udpDnsTranslatedQueries: Int
+    public let vsockDnsDomainUpgradedConnects: Int
+    public let reverseDnsCacheEntries: Int
     public let blockedNonDnsUdpFrames: Int
+    public let oauthLoopbackBridgedConnections: Int
+    public let rejectedLoopbackRequests: Int
     public let rejectedByKillSwitch: Int
     public let upstreamFailures: Int
 }
@@ -272,6 +292,7 @@ public enum CageProxyError: Error, LocalizedError {
     case unsupportedProxyScheme(String)
     case missingSocketDevice
     case unknownCage(String)
+    case invalidOAuthCallbackPort(UInt16)
     case vsockPortConflict(UInt32, existingCageID: String)
     case localListenerFailed(String)
     case upstreamConnectFailed(String)
@@ -295,6 +316,8 @@ public enum CageProxyError: Error, LocalizedError {
             return "VZVirtioSocketDevice is not attached to VZVirtualMachine"
         case .unknownCage(let id):
             return "Cage '\(id)' is not registered in CageProxyMultiplexer"
+        case .invalidOAuthCallbackPort(let port):
+            return "Invalid OAuth loopback callback port \(port) (must be in 1024...65535)"
         case .vsockPortConflict(let port, let existing):
             return "AF_VSOCK port \(port) is already bound to cage '\(existing)'"
         case .localListenerFailed(let msg):
@@ -686,6 +709,7 @@ private final class SharedSessionHandle: @unchecked Sendable {
     private let fdLock = NSLock()
     private var clientFD: Int32
     private var upstreamFD: Int32 = -1
+    private var upstreamVsockBox: ActiveVsockBox?
     private var dnsFDs: [UInt64: Int32] = [:]
     private var severedFlag: Bool = false
 
@@ -721,13 +745,14 @@ private final class SharedSessionHandle: @unchecked Sendable {
         return upstreamFD
     }
 
-    func attachUpstreamFD(_ fd: Int32) -> Bool {
+    func attachUpstreamFD(_ fd: Int32, vsockBox: ActiveVsockBox? = nil) -> Bool {
         fdLock.lock()
         defer { fdLock.unlock() }
         if severedFlag || clientFD < 0 {
             return false
         }
         upstreamFD = fd
+        upstreamVsockBox = vsockBox
         return true
     }
 
@@ -735,11 +760,14 @@ private final class SharedSessionHandle: @unchecked Sendable {
         fdLock.lock()
         let fd = upstreamFD
         upstreamFD = -1
+        let upBox = upstreamVsockBox
+        upstreamVsockBox = nil
         if fd >= 0 {
             beforeClose(fd)
             Darwin.close(fd)
         }
         fdLock.unlock()
+        upBox?.connection.close()
     }
 
     func attachDNSFD(_ fd: Int32, queryID: UInt64) -> Bool {
@@ -805,9 +833,11 @@ private final class SharedSessionHandle: @unchecked Sendable {
         for dfd in dfds where dfd >= 0 {
             _ = Darwin.shutdown(dfd, SHUT_RDWR)
         }
+        let upBox = upstreamVsockBox
         fdLock.unlock()
 
         vsockBox?.connection.close()
+        upBox?.connection.close()
     }
 
     /// Invoked on the owning `KqueueProxyShard` thread to atomically unregister and close all FDs.
@@ -817,6 +847,8 @@ private final class SharedSessionHandle: @unchecked Sendable {
         clientFD = -1
         let ufd = upstreamFD
         upstreamFD = -1
+        let upBox = upstreamVsockBox
+        upstreamVsockBox = nil
         let dfds = Array(dnsFDs.values)
         dnsFDs.removeAll()
 
@@ -835,6 +867,7 @@ private final class SharedSessionHandle: @unchecked Sendable {
         fdLock.unlock()
 
         vsockBox?.connection.close()
+        upBox?.connection.close()
     }
 }
 
@@ -861,6 +894,9 @@ private enum CageProxyWire {
     static let http400Response = Array(
         "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8
     )
+    static let http403Response = Array(
+        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8
+    )
     static let http502Response = Array(
         "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".utf8
     )
@@ -871,7 +907,70 @@ private enum CageProxyWire {
     static let socks5NoAcceptableAuth: [UInt8] = [0x05, 0xFF]
     static let socks5ReplySucceeded: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
     static let socks5ReplyGeneralFailure: [UInt8] = [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    static let socks5ReplyConnectionNotAllowed: [UInt8] = [0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    static let socks5ReplyConnectionRefused: [UInt8] = [0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
     static let socks5ReplyCommandNotSupported: [UInt8] = [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+
+    private static func normalizeTargetHost(_ rawHost: String) -> String {
+        var h = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
+            h = String(h.dropFirst().dropLast())
+        }
+        while h.hasSuffix(".") {
+            h = String(h.dropLast())
+        }
+        return h
+    }
+
+    /// Matches ANY loopback or unspecified destination (`localhost`, `*.localhost`, `127.0.0.0/8`,
+    /// `0.0.0.0`, `::1`, `::`, `::ffff:127.0.0.0/104`) so loopback addresses are NEVER forwarded
+    /// to an upstream proxy or resolved remotely.
+    static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let h = normalizeTargetHost(rawHost)
+        guard !h.isEmpty else { return false }
+        if h == "localhost" || h.hasSuffix(".localhost") {
+            return true
+        }
+        var addr4 = in_addr()
+        if h.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            if ip == 0 || (ip >> 24) == 127 {
+                return true
+            }
+            return false
+        }
+        var addr6 = in6_addr()
+        if h.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            let b = withUnsafeBytes(of: &addr6) { Array($0) }
+            guard b.count == 16 else { return false }
+            let first15Zero = b[0..<15].allSatisfy { $0 == 0 }
+            if first15Zero && (b[15] == 0 || b[15] == 1) {
+                return true
+            }
+            // IPv4-mapped IPv6 ::ffff:127.x.x.x or ::ffff:0.0.0.0
+            let isV4Mapped = b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF
+            if isV4Mapped && (b[12] == 127 || b[12..<16].allSatisfy({ $0 == 0 })) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Strict OAuth 2.0 loopback redirect target (`localhost`, `127.0.0.1`, or `::1`).
+    static func isAllowedOAuthLoopbackHost(_ rawHost: String) -> Bool {
+        let h = normalizeTargetHost(rawHost)
+        if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+            return true
+        }
+        var addr6 = in6_addr()
+        if h.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            let b = withUnsafeBytes(of: &addr6) { Array($0) }
+            if b.count == 16 && b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                return true
+            }
+        }
+        return false
+    }
 
     /// Parses a SOCKS5 request (`VER CMD RSV ATYP ADDR PORT`) or reply (`VER REP RSV ATYP ADDR PORT`) from `buf`.
     static func parseSocks5Packet(_ buf: ByteQueue) -> Socks5PacketParseResult {
@@ -1253,6 +1352,221 @@ private enum CageProxyWire {
         }
         return reply
     }
+
+    struct DNSResolvedIPv4Mapping: Sendable {
+        let ipv4: String
+        let domain: String
+        let ttlSeconds: Int
+    }
+
+    /// Bounds-safe, compression-loop-proof RFC 1035 DNS response parser extracting `(IPv4 -> QNAME, clampedTTL)`
+    /// mappings from `TYPE=A (1)` / `CLASS=IN (1)` / `RDLENGTH=4` answers so subsequent Guest `tun0` IPv4
+    /// connections can be upgraded back to `ATYP=0x03 DOMAINNAME` when dialing commercial residential proxies.
+    static func extractResolvedIPv4DomainMappings(from packet: [UInt8]) -> [DNSResolvedIPv4Mapping] {
+        guard packet.count >= 12 else { return [] }
+        // Must be QR=1 (response) with RCODE=0 (NOERROR)
+        guard (packet[2] & 0x80) != 0, (packet[3] & 0x0F) == 0 else {
+            return []
+        }
+
+        let qdCount = (Int(packet[4]) << 8) | Int(packet[5])
+        let anCount = (Int(packet[6]) << 8) | Int(packet[7])
+        guard (1...16).contains(qdCount), (1...128).contains(anCount) else {
+            return []
+        }
+
+        var offset = 12
+        var primaryQuestionDomain: String?
+
+        for qIdx in 0..<qdCount {
+            guard let (qName, afterName) = decodeDNSName(in: packet, startOffset: offset),
+                  afterName + 4 <= packet.count
+            else {
+                return []
+            }
+            if qIdx == 0, isValidCacheableDomain(qName) {
+                primaryQuestionDomain = qName
+            }
+            offset = afterName + 4
+        }
+
+        var results: [DNSResolvedIPv4Mapping] = []
+        for _ in 0..<anCount {
+            guard let (rrName, afterName) = decodeDNSName(in: packet, startOffset: offset),
+                  afterName + 10 <= packet.count
+            else {
+                break
+            }
+
+            let rtype = (UInt16(packet[afterName]) << 8) | UInt16(packet[afterName + 1])
+            let rclass = ((UInt16(packet[afterName + 2]) << 8) | UInt16(packet[afterName + 3])) & 0x7FFF
+            let rawTTL = (UInt32(packet[afterName + 4]) << 24)
+                | (UInt32(packet[afterName + 5]) << 16)
+                | (UInt32(packet[afterName + 6]) << 8)
+                | UInt32(packet[afterName + 7])
+            let rdLength = (Int(packet[afterName + 8]) << 8) | Int(packet[afterName + 9])
+            let rdataStart = afterName + 10
+            guard rdataStart + rdLength <= packet.count else {
+                break
+            }
+            offset = rdataStart + rdLength
+
+            if rtype == 1 && rclass == 1 && rdLength == 4 {
+                let o0 = packet[rdataStart]
+                let o1 = packet[rdataStart + 1]
+                let o2 = packet[rdataStart + 2]
+                let o3 = packet[rdataStart + 3]
+                guard isCacheableRoutableIPv4(o0, o1, o2, o3) else {
+                    continue
+                }
+                let domainCandidate = primaryQuestionDomain ?? (isValidCacheableDomain(rrName) ? rrName : nil)
+                guard let validDomain = domainCandidate else {
+                    continue
+                }
+                let clampedTTL = Int(min(600, max(60, rawTTL)))
+                results.append(
+                    DNSResolvedIPv4Mapping(
+                        ipv4: "\(o0).\(o1).\(o2).\(o3)",
+                        domain: validDomain,
+                        ttlSeconds: clampedTTL
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    private static func decodeDNSName(
+        in packet: [UInt8],
+        startOffset: Int
+    ) -> (name: String, nextOffset: Int)? {
+        guard startOffset >= 0, startOffset < packet.count else { return nil }
+        var cur = startOffset
+        var nextOffsetAfterName = -1
+        var jumped = false
+        var pointerJumps = 0
+        let maxPointerJumps = 16
+        var labelCount = 0
+        let maxLabels = 128
+        var asciiOut: [UInt8] = []
+        asciiOut.reserveCapacity(64)
+
+        while true {
+            guard cur < packet.count else { return nil }
+            let lenByte = packet[cur]
+
+            if lenByte == 0 {
+                if !jumped {
+                    nextOffsetAfterName = cur + 1
+                }
+                break
+            }
+
+            let topBits = lenByte & 0xC0
+            if topBits == 0xC0 {
+                guard cur + 1 < packet.count, pointerJumps < maxPointerJumps else {
+                    return nil
+                }
+                let ptr = (Int(lenByte & 0x3F) << 8) | Int(packet[cur + 1])
+                guard ptr < packet.count, ptr != cur else {
+                    return nil
+                }
+                if !jumped {
+                    nextOffsetAfterName = cur + 2
+                    jumped = true
+                }
+                pointerJumps += 1
+                cur = ptr
+                continue
+            } else if topBits != 0 {
+                // Reject reserved/extended DNS label encodings (0x40 / 0x80)
+                return nil
+            }
+
+            let labelLen = Int(lenByte)
+            guard (1...63).contains(labelLen),
+                  cur + 1 + labelLen <= packet.count,
+                  labelCount < maxLabels
+            else {
+                return nil
+            }
+
+            if !asciiOut.isEmpty {
+                asciiOut.append(0x2E) // '.'
+            }
+            for i in 0..<labelLen {
+                var ch = packet[cur + 1 + i]
+                if ch >= 0x41 && ch <= 0x5A {
+                    ch &+= 32 // ASCII lowercase
+                }
+                let isAllowed = (ch >= 0x61 && ch <= 0x7A)
+                    || (ch >= 0x30 && ch <= 0x39)
+                    || ch == 0x2D
+                    || ch == 0x5F
+                guard isAllowed else {
+                    return nil
+                }
+                asciiOut.append(ch)
+            }
+
+            guard asciiOut.count <= 253 else {
+                return nil
+            }
+            labelCount += 1
+            cur += 1 + labelLen
+        }
+
+        guard nextOffsetAfterName >= 0,
+              let decoded = String(bytes: asciiOut, encoding: .utf8)
+        else {
+            return nil
+        }
+        return (decoded, nextOffsetAfterName)
+    }
+
+    private static func isValidCacheableDomain(_ domain: String) -> Bool {
+        guard !domain.isEmpty, domain.count <= 253, domain.contains(".") else {
+            return false
+        }
+        if domain == "localhost" || domain.hasSuffix(".localhost") {
+            return false
+        }
+        var addr4 = in_addr()
+        if domain.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            return false
+        }
+        var addr6 = in6_addr()
+        if domain.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            return false
+        }
+        return true
+    }
+
+    private static func isCacheableRoutableIPv4(
+        _ o0: UInt8,
+        _ o1: UInt8,
+        _ o2: UInt8,
+        _ o3: UInt8
+    ) -> Bool {
+        _ = (o2, o3)
+        if o0 == 0 || o0 == 127 || o0 == 10 || o0 >= 224 {
+            return false
+        }
+        if o0 == 172 && (16...31).contains(o1) {
+            return false
+        }
+        if o0 == 192 && o1 == 168 {
+            return false
+        }
+        if o0 == 169 && o1 == 254 {
+            return false
+        }
+        if o0 == 100 && (64...127).contains(o1) {
+            return false
+        }
+        return true
+    }
 }
 
 // MARK: - Native Non-Blocking Sharded `kqueue` Event Loop Engine
@@ -1361,7 +1675,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
     private static let scratchBufferBytes: Int = 65536
     private static let spliceHighWaterBytes: Int = 131072
     private static let maxReadsPerEventTurn: Int = 4
-    private static let handshakeTimeoutSeconds: Int = 8
+    private static let handshakeTimeoutSeconds: Int = 20
     private static let halfCloseTimeoutSeconds: Int = 30
     private static let maxConcurrentDNSPerSession: Int = 64
 
@@ -1372,6 +1686,14 @@ private final class KqueueProxyShard: @unchecked Sendable {
         case severSessions([UInt64])
         case upstreamDNSResolved(sessionID: UInt64, addresses: [ResolvedSockAddr])
         case subDNSUpstreamResolved(sessionID: UInt64, queryID: UInt64, addresses: [ResolvedSockAddr])
+        case guestLoopbackConnected(
+            sessionID: UInt64,
+            vsockFD: Int32,
+            box: ActiveVsockBox?,
+            cageID: String,
+            port: UInt16,
+            failed: Bool
+        )
     }
 
     private enum FDOwner {
@@ -1399,6 +1721,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
         case socks5Greeting
         case socks5Request
         case localHTTPHeaders
+        case dialingGuestLoopback
+        case guestLoopbackHandshake
         case resolvingUpstream
         case connectingUpstream
         case upstreamSocks5Greeting
@@ -1770,6 +2094,32 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     }
                     sub.candidateAddrs = addresses
                     tryConnectNextDNSSubAddr(session: sess, sub: sub)
+
+                case .guestLoopbackConnected(let sessionID, let vsockFD, let box, let cageID, let port, let failed):
+                    guard let sess = sessions[sessionID], sess.phase == .dialingGuestLoopback else {
+                        if vsockFD >= 0 { Darwin.close(vsockFD) }
+                        box?.connection.close()
+                        continue
+                    }
+                    if sess.handle.isSevered || (sess.gateway?.isKillSwitchEngaged() ?? true) {
+                        if vsockFD >= 0 { Darwin.close(vsockFD) }
+                        box?.connection.close()
+                        closeSession(sess)
+                        continue
+                    }
+                    if failed || vsockFD < 0 || box == nil {
+                        if vsockFD >= 0 { Darwin.close(vsockFD) }
+                        box?.connection.close()
+                        failGuestLoopbackDial(session: sess)
+                        continue
+                    }
+                    onGuestLoopbackVsockConnected(
+                        session: sess,
+                        vsockFD: vsockFD,
+                        box: box!,
+                        cageID: cageID,
+                        port: port
+                    )
                 }
             }
         }
@@ -1983,7 +2333,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 handleHevFwdUDPReadable(session: session)
             }
 
-        case .resolvingUpstream, .connectingUpstream,
+        case .dialingGuestLoopback, .guestLoopbackHandshake,
+             .resolvingUpstream, .connectingUpstream,
              .upstreamSocks5Greeting, .upstreamSocks5Auth, .upstreamSocks5Connect, .upstreamHTTPConnect:
             // Flush any pending SOCKS5 greeting reply (`[0x05, 0x00]`) while dialing upstream
             if ev.filter == Int16(EVFILT_WRITE) {
@@ -2117,6 +2468,31 @@ private final class KqueueProxyShard: @unchecked Sendable {
                             return
                         }
 
+                        // Step 2.5 Security Redline: NEVER send loopback (`localhost` / `127.0.0.0/8` / `::1`)
+                        // to the remote upstream proxy or to macOS host loopback. Only ports explicitly
+                        // registered in THIS cage's short-TTL OAuth callback allowlist are bridged over
+                        // `AF_VSOCK:5003` into THIS cage's own Linux `netns` `127.0.0.1:<port>`.
+                        if CageProxyWire.isLoopbackHost(parsedHost) {
+                            let leftover = session.clientInBuf.takeAllBytes()
+                            if CageProxyWire.isAllowedOAuthLoopbackHost(parsedHost),
+                               gateway.authorizeOAuthLoopbackCallback(port: parsedPort) {
+                                beginGuestLoopbackDial(
+                                    session: session,
+                                    targetHost: parsedHost,
+                                    targetPort: parsedPort,
+                                    replyMode: .socks5Connect,
+                                    initialUpstreamPayload: leftover
+                                )
+                            } else {
+                                gateway.recordRejectedLoopbackRequest()
+                                sendClientErrorAndClose(
+                                    session: session,
+                                    bytes: CageProxyWire.socks5ReplyConnectionNotAllowed
+                                )
+                            }
+                            return
+                        }
+
                         let activeBinding = gateway.recordLocalSocks5Connect()
                         var dstHost = parsedHost
                         var dstPort = parsedPort
@@ -2139,10 +2515,21 @@ private final class KqueueProxyShard: @unchecked Sendable {
                         // Guest AF_VSOCK entrance
                         switch cmd {
                         case 0x01:
-                            let activeBinding = gateway.recordVsockTCPConnect()
-                            var dstHost = parsedHost
+                            if CageProxyWire.isLoopbackHost(parsedHost) {
+                                gateway.recordRejectedLoopbackRequest()
+                                sendClientErrorAndClose(
+                                    session: session,
+                                    bytes: CageProxyWire.socks5ReplyConnectionNotAllowed
+                                )
+                                return
+                            }
+                            let (activeBinding, upgradedHost) = gateway.recordVsockTCPConnectAndResolveDomain(
+                                requestedHost: parsedHost,
+                                requestedPort: parsedPort
+                            )
+                            var dstHost = upgradedHost
                             var dstPort = parsedPort
-                            if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
+                            if parsedHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
                                 dstHost = activeBinding.remoteDNSHost
                                 dstPort = activeBinding.remoteDNSPort
                             }
@@ -2185,6 +2572,41 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     }
                     guard !gateway.isKillSwitchEngaged() else {
                         closeSession(session)
+                        return
+                    }
+
+                    if CageProxyWire.isLoopbackHost(parsed.targetHost) {
+                        guard CageProxyWire.isAllowedOAuthLoopbackHost(parsed.targetHost),
+                              gateway.authorizeOAuthLoopbackCallback(port: parsed.targetPort)
+                        else {
+                            gateway.recordRejectedLoopbackRequest()
+                            sendClientErrorAndClose(session: session, bytes: CageProxyWire.http403Response)
+                            return
+                        }
+
+                        if parsed.method.uppercased() == "CONNECT" {
+                            beginGuestLoopbackDial(
+                                session: session,
+                                targetHost: parsed.targetHost,
+                                targetPort: parsed.targetPort,
+                                replyMode: .httpConnect,
+                                initialUpstreamPayload: parsed.leftoverBody
+                            )
+                        } else {
+                            var outbound = CageProxyWire.serializeForwardedHTTPHeader(
+                                parsed: parsed,
+                                useAbsoluteProxyURI: false,
+                                upstreamProxyAuth: nil
+                            )
+                            outbound.append(contentsOf: parsed.leftoverBody)
+                            beginGuestLoopbackDial(
+                                session: session,
+                                targetHost: parsed.targetHost,
+                                targetPort: parsed.targetPort,
+                                replyMode: .noneHttpForward,
+                                initialUpstreamPayload: outbound
+                            )
+                        }
                         return
                     }
 
@@ -2290,6 +2712,155 @@ private final class KqueueProxyShard: @unchecked Sendable {
         session.phase = .flushingClientErrorAndClose
         session.deadline = ContinuousClock.now.advanced(by: .seconds(3))
         setFDFilter(fd: cfd, isRead: false, enabled: true)
+    }
+
+    // MARK: - Step 2.5: Strictly Scoped Per-Cage Loopback OAuth Callback Bridge (`AF_VSOCK:5003`)
+
+    private func beginGuestLoopbackDial(
+        session: SessionContext,
+        targetHost: String,
+        targetPort: UInt16,
+        replyMode: ClientReplyMode,
+        initialUpstreamPayload: [UInt8]
+    ) {
+        guard let gateway = session.gateway else {
+            closeSession(session)
+            return
+        }
+        let cfd = session.handle.currentClientFD
+        setFDFilter(fd: cfd, isRead: true, enabled: false)
+
+        session.targetHost = targetHost
+        session.targetPort = targetPort
+        session.replyMode = replyMode
+        session.initialUpstreamPayload = initialUpstreamPayload
+        session.phase = .dialingGuestLoopback
+        session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
+
+        let sid = session.handle.sessionID
+        let cageID = gateway.currentBinding().cageID
+        gateway.dialGuestOAuthLoopback { [weak self] vsockFD, box in
+            self?.enqueue(
+                .guestLoopbackConnected(
+                    sessionID: sid,
+                    vsockFD: vsockFD,
+                    box: box,
+                    cageID: cageID,
+                    port: targetPort,
+                    failed: vsockFD < 0 || box == nil
+                )
+            )
+        }
+    }
+
+    private func failGuestLoopbackDial(session: SessionContext) {
+        session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
+        guard let gateway = session.gateway else {
+            closeSession(session)
+            return
+        }
+        if gateway.isKillSwitchEngaged() || session.handle.isSevered {
+            closeSession(session)
+            return
+        }
+        switch session.replyMode {
+        case .socks5Connect:
+            sendClientErrorAndClose(session: session, bytes: CageProxyWire.socks5ReplyConnectionRefused)
+        case .httpConnect, .noneHttpForward:
+            sendClientErrorAndClose(session: session, bytes: CageProxyWire.http502Response)
+        }
+    }
+
+    private func onGuestLoopbackVsockConnected(
+        session: SessionContext,
+        vsockFD: Int32,
+        box: ActiveVsockBox,
+        cageID: String,
+        port: UInt16
+    ) {
+        if session.handle.isSevered || (session.gateway?.isKillSwitchEngaged() ?? true) {
+            Darwin.close(vsockFD)
+            box.connection.close()
+            closeSession(session)
+            return
+        }
+
+        configureNonBlockingSocket(vsockFD, isTCP: false)
+        guard session.handle.attachUpstreamFD(vsockFD, vsockBox: box) else {
+            Darwin.close(vsockFD)
+            box.connection.close()
+            closeSession(session)
+            return
+        }
+
+        session.upstreamInBuf.clearAndRelease()
+        session.aToBBuf.clearAndRelease()
+        session.phase = .guestLoopbackHandshake
+        session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
+
+        let handshakeObj: [String: Any] = [
+            "cage_id": cageID,
+            "port": Int(port)
+        ]
+        let reqData = (try? JSONSerialization.data(withJSONObject: handshakeObj, options: []))
+            ?? Data("{\"cage_id\":\"\(cageID)\",\"port\":\(port)}".utf8)
+        var lineBytes = Array(reqData)
+        lineBytes.append(0x0A)
+
+        fdOwners[vsockFD] = .sessionUpstream(session.handle.sessionID)
+        session.aToBBuf.append(lineBytes)
+        if !flushWriteQueue(&session.aToBBuf, to: vsockFD) {
+            failGuestLoopbackDial(session: session)
+            return
+        }
+        setFDFilter(fd: vsockFD, isRead: true, enabled: true)
+        setFDFilter(fd: vsockFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+    }
+
+    private func handleGuestLoopbackHandshakeRead(session: SessionContext, vsockFD: Int32) {
+        var sawEOF = false
+        while session.upstreamInBuf.count < 16384 {
+            let maxRead = min(scratchBuffer.count, 16384 - session.upstreamInBuf.count)
+            let n = scratchBuffer.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(vsockFD, rawBuf.baseAddress!, maxRead)
+            }
+            if n > 0 {
+                scratchBuffer.withUnsafeBufferPointer { ptr in
+                    session.upstreamInBuf.append(ptr.baseAddress!, count: n)
+                }
+            } else if n == 0 {
+                sawEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                failGuestLoopbackDial(session: session)
+                return
+            }
+        }
+
+        var newlineOffset: Int?
+        for idx in 0..<session.upstreamInBuf.count where session.upstreamInBuf[idx] == 0x0A {
+            newlineOffset = idx
+            break
+        }
+
+        if let nl = newlineOffset {
+            let allBytes = session.upstreamInBuf.takeAllBytes()
+            let lineData = Data(allBytes[0..<nl])
+            let leftover = (nl + 1 < allBytes.count) ? Array(allBytes[(nl + 1)..<allBytes.count]) : []
+            guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                  (obj["ok"] as? Bool) == true
+            else {
+                failGuestLoopbackDial(session: session)
+                return
+            }
+            session.gateway?.markOAuthLoopbackCallbackDelivered(port: session.targetPort)
+            transitionToSplicing(session: session, earlyUpstreamBytes: leftover)
+        } else if sawEOF || session.upstreamInBuf.count >= 16384 {
+            failGuestLoopbackDial(session: session)
+        }
     }
 
     // MARK: - Non-Blocking Upstream Proxy Dial & Handshake (Zero Direct Fallback)
@@ -2429,6 +3000,18 @@ private final class KqueueProxyShard: @unchecked Sendable {
         }
 
         switch session.phase {
+        case .guestLoopbackHandshake:
+            if ev.filter == Int16(EVFILT_WRITE) {
+                if !flushWriteQueue(&session.aToBBuf, to: ufd) {
+                    failGuestLoopbackDial(session: session)
+                    return
+                }
+                setFDFilter(fd: ufd, isRead: false, enabled: !session.aToBBuf.isEmpty)
+            }
+            if ev.filter == Int16(EVFILT_READ) {
+                handleGuestLoopbackHandshakeRead(session: session, vsockFD: ufd)
+            }
+
         case .connectingUpstream:
             if Self.verifyNonBlockingConnectSucceeded(ufd, ev: ev) {
                 onUpstreamTCPConnected(session: session, upstreamFD: ufd)
@@ -3073,6 +3656,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
 
         if let gateway = session.gateway, !gateway.isKillSwitchEngaged(), !session.handle.isSevered {
             if let dnsReply {
+                gateway.recordDNSResolvedMappings(from: dnsReply)
                 let frame = CageProxyWire.encodeHevUDPFrame(rawAddr: sub.rawAddr, payload: dnsReply)
                 queueAndFlushToClient(session: session, bytes: frame)
             } else {
@@ -3412,6 +3996,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
 
         for sess in timedOutSessions {
             switch sess.phase {
+            case .dialingGuestLoopback, .guestLoopbackHandshake:
+                failGuestLoopbackDial(session: sess)
             case .resolvingUpstream, .connectingUpstream,
                  .upstreamSocks5Greeting, .upstreamSocks5Auth, .upstreamSocks5Connect, .upstreamHTTPConnect:
                 failUpstreamDial(session: sess)
@@ -3437,15 +4023,36 @@ private final class KqueueProxyShard: @unchecked Sendable {
 ///    all active local TCP proxy sockets AND all active `vsock` + upstream sockets via `SO_LINGER` + `shutdown(SHUT_RDWR)`
 ///    and immediately removes them from the non-blocking `kqueue` shards in `< 10ms`.
 private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    private static let maxReverseDNSEntries: Int = 2048
+
+    private struct InternalOAuthGrant {
+        let port: UInt16
+        var expiresAtMonotonic: ContinuousClock.Instant
+        var expiresAtWall: Date
+        let initialTTLSeconds: Double
+        var remainingHits: Int
+        var deliveredCount: Int
+    }
+
+    private struct ReverseDNSCacheEntry {
+        var domain: String
+        var expiresAt: ContinuousClock.Instant
+        var lastTouchSeq: UInt64
+    }
+
     private let lock = NSLock()
     private var binding: CageProxyBinding
     private var activeListenerID: UInt64 = 0
     private var localBoundPort: UInt16 = 0
     private var localListenerRunning: Bool = false
     private var vsockAttachedFlag: Bool = false
+    private weak var socketDeviceRef: VZVirtioSocketDevice?
     private var killSwitchEngaged: Bool = false
 
     private var activeSessions: [UInt64: SharedSessionHandle] = [:]
+    private var oauthCallbackGrants: [UInt16: InternalOAuthGrant] = [:]
+    private var reverseDNSCache: [String: ReverseDNSCacheEntry] = [:]
+    private var reverseDNSTouchSeq: UInt64 = 1
 
     private var localAcceptedConnections: Int = 0
     private var vsockAcceptedConnections: Int = 0
@@ -3455,7 +4062,10 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     private var localHttpForwardRequests: Int = 0
     private var rejectedLocalUdpAssociateRequests: Int = 0
     private var udpDnsTranslatedQueries: Int = 0
+    private var vsockDnsDomainUpgradedConnects: Int = 0
     private var blockedNonDnsUdpFrames: Int = 0
+    private var oauthLoopbackBridgedConnections: Int = 0
+    private var rejectedLoopbackRequests: Int = 0
     private var rejectedByKillSwitch: Int = 0
     private var upstreamFailures: Int = 0
 
@@ -3486,11 +4096,14 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return binding
     }
 
-    func setVsockAttached(_ attached: Bool) {
+    func setVsockAttached(_ attached: Bool, socketDevice: VZVirtioSocketDevice? = nil) {
         var vsockToSever: [SharedSessionHandle] = []
         lock.lock()
         vsockAttachedFlag = attached
+        socketDeviceRef = attached ? socketDevice : nil
         if !attached {
+            oauthCallbackGrants.removeAll()
+            reverseDNSCache.removeAll()
             for (sid, handle) in activeSessions where handle.channel == .vsock {
                 vsockToSever.append(handle)
                 activeSessions.removeValue(forKey: sid)
@@ -3499,6 +4112,155 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         lock.unlock()
 
         Self.severHandles(vsockToSever)
+    }
+
+    func registerOAuthLoopbackCallback(
+        port: UInt16,
+        ttlSeconds: Double = 180.0,
+        maxHits: Int = 16
+    ) throws -> CageOAuthCallbackGrant {
+        guard (1024...65535).contains(port) else {
+            throw CageProxyError.invalidOAuthCallbackPort(port)
+        }
+        let clampedTTL = min(600.0, max(5.0, ttlSeconds))
+        let clampedHits = min(64, max(1, maxHits))
+        let nowMono = ContinuousClock.now
+        let expiresMono = nowMono.advanced(by: .milliseconds(Int64(clampedTTL * 1000.0)))
+        let expiresWall = Date().addingTimeInterval(clampedTTL)
+        let iso = ISO8601DateFormatter().string(from: expiresWall)
+
+        lock.lock()
+        let cageID = binding.cageID
+        oauthCallbackGrants[port] = InternalOAuthGrant(
+            port: port,
+            expiresAtMonotonic: expiresMono,
+            expiresAtWall: expiresWall,
+            initialTTLSeconds: clampedTTL,
+            remainingHits: clampedHits,
+            deliveredCount: 0
+        )
+        lock.unlock()
+
+        return CageOAuthCallbackGrant(
+            cageID: cageID,
+            port: port,
+            ttlSeconds: clampedTTL,
+            remainingHits: clampedHits,
+            expiresAt: iso
+        )
+    }
+
+    func revokeOAuthLoopbackCallbacks(port: UInt16? = nil) {
+        lock.lock()
+        if let port {
+            oauthCallbackGrants.removeValue(forKey: port)
+        } else {
+            oauthCallbackGrants.removeAll()
+        }
+        lock.unlock()
+    }
+
+    func activeOAuthLoopbackCallbacks() -> [CageOAuthCallbackGrant] {
+        let nowMono = ContinuousClock.now
+        let fmt = ISO8601DateFormatter()
+        lock.lock()
+        defer { lock.unlock() }
+        var valid: [CageOAuthCallbackGrant] = []
+        var expiredPorts: [UInt16] = []
+        for (port, grant) in oauthCallbackGrants {
+            if grant.expiresAtMonotonic <= nowMono || grant.remainingHits <= 0 {
+                expiredPorts.append(port)
+                continue
+            }
+            valid.append(
+                CageOAuthCallbackGrant(
+                    cageID: binding.cageID,
+                    port: port,
+                    ttlSeconds: grant.initialTTLSeconds,
+                    remainingHits: grant.remainingHits,
+                    expiresAt: fmt.string(from: grant.expiresAtWall)
+                )
+            )
+        }
+        for p in expiredPorts {
+            oauthCallbackGrants.removeValue(forKey: p)
+        }
+        return valid.sorted { $0.port < $1.port }
+    }
+
+    fileprivate func authorizeOAuthLoopbackCallback(port: UInt16) -> Bool {
+        guard (1024...65535).contains(port) else { return false }
+        let nowMono = ContinuousClock.now
+        lock.lock()
+        defer { lock.unlock() }
+        guard !killSwitchEngaged, vsockAttachedFlag, socketDeviceRef != nil else {
+            return false
+        }
+        guard var grant = oauthCallbackGrants[port] else {
+            return false
+        }
+        if grant.expiresAtMonotonic <= nowMono || grant.remainingHits <= 0 {
+            oauthCallbackGrants.removeValue(forKey: port)
+            return false
+        }
+        grant.remainingHits -= 1
+        oauthLoopbackBridgedConnections += 1
+        if grant.remainingHits <= 0 {
+            oauthCallbackGrants.removeValue(forKey: port)
+        } else {
+            oauthCallbackGrants[port] = grant
+        }
+        return true
+    }
+
+    fileprivate func markOAuthLoopbackCallbackDelivered(port: UInt16) {
+        let graceMono = ContinuousClock.now.advanced(by: .seconds(15))
+        let graceWall = Date().addingTimeInterval(15.0)
+        lock.lock()
+        if var grant = oauthCallbackGrants[port] {
+            grant.deliveredCount += 1
+            if grant.expiresAtMonotonic > graceMono {
+                grant.expiresAtMonotonic = graceMono
+                grant.expiresAtWall = graceWall
+            }
+            oauthCallbackGrants[port] = grant
+        }
+        lock.unlock()
+    }
+
+    fileprivate func dialGuestOAuthLoopback(
+        completion: @escaping @Sendable (Int32, ActiveVsockBox?) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                completion(-1, nil)
+                return
+            }
+            self.lock.lock()
+            let device = self.socketDeviceRef
+            let ks = self.killSwitchEngaged
+            self.lock.unlock()
+
+            guard !ks, let device else {
+                completion(-1, nil)
+                return
+            }
+
+            device.connect(toPort: VsockControlClient.defaultOAuthLoopbackPort) { result in
+                switch result {
+                case .success(let conn):
+                    let dupFD = Darwin.dup(conn.fileDescriptor)
+                    guard dupFD >= 0 else {
+                        conn.close()
+                        completion(-1, nil)
+                        return
+                    }
+                    completion(dupFD, ActiveVsockBox(conn))
+                case .failure:
+                    completion(-1, nil)
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -3595,6 +4357,9 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     func shutdownGateway() {
         _ = setKillSwitch(engaged: true)
         stopLocalListener()
+        lock.lock()
+        reverseDNSCache.removeAll()
+        lock.unlock()
     }
 
     func updateBinding(
@@ -3617,9 +4382,12 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         if let netns, !netns.isEmpty {
             binding.netns = netns
         }
-        if changed && severOnUpstreamChange {
-            sessionsToSever = Array(activeSessions.values)
-            activeSessions.removeAll()
+        if changed {
+            reverseDNSCache.removeAll()
+            if severOnUpstreamChange {
+                sessionsToSever = Array(activeSessions.values)
+                activeSessions.removeAll()
+            }
         }
         lock.unlock()
 
@@ -3636,6 +4404,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         cageIDCopy = binding.cageID
         killSwitchEngaged = engaged
         if engaged {
+            oauthCallbackGrants.removeAll()
             sessionsToSever = Array(activeSessions.values)
             activeSessions.removeAll()
         }
@@ -3740,7 +4509,11 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             localHttpForwardRequests: localHttpForwardRequests,
             rejectedLocalUdpAssociateRequests: rejectedLocalUdpAssociateRequests,
             udpDnsTranslatedQueries: udpDnsTranslatedQueries,
+            vsockDnsDomainUpgradedConnects: vsockDnsDomainUpgradedConnects,
+            reverseDnsCacheEntries: reverseDNSCache.count,
             blockedNonDnsUdpFrames: blockedNonDnsUdpFrames,
+            oauthLoopbackBridgedConnections: oauthLoopbackBridgedConnections,
+            rejectedLoopbackRequests: rejectedLoopbackRequests,
             rejectedByKillSwitch: rejectedByKillSwitch,
             upstreamFailures: upstreamFailures
         )
@@ -3868,11 +4641,63 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return binding.upstream
     }
 
-    fileprivate func recordVsockTCPConnect() -> CageProxyBinding {
+    fileprivate func recordVsockTCPConnectAndResolveDomain(
+        requestedHost: String,
+        requestedPort: UInt16
+    ) -> (binding: CageProxyBinding, resolvedHost: String) {
+        let now = ContinuousClock.now
         lock.lock()
         defer { lock.unlock() }
         tcpConnectRequests += 1
-        return binding
+
+        if !(requestedHost == binding.gatewayDNSIPv4 && requestedPort == 53),
+           var cached = reverseDNSCache[requestedHost] {
+            if cached.expiresAt > now {
+                reverseDNSTouchSeq &+= 1
+                cached.lastTouchSeq = reverseDNSTouchSeq
+                reverseDNSCache[requestedHost] = cached
+                vsockDnsDomainUpgradedConnects += 1
+                return (binding, cached.domain)
+            } else {
+                reverseDNSCache.removeValue(forKey: requestedHost)
+            }
+        }
+        return (binding, requestedHost)
+    }
+
+    fileprivate func recordDNSResolvedMappings(from dnsPacket: [UInt8]) {
+        let mappings = CageProxyWire.extractResolvedIPv4DomainMappings(from: dnsPacket)
+        guard !mappings.isEmpty else { return }
+        let now = ContinuousClock.now
+
+        lock.lock()
+        defer { lock.unlock() }
+        let gwIP = binding.gatewayDNSIPv4
+        let tunIP = binding.tunIPv4
+
+        for item in mappings where item.ipv4 != gwIP && item.ipv4 != tunIP {
+            reverseDNSTouchSeq &+= 1
+            reverseDNSCache[item.ipv4] = ReverseDNSCacheEntry(
+                domain: item.domain,
+                expiresAt: now.advanced(by: .seconds(item.ttlSeconds)),
+                lastTouchSeq: reverseDNSTouchSeq
+            )
+        }
+
+        if reverseDNSCache.count > Self.maxReverseDNSEntries {
+            // 1. Purge any expired entries first
+            for (ipKey, entry) in reverseDNSCache where entry.expiresAt <= now {
+                reverseDNSCache.removeValue(forKey: ipKey)
+            }
+            // 2. If still above capacity, evict oldest LRU entries down to maxReverseDNSEntries
+            if reverseDNSCache.count > Self.maxReverseDNSEntries {
+                let overflow = reverseDNSCache.count - Self.maxReverseDNSEntries
+                let sortedByLRU = reverseDNSCache.sorted { $0.value.lastTouchSeq < $1.value.lastTouchSeq }
+                for idx in 0..<overflow {
+                    reverseDNSCache.removeValue(forKey: sortedByLRU[idx].key)
+                }
+            }
+        }
     }
 
     fileprivate func recordUdpDnsTranslatedQuery() -> CageProxyBinding {
@@ -3885,6 +4710,12 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     fileprivate func recordBlockedNonDnsUdpFrame() {
         lock.lock()
         blockedNonDnsUdpFrames += 1
+        lock.unlock()
+    }
+
+    fileprivate func recordRejectedLoopbackRequest() {
+        lock.lock()
+        rejectedLoopbackRequests += 1
         lock.unlock()
     }
 
@@ -3963,7 +4794,7 @@ public final class CageProxyMultiplexer: ObservableObject {
             if let socketDevice = attachedSocketDevice, !existing.vsockMounted {
                 socketDevice.setSocketListener(existing.listener, forPort: existing.gateway.vsockPort)
                 existing.vsockMounted = true
-                existing.gateway.setVsockAttached(true)
+                existing.gateway.setVsockAttached(true, socketDevice: socketDevice)
                 entries[trimmedID] = existing
             }
             objectWillChange.send()
@@ -4008,7 +4839,7 @@ public final class CageProxyMultiplexer: ObservableObject {
         if let socketDevice = attachedSocketDevice {
             socketDevice.setSocketListener(listener, forPort: binding.vsockPort)
             mounted = true
-            gateway.setVsockAttached(true)
+            gateway.setVsockAttached(true, socketDevice: socketDevice)
         }
 
         entries[trimmedID] = Entry(
@@ -4048,7 +4879,7 @@ public final class CageProxyMultiplexer: ObservableObject {
             guard var entry = entries[cageID] else { continue }
             socketDevice.setSocketListener(entry.listener, forPort: entry.gateway.vsockPort)
             entry.vsockMounted = true
-            entry.gateway.setVsockAttached(true)
+            entry.gateway.setVsockAttached(true, socketDevice: socketDevice)
             entries[cageID] = entry
         }
         objectWillChange.send()
@@ -4100,6 +4931,31 @@ public final class CageProxyMultiplexer: ObservableObject {
 
     public func isKillSwitchEngaged(forCage cageID: String) -> Bool {
         entries[cageID]?.gateway.isKillSwitchEngaged() ?? false
+    }
+
+    @discardableResult
+    public func registerOAuthLoopbackCallback(
+        port: UInt16,
+        forCage cageID: String,
+        ttlSeconds: Double = 180.0,
+        maxHits: Int = 16
+    ) throws -> CageOAuthCallbackGrant {
+        guard let entry = entries[cageID] else {
+            throw CageProxyError.unknownCage(cageID)
+        }
+        return try entry.gateway.registerOAuthLoopbackCallback(
+            port: port,
+            ttlSeconds: ttlSeconds,
+            maxHits: maxHits
+        )
+    }
+
+    public func revokeOAuthLoopbackCallbacks(forCage cageID: String, port: UInt16? = nil) {
+        entries[cageID]?.gateway.revokeOAuthLoopbackCallbacks(port: port)
+    }
+
+    public func activeOAuthLoopbackCallbacks(forCage cageID: String) -> [CageOAuthCallbackGrant] {
+        entries[cageID]?.gateway.activeOAuthLoopbackCallbacks() ?? []
     }
 
     public func updateUpstream(_ upstream: UpstreamProxyEndpoint, forCage cageID: String) throws {

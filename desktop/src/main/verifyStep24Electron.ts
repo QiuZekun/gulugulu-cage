@@ -694,13 +694,15 @@ export async function runStep24ElectronVerification(params: {
       const d = await getXtermDiagnostic(usBash1.sessionId);
       errors.push(`Typing 'agy\\r' inside bash did not render real agy TUI: ${JSON.stringify(d)}`);
     } else {
-      // Exit manual `agy` cleanly via Ctrl+C twice back to normal bash prompt
-      manager.ptyManager.write(usBash1.sessionId, '\x03');
-      await new Promise((r) => setTimeout(r, 140));
-      manager.ptyManager.write(usBash1.sessionId, '\x03');
+      // Exit manual `agy` cleanly via Ctrl+C back to normal bash prompt
+      await new Promise((r) => setTimeout(r, 180));
       const returnedToNormalBash = await waitForCondition(async () => {
         const d = await getXtermDiagnostic(usBash1.sessionId);
-        return d && d.bufferType === 'normal' ? true : null;
+        if (d && d.bufferType === 'normal') {
+          return true;
+        }
+        manager.ptyManager.write(usBash1.sessionId, '\x03');
+        return null;
       }, 5000);
       const postExitEcho = await runCommandInPtyAndCaptureMarker(
         usBash1.sessionId,

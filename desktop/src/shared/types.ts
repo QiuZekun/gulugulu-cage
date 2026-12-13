@@ -313,6 +313,8 @@ export interface GateAuditRecord {
   sessionProxySetAtMs: number;
   geolocationDeniedHandlerAtMs: number;
   cdpAttachedAndLockedAtMs: number;
+  preloadLockedAtMs?: number;
+  debuggerAttached?: boolean;
   firstNavigateAtMs: number;
   gateBeforeNavigateSatisfied: boolean;
 }
@@ -343,6 +345,8 @@ export interface CageStateSnapshot {
   ptySessions: PtySessionSnapshot[];
   lastObservedAcceptLanguage: string | null;
   lastObservedUserAgent: string | null;
+  lastObservedSecChUa?: string | null;
+  lastObservedSecChUaFullVersionList?: string | null;
 }
 
 export interface ViewportBounds {

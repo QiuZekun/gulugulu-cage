@@ -30,6 +30,7 @@ import { runStep15Verification } from './verifyStep15';
 import { runStep22ElectronVerification } from './verifyStep22Electron';
 import { runStep23ElectronVerification } from './verifyStep23Electron';
 import { runStep24ElectronVerification } from './verifyStep24Electron';
+import { runStep25Verification } from './verifyStep25';
 
 interface CliOptions {
   liveMode: boolean;
@@ -39,6 +40,7 @@ interface CliOptions {
   verifyStep22Electron: boolean;
   verifyStep23Electron: boolean;
   verifyStep24: boolean;
+  verifyStep25: boolean;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -56,6 +58,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep22Electron = false;
   let verifyStep23Electron = false;
   let verifyStep24 = false;
+  let verifyStep25 = false;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -77,6 +80,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep23Electron = true;
     } else if (arg === '--verify-step-2.4' || arg === '--verify-step-2.4-electron') {
       verifyStep24 = true;
+    } else if (arg === '--verify-step-2.5' || arg === '--verify-step-2.5-electron') {
+      verifyStep25 = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -106,7 +111,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep15 ||
     verifyStep22Electron ||
     verifyStep23Electron ||
-    verifyStep24;
+    verifyStep24 ||
+    verifyStep25;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -143,6 +149,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep22Electron,
     verifyStep23Electron,
     verifyStep24,
+    verifyStep25,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -172,6 +179,10 @@ app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_pro
 app.commandLine.appendSwitch('disable-features', 'AsyncDns,DnsOverHttps');
 // 4. Hide Blink AutomationControlled flag so accounts.google.com & gemini.google.com allow normal sign-in.
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+// 5. Set global default User-Agent before whenReady to clean standard modern Chrome
+//    (zero Electron/<ver>, zero Vivaldi/<ver>) so myaccount.google.com, gemini.google.com,
+//    aistudio.google.com, antigravity.google & all web origins see modern first-class Chrome.
+app.userAgentFallback = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
 
 let mainWindow: BrowserWindow | null = null;
 let engineClient: EngineHostClient | null = null;
@@ -814,7 +825,8 @@ async function bootstrap(): Promise<void> {
     cliOptions.verifyStep15 ||
     cliOptions.verifyStep22Electron ||
     cliOptions.verifyStep23Electron ||
-    cliOptions.verifyStep24;
+    cliOptions.verifyStep24 ||
+    cliOptions.verifyStep25;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -838,11 +850,21 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // P0 Architectural Security Redline: Physically deny ANY window.open() or external navigation
+  // from mainWindow's workbench renderer so zero unlocked host-network BrowserWindows can EVER spawn.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!navigationUrl.startsWith('file://')) {
+      event.preventDefault();
+    }
+  });
+
   browserManager = new CageBrowserManager({
     mainWindow,
     engineClient,
     profileStore,
     liveMode: cliOptions.liveMode,
+    verifyMode: isVerifyMode,
     onStateChanged: (snapshot) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('workbench:state-changed', snapshot);
@@ -875,7 +897,8 @@ async function bootstrap(): Promise<void> {
           cliOptions.verifyStep15 ||
           cliOptions.verifyStep22Electron ||
           cliOptions.verifyStep23Electron ||
-          cliOptions.verifyStep24
+          cliOptions.verifyStep24 ||
+          cliOptions.verifyStep25
         ) {
           throw err;
         }
@@ -1032,6 +1055,33 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-2.4] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep25) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep25Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-2.5] PASS (mode=${report.mode}, osc8Windows=${report.osc8AndPopupLockdown.windowCountAfterOsc8Click}, inOAuthState=${report.sameCageOAuthClosedLoop.india.receivedState}, usOAuthState=${report.sameCageOAuthClosedLoop.us.receivedState}, crossCageBlocked=${report.sameCageOAuthClosedLoop.crossCageCallbackIsolation.usToIndiaPortBlocked}, googleDebugger=${report.googleAuthNoCdpAudit.debuggerAttachedOnAccountsGoogle})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-2.5] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

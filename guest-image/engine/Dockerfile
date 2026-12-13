@@ -131,7 +131,7 @@ RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
     && (id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -d /home/cage -s /bin/bash cage) \
     && usermod -s /bin/bash cage \
     && mkdir -p /etc/profile.d /etc/gulugulu/cage-home-skel/.gemini/antigravity-cli /etc/gulugulu/cage-home-skel/.gemini/config \
-    && printf 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n' > /etc/environment \
+    && printf 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\nBROWSER="/usr/local/bin/gulugulu-open-url"\n' > /etc/environment \
     && printf '%s\n' \
         '# Ensure /usr/local/bin (shared agy & Node.js LTS) is always first in PATH' \
         'case ":${PATH:-}:" in' \
@@ -139,6 +139,8 @@ RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
         '    *) PATH="/usr/local/bin:${PATH:-/usr/bin:/bin}" ;;' \
         'esac' \
         'export PATH' \
+        ': "${BROWSER:=/usr/local/bin/gulugulu-open-url}"' \
+        'export BROWSER' \
         > /etc/profile.d/gulugulu-toolchain.sh \
     && chmod 0644 /etc/environment /etc/profile.d/gulugulu-toolchain.sh \
     && if ! grep -q '/usr/local/bin' /etc/profile 2>/dev/null; then \
@@ -172,9 +174,9 @@ RUN (getent group 1000 >/dev/null || groupadd -g 1000 cage) \
     && printf 'Etc/UTC\n' > /etc/timezone \
     && printf '00000000000000000000000000000000\n' > /etc/machine-id \
     && chmod 0644 /etc/localtime /etc/timezone /etc/machine-id \
-    && mkdir -p /data/cages /var/lib/cages /run/gulugulu /run/user/1000 /run/cages-empty /workspace \
+    && mkdir -p /data/cages /var/lib/cages /run/gulugulu /run/gulugulu-cage /run/user/1000 /run/cages-empty /workspace \
     && chmod 0755 /data /data/cages /workspace \
-    && chmod 0555 /run/cages-empty \
+    && chmod 0555 /run/cages-empty /run/gulugulu-cage \
     && chmod 0700 /home/cage /run/user/1000 /run/gulugulu \
     && chown -R 1000:1000 /home/cage /run/user/1000
 
@@ -217,10 +219,12 @@ RUN printf 'MODULES=list\nCOMPRESS=gzip\n' > /etc/initramfs-tools/initramfs.conf
     && mkinitramfs -o /tmp/initrd.img "${KVER}" \
     && cp "/boot/vmlinuz-${KVER}" /tmp/vmlinuz
 
-# Install headless PID 1 init & vsock control daemon overlays
+# Install headless PID 1 init, vsock control daemon & same-cage OAuth URL forwarders
 COPY overlay/sbin/engine-init /sbin/engine-init
 COPY overlay/usr/local/bin/gulugulu-engined /usr/local/bin/gulugulu-engined
-RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined
+COPY overlay/usr/local/bin/gulugulu-open-url /usr/local/bin/gulugulu-open-url
+COPY overlay/usr/local/bin/xdg-open /usr/local/bin/xdg-open
+RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined /usr/local/bin/gulugulu-open-url /usr/local/bin/xdg-open
 
 # Build-time validation of mandatory headless kernel modules, zoneinfo presets, agy + developer toolchain,
 # zero GUI/IME/compiler bloat, and export build metadata
@@ -252,6 +256,8 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 python3 -c "import locale; assert locale.setlocale(locale.LC_ALL, '')" \
     && test -f /etc/ssl/certs/ca-certificates.crt \
     && test -x /usr/local/bin/agy \
+    && test -x /usr/local/bin/gulugulu-open-url \
+    && test -x /usr/local/bin/xdg-open \
     && test -x /usr/local/bin/node \
     && test -x /usr/local/bin/npm \
     && test -x /usr/local/bin/npx \
@@ -262,7 +268,7 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && command -v less >/dev/null 2>&1 \
     && command -v file >/dev/null 2>&1 \
     && command -v pip3 >/dev/null 2>&1 \
-    && su - cage -c 'command -v agy | grep -qx "/usr/local/bin/agy" && agy --version >/dev/null && node --version >/dev/null && npm --version >/dev/null && git --version >/dev/null && rg --version >/dev/null' \
+    && su - cage -c 'command -v agy | grep -qx "/usr/local/bin/agy" && command -v xdg-open | grep -qx "/usr/local/bin/xdg-open" && test "$BROWSER" = "/usr/local/bin/gulugulu-open-url" && xdg-open --version >/dev/null && agy --version >/dev/null && node --version >/dev/null && npm --version >/dev/null && git --version >/dev/null && rg --version >/dev/null' \
     && ! command -v sway >/dev/null 2>&1 \
     && ! command -v seatd >/dev/null 2>&1 \
     && ! command -v chromium >/dev/null 2>&1 \
@@ -384,13 +390,14 @@ RUN mkdir -p /artifacts \
         /target-rootfs/dev \
         /target-rootfs/run \
         /target-rootfs/run/cages-empty \
+        /target-rootfs/run/gulugulu-cage \
         /target-rootfs/run/gulugulu \
         /target-rootfs/tmp \
         /target-rootfs/data/cages \
         /target-rootfs/var/lib/cages \
         /target-rootfs/workspace \
     && chmod 0755 /target-rootfs/workspace \
-    && chmod 0555 /target-rootfs/run/cages-empty \
+    && chmod 0555 /target-rootfs/run/cages-empty /target-rootfs/run/gulugulu-cage \
     && chmod 0700 /target-rootfs/run/gulugulu \
     && du -sh /target-rootfs /target-rootfs/usr/local /target-rootfs/usr/local/bin/agy \
     && mke2fs -t ext4 -q -F \
