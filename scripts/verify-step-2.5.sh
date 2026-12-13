@@ -495,7 +495,8 @@ print(
     f"accounts.google.com: debugger={ga['debuggerAttachedOnAccountsGoogle']}, autoDetach={ga['autoDetachedWhenManuallyAttachedBeforeNavigate']}, "
     f"notRejected={ga['notRedirectedToSigninRejected']}, emailForm={ga['emailInputRendered']}, "
     f"tz={ga['jsTimezone']}[{ga['jsTimezoneOffset']}], lang={ga['jsLanguage']}, secChUaNoElectron={not ga['secChUaContainsElectron']}, "
-    f"myaccountCleanChromeUA={ga['myAccountAudit']['zeroVivaldiAndElectronInUa']}, myaccountSupported={ga['myAccountAudit']['notRedirectedToNotSupported']})."
+    f"myaccountCleanChromeUA={ga['myAccountAudit']['zeroVivaldiAndElectronInUa']}, myaccountSupported={ga['myAccountAudit']['notRedirectedToNotSupported']}, "
+    f"oauthV3Consent={ga['myAccountAudit']['oauthConsentLandedOnV3']})."
 )
 PY
 

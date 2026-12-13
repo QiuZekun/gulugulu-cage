@@ -91,13 +91,70 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           host.endsWith('.accounts.google.com') ||
           host === 'accounts.youtube.com';
         if (isGoogleSignInHost) {
-          Object.defineProperty(Navigator.prototype, 'userAgent', {
-            get: function userAgent() {
-              return cfg.googleSignInUserAgent;
-            },
-            enumerable: true,
-            configurable: true
-          });
+          const origUaDesc = Object.getOwnPropertyDescriptor(
+            Navigator.prototype,
+            'userAgent'
+          );
+          const origUaGetter = origUaDesc && origUaDesc.get;
+          const isInteractiveSignInPath = (rawPath) => {
+            const p = String(rawPath || '/').toLowerCase();
+            if (
+              p === '/o/oauth2' ||
+              p.startsWith('/o/oauth2/') ||
+              p === '/signin/oauth' ||
+              p.startsWith('/signin/oauth/') ||
+              p.startsWith('/_/signinoauth') ||
+              p === '/accountchooser' ||
+              p.startsWith('/accountchooser/') ||
+              p === '/v3/signin/accountchooser' ||
+              p.startsWith('/v3/signin/accountchooser/') ||
+              p === '/oauthchooseaccount' ||
+              p.startsWith('/oauthchooseaccount/') ||
+              p === '/checkcookie' ||
+              p.startsWith('/checkcookie/') ||
+              p === '/listaccounts' ||
+              p.startsWith('/listaccounts/') ||
+              p === '/logout' ||
+              p.startsWith('/logout/') ||
+              p.startsWith('/gsi/')
+            ) {
+              return false;
+            }
+            return (
+              p === '/servicelogin' ||
+              p.startsWith('/servicelogin/') ||
+              p === '/serviceloginauth' ||
+              p.startsWith('/serviceloginauth/') ||
+              p === '/v3/signin/identifier' ||
+              p.startsWith('/v3/signin/identifier/') ||
+              p === '/v3/signin/challenge' ||
+              p.startsWith('/v3/signin/challenge/') ||
+              p === '/v3/signin/confirmidentifier' ||
+              p.startsWith('/v3/signin/confirmidentifier/') ||
+              p === '/v3/signin/rejected' ||
+              p.startsWith('/v3/signin/rejected/') ||
+              p.startsWith('/v3/signin/_/') ||
+              p.startsWith('/signin/v1/') ||
+              p.startsWith('/signin/v2/') ||
+              p.startsWith('/accounts/setsid')
+            );
+          };
+          if (origUaGetter) {
+            Object.defineProperty(Navigator.prototype, 'userAgent', {
+              get: function userAgent() {
+                const curPath =
+                  typeof location !== 'undefined' && location.pathname
+                    ? location.pathname
+                    : '/';
+                if (isInteractiveSignInPath(curPath)) {
+                  return cfg.googleSignInUserAgent;
+                }
+                return origUaGetter.call(this);
+              },
+              enumerable: true,
+              configurable: true
+            });
+          }
         }
       }
     }
@@ -481,10 +538,7 @@ export function extractOAuthLoopbackCallbackPort(rawUrl: string, depth = 0): num
 
 /**
  * Strictly matches ONLY Google Sign-In / OAuth authentication hosts (`accounts.google.com`,
- * `*.accounts.google.com`, `accounts.youtube.com`) that enforce Chrome Sync/Dice UA checks.
- *
- * MUST NEVER include `myaccount.google.com`, `gemini.google.com`, `aistudio.google.com`,
- * or `antigravity.google`, which must always receive the clean standard modern Chrome UA.
+ * `*.accounts.google.com`, `accounts.youtube.com`).
  */
 export function isGoogleSignInHostUrl(rawUrl: string): boolean {
   if (!rawUrl) {
@@ -500,6 +554,122 @@ export function isGoogleSignInHostUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isGoogleOAuthOrAccountChooserPathname(rawPathname: string): boolean {
+  const p = (rawPathname || '/').toLowerCase();
+  return (
+    p === '/o/oauth2' ||
+    p.startsWith('/o/oauth2/') ||
+    p === '/signin/oauth' ||
+    p.startsWith('/signin/oauth/') ||
+    p.startsWith('/_/signinoauth') ||
+    p === '/accountchooser' ||
+    p.startsWith('/accountchooser/') ||
+    p === '/v3/signin/accountchooser' ||
+    p.startsWith('/v3/signin/accountchooser/') ||
+    p === '/oauthchooseaccount' ||
+    p.startsWith('/oauthchooseaccount/') ||
+    p === '/checkcookie' ||
+    p.startsWith('/checkcookie/') ||
+    p === '/listaccounts' ||
+    p.startsWith('/listaccounts/') ||
+    p === '/logout' ||
+    p.startsWith('/logout/') ||
+    p.startsWith('/gsi/')
+  );
+}
+
+function isInteractiveGoogleSignInPagePathname(rawPathname: string): boolean {
+  const p = (rawPathname || '/').toLowerCase();
+  if (isGoogleOAuthOrAccountChooserPathname(p)) {
+    return false;
+  }
+  return (
+    p === '/servicelogin' ||
+    p.startsWith('/servicelogin/') ||
+    p === '/serviceloginauth' ||
+    p.startsWith('/serviceloginauth/') ||
+    p === '/v3/signin/identifier' ||
+    p.startsWith('/v3/signin/identifier/') ||
+    p === '/v3/signin/challenge' ||
+    p.startsWith('/v3/signin/challenge/') ||
+    p === '/v3/signin/confirmidentifier' ||
+    p.startsWith('/v3/signin/confirmidentifier/') ||
+    p === '/v3/signin/rejected' ||
+    p.startsWith('/v3/signin/rejected/') ||
+    p.startsWith('/v3/signin/_/') ||
+    p.startsWith('/signin/v1/') ||
+    p.startsWith('/signin/v2/') ||
+    p.startsWith('/accounts/setsid')
+  );
+}
+
+function isInteractiveGoogleSignInSubresourcePathname(rawPathname: string): boolean {
+  const p = (rawPathname || '/').toLowerCase();
+  return (
+    p.startsWith('/_/signin/') ||
+    p.startsWith('/_/lookup/') ||
+    p.startsWith('/_/boq-identity/') ||
+    p.startsWith('/_/mss/boq-identity/')
+  );
+}
+
+/**
+ * Path-level UA routing decision for `accounts.google.com` / `accounts.youtube.com`:
+ *
+ * - Returns `false` (forcing clean standard modern Chrome UA + full Chrome `Sec-CH-UA`) on ALL
+ *   OAuth 2.0 & AccountChooser paths (`/o/oauth2/*`, `/signin/oauth/*`, `/_/SigninOAuth*`,
+ *   `/AccountChooser`, `/v3/signin/accountchooser`, `/CheckCookie`, `/ListAccounts`, `/Logout`)
+ *   and any subrequests whose `referrerUrl` is on `/o/oauth2/*` or `/signin/oauth/*`, preventing
+ *   Google from downgrading `agy` OAuth to `GeneralOAuthLite` / `/signin/oauth/legacy/consent`
+ *   -> `myaccount.google.com/not-supported`.
+ * - Returns `true` ONLY on interactive email/password credential entry paths (`/ServiceLogin`,
+ *   `/ServiceLoginAuth`, `/v3/signin/identifier`, `/v3/signin/challenge`, `/v3/signin/confirmidentifier`,
+ *   `/signin/v2/*`, and their `/_/signin/` XHRs).
+ */
+export function shouldUseGoogleSignInCompatUa(
+  rawUrl: string,
+  referrerUrl?: string
+): boolean {
+  if (!rawUrl || !isGoogleSignInHostUrl(rawUrl)) {
+    return false;
+  }
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const pathname = targetUrl.pathname || '/';
+  if (isGoogleOAuthOrAccountChooserPathname(pathname)) {
+    return false;
+  }
+
+  if (isInteractiveGoogleSignInPagePathname(pathname)) {
+    return true;
+  }
+
+  if (isInteractiveGoogleSignInSubresourcePathname(pathname)) {
+    if (!referrerUrl) {
+      return false;
+    }
+    try {
+      const refUrl = new URL(referrerUrl);
+      if (!isGoogleSignInHostUrl(referrerUrl)) {
+        return false;
+      }
+      if (isGoogleOAuthOrAccountChooserPathname(refUrl.pathname)) {
+        return false;
+      }
+      return isInteractiveGoogleSignInPagePathname(refUrl.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 /**

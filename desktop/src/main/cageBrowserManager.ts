@@ -39,7 +39,7 @@ import {
   buildLanguageListFromPreset,
   extractOAuthLoopbackCallbackPort,
   isGoogleAuthHostUrl,
-  isGoogleSignInHostUrl,
+  shouldUseGoogleSignInCompatUa,
   writeCageSessionPreloadFile
 } from './cageLockPreloadBuilder';
 import {
@@ -571,8 +571,11 @@ export class CageBrowserManager {
           }
         }
 
-        const onGoogleSignInHost = isGoogleSignInHostUrl(details.url);
-        headers['User-Agent'] = onGoogleSignInHost
+        const useSignInCompatUa = shouldUseGoogleSignInCompatUa(
+          details.url,
+          details.referrer
+        );
+        headers['User-Agent'] = useSignInCompatUa
           ? this.googleSignInUserAgent
           : this.spoofedUserAgent;
         headers['Accept-Language'] = cage.preset.acceptLanguage;
@@ -584,13 +587,13 @@ export class CageBrowserManager {
           lowerUrl.startsWith('http://127.0.0.1');
 
         if (isSecureOrLocal || hadSecChUa) {
-          headers['Sec-CH-UA'] = onGoogleSignInHost
+          headers['Sec-CH-UA'] = useSignInCompatUa
             ? this.googleSignInSecChUa
             : this.spoofedSecChUa;
           headers['Sec-CH-UA-Mobile'] = '?0';
           headers['Sec-CH-UA-Platform'] = '"macOS"';
-          if (hadFullVersionList || onGoogleSignInHost) {
-            headers['Sec-CH-UA-Full-Version-List'] = onGoogleSignInHost
+          if (hadFullVersionList || useSignInCompatUa) {
+            headers['Sec-CH-UA-Full-Version-List'] = useSignInCompatUa
               ? this.googleSignInSecChUaFullVersionList
               : this.spoofedSecChUaFullVersionList;
           }
@@ -634,6 +637,7 @@ export class CageBrowserManager {
       cage.preset.acceptLanguage
     );
     const preloadSig = JSON.stringify({
+      v: 2,
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
       languages,

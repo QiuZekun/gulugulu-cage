@@ -10,7 +10,8 @@ import path from 'node:path';
 import type { CageBrowserManager } from './cageBrowserManager';
 import {
   isGoogleAuthHostUrl,
-  isGoogleSignInHostUrl
+  isGoogleSignInHostUrl,
+  shouldUseGoogleSignInCompatUa
 } from './cageLockPreloadBuilder';
 import type { EngineHostClient } from './engineHostClient';
 
@@ -100,6 +101,10 @@ export interface Step25VerificationReport {
       secChUa: string | null;
       zeroVivaldiAndElectronInUa: boolean;
       signInHostMatcherExcludesMyAccountAndGemini: boolean;
+      oauthPathSplitVerified: boolean;
+      oauthEntryUsedStandardChromeUa: boolean;
+      oauthConsentLandedOnV3: boolean;
+      oauthConsentJsUaStandardChrome: boolean;
     };
   };
   errors: string[];
@@ -266,6 +271,69 @@ async function startEphemeralMockGoogleSocksAndTlsServer(): Promise<EphemeralMoc
 
       const leakedElectronHeader =
         /electron/i.test(ua) || /electron/i.test(secChUa) || /electron/i.test(secChFull);
+
+      // Simulate Google `accounts.google.com/o/oauth2/*` & `/signin/oauth/*` flow selection:
+      // Sending `Vivaldi/` to `/o/oauth2/auth` downgrades to `GeneralOAuthLite` -> `/signin/oauth/legacy/consent`
+      // -> `https://myaccount.google.com/not-supported`; clean Chrome UA gets `GeneralOAuthFlow` -> `/signin/oauth/v3/consent`.
+      if (reqUrl.startsWith('/o/oauth2/')) {
+        if (/vivaldi|electron/i.test(ua) || /electron/i.test(secChUa)) {
+          res.writeHead(302, {
+            Location:
+              'https://accounts.google.com/signin/oauth/legacy/consent?flowName=GeneralOAuthLite',
+            'Cache-Control': 'no-store'
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(302, {
+          Location:
+            'https://accounts.google.com/signin/oauth/v3/consent?flowName=GeneralOAuthFlow',
+          'Cache-Control': 'no-store'
+        });
+        res.end();
+        return;
+      }
+
+      if (reqUrl.startsWith('/signin/oauth/legacy/consent')) {
+        res.writeHead(302, {
+          Location: 'https://myaccount.google.com/not-supported?reason=legacy_oauth_consent',
+          'Cache-Control': 'no-store'
+        });
+        res.end();
+        return;
+      }
+
+      if (reqUrl.startsWith('/signin/oauth/v3/consent')) {
+        if (/vivaldi|electron/i.test(ua) || /electron/i.test(secChUa)) {
+          res.writeHead(302, {
+            Location: 'https://myaccount.google.com/not-supported?reason=v3_consent_bad_ua',
+            'Cache-Control': 'no-store'
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy':
+            "require-trusted-types-for 'script'; trusted-types 'none'; script-src 'nonce-gulu25oauth' 'strict-dynamic'; object-src 'none'",
+          'Cache-Control': 'no-store'
+        });
+        res.end(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sign in with Google · v3 Consent</title></head>
+<body>
+  <h1 id="oauth-v3-consent">Authorize Antigravity CLI (GeneralOAuthFlow)</h1>
+  <script nonce="gulu25oauth">
+    (() => {
+      if (/vivaldi|electron/i.test(navigator.userAgent)) {
+        location.replace('https://myaccount.google.com/not-supported?reason=consent_js_ua_leak');
+      }
+    })();
+  </script>
+</body>
+</html>`);
+        return;
+      }
 
       if (reqUrl.startsWith('/v3/signin/rejected')) {
         res.writeHead(200, {
@@ -1243,8 +1311,12 @@ for _ in range(${maxRequests}):
       );
     }
 
-    // Verify strict sign-in host scoping & clean standard modern Chrome UA on `myaccount.google.com`
-    // (as well as normal non-sign-in sites) so Google NEVER redirects to `/not-supported`!
+    // Verify strict sign-in host & path-level scoping:
+    // - `/o/oauth2/*`, `/signin/oauth/*`, `/_/SigninOAuth*`, `/AccountChooser`, `/v3/signin/accountchooser`,
+    //   `/CheckCookie`, `/ListAccounts`, `/Logout`, `myaccount.google.com`, `gemini.google.com`, `antigravity.google`
+    //   MUST ALL return `false` (`spoofedUserAgent` = clean standard modern Chrome, 0 `Vivaldi`, 0 `Electron`);
+    // - ONLY interactive email/password credential entry paths (`/ServiceLogin`, `/v3/signin/identifier`,
+    //   `/v3/signin/challenge/*`, `/signin/v2/*`, and their `/_/signin/` XHRs) return `true`.
     const signInHostMatcherExcludesMyAccountAndGemini =
       isGoogleSignInHostUrl('https://accounts.google.com/v3/signin/identifier') === true &&
       isGoogleSignInHostUrl('https://accounts.youtube.com/accounts/SetSID') === true &&
@@ -1254,8 +1326,92 @@ for _ in range(${maxRequests}):
       isGoogleSignInHostUrl('https://antigravity.google/') === false &&
       isGoogleAuthHostUrl('https://myaccount.google.com/intro/personal-info') === true;
 
-    if (!signInHostMatcherExcludesMyAccountAndGemini) {
-      errors.push('isGoogleSignInHostUrl scoping check failed');
+    const oauthPathSplitVerified =
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/o/oauth2/auth?client_id=agy&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback'
+      ) === false &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/o/oauth2/v2/auth/oauthchooseaccount?flowName=GeneralOAuthFlow'
+      ) === false &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/signin/oauth/v3/consent?flowName=GeneralOAuthFlow'
+      ) === false &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/_/SigninOAuth/data/batchexecute',
+        'https://accounts.google.com/signin/oauth/v3/consent'
+      ) === false &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/_/mss/boq-identity/_/js/k=boq',
+        'https://accounts.google.com/signin/oauth/v3/consent'
+      ) === false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/AccountChooser') === false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/v3/signin/accountchooser') ===
+        false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/CheckCookie') === false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/ListAccounts') === false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/Logout') === false &&
+      shouldUseGoogleSignInCompatUa('https://accounts.google.com/ServiceLogin?hl=en') === true &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/v3/signin/identifier?flowName=GeneralOAuthFlow'
+      ) === true &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/v3/signin/challenge/pwd?flowName=GeneralOAuthFlow'
+      ) === true &&
+      shouldUseGoogleSignInCompatUa(
+        'https://accounts.google.com/_/signin/data/batchexecute',
+        'https://accounts.google.com/v3/signin/identifier'
+      ) === true;
+
+    if (!signInHostMatcherExcludesMyAccountAndGemini || !oauthPathSplitVerified) {
+      errors.push(
+        `Path-level Google UA split check failed: hostCheck=${signInHostMatcherExcludesMyAccountAndGemini}, pathSplit=${oauthPathSplitVerified}`
+      );
+    }
+
+    // Test navigating to `/o/oauth2/auth?...&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback`
+    // -> must send clean standard Chrome UA, follow 302 into `/signin/oauth/v3/consent?flowName=GeneralOAuthFlow`
+    // (NOT `GeneralOAuthLite` / `legacy/consent` / `/not-supported`), and expose clean Chrome `navigator.userAgent`!
+    let oauthEntryUsedStandardChromeUa = true;
+    let oauthConsentLandedOnV3 = true;
+    let oauthConsentJsUaStandardChrome = true;
+    if (!liveMode && mockGoogleServer) {
+      const agyOAuthEntryPath =
+        '/o/oauth2/auth?client_id=agy&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid';
+      await manager.navigateActiveTab(
+        `https://accounts.google.com${agyOAuthEntryPath}`,
+        auditCageId
+      );
+      await waitForWebContentsIdle(googleTab.view.webContents, 12000);
+
+      const consentFinalUrl = googleTab.view.webContents.getURL();
+      const consentJsUa = (await googleTab.view.webContents.executeJavaScript(
+        `navigator.userAgent`,
+        true
+      )) as string;
+      const recordedOAuthEntryHeaders =
+        mockGoogleServer.observedHttpsHeaders[`accounts.google.com${agyOAuthEntryPath}`];
+      const recordedOAuthEntryUa = String(recordedOAuthEntryHeaders?.['user-agent'] ?? '');
+
+      oauthEntryUsedStandardChromeUa =
+        recordedOAuthEntryUa === manager.spoofedUserAgent &&
+        !/vivaldi|electron/i.test(recordedOAuthEntryUa);
+      oauthConsentLandedOnV3 =
+        consentFinalUrl.includes('/signin/oauth/v3/consent') &&
+        consentFinalUrl.includes('flowName=GeneralOAuthFlow') &&
+        !consentFinalUrl.includes('not-supported') &&
+        !consentFinalUrl.includes('legacy/consent');
+      oauthConsentJsUaStandardChrome =
+        consentJsUa === manager.spoofedUserAgent && !/vivaldi|electron/i.test(consentJsUa);
+
+      if (
+        !oauthEntryUsedStandardChromeUa ||
+        !oauthConsentLandedOnV3 ||
+        !oauthConsentJsUaStandardChrome
+      ) {
+        errors.push(
+          `agy OAuth /o/oauth2/auth -> v3/consent check failed: entryUa='${recordedOAuthEntryUa}', finalUrl='${consentFinalUrl}', consentJsUa='${consentJsUa}'`
+        );
+      }
     }
 
     // Navigate the EXACT SAME tab from `accounts.google.com` -> `myaccount.google.com/intro/personal-info`
@@ -1401,7 +1557,11 @@ for _ in range(${maxRequests}):
           jsUserAgent: myAccountJsProbe.jsUa,
           secChUa: myAccountSecChUa,
           zeroVivaldiAndElectronInUa,
-          signInHostMatcherExcludesMyAccountAndGemini
+          signInHostMatcherExcludesMyAccountAndGemini,
+          oauthPathSplitVerified,
+          oauthEntryUsedStandardChromeUa,
+          oauthConsentLandedOnV3,
+          oauthConsentJsUaStandardChrome
         }
       },
       errors
