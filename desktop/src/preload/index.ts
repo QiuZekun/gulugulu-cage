@@ -6,6 +6,7 @@ import type {
   CreatePtySessionInput,
   DraftProxyProbeInput,
   GuluguluWorkbenchAPI,
+  LayoutActionKind,
   PtyDataEvent,
   PtyExitEvent,
   PtySessionSnapshot,
@@ -13,7 +14,9 @@ import type {
   ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds,
+  WorkbenchLayoutState,
   WorkbenchStateSnapshot,
+  WorkspaceLayoutMode,
   WorkspaceMountInput
 } from '../shared/types';
 
@@ -170,6 +173,45 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.on('workbench:toggle-sidebar', handler);
     return () => {
       ipcRenderer.removeListener('workbench:toggle-sidebar', handler);
+    };
+  },
+
+  getLayoutState: (): Promise<WorkbenchLayoutState> =>
+    ipcRenderer.invoke('workbench:get-layout-state'),
+
+  updateLayoutState: (patch: Partial<WorkbenchLayoutState>): Promise<WorkbenchLayoutState> =>
+    ipcRenderer.invoke('workbench:update-layout-state', patch),
+
+  onSetLayoutMode: (
+    callback: (payload: {
+      mode: WorkspaceLayoutMode;
+      reason?: 'shortcut' | 'menu' | 'oauth' | 'ipc';
+      layout?: WorkbenchLayoutState;
+    }) => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: {
+        mode: WorkspaceLayoutMode;
+        reason?: 'shortcut' | 'menu' | 'oauth' | 'ipc';
+        layout?: WorkbenchLayoutState;
+      }
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('workbench:set-layout-mode', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:set-layout-mode', handler);
+    };
+  },
+
+  onLayoutAction: (callback: (action: LayoutActionKind) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: LayoutActionKind) => {
+      callback(action);
+    };
+    ipcRenderer.on('workbench:layout-action', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:layout-action', handler);
     };
   }
 };

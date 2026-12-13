@@ -5,6 +5,7 @@ import {
   WebContentsView,
   type Session
 } from 'electron';
+import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -13,8 +14,10 @@ import {
   REGION_PRESETS
 } from '../shared/regionPresets';
 import {
+  DEFAULT_WORKBENCH_LAYOUT_STATE,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
+  sanitizeWorkbenchLayoutState,
   type CageId,
   type CageProfileDTO,
   type CageRegionPreset,
@@ -31,7 +34,9 @@ import {
   type ThemeMode,
   type UpdateCageProfileInput,
   type ViewportBounds,
+  type WorkbenchLayoutState,
   type WorkbenchStateSnapshot,
+  type WorkspaceLayoutMode,
   type WorkspaceMount,
   type WorkspaceMountInput
 } from '../shared/types';
@@ -112,6 +117,7 @@ export interface CageBrowserManagerOptions {
   liveMode: boolean;
   verifyMode?: boolean;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
+  onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 }
 
 const ISOLATED_SHORTCUT_WORLD_ID = 999;
@@ -134,6 +140,7 @@ export class CageBrowserManager {
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
+  private onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 
   public readonly chromeVersion: string;
   public readonly chromeMajor: string;
@@ -144,6 +151,7 @@ export class CageBrowserManager {
   public readonly googleSignInSecChUa: string;
   public readonly googleSignInSecChUaFullVersionList: string;
   private readonly preloadBaseDir: string;
+  private readonly layoutStoreFilePath: string;
   private readonly unsubscribeOpenUrl: () => void;
 
   private readonly cages = new Map<CageId, ManagedCage>();
@@ -155,6 +163,7 @@ export class CageBrowserManager {
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
   private themeMode: ThemeMode = 'dark';
+  private layoutState: WorkbenchLayoutState;
 
   private viewportBounds: ViewportBounds = {
     x: 240,
@@ -188,6 +197,7 @@ export class CageBrowserManager {
     this.liveMode = options.liveMode;
     this.verifyMode = Boolean(options.verifyMode);
     this.onStateChanged = options.onStateChanged;
+    this.onLayoutChanged = options.onLayoutChanged;
 
     this.chromeVersion = process.versions.chrome;
     this.chromeMajor = this.chromeVersion.split('.')[0] || '136';
@@ -198,6 +208,8 @@ export class CageBrowserManager {
     this.googleSignInSecChUa = `"Not:A-Brand";v="8", "Chromium";v="${this.chromeMajor}"`;
     this.googleSignInSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}"`;
     this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
+    this.layoutStoreFilePath = path.join(app.getPath('userData'), 'workbench-layout.json');
+    this.layoutState = this.loadPersistedLayoutState();
     this.unsubscribeOpenUrl = this.engineClient.onCageOpenUrl((evt) => {
       void this.handleGuestOpenUrl(evt);
     });
@@ -224,6 +236,118 @@ export class CageBrowserManager {
     });
 
     this.startMemoryPolling();
+  }
+
+  public setOnLayoutChangedListener(listener?: (layout: WorkbenchLayoutState) => void): void {
+    this.onLayoutChanged = listener;
+  }
+
+  private loadPersistedLayoutState(): WorkbenchLayoutState {
+    try {
+      if (!fs.existsSync(this.layoutStoreFilePath)) {
+        return { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
+      }
+      const raw = fs.readFileSync(this.layoutStoreFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<WorkbenchLayoutState>;
+      return sanitizeWorkbenchLayoutState(parsed, DEFAULT_WORKBENCH_LAYOUT_STATE);
+    } catch {
+      return { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
+    }
+  }
+
+  private persistLayoutStateToDisk(state: WorkbenchLayoutState): void {
+    try {
+      const dir = path.dirname(this.layoutStoreFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmpPath = `${this.layoutStoreFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      fs.renameSync(tmpPath, this.layoutStoreFilePath);
+    } catch {
+      // Ignore transient disk write errors during teardown
+    }
+  }
+
+  public getLayoutState(): WorkbenchLayoutState {
+    return { ...this.layoutState };
+  }
+
+  private resolveTabBackgroundThrottling(): boolean {
+    if (this.layoutState.layoutMode === 'code') {
+      return Boolean(this.layoutState.suspendWebInCodeMode);
+    }
+    return !this.verifyMode;
+  }
+
+  private applyWebBackgroundThrottlingPolicy(): void {
+    const shouldThrottle = this.resolveTabBackgroundThrottling();
+    for (const cage of this.cages.values()) {
+      for (const tab of cage.tabs) {
+        const wc = tab.view.webContents;
+        if (!wc.isDestroyed()) {
+          wc.setBackgroundThrottling(shouldThrottle);
+        }
+      }
+    }
+  }
+
+  public updateLayoutState(
+    patch: Partial<WorkbenchLayoutState>,
+    options?: {
+      notifyRendererMode?: boolean;
+      reason?: 'shortcut' | 'menu' | 'oauth' | 'ipc';
+    }
+  ): WorkbenchLayoutState {
+    const prev = this.layoutState;
+    const next = sanitizeWorkbenchLayoutState(patch, prev);
+    const modeChanged = next.layoutMode !== prev.layoutMode;
+    const suspendChanged = next.suspendWebInCodeMode !== prev.suspendWebInCodeMode;
+    const anyChanged =
+      modeChanged ||
+      suspendChanged ||
+      next.browserSplitRatio !== prev.browserSplitRatio ||
+      next.fileTreeWidth !== prev.fileTreeWidth ||
+      next.fileTreeVisible !== prev.fileTreeVisible ||
+      next.editorSplitRatio !== prev.editorSplitRatio ||
+      next.editorVisible !== prev.editorVisible;
+
+    this.layoutState = next;
+    if (anyChanged || !fs.existsSync(this.layoutStoreFilePath)) {
+      this.persistLayoutStateToDisk(next);
+    }
+
+    if (modeChanged || suspendChanged) {
+      this.applyWebBackgroundThrottlingPolicy();
+      if (next.layoutMode === 'code') {
+        this.unmountCurrentView();
+        this.focusMainRenderer(true);
+      } else {
+        if (next.layoutMode === 'web') {
+          this.terminalFocused = false;
+        }
+        this.mountActiveTabView();
+      }
+      this.onLayoutChanged?.({ ...this.layoutState });
+    }
+
+    if (
+      options?.notifyRendererMode &&
+      !this.mainWindow.isDestroyed() &&
+      !this.mainWindow.webContents.isDestroyed()
+    ) {
+      this.mainWindow.webContents.send('workbench:set-layout-mode', {
+        mode: next.layoutMode,
+        reason: options.reason ?? 'ipc',
+        layout: { ...this.layoutState }
+      });
+    }
+
+    if (anyChanged) {
+      this.emitState();
+    }
+    return { ...this.layoutState };
   }
 
   private createManagedCageEntry(profile: CageProfileDTO): ManagedCage {
@@ -816,6 +940,20 @@ export class CageBrowserManager {
       return;
     }
     try {
+      // Step 3.1 + 2.5 OAuth Seamless Linkage:
+      // If user is in `code` mode (`WebContentsView` hidden) when `agy` / `xdg-open` triggers an OAuth URL,
+      // automatically switch to `split` mode and activate the originating cage so the new OAuth tab is
+      // immediately mounted and visible alongside the terminal.
+      if (this.layoutState.layoutMode === 'code') {
+        if (this.activeCageId !== cageId) {
+          this.stopFindInActiveTab(false);
+          this.activeCageId = cageId;
+        }
+        this.updateLayoutState(
+          { layoutMode: 'split' },
+          { notifyRendererMode: true, reason: 'oauth' }
+        );
+      }
       await this.createTab(cageId, rawUrl, true);
     } catch (err) {
       console.warn(
@@ -894,6 +1032,7 @@ export class CageBrowserManager {
     const targetUrl = this.normalizeInputUrl(rawUrl ?? this.getDefaultHomeUrl(cage.id));
     const tabId = `${cage.id}-tab-${this.nextTabSeq++}`;
 
+    const initialBackgroundThrottling = this.resolveTabBackgroundThrottling();
     const view = new WebContentsView({
       webPreferences: {
         session: cage.session,
@@ -902,12 +1041,13 @@ export class CageBrowserManager {
         nodeIntegrationInSubFrames: true,
         sandbox: true,
         spellcheck: false,
-        backgroundThrottling: !this.verifyMode
+        backgroundThrottling: initialBackgroundThrottling
       }
     });
 
     view.setBackgroundColor(this.themeMode === 'light' ? '#f6f7f9' : '#090b10');
     const wc = view.webContents;
+    wc.setBackgroundThrottling(initialBackgroundThrottling);
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
 
     // Defensive ensure: zero resident CDP debugger attached before navigation
@@ -1077,7 +1217,32 @@ export class CageBrowserManager {
       }
     });
 
-    wc.on('before-input-event', (_event, input) => {
+    wc.on('before-input-event', (event, input) => {
+      if (
+        input.type === 'keyDown' &&
+        input.meta &&
+        input.shift &&
+        !input.alt &&
+        !input.control
+      ) {
+        let targetMode: WorkspaceLayoutMode | null = null;
+        if (input.code === 'Digit1' || input.key === '1' || input.key === '!') {
+          targetMode = 'web';
+        } else if (input.code === 'Digit2' || input.key === '2' || input.key === '@') {
+          targetMode = 'split';
+        } else if (input.code === 'Digit3' || input.key === '3' || input.key === '#') {
+          targetMode = 'code';
+        }
+        if (targetMode) {
+          event.preventDefault();
+          this.updateLayoutState(
+            { layoutMode: targetMode },
+            { notifyRendererMode: true, reason: 'shortcut' }
+          );
+          return;
+        }
+      }
+
       if (
         input.type === 'keyDown' &&
         input.meta &&
@@ -1934,7 +2099,11 @@ export class CageBrowserManager {
     if (this.mainWindow.isDestroyed()) {
       return;
     }
-    if (this.modalOverlayOpen || !this.activeCageId) {
+    if (
+      this.modalOverlayOpen ||
+      !this.activeCageId ||
+      this.layoutState.layoutMode === 'code'
+    ) {
       this.unmountCurrentView();
       return;
     }
@@ -2106,6 +2275,8 @@ export class CageBrowserManager {
       bookmarks: PRESET_BOOKMARKS,
       regionPresets: [...REGION_PRESETS],
       findInPage: { ...this.findInPageState },
+      layout: { ...this.layoutState },
+      webViewMounted: this.mountedView !== null,
       engineRuntime,
       memoryFootprint: this.memoryFootprint,
       cages: cagesRecord
@@ -2124,7 +2295,8 @@ export class CageBrowserManager {
         isLoading: tab.isLoading,
         canGoBack: alive ? tab.view.webContents.navigationHistory.canGoBack() : false,
         canGoForward: alive ? tab.view.webContents.navigationHistory.canGoForward() : false,
-        lastError: tab.lastError
+        lastError: tab.lastError,
+        backgroundThrottling: alive ? tab.view.webContents.getBackgroundThrottling() : false
       };
     });
 
