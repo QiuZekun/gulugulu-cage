@@ -31,6 +31,14 @@ import time
 from typing import Any
 
 VSOCK_CONTROL_PORT = 5000
+VSOCK_PTY_PORT = 5001
+
+PTY_FRAME_DATA = 0x01
+PTY_FRAME_RESIZE = 0x02
+PTY_FRAME_EXIT = 0x03
+PTY_FRAME_CLOSE = 0x04
+PTY_MAX_FRAME_BYTES = 1024 * 1024
+PTY_MAX_HANDSHAKE_BYTES = 65536
 VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
 VMADDR_CID_HOST = getattr(socket, "VMADDR_CID_HOST", 2)
 AF_VSOCK_NUM = getattr(socket, "AF_VSOCK", 40)
@@ -232,6 +240,54 @@ class WorkspaceMountRecord:
         self.mount_name = mount_name
         self.share_key = share_key
         self.read_only = bool(read_only)
+
+
+class ActivePtySessionRecord:
+    __slots__ = (
+        "session_id",
+        "cage_id",
+        "cgroup_path",
+        "master_fd",
+        "popen",
+        "child_pid",
+        "vsock_conn",
+        "cwd",
+        "cols",
+        "rows",
+        "terminated",
+        "lock",
+    )
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        cage_id: str,
+        cgroup_path: str,
+        master_fd: int,
+        popen: subprocess.Popen[Any],
+        vsock_conn: socket.socket,
+        cwd: str,
+        cols: int,
+        rows: int,
+    ) -> None:
+        self.session_id = session_id
+        self.cage_id = cage_id
+        self.cgroup_path = cgroup_path
+        self.master_fd = master_fd
+        self.popen = popen
+        self.child_pid: int = 0
+        self.vsock_conn = vsock_conn
+        self.cwd = cwd
+        self.cols = cols
+        self.rows = rows
+        self.terminated = False
+        self.lock = threading.Lock()
+
+
+_pty_lock = threading.Lock()
+_active_pty_sessions: dict[str, ActivePtySessionRecord] = {}
+_next_pty_seq = 0
 
 
 _cage_lock = threading.Lock()
@@ -1388,7 +1444,9 @@ def run_cmd(
 
 
 def _tracked_long_running_popens() -> list[subprocess.Popen[Any]]:
-    return list(_cage_tunnels.values())
+    with _pty_lock:
+        pty_popens = [rec.popen for rec in _active_pty_sessions.values()]
+    return [*list(_cage_tunnels.values()), *pty_popens]
 
 
 def pid1_orphan_reaper_loop() -> None:
@@ -2104,6 +2162,7 @@ def start_cage_container(spec: dict[str, Any]) -> dict[str, Any]:
 
         # Cleanly tear down any prior active container instance & old workspace staging mounts for this cage_id
         # BEFORE binding fresh `spec.get("workspaces")` so `MS_BIND | MS_REC` onto `/workspace` captures every submount!
+        _terminate_pty_sessions_for_cage(cage_id)
         prev = _cage_containers.pop(cage_id, None)
         if prev is not None or os.path.isdir(cg_dir):
             _cleanup_cgroup_processes_and_dir(cg_dir, prev.anchor_pid if prev else None)
@@ -2317,6 +2376,7 @@ def get_cage_container_status(cage_id: str | None = None) -> dict[str, Any]:
 
 def destroy_cage_container(cage_id: str, *, purge_data: bool = False) -> dict[str, Any]:
     cid = validate_cage_id(cage_id)
+    _terminate_pty_sessions_for_cage(cid)
     with _cage_lock:
         rec = _cage_containers.pop(cid, None)
         cg_dir = rec.cgroup_path if rec is not None else cage_cgroup_path(cid)
@@ -2382,6 +2442,7 @@ def setup_cages(specs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
 
 
 def teardown_cages() -> dict[str, Any]:
+    _terminate_all_pty_sessions()
     with _cage_lock:
         for cid, rec in list(_cage_containers.items()):
             _cleanup_cgroup_processes_and_dir(rec.cgroup_path, rec.anchor_pid)
@@ -3329,6 +3390,8 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     "dev_vsock": os.path.exists("/dev/vsock"),
                     "dev_dri": os.path.exists("/dev/dri/card0"),
                     "user_procs": count_userland_procs(),
+                    "pty_vsock_port": VSOCK_PTY_PORT,
+                    "active_pty_sessions": count_active_pty_sessions(),
                     "meminfo_kb": read_meminfo_kb(),
                 }
             )
@@ -3523,19 +3586,664 @@ def serve_client(conn: socket.socket) -> None:
             poweroff_system()
 
 
-def bind_vsock_server() -> socket.socket:
+# =============================================================================
+# Step 2.4: Multi-Session `AF_VSOCK:5001` PTY Stream Service (Zero Idle Overhead)
+# =============================================================================
+
+
+def count_active_pty_sessions() -> int:
+    with _pty_lock:
+        return len(_active_pty_sessions)
+
+
+def _read_proc_stat_session_id(pid: int) -> int | None:
+    try:
+        raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read().strip()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0 or rparen + 2 >= len(raw):
+        return None
+    fields = raw[rparen + 2 :].split()
+    # fields[0] is state (field 3), fields[3] is session (field 6)
+    if len(fields) < 4:
+        return None
+    try:
+        if fields[0] in ("Z", "X"):
+            return None
+        return int(fields[3])
+    except ValueError:
+        return None
+
+
+def _discover_nsenter_child_pid(nsenter_pid: int) -> int:
+    if nsenter_pid <= 1:
+        return 0
+    children_path = f"/proc/{nsenter_pid}/task/{nsenter_pid}/children"
+    try:
+        raw = open(children_path, "r", encoding="utf-8").read().strip()
+        for tok in raw.split():
+            if tok.isdigit():
+                cpid = int(tok)
+                if cpid > 1:
+                    return cpid
+    except OSError:
+        pass
+    return 0
+
+
+def _collect_pty_session_pids(cgroup_path: str, session_leader_pid: int) -> list[int]:
+    if session_leader_pid <= 1 or not os.path.isdir(cgroup_path):
+        return []
+    matched: list[int] = []
+    for p in read_cgroup_pids(cgroup_path):
+        if p <= 1:
+            continue
+        sid = _read_proc_stat_session_id(p)
+        if sid == session_leader_pid or p == session_leader_pid:
+            matched.append(p)
+    return matched
+
+
+def _signal_pty_session_tree(rec: ActivePtySessionRecord, sig: int) -> list[int]:
+    child_pid = rec.child_pid or _discover_nsenter_child_pid(rec.popen.pid)
+    if child_pid > 1 and rec.child_pid == 0:
+        rec.child_pid = child_pid
+
+    targets: list[int] = []
+    if child_pid > 1:
+        # Signal the entire process group of the PTY session leader first
+        try:
+            os.killpg(child_pid, sig)
+        except OSError:
+            pass
+        if sig in (signal.SIGHUP, signal.SIGTERM):
+            try:
+                os.killpg(child_pid, signal.SIGCONT)
+            except OSError:
+                pass
+        targets = _collect_pty_session_pids(rec.cgroup_path, child_pid)
+        for p in targets:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+            if sig in (signal.SIGHUP, signal.SIGTERM):
+                try:
+                    os.kill(p, signal.SIGCONT)
+                except OSError:
+                    pass
+    return targets
+
+
+def _terminate_single_pty_session(rec: ActivePtySessionRecord) -> None:
+    with rec.lock:
+        if rec.terminated:
+            return
+        rec.terminated = True
+        master_fd = rec.master_fd
+        rec.master_fd = -1
+
+    try:
+        # Capture child_pid BEFORE closing master_fd or killing nsenter
+        if rec.child_pid == 0 and rec.popen.poll() is None:
+            discovered = _discover_nsenter_child_pid(rec.popen.pid)
+            if discovered > 1:
+                rec.child_pid = discovered
+
+        # 1. Close PTY master FD first so Linux tty_vhangup() delivers SIGHUP+SIGCONT atomically
+        if master_fd >= 0:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+        # 2. Gracefully terminate session process tree (SIGHUP -> SIGTERM -> SIGKILL) & reap nsenter Popen
+        if rec.popen.poll() is None or rec.child_pid > 1:
+            _signal_pty_session_tree(rec, signal.SIGHUP)
+            hup_deadline = time.monotonic() + 0.16
+            while time.monotonic() < hup_deadline:
+                if rec.popen.poll() is not None and not _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+                    break
+                time.sleep(0.008)
+
+            if rec.popen.poll() is None or _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+                _signal_pty_session_tree(rec, signal.SIGTERM)
+                if rec.popen.poll() is None:
+                    try:
+                        rec.popen.terminate()
+                    except OSError:
+                        pass
+                term_deadline = time.monotonic() + 0.16
+                while time.monotonic() < term_deadline:
+                    if rec.popen.poll() is not None and not _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+                        break
+                    time.sleep(0.008)
+
+            if rec.popen.poll() is None or _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+                _signal_pty_session_tree(rec, signal.SIGKILL)
+                if rec.popen.poll() is None:
+                    try:
+                        rec.popen.kill()
+                    except OSError:
+                        pass
+
+            try:
+                rec.popen.wait(timeout=0.5)
+            except Exception:
+                pass
+    finally:
+        with _pty_lock:
+            _active_pty_sessions.pop(rec.session_id, None)
+        try:
+            rec.vsock_conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            rec.vsock_conn.close()
+        except OSError:
+            pass
+
+
+def _terminate_pty_sessions_for_cage(cage_id: str) -> None:
+    with _pty_lock:
+        targets = [rec for rec in _active_pty_sessions.values() if rec.cage_id == cage_id]
+    for rec in targets:
+        _terminate_single_pty_session(rec)
+
+
+def _terminate_all_pty_sessions() -> None:
+    with _pty_lock:
+        targets = list(_active_pty_sessions.values())
+    for rec in targets:
+        _terminate_single_pty_session(rec)
+
+
+def _resolve_cage_pty_cwd_locked(active_rec: CageContainerRecord, requested_cwd: str) -> str:
+    anchor_root = f"/proc/{active_rec.anchor_pid}/root"
+    cleaned_cwd = (requested_cwd or "").strip()
+    if cleaned_cwd and cleaned_cwd.startswith("/") and ".." not in cleaned_cwd.split("/"):
+        norm_cwd = os.path.normpath(cleaned_cwd)
+        ns_candidate = os.path.join(anchor_root, norm_cwd.lstrip("/"))
+        if os.path.isdir(ns_candidate):
+            return norm_cwd
+
+    # Default priority: `/workspace/<first_mounted_project>` when at least 1 workspace is mounted,
+    # otherwise `$HOME` (`/data/cages/<cage_id>/home`).
+    ws_map = _cage_workspaces.get(active_rec.cage_id) or {}
+    for ws_rec in ws_map.values():
+        stage_mp = f"{CAGE_WS_ROOT_DIR}/{active_rec.cage_id}/{ws_rec.mount_name}"
+        ns_ws_dir = f"{anchor_root}/workspace/{ws_rec.mount_name}"
+        if _is_mountpoint_in_proc_mounts(stage_mp) and os.path.isdir(ns_ws_dir):
+            return f"/workspace/{ws_rec.mount_name}"
+
+    return active_rec.home_dir
+
+
+def _read_pty_handshake_line(conn: socket.socket) -> tuple[dict[str, Any], bytes]:
+    conn.settimeout(10.0)
+    buf = bytearray()
+    while True:
+        nl_idx = buf.find(b"\n")
+        if nl_idx >= 0:
+            raw_line = bytes(buf[:nl_idx])
+            remainder = bytes(buf[nl_idx + 1 :])
+            req = json.loads(raw_line.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("PTY handshake payload must be a JSON object")
+            return req, remainder
+        if len(buf) >= PTY_MAX_HANDSHAKE_BYTES:
+            raise ValueError("PTY handshake exceeded 64KB limit")
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise EOFError("PTY connection closed before handshake newline")
+        buf.extend(chunk)
+
+
+def serve_pty_client(conn: socket.socket) -> None:
+    """
+    Handles a single multi-session PTY stream over dedicated `AF_VSOCK:5001`:
+    1. Line-delimited JSON handshake -> validates target 5-NS cage container;
+    2. `pty.openpty()` + `TIOCSWINSZ` + `nsenter` (5-NS: net/mnt/uts/ipc/pid + cgroup v2) +
+       `AF_VSOCK` seccomp-bpf + `cage (uid=1000)` + `setsid --ctty` (`setsid()` + `TIOCSCTTY`);
+    3. Sends `{"ok": true, "session_id": "...", "pid": ...}\\n` and switches to non-blocking
+       `select.poll()` binary framing (`[type: uint8][len: uint32 BE]`):
+       `0x01 DATA`, `0x02 RESIZE`, `0x03 EXIT`, `0x04 CLOSE`.
+    """
+    global _active_short_subprocs, _next_pty_seq
+
+    # Lazy import PTY/termios modules so pure idle headless boot faults zero extra stdlib pages
+    import fcntl
+    import pty
+    import termios
+
+    pty_rec: ActivePtySessionRecord | None = None
+    master_fd = -1
+    slave_fd = -1
+
+    def _send_handshake_error(msg: str) -> None:
+        try:
+            payload = (json.dumps({"ok": False, "error": msg}) + "\n").encode("utf-8")
+            conn.setblocking(True)
+            conn.settimeout(2.0)
+            conn.sendall(payload)
+        except OSError:
+            pass
+
+    try:
+        try:
+            req, rx_tail = _read_pty_handshake_line(conn)
+        except EOFError:
+            return
+        except Exception as exc:
+            _send_handshake_error(f"invalid_pty_handshake:{exc}")
+            return
+
+        try:
+            cage_id = validate_cage_id(str(req.get("cage_id") or ""))
+        except ValueError as exc:
+            _send_handshake_error(str(exc))
+            return
+
+        try:
+            cols = max(2, min(1000, int(req.get("cols") or 100)))
+            rows = max(1, min(500, int(req.get("rows") or 30)))
+        except (TypeError, ValueError):
+            cols, rows = 100, 30
+
+        term_val = str(req.get("term") or "").strip() or "xterm-256color"
+        raw_argv = req.get("argv")
+        if isinstance(raw_argv, list) and len(raw_argv) > 0:
+            argv = [str(x) for x in raw_argv]
+        else:
+            argv = ["/bin/bash", "-l"]
+        if not argv[0].strip():
+            _send_handshake_error("invalid_empty_argv0")
+            return
+
+        requested_cwd = str(req.get("cwd") or "").strip()
+        raw_env = req.get("env")
+
+        with _cage_lock:
+            active_rec = _cage_containers.get(cage_id)
+            if active_rec is not None and not _is_anchor_alive(active_rec):
+                _cage_containers.pop(cage_id, None)
+                active_rec = None
+            if active_rec is None:
+                _send_handshake_error(f"container_not_running:{cage_id}")
+                return
+
+            cg_events = read_cgroup_events(active_rec.cgroup_path)
+            if cg_events.get("frozen", 0) == 1:
+                _send_handshake_error(f"cage_frozen:{cage_id}")
+                return
+
+            anchor_pid = active_rec.anchor_pid
+            cgroup_path = active_rec.cgroup_path
+            home_dir = active_rec.home_dir
+            locale = active_rec.locale
+            timezone = active_rec.timezone
+            target_cwd = _resolve_cage_pty_cwd_locked(active_rec, requested_cwd)
+
+        child_env: dict[str, str] = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": home_dir,
+            "USER": CAGE_USER,
+            "LOGNAME": CAGE_USER,
+            "SHELL": "/bin/bash",
+            "TERM": term_val,
+            "COLORTERM": "truecolor",
+            "LANG": locale,
+            "LC_ALL": locale,
+            "TZ": timezone,
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+        }
+        if isinstance(raw_env, dict):
+            for k, v in raw_env.items():
+                ks = str(k).strip()
+                if ks and ks not in ("HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR"):
+                    child_env[ks] = str(v)
+
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.fchown(slave_fd, CAGE_UID, CAGE_GID)
+        os.fchmod(slave_fd, 0o600)
+
+        iutf8_flag = getattr(termios, "IUTF8", 0x4000)
+        try:
+            tattrs = termios.tcgetattr(slave_fd)
+            tattrs[0] |= iutf8_flag
+            termios.tcsetattr(slave_fd, termios.TCSANOW, tattrs)
+        except termios.error:
+            pass
+
+        nsenter_bin = shutil.which("nsenter") or "/usr/bin/nsenter"
+        setsid_bin = shutil.which("setsid") or "/usr/bin/setsid"
+        # Note: Do NOT pass `--join-cgroup` here — `_enter_pty_cgroup_and_seccomp()` already attaches
+        # the process into `cgroup_path/cgroup.procs` before exec, and `util-linux 2.41.x` `nsenter --join-cgroup`
+        # has an upstream FD-numbering bug that overwrites `STDIN_FILENO` (`fd 0`) with `/proc/<target>/cgroup`
+        # and leaks an open `cgroup.procs` descriptor into the child.
+        nsenter_argv = [
+            nsenter_bin,
+            f"--target={anchor_pid}",
+            "--net",
+            "--mount",
+            "--uts",
+            "--ipc",
+            "--pid",
+            "--root",
+            f"--wdns={target_cwd}",
+            f"--setuid={CAGE_UID}",
+            f"--setgid={CAGE_GID}",
+            "--",
+            setsid_bin,
+            "--ctty",
+            "--",
+            *argv,
+        ]
+        cg_procs_file = f"{cgroup_path}/cgroup.procs"
+
+        def _enter_pty_cgroup_and_seccomp() -> None:
+            with open(cg_procs_file, "w", encoding="utf-8") as cgf:
+                cgf.write(f"{os.getpid()}\n")
+            install_cage_seccomp_denying_vsock()
+
+        with _subproc_lock:
+            _active_short_subprocs += 1
+        try:
+            proc = subprocess.Popen(
+                nsenter_argv,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+                preexec_fn=_enter_pty_cgroup_and_seccomp,
+                env=child_env,
+            )
+            with _pty_lock:
+                _next_pty_seq += 1
+                session_id = f"pty-{cage_id}-{_next_pty_seq}-{proc.pid}"
+                pty_rec = ActivePtySessionRecord(
+                    session_id=session_id,
+                    cage_id=cage_id,
+                    cgroup_path=cgroup_path,
+                    master_fd=master_fd,
+                    popen=proc,
+                    vsock_conn=conn,
+                    cwd=target_cwd,
+                    cols=cols,
+                    rows=rows,
+                )
+                _active_pty_sessions[session_id] = pty_rec
+        finally:
+            with _subproc_lock:
+                _active_short_subprocs -= 1
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+                slave_fd = -1
+
+        # Briefly discover the inner 5-NS session leader PID (child of nsenter)
+        inner_pid = 0
+        discover_deadline = time.monotonic() + 0.03
+        while time.monotonic() < discover_deadline:
+            inner_pid = _discover_nsenter_child_pid(proc.pid)
+            if inner_pid > 1 or proc.poll() is not None:
+                break
+            time.sleep(0.002)
+        if inner_pid > 1:
+            pty_rec.child_pid = inner_pid
+
+        handshake_ok = {
+            "ok": True,
+            "session_id": pty_rec.session_id,
+            "cage_id": cage_id,
+            "pid": inner_pid if inner_pid > 1 else proc.pid,
+            "cwd": target_cwd,
+            "cols": cols,
+            "rows": rows,
+        }
+        conn.sendall((json.dumps(handshake_ok) + "\n").encode("utf-8"))
+
+        os.set_blocking(master_fd, False)
+        conn.setblocking(False)
+        conn_fd = conn.fileno()
+
+        vsock_rx_buf = bytearray(rx_tail)
+        vsock_tx_buf = bytearray()
+        pty_tx_buf = bytearray()
+
+        def _queue_vsock_frame(frame_type: int, payload: bytes) -> None:
+            vsock_tx_buf.extend(struct.pack("!BI", frame_type, len(payload)))
+            if payload:
+                vsock_tx_buf.extend(payload)
+
+        def _parse_incoming_frames() -> bool:
+            while len(vsock_rx_buf) >= 5:
+                ftype, flen = struct.unpack("!BI", vsock_rx_buf[:5])
+                if flen > PTY_MAX_FRAME_BYTES:
+                    return False
+                if len(vsock_rx_buf) < 5 + flen:
+                    break
+                payload = bytes(vsock_rx_buf[5 : 5 + flen])
+                del vsock_rx_buf[: 5 + flen]
+
+                if ftype == PTY_FRAME_DATA:
+                    if payload:
+                        pty_tx_buf.extend(payload)
+                elif ftype == PTY_FRAME_RESIZE:
+                    if len(payload) >= 4 and pty_rec is not None and pty_rec.master_fd >= 0:
+                        new_cols, new_rows = struct.unpack("!HH", payload[:4])
+                        new_cols = max(2, min(1000, int(new_cols)))
+                        new_rows = max(1, min(500, int(new_rows)))
+                        pty_rec.cols = new_cols
+                        pty_rec.rows = new_rows
+                        try:
+                            fcntl.ioctl(
+                                pty_rec.master_fd,
+                                termios.TIOCSWINSZ,
+                                struct.pack("HHHH", new_rows, new_cols, 0, 0),
+                            )
+                        except OSError:
+                            pass
+                elif ftype == PTY_FRAME_CLOSE:
+                    return False
+            return True
+
+        def _drain_pty_output(max_reads: int = 8) -> bool:
+            """Reads available PTY master bytes into DATA frames; returns True when PTY hit EOF/EIO."""
+            if pty_rec is None or pty_rec.master_fd < 0:
+                return True
+            for _ in range(max_reads):
+                try:
+                    chunk = os.read(pty_rec.master_fd, 32768)
+                except BlockingIOError:
+                    return False
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        return False
+                    return True
+                if not chunk:
+                    return True
+                _queue_vsock_frame(PTY_FRAME_DATA, chunk)
+            return False
+
+        if not _parse_incoming_frames():
+            return
+
+        poller = select.poll()
+        pty_eof = False
+        client_closed = False
+
+        while not client_closed and not pty_rec.terminated:
+            if pty_rec.child_pid == 0 and proc.poll() is None:
+                found_cpid = _discover_nsenter_child_pid(proc.pid)
+                if found_cpid > 1:
+                    pty_rec.child_pid = found_cpid
+
+            # 1. Flush pending stdin bytes to non-blocking PTY master_fd
+            while pty_tx_buf and pty_rec.master_fd >= 0 and not pty_eof:
+                try:
+                    written = os.write(pty_rec.master_fd, pty_tx_buf)
+                    if written <= 0:
+                        break
+                    del pty_tx_buf[:written]
+                except BlockingIOError:
+                    break
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    pty_eof = True
+                    pty_tx_buf.clear()
+                    break
+
+            # 2. Flush pending framed output bytes to non-blocking vsock conn
+            while vsock_tx_buf:
+                try:
+                    sent = conn.send(vsock_tx_buf)
+                    if sent <= 0:
+                        client_closed = True
+                        break
+                    del vsock_tx_buf[:sent]
+                except BlockingIOError:
+                    break
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    client_closed = True
+                    break
+
+            if client_closed or pty_rec.terminated:
+                break
+
+            # 3. Once PTY reaches EOF/EIO, drain any final bytes, collect exit code, and send EXIT frame
+            if pty_eof:
+                _drain_pty_output(max_reads=32)
+                wait_deadline = time.monotonic() + 0.25
+                while proc.poll() is None and time.monotonic() < wait_deadline:
+                    time.sleep(0.005)
+                raw_rc = proc.returncode if proc.returncode is not None else 0
+                exit_code = raw_rc if raw_rc >= 0 else (128 + (-raw_rc))
+                _queue_vsock_frame(PTY_FRAME_EXIT, struct.pack("!i", int(exit_code)))
+                try:
+                    conn.setblocking(True)
+                    conn.settimeout(2.0)
+                    if vsock_tx_buf:
+                        conn.sendall(vsock_tx_buf)
+                        vsock_tx_buf.clear()
+                except OSError:
+                    pass
+                break
+
+            cur_master_fd = pty_rec.master_fd
+            if cur_master_fd < 0:
+                break
+
+            conn_events = select.POLLERR | select.POLLHUP
+            if len(pty_tx_buf) < 262144:
+                conn_events |= select.POLLIN
+            if vsock_tx_buf:
+                conn_events |= select.POLLOUT
+
+            pty_events = select.POLLERR | select.POLLHUP
+            if len(vsock_tx_buf) < 524288:
+                pty_events |= select.POLLIN
+            if pty_tx_buf:
+                pty_events |= select.POLLOUT
+
+            poller.register(conn_fd, conn_events)
+            poller.register(cur_master_fd, pty_events)
+            try:
+                ready = poller.poll(50)
+            except InterruptedError:
+                continue
+            finally:
+                try:
+                    poller.unregister(conn_fd)
+                except Exception:
+                    pass
+                try:
+                    poller.unregister(cur_master_fd)
+                except Exception:
+                    pass
+
+            for rfd, rev in ready:
+                if rfd == cur_master_fd:
+                    if rev & (select.POLLIN | select.POLLHUP | select.POLLERR):
+                        if _drain_pty_output(max_reads=8):
+                            pty_eof = True
+                        elif (rev & (select.POLLHUP | select.POLLERR)) and not (rev & select.POLLIN):
+                            pty_eof = True
+                elif rfd == conn_fd:
+                    if rev & select.POLLIN:
+                        try:
+                            data = conn.recv(65536)
+                        except BlockingIOError:
+                            data = b""
+                            continue
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                continue
+                            client_closed = True
+                            break
+                        if not data:
+                            client_closed = True
+                            break
+                        vsock_rx_buf.extend(data)
+                        if not _parse_incoming_frames():
+                            client_closed = True
+                            break
+                    elif rev & (select.POLLHUP | select.POLLERR):
+                        client_closed = True
+                        break
+
+            if not pty_eof and proc.poll() is not None:
+                if _drain_pty_output(max_reads=32):
+                    pty_eof = True
+                else:
+                    # Drain once more; if nothing remains readable after child exited, mark EOF
+                    pty_eof = True
+    finally:
+        if slave_fd >= 0:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        if pty_rec is not None:
+            _terminate_single_pty_session(pty_rec)
+        else:
+            if master_fd >= 0:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def bind_vsock_server(port: int = VSOCK_CONTROL_PORT) -> socket.socket:
     last_err: Exception | None = None
     for _ in range(100):
         try:
             srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind((VMADDR_CID_ANY, VSOCK_CONTROL_PORT))
+            srv.bind((VMADDR_CID_ANY, port))
             srv.listen(64)
             return srv
         except OSError as exc:
             last_err = exc
             time.sleep(0.01)
-    raise RuntimeError(f"failed to bind AF_VSOCK port {VSOCK_CONTROL_PORT}: {last_err}")
+    raise RuntimeError(f"failed to bind AF_VSOCK port {port}: {last_err}")
 
 
 def main() -> None:
@@ -3555,16 +4263,23 @@ def main() -> None:
         signal.signal(signal.SIGINT, lambda *_: poweroff_system())
         threading.Thread(target=pid1_orphan_reaper_loop, daemon=True).start()
 
-    srv = bind_vsock_server()
+    control_srv = bind_vsock_server(VSOCK_CONTROL_PORT)
+    pty_srv = bind_vsock_server(VSOCK_PTY_PORT)
     print(
-        f"[gulugulu-engined] headless daemon listening on AF_VSOCK port {VSOCK_CONTROL_PORT} (uptime={read_uptime_s():.3f}s)",
+        f"[gulugulu-engined] headless daemon listening on AF_VSOCK control={VSOCK_CONTROL_PORT} pty={VSOCK_PTY_PORT} (uptime={read_uptime_s():.3f}s)",
         flush=True,
     )
 
+    listen_sockets = [control_srv, pty_srv]
     while True:
         try:
-            conn, _addr = srv.accept()
-            threading.Thread(target=serve_client, args=(conn,), daemon=True).start()
+            readable, _, _ = select.select(listen_sockets, [], [])
+            for ready_srv in readable:
+                conn, _addr = ready_srv.accept()
+                if ready_srv is control_srv:
+                    threading.Thread(target=serve_client, args=(conn,), daemon=True).start()
+                else:
+                    threading.Thread(target=serve_pty_client, args=(conn,), daemon=True).start()
         except InterruptedError:
             continue
         except Exception as exc:

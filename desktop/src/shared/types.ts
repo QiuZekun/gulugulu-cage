@@ -7,12 +7,53 @@ export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 export type ThemeMode = 'dark' | 'light';
 
 export type CageContextAction =
+  | 'open-terminal'
+  | 'launch-agy'
   | 'edit'
   | 'retry-preflight'
   | 'hibernate'
   | 'wake'
   | 'toggle-kill-switch'
   | 'delete';
+
+export type TerminalTabPreset = 'agy' | 'bash' | 'custom';
+
+export interface PtySessionSnapshot {
+  sessionId: string;
+  cageId: CageId;
+  title: string;
+  preset: TerminalTabPreset;
+  cwd: string;
+  guestPid: number;
+  cols: number;
+  rows: number;
+  exited: boolean;
+  exitCode: number | null;
+  createdAt: string;
+}
+
+export interface CreatePtySessionInput {
+  cageId?: CageId;
+  preset?: TerminalTabPreset;
+  title?: string;
+  cols?: number;
+  rows?: number;
+  cwd?: string;
+  argv?: string[];
+  env?: Record<string, string>;
+}
+
+export interface PtyDataEvent {
+  sessionId: string;
+  cageId: CageId;
+  data: Uint8Array;
+}
+
+export interface PtyExitEvent {
+  sessionId: string;
+  cageId: CageId;
+  exitCode: number;
+}
 
 export interface HostMemoryFootprintSnapshot {
   electronPids: number[];
@@ -299,6 +340,7 @@ export interface CageStateSnapshot {
   lastPreflight: PreflightResult | null;
   activeTabId: string;
   tabs: TabSnapshot[];
+  ptySessions: PtySessionSnapshot[];
   lastObservedAcceptLanguage: string | null;
   lastObservedUserAgent: string | null;
 }
@@ -323,6 +365,7 @@ export interface WorkbenchStateSnapshot {
   liveMode: boolean;
   daemonPid: number | null;
   socketPath: string;
+  ptySocketPath: string;
   activeCageId: CageId;
   cageOrder: CageId[];
   lastSwitchLatencyMs: number | null;
@@ -389,6 +432,20 @@ export interface GuluguluWorkbenchAPI {
     mount: WorkspaceMountInput
   ) => Promise<CageProfileDTO>;
   removeWorkspaceMount: (cageId: CageId, mountNameOrId: string) => Promise<CageProfileDTO>;
+
+  // Step 2.4: Per-Cage Multi-Tab PTY Stream & xterm.js Split Panel IPCs
+  ptyCreate: (input?: CreatePtySessionInput) => Promise<PtySessionSnapshot>;
+  ptyWrite: (sessionId: string, data: string | Uint8Array) => Promise<void>;
+  ptyResize: (sessionId: string, cols: number, rows: number) => Promise<void>;
+  ptyClose: (sessionId: string) => Promise<void>;
+  ptyList: (cageId?: CageId) => Promise<PtySessionSnapshot[]>;
+  readClipboardText: () => Promise<string>;
+  writeClipboardText: (text: string) => Promise<void>;
+  onPtyData: (callback: (event: PtyDataEvent) => void) => () => void;
+  onPtyExit: (callback: (event: PtyExitEvent) => void) => () => void;
+  onToggleTerminal: (
+    callback: (options?: { preset?: TerminalTabPreset; forceOpen?: boolean }) => void
+  ) => () => void;
 
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => () => void;
   onFocusAddressBar: (callback: () => void) => () => void;

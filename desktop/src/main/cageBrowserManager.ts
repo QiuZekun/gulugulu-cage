@@ -38,10 +38,12 @@ import {
   profileToRegionPreset,
   type CageProfileStore
 } from './cageProfileStore';
+import { CagePtyManager } from './cagePtyManager';
 import type {
   CageContainerStatusInfo,
   CageGatewayEndpointInfo,
-  EngineHostClient
+  EngineHostClient,
+  EnsureCagePtyReadyRpcResult
 } from './engineHostClient';
 
 interface ManagedTab {
@@ -101,6 +103,7 @@ export class CageBrowserManager {
   private readonly mainWindow: BrowserWindow;
   private readonly engineClient: EngineHostClient;
   public readonly profileStore: CageProfileStore;
+  public readonly ptyManager: CagePtyManager;
   public readonly liveMode: boolean;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
 
@@ -150,6 +153,13 @@ export class CageBrowserManager {
     this.chromeVersion = process.versions.chrome;
     this.chromeMajor = this.chromeVersion.split('.')[0] || '136';
     this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
+
+    this.ptyManager = new CagePtyManager({
+      mainWindow: this.mainWindow,
+      ensureCageReadyForPty: (cageId) => this.ensureCageReadyForPty(cageId),
+      getActiveCageId: () => this.activeCageId,
+      onSessionsChanged: () => this.emitState()
+    });
 
     for (const profile of this.profileStore.listProfiles()) {
       this.cages.set(profile.id, this.createManagedCageEntry(profile));
@@ -371,6 +381,7 @@ export class CageBrowserManager {
     cage: ManagedCage,
     preflight: PreflightResult
   ): Promise<void> {
+    this.ptyManager.closeAllForCage(cage.id);
     this.teardownCageTabs(cage);
     cage.hibernated = false;
     cage.hibernatedTabUrls = [];
@@ -565,6 +576,7 @@ export class CageBrowserManager {
     }
 
     if (securityCriticalChanged) {
+      this.ptyManager.closeAllForCage(cage.id);
       this.teardownCageTabs(cage);
       cage.preflightStatus = 'idle';
       cage.lastPreflight = null;
@@ -596,6 +608,7 @@ export class CageBrowserManager {
   ): Promise<boolean> {
     const cage = this.cages.get(cageId);
     if (cage) {
+      this.ptyManager.closeAllForCage(cageId);
       this.teardownCageTabs(cage);
       if (cage.session) {
         await cage.session.closeAllConnections().catch(() => {});
@@ -1027,6 +1040,46 @@ export class CageBrowserManager {
     this.emitState();
     this.scheduleMemoryRefresh();
     return status;
+  }
+
+  /**
+   * Step 2.4 One-Click Auto-Ready PTY Orchestration:
+   * 1. Wakes cage if hibernated & enforces Pre-flight Region Guard (`ensureCageSessionLocked`);
+   * 2. Calls `gulugulu-engine-host` `cage.ensure_pty_ready` to auto-cold-boot the headless Linux
+   *    micro-VM (~0.7s) if stopped, bind the unified same-origin proxy gateway, sync VirtioFS
+   *    `workspaceMounts`, and start or thaw the 5-Namespace isolated container.
+   */
+  public async ensureCageReadyForPty(cageId: CageId): Promise<EnsureCagePtyReadyRpcResult> {
+    const cage = this.requireCage(cageId);
+    if (cage.hibernated) {
+      await this.wakeCage(cageId);
+    }
+    await this.ensureCageSessionLocked(cageId);
+    const upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+
+    const ready = await this.engineClient.ensurePtyReady({
+      cage_id: cage.id,
+      upstream_proxy: upstreamProxy,
+      timezone: cage.profile.timezone,
+      locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale),
+      ephemeral_rootfs: true,
+      balloon_target_mb: 384,
+      workspace_mounts: cage.profile.workspaceMounts.map((ws) => ({
+        mount_name: ws.name,
+        host_path: ws.hostPath,
+        read_only: ws.readOnly
+      }))
+    });
+
+    this.vmRunning = true;
+    this.vmState = 'running';
+    if (typeof ready.cold_boot_seconds === 'number') {
+      this.coldBootSeconds = ready.cold_boot_seconds;
+    }
+    this.applyContainerStatusToCage(cage, ready.container);
+    this.emitState();
+    this.scheduleMemoryRefresh();
+    return ready;
   }
 
   /**
@@ -1805,6 +1858,7 @@ export class CageBrowserManager {
       liveMode: this.liveMode,
       daemonPid: this.engineClient.daemonPid,
       socketPath: this.engineClient.socketPath,
+      ptySocketPath: this.engineClient.ptySocketPath,
       activeCageId: this.activeCageId,
       cageOrder: [...this.cageOrder],
       lastSwitchLatencyMs: this.lastSwitchLatencyMs,
@@ -1859,6 +1913,7 @@ export class CageBrowserManager {
       lastPreflight: cage.lastPreflight,
       activeTabId: cage.activeTabId,
       tabs,
+      ptySessions: this.ptyManager.listSessions(cage.id),
       lastObservedAcceptLanguage: cage.lastObservedAcceptLanguage,
       lastObservedUserAgent: cage.lastObservedUserAgent
     };
@@ -1875,6 +1930,7 @@ export class CageBrowserManager {
       clearInterval(this.memoryPollTimer);
       this.memoryPollTimer = null;
     }
+    this.ptyManager.dispose();
     this.unmountCurrentView();
     for (const cage of this.cages.values()) {
       this.teardownCageTabs(cage);

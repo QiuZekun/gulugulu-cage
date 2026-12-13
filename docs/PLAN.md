@@ -90,7 +90,7 @@
   - 将用户为指定笼子显式授权的宿主机本地代码目录通过 VirtioFS 传入无头微内核底座，再由 `gulugulu-engined` **仅 bind-mount 到该笼 `mntns` 的 `/workspace/<project>` 下**。
   - **验收标准**：笼子 A 只能读写授权给 A 的项目目录，既看不见宿主机 `~` / `~/.ssh`，也看不见授权给笼子 B 的项目目录。
 
-- [ ] **Step 2.4：打通 Unix Socket + `vsock` 多会话 PTY 流与 `xterm.js` 终端面板集成**
+- [x] **Step 2.4：打通 Unix Socket + `vsock` 多会话 PTY 流与 `xterm.js` 终端面板集成**
   - 在 `gulugulu-engined` 中实现 `setns` 进入指定笼子五重 Namespace 开启伪终端（PTY），经 `vsock` 与 `gulugulu-engine-host` Unix Domain Socket 桥接至 Electron 前端 **`xterm.js`**（支持多 Tab、WebGL 加速渲染、`SIGWINCH` 窗口大小实时同步与 `[✦ 启动 agy]` 快捷按钮）。
   - **验收标准**：在分屏终端面板运行 `agy` TUI 流畅无闪烁；终端内执行 `date` 与 `curl ifconfig.me` 输出的时区和出口 IP 与右侧同笼 `WebContentsView` 100% 一致。
 

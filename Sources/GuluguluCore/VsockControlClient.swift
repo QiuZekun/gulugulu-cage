@@ -30,6 +30,8 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let dev_vsock: Bool
     public let dev_dri: Bool
     public let user_procs: Int
+    public let pty_vsock_port: Int?
+    public let active_pty_sessions: Int?
     public let meminfo_kb: GuestMemInfoKB
 }
 
@@ -673,6 +675,7 @@ private final class VsockConnectionBox: @unchecked Sendable {
 @MainActor
 public final class VsockControlClient {
     public static let defaultControlPort: UInt32 = 5000
+    public static let defaultPtyPort: UInt32 = 5001
 
     private let port: UInt32
     private var persistentVMID: ObjectIdentifier?

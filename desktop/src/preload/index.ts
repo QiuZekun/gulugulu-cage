@@ -3,8 +3,13 @@ import type {
   CageContextAction,
   CageId,
   CreateCageProfileInput,
+  CreatePtySessionInput,
   DraftProxyProbeInput,
   GuluguluWorkbenchAPI,
+  PtyDataEvent,
+  PtyExitEvent,
+  PtySessionSnapshot,
+  TerminalTabPreset,
   ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds,
@@ -68,6 +73,60 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.invoke('profiles:add-workspace-mount', { cageId, mount }),
   removeWorkspaceMount: (cageId: CageId, mountNameOrId: string) =>
     ipcRenderer.invoke('profiles:remove-workspace-mount', { cageId, mountNameOrId }),
+
+  // Step 2.4: Per-Cage Multi-Tab PTY Stream & xterm.js Split Panel IPCs
+  ptyCreate: (input?: CreatePtySessionInput): Promise<PtySessionSnapshot> =>
+    ipcRenderer.invoke('pty:create', input ?? {}),
+  ptyWrite: (sessionId: string, data: string | Uint8Array): Promise<void> => {
+    ipcRenderer.send('pty:write', { sessionId, data });
+    return Promise.resolve();
+  },
+  ptyResize: (sessionId: string, cols: number, rows: number): Promise<void> => {
+    ipcRenderer.send('pty:resize', { sessionId, cols, rows });
+    return Promise.resolve();
+  },
+  ptyClose: (sessionId: string): Promise<void> =>
+    ipcRenderer.invoke('pty:close', { sessionId }),
+  ptyList: (cageId?: CageId): Promise<PtySessionSnapshot[]> =>
+    ipcRenderer.invoke('pty:list', { cageId }),
+  readClipboardText: (): Promise<string> => ipcRenderer.invoke('workbench:clipboard-read'),
+  writeClipboardText: (text: string): Promise<void> =>
+    ipcRenderer.invoke('workbench:clipboard-write', { text }),
+
+  onPtyData: (callback: (event: PtyDataEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: PtyDataEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on('pty:data', handler);
+    return () => {
+      ipcRenderer.removeListener('pty:data', handler);
+    };
+  },
+
+  onPtyExit: (callback: (event: PtyExitEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: PtyExitEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on('pty:exit', handler);
+    return () => {
+      ipcRenderer.removeListener('pty:exit', handler);
+    };
+  },
+
+  onToggleTerminal: (
+    callback: (options?: { preset?: TerminalTabPreset; forceOpen?: boolean }) => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      options?: { preset?: TerminalTabPreset; forceOpen?: boolean }
+    ) => {
+      callback(options);
+    };
+    ipcRenderer.on('workbench:toggle-terminal', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:toggle-terminal', handler);
+    };
+  },
 
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: WorkbenchStateSnapshot) => {

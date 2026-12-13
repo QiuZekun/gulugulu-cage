@@ -183,6 +183,39 @@ export interface ListCageWorkspacesRpcResult {
   workspaces: CageWorkspaceMountRpcInfo[];
 }
 
+export interface EnsureCagePtyReadyWorkspaceItem {
+  mount_name: string;
+  host_path: string;
+  read_only?: boolean;
+}
+
+export interface EnsureCagePtyReadyRpcParams {
+  cage_id: string;
+  upstream_proxy?: string;
+  mock_region?: string;
+  timezone?: string;
+  locale?: string;
+  hostname?: string;
+  workspace_mounts?: EnsureCagePtyReadyWorkspaceItem[];
+  ephemeral_rootfs?: boolean;
+  balloon_target_mb?: number;
+}
+
+export interface EnsureCagePtyReadyRpcResult {
+  ok: boolean;
+  cage_id: string;
+  pty_socket_path: string;
+  pty_vsock_port: number;
+  vm_cold_booted: boolean;
+  cold_boot_seconds?: number | null;
+  container_cold_started: boolean;
+  container_thawed: boolean;
+  default_cwd: string;
+  home_dir: string;
+  container: CageContainerStatusInfo;
+  workspace_mounts: CageWorkspaceMountRpcInfo[];
+}
+
 export interface CageExecRpcParams {
   cage_id: string;
   argv: string[];
@@ -211,6 +244,10 @@ export interface CageExecRpcResult {
 export interface EngineStatusSnapshot {
   daemon_pid: number;
   socket_path: string;
+  pty_socket_path?: string;
+  pty_vsock_port?: number;
+  active_pty_sessions?: number;
+  total_pty_sessions?: number;
   engine_dir: string;
   vm_state: string;
   vm_running: boolean;
@@ -266,6 +303,7 @@ export class EngineHostClient {
   private readonly options: EngineHostClientOptions;
   private readonly runtimeDir: string;
   public readonly socketPath: string;
+  public ptySocketPath: string;
 
   private daemonProc: ChildProcess | null = null;
   private daemonStderrLog: string[] = [];
@@ -277,6 +315,7 @@ export class EngineHostClient {
   private stopping = false;
   public daemonPid: number | null = null;
   public socketModeOctal: string | null = null;
+  public ptySocketModeOctal: string | null = null;
 
   constructor(options: EngineHostClientOptions) {
     this.options = options;
@@ -284,10 +323,16 @@ export class EngineHostClient {
     if (options.socketPath) {
       this.socketPath = options.socketPath;
       this.runtimeDir = path.dirname(options.socketPath);
+      const base = path.basename(options.socketPath);
+      this.ptySocketPath =
+        base === 'engine.sock'
+          ? path.join(this.runtimeDir, 'pty.sock')
+          : path.join(this.runtimeDir, `${path.parse(base).name}-pty.sock`);
     } else {
       // Keep Unix Domain Socket path well under macOS 104-byte sun_path limit.
       this.runtimeDir = path.join('/tmp', `gulu-${process.pid}-${shortTag}`);
       this.socketPath = path.join(this.runtimeDir, 'engine.sock');
+      this.ptySocketPath = path.join(this.runtimeDir, 'pty.sock');
     }
   }
 
@@ -302,6 +347,9 @@ export class EngineHostClient {
     fs.chmodSync(this.runtimeDir, 0o700);
     if (fs.existsSync(this.socketPath)) {
       fs.rmSync(this.socketPath, { force: true });
+    }
+    if (fs.existsSync(this.ptySocketPath)) {
+      fs.rmSync(this.ptySocketPath, { force: true });
     }
 
     const args = ['--socket', this.socketPath, '--engine-dir', this.options.engineDir];
@@ -365,6 +413,24 @@ export class EngineHostClient {
     await this.connectSocket();
     const status = await this.getStatus(false);
     this.daemonPid = status.daemon_pid ?? this.daemonPid;
+    if (status.pty_socket_path) {
+      this.ptySocketPath = status.pty_socket_path;
+    }
+    if (fs.existsSync(this.ptySocketPath)) {
+      const ptySt = fs.lstatSync(this.ptySocketPath);
+      if (!ptySt.isSocket()) {
+        throw new Error(`Expected PTY Unix Domain Socket at ${this.ptySocketPath}`);
+      }
+      const ptyPerm = ptySt.mode & 0o777;
+      this.ptySocketModeOctal = `0${ptyPerm.toString(8)}`;
+      if (ptyPerm !== 0o600) {
+        throw new Error(
+          `Security violation: expected ${this.ptySocketPath} permissions 0600, got ${this.ptySocketModeOctal}`
+        );
+      }
+    } else {
+      throw new Error(`Missing PTY Unix Domain Socket at ${this.ptySocketPath}`);
+    }
     return status;
   }
 
@@ -756,6 +822,20 @@ export class EngineHostClient {
       { cage_id: cageId },
       10000
     );
+  }
+
+  public async ensurePtyReady(
+    params: EnsureCagePtyReadyRpcParams
+  ): Promise<EnsureCagePtyReadyRpcResult> {
+    const res = await this.call<EnsureCagePtyReadyRpcResult>(
+      'cage.ensure_pty_ready',
+      params as unknown as Record<string, unknown>,
+      30000
+    );
+    if (res.pty_socket_path) {
+      this.ptySocketPath = res.pty_socket_path;
+    }
+    return res;
   }
 
   public async execInCage(params: CageExecRpcParams): Promise<CageExecRpcResult> {
