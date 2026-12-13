@@ -315,6 +315,7 @@ private final class DaemonLifecycleCoordinator {
 
     private let controller: EngineHostController
     private var server: UnixSocketRPCServer?
+    private var ptyBridgeServer: UnixSocketPtyBridgeServer?
     private var sigintSource: DispatchSourceSignal?
     private var sigtermSource: DispatchSourceSignal?
     private var isShuttingDown = false
@@ -324,21 +325,41 @@ private final class DaemonLifecycleCoordinator {
     }
 
     func start() throws {
-        let rpcServer = UnixSocketRPCServer(
-            socketPath: controller.options.socketPath,
-            controller: controller,
-            onRequestShutdown: {
-                Task { @MainActor in
-                    await DaemonLifecycleCoordinator.shared?.initiateGracefulShutdown(reason: "daemon.shutdown RPC")
+        let ptyServer = UnixSocketPtyBridgeServer(
+            socketPath: controller.options.ptySocketPath,
+            dialGuestPtyVsock: { [weak controller] in
+                guard let controller else {
+                    throw EngineHostRPCError.engineStateError("EngineHostController has shut down")
                 }
+                return try await controller.openGuestPtyVsockConnection()
             }
         )
-        try rpcServer.start()
-        self.server = rpcServer
+        try ptyServer.start()
+        self.ptyBridgeServer = ptyServer
+        controller.ptyBridgeServer = ptyServer
+
+        do {
+            let rpcServer = UnixSocketRPCServer(
+                socketPath: controller.options.socketPath,
+                controller: controller,
+                onRequestShutdown: {
+                    Task { @MainActor in
+                        await DaemonLifecycleCoordinator.shared?.initiateGracefulShutdown(reason: "daemon.shutdown RPC")
+                    }
+                }
+            )
+            try rpcServer.start()
+            self.server = rpcServer
+        } catch {
+            ptyServer.stopAndCleanupSocketFile()
+            self.ptyBridgeServer = nil
+            throw error
+        }
+
         installSignalHandlers()
 
         fputs(
-            "[gulugulu-engine-host] Ready (PID=\(getpid()), socket=\(controller.options.socketPath) [0600], engineDir=\(controller.options.engineDir.path))\n",
+            "[gulugulu-engine-host] Ready (PID=\(getpid()), socket=\(controller.options.socketPath) [0600], ptySocket=\(controller.options.ptySocketPath) [0600], engineDir=\(controller.options.engineDir.path))\n",
             stderr
         )
     }
@@ -374,6 +395,7 @@ private final class DaemonLifecycleCoordinator {
         isShuttingDown = true
 
         fputs("[gulugulu-engine-host] Shutting down (\(reason))...\n", stderr)
+        ptyBridgeServer?.stopAndCleanupSocketFile()
         server?.stopAndCleanupSocketFile()
         await controller.gracefulShutdown()
         fputs("[gulugulu-engine-host] Clean exit complete.\n", stderr)

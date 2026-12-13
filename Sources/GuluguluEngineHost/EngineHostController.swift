@@ -5,6 +5,7 @@ import GuluguluCore
 
 struct EngineHostOptions: Sendable {
     var socketPath: String
+    var ptySocketPath: String
     var engineDir: URL
     var mockProxies: Bool = false
     var cpuCount: Int = EngineVMConfiguration.defaultEngineCPUCount
@@ -12,6 +13,21 @@ struct EngineHostOptions: Sendable {
     var remoteDNSHost: String = "8.8.8.8"
     var ephemeralRootfs: Bool = false
     var showHelp: Bool = false
+
+    static func deriveDefaultPtySocketPath(from rpcSocketPath: String) -> String {
+        let url = URL(fileURLWithPath: rpcSocketPath)
+        let parent = url.deletingLastPathComponent()
+        let fileName = url.lastPathComponent
+        if fileName == "engine.sock" {
+            return parent.appendingPathComponent("pty.sock").path
+        }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let candidate = parent.appendingPathComponent("\(stem)-pty.sock").path
+        if candidate.utf8.count <= 102 {
+            return candidate
+        }
+        return parent.appendingPathComponent("pty.sock").path
+    }
 
     static func parse(
         arguments: [String],
@@ -30,6 +46,13 @@ struct EngineHostOptions: Sendable {
 
         let defaultSock = environment["GULUGULU_ENGINE_SOCKET"]
             ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("gulugulu-engine.sock")
+        let explicitEnvPtySock = environment["GULUGULU_ENGINE_PTY_SOCKET"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultPtySock = (explicitEnvPtySock?.isEmpty == false)
+            ? explicitEnvPtySock!
+            : deriveDefaultPtySocketPath(from: defaultSock)
+        var hasExplicitPtySock = (explicitEnvPtySock?.isEmpty == false)
+
         let defaultEngineDir: URL
         if let envEngine = environment["GULUGULU_ENGINE_DIR"], !envEngine.isEmpty {
             defaultEngineDir = URL(fileURLWithPath: envEngine, isDirectory: true)
@@ -37,7 +60,11 @@ struct EngineHostOptions: Sendable {
             defaultEngineDir = repoRoot.appendingPathComponent(".build/engine", isDirectory: true)
         }
 
-        var opts = EngineHostOptions(socketPath: defaultSock, engineDir: defaultEngineDir)
+        var opts = EngineHostOptions(
+            socketPath: defaultSock,
+            ptySocketPath: defaultPtySock,
+            engineDir: defaultEngineDir
+        )
         if let envDNS = environment["CAGE_REMOTE_DNS"], !envDNS.isEmpty {
             opts.remoteDNSHost = envDNS
         }
@@ -51,6 +78,16 @@ struct EngineHostOptions: Sendable {
                     throw EngineHostRPCError.invalidParams("Missing value for --socket")
                 }
                 opts.socketPath = arguments[idx + 1]
+                if !hasExplicitPtySock {
+                    opts.ptySocketPath = deriveDefaultPtySocketPath(from: opts.socketPath)
+                }
+                idx += 1
+            case "--pty-socket":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --pty-socket")
+                }
+                opts.ptySocketPath = arguments[idx + 1]
+                hasExplicitPtySock = true
                 idx += 1
             case "--engine-dir":
                 guard idx + 1 < arguments.count else {
@@ -94,7 +131,8 @@ struct EngineHostOptions: Sendable {
     static var usageText: String {
         """
         Usage: gulugulu-engine-host [options]
-          --socket <path>        Unix Domain Socket path (created with mode 0600)
+          --socket <path>        Unix Domain Socket path for JSON-RPC (created with mode 0600)
+          --pty-socket <path>    Unix Domain Socket path for binary PTY streams (default: pty.sock, mode 0600)
           --engine-dir <dir>     Directory containing vmlinuz, initrd.img, rootfs.ext4
           --mock-proxies         Start built-in offline IN/US dual LocalMockSocksServer instances
           --ephemeral-rootfs     Clone rootfs.ext4 via APFS CoW before booting so source stays pristine
@@ -145,15 +183,22 @@ enum EngineHostRPCError: Error, LocalizedError {
     }
 }
 
+private struct SendableJSONDictBox: @unchecked Sendable {
+    let dict: [String: Any]
+}
+
 @MainActor
 final class EngineHostController {
     let options: EngineHostOptions
+    weak var ptyBridgeServer: UnixSocketPtyBridgeServer?
 
     private let vsockClient = VsockControlClient()
     private let proxyMux = CageProxyMultiplexer()
 
     private var vmManager: EngineVMManager?
     private var vmTransitionInProgress: Bool = false
+    private var activeEngineStartTask: Task<SendableJSONDictBox, any Error>?
+    private var activeCageEnsureTasks: [String: Task<SendableJSONDictBox, any Error>] = [:]
     private var activeEngineDir: URL
     private var activeRootfsURL: URL?
     private var ephemeralRootfsTempURL: URL?
@@ -170,6 +215,7 @@ final class EngineHostController {
     private var activeContainerCages: Set<String> = []
     private var guestContainerStatuses: [String: GuestCageContainerStatusResponse] = [:]
     private var workspaceMountsByCage: [String: [String: CageWorkspaceMountEntry]] = [:]
+    private var workspaceMountOrderByCage: [String: [String]] = [:]
 
     init(options: EngineHostOptions) throws {
         self.options = options
@@ -257,6 +303,7 @@ final class EngineHostController {
     }
 
     func gracefulShutdown() async {
+        ptyBridgeServer?.severAllActiveSessions()
         vsockClient.closePersistentConnections()
         proxyMux.unbindAll()
         mockServerA?.stop()
@@ -283,6 +330,27 @@ final class EngineHostController {
         activeContainerCages.removeAll()
         guestContainerStatuses.removeAll()
         workspaceMountsByCage.removeAll()
+        workspaceMountOrderByCage.removeAll()
+    }
+
+    func openGuestPtyVsockConnection() async throws -> PtyVsockConnectionBox {
+        if let inflightBoot = activeEngineStartTask {
+            _ = try await inflightBoot.value
+        }
+        let vm = try requireRunningVM()
+        guard let socketDevice = vm.socketDevices.compactMap({ $0 as? VZVirtioSocketDevice }).first else {
+            throw VsockControlError.missingSocketDevice
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            socketDevice.connect(toPort: VsockControlClient.defaultPtyPort) { result in
+                switch result {
+                case .success(let conn):
+                    continuation.resume(returning: PtyVsockConnectionBox(conn))
+                case .failure(let err):
+                    continuation.resume(throwing: err)
+                }
+            }
+        }
     }
 
     // MARK: - RPC Dispatch
@@ -359,6 +427,9 @@ final class EngineHostController {
         case "cage.list_workspaces":
             return (try await handleListWorkspaces(params: params), false)
 
+        case "cage.ensure_pty_ready":
+            return (try await handleEnsurePtyReady(params: params), false)
+
         case "cage.exec":
             return (try await handleCageExec(params: params), false)
 
@@ -388,11 +459,29 @@ final class EngineHostController {
             return snapshot
         }
 
+        if let inflight = activeEngineStartTask {
+            var snapshot = try await inflight.value.dict
+            snapshot["already_running"] = true
+            return snapshot
+        }
+
         guard !vmTransitionInProgress else {
             throw EngineHostRPCError.engineStateError("Engine VM lifecycle transition is already in progress")
         }
-        vmTransitionInProgress = true
-        defer { vmTransitionInProgress = false }
+
+        let paramsBox = SendableJSONDictBox(dict: params)
+        let startTask = Task<SendableJSONDictBox, any Error> { @MainActor in
+            self.vmTransitionInProgress = true
+            defer { self.vmTransitionInProgress = false }
+            let dict = try await self.performEngineColdBoot(params: paramsBox.dict)
+            return SendableJSONDictBox(dict: dict)
+        }
+        self.activeEngineStartTask = startTask
+        defer { self.activeEngineStartTask = nil }
+        return try await startTask.value.dict
+    }
+
+    private func performEngineColdBoot(params: [String: Any]) async throws -> [String: Any] {
 
         let dir: URL
         if let customDir = params["engine_dir"] as? String, !customDir.isEmpty {
@@ -496,6 +585,7 @@ final class EngineHostController {
         vmTransitionInProgress = true
         defer { vmTransitionInProgress = false }
 
+        ptyBridgeServer?.severAllActiveSessions()
         vsockClient.closePersistentConnections()
         proxyMux.detachVirtualMachine()
 
@@ -742,6 +832,7 @@ final class EngineHostController {
             let keys = Set(existingMounts.values.map(\.share_key))
             try? manager.removeSharedDirectories(matching: keys)
         }
+        workspaceMountOrderByCage.removeValue(forKey: cageID)
         return [
             "cage_id": cageID,
             "unbound": true
@@ -866,7 +957,8 @@ final class EngineHostController {
 
         var registeredEntries: [CageWorkspaceMountEntry] = []
         if var existingMap = workspaceMountsByCage[cageID] {
-            for mName in existingMap.keys.sorted() {
+            let orderedNames = orderedMountNames(forCage: cageID, in: existingMap)
+            for mName in orderedNames {
                 guard let oldEntry = existingMap[mName] else { continue }
                 let freshShareKey = try WorkspacePathGuard.makeShareKey(
                     cageID: cageID,
@@ -1022,6 +1114,7 @@ final class EngineHostController {
             }
             if clearWorkspaces {
                 workspaceMountsByCage.removeValue(forKey: cageID)
+                workspaceMountOrderByCage.removeValue(forKey: cageID)
             } else {
                 var preserved: [String: CageWorkspaceMountEntry] = [:]
                 for (mName, var item) in existingMounts {
@@ -1112,6 +1205,7 @@ final class EngineHostController {
             )
             cageMounts[mountName] = entry
             workspaceMountsByCage[cageID] = cageMounts
+            recordWorkspaceMountOrder(cageID: cageID, mountName: mountName)
             return [
                 "cage_id": entry.cage_id,
                 "mount_name": entry.mount_name,
@@ -1145,6 +1239,7 @@ final class EngineHostController {
             )
             cageMounts[mountName] = entry
             workspaceMountsByCage[cageID] = cageMounts
+            recordWorkspaceMountOrder(cageID: cageID, mountName: mountName)
             return [
                 "cage_id": entry.cage_id,
                 "mount_name": entry.mount_name,
@@ -1193,8 +1288,10 @@ final class EngineHostController {
         }
 
         let removedEntry = workspaceMountsByCage[cageID]?.removeValue(forKey: mountName)
+        workspaceMountOrderByCage[cageID]?.removeAll { $0 == mountName }
         if workspaceMountsByCage[cageID]?.isEmpty == true {
             workspaceMountsByCage.removeValue(forKey: cageID)
+            workspaceMountOrderByCage.removeValue(forKey: cageID)
         }
 
         if let manager = vmManager {
@@ -1255,6 +1352,219 @@ final class EngineHostController {
     private func sortedWorkspaceEntries(forCage cageID: String) -> [CageWorkspaceMountEntry] {
         guard let map = workspaceMountsByCage[cageID] else { return [] }
         return map.values.sorted { $0.mount_name < $1.mount_name }
+    }
+
+    private func orderedMountNames(
+        forCage cageID: String,
+        in map: [String: CageWorkspaceMountEntry]
+    ) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        if let recorded = workspaceMountOrderByCage[cageID] {
+            for name in recorded where map[name] != nil && !seen.contains(name) {
+                result.append(name)
+                seen.insert(name)
+            }
+        }
+        for name in map.keys.sorted() where !seen.contains(name) {
+            result.append(name)
+            seen.insert(name)
+        }
+        return result
+    }
+
+    private func recordWorkspaceMountOrder(cageID: String, mountName: String) {
+        var order = workspaceMountOrderByCage[cageID] ?? []
+        if !order.contains(mountName) {
+            order.append(mountName)
+            workspaceMountOrderByCage[cageID] = order
+        }
+    }
+
+    private func resolveDefaultPtyCwd(forCage cageID: String) -> String {
+        if let map = workspaceMountsByCage[cageID], !map.isEmpty {
+            let names = orderedMountNames(forCage: cageID, in: map)
+            if let firstMounted = names.first(where: { map[$0]?.guest_mounted == true }),
+               let entry = map[firstMounted] {
+                return entry.guest_path
+            }
+            if let firstAny = names.first, let entry = map[firstAny] {
+                return entry.guest_path
+            }
+        }
+        return "/data/cages/\(cageID)/home"
+    }
+
+    // MARK: - Step 2.4: One-Click Auto-Ready PTY Orchestration (`cage.ensure_pty_ready`)
+
+    private func handleEnsurePtyReady(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        if let inflight = activeCageEnsureTasks[cageID] {
+            return try await inflight.value.dict
+        }
+
+        let paramsBox = SendableJSONDictBox(dict: params)
+        let task = Task<SendableJSONDictBox, any Error> { @MainActor in
+            let dict = try await self.performEnsurePtyReady(cageID: cageID, params: paramsBox.dict)
+            return SendableJSONDictBox(dict: dict)
+        }
+        activeCageEnsureTasks[cageID] = task
+        defer { activeCageEnsureTasks.removeValue(forKey: cageID) }
+        return try await task.value.dict
+    }
+
+    private func performEnsurePtyReady(cageID: String, params: [String: Any]) async throws -> [String: Any] {
+        let vmWasRunning = (vmManager?.stateDescription == "running" && vmManager?.virtualMachine != nil)
+
+        // 1. Pre-register or hot-sync any explicit `workspace_mounts` array so cold boot & container start attach them atomically
+        if let rawMounts = params["workspace_mounts"] as? [[String: Any]] {
+            for item in rawMounts {
+                guard let mName = (item["mount_name"] as? String) ?? (item["name"] as? String),
+                      let hPath = (item["host_path"] as? String) ?? (item["hostPath"] as? String)
+                else {
+                    continue
+                }
+                let ro = (item["read_only"] as? Bool) ?? (item["readOnly"] as? Bool) ?? false
+                let validName = try WorkspacePathGuard.validateMountName(mName)
+                let canonicalURL = try WorkspacePathGuard.validateAndCanonicalizeHostDirectory(hPath)
+                if let existing = workspaceMountsByCage[cageID]?[validName],
+                   existing.host_path == canonicalURL.path,
+                   existing.read_only == ro,
+                   (!vmWasRunning || existing.guest_mounted) {
+                    continue
+                }
+                _ = try await handleMountWorkspace(params: [
+                    "cage_id": cageID,
+                    "mount_name": validName,
+                    "host_path": canonicalURL.path,
+                    "read_only": ro
+                ])
+            }
+        }
+
+        // 2. Auto cold-boot headless Linux micro-VM (~0.5-0.7s) if not already running,
+        //    and expand Virtio-Balloon when requested even if the VM was already running at idle low-water mark.
+        var vmColdBooted = false
+        let requestedBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"])
+        if !vmWasRunning {
+            var bootParams: [String: Any] = [:]
+            if let eph = params["ephemeral_rootfs"] as? Bool {
+                bootParams["ephemeral_rootfs"] = eph
+            }
+            if let balloonMB = requestedBalloonMB {
+                bootParams["balloon_target_mb"] = balloonMB
+            }
+            let bootSnap = try await handleEngineStart(params: bootParams)
+            vmColdBooted = !((bootSnap["already_running"] as? Bool) ?? false)
+        }
+        if let balloonMB = requestedBalloonMB, let manager = vmManager, manager.stateDescription == "running" {
+            let currentMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+            if currentMB != balloonMB {
+                try? manager.setBalloonTargetMemory(megabytes: balloonMB)
+            }
+        }
+
+        let vm = try requireRunningVM()
+
+        // 3. Ensure same-origin unified proxy gateway is bound for `cageID`
+        let hasExplicitProxy = (params["upstream_proxy"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+            || (params["mock_region"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+        if proxyMux.binding(forCage: cageID) == nil || hasExplicitProxy {
+            var bindParams = params
+            bindParams["cage_id"] = cageID
+            if bindParams["kill_switch_engaged"] == nil,
+               let existingEP = proxyMux.endpointInfo(forCage: cageID) {
+                bindParams["kill_switch_engaged"] = existingEP.killSwitchEngaged
+            }
+            _ = try handleBindGateway(params: bindParams)
+        }
+
+        // 4. Ensure 5-Namespace container is running, thawed, and aligned with CageProfile timezone & locale
+        let requestedTZ = (params["timezone"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let requestedLocale = ((params["locale"] as? String) ?? (params["lang"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let requestedHostname = (params["hostname"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let liveStatus = try await vsockClient.cageContainerStatus(cageID: cageID, on: vm)
+        var containerColdStarted = false
+        var containerThawed = false
+        var finalContainerDict: [String: Any]
+
+        let tzMismatch = !requestedTZ.isEmpty && liveStatus.running && liveStatus.timezone != requestedTZ
+        if !liveStatus.running || tzMismatch {
+            var startParams: [String: Any] = ["cage_id": cageID]
+            startParams["timezone"] = requestedTZ.isEmpty ? (liveStatus.timezone ?? "Etc/UTC") : requestedTZ
+            startParams["locale"] = requestedLocale.isEmpty ? (liveStatus.locale ?? "en_US.UTF-8") : requestedLocale
+            if !requestedHostname.isEmpty {
+                startParams["hostname"] = requestedHostname
+            }
+            finalContainerDict = try await handleStartContainer(params: startParams)
+            containerColdStarted = true
+        } else {
+            activeContainerCages.insert(cageID)
+            guestContainerStatuses[cageID] = liveStatus
+            if liveStatus.is_frozen || liveStatus.frozen == 1 {
+                let thawed = try await vsockClient.thawCage(
+                    cageID: cageID,
+                    timeoutSeconds: 5.0,
+                    on: vm
+                )
+                guestContainerStatuses[cageID] = thawed
+                containerThawed = true
+                finalContainerDict = (try Self.encodeToJSONObject(thawed) as? [String: Any]) ?? [:]
+            } else {
+                finalContainerDict = (try Self.encodeToJSONObject(liveStatus) as? [String: Any]) ?? [:]
+            }
+
+            // Ensure any pre-registered workspaces that weren't mounted yet are mounted now
+            if let map = workspaceMountsByCage[cageID] {
+                for name in orderedMountNames(forCage: cageID, in: map) {
+                    if let entry = map[name], !entry.guest_mounted {
+                        _ = try await handleMountWorkspace(params: [
+                            "cage_id": cageID,
+                            "mount_name": entry.mount_name,
+                            "host_path": entry.host_path,
+                            "read_only": entry.read_only
+                        ])
+                    }
+                }
+            }
+        }
+
+        let effectiveBalloonMB = vmManager?.currentBalloonTargetMemoryMB()
+            ?? vmManager?.targetBalloonMemoryMB
+            ?? options.memoryMB
+
+        return [
+            "ok": true,
+            "cage_id": cageID,
+            "pty_socket_path": options.ptySocketPath,
+            "pty_vsock_port": Int(VsockControlClient.defaultPtyPort),
+            "balloon_target_mb": effectiveBalloonMB,
+            "vm_cold_booted": vmColdBooted,
+            "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),
+            "container_cold_started": containerColdStarted,
+            "container_thawed": containerThawed,
+            "default_cwd": resolveDefaultPtyCwd(forCage: cageID),
+            "home_dir": "/data/cages/\(cageID)/home",
+            "container": finalContainerDict,
+            "workspace_mounts": try Self.encodeToJSONObject(sortedWorkspaceEntries(forCage: cageID))
+        ]
     }
 
     private func markAllWorkspacesGuestUnmounted() {
@@ -1499,6 +1809,10 @@ final class EngineHostController {
         return [
             "daemon_pid": Int(getpid()),
             "socket_path": options.socketPath,
+            "pty_socket_path": options.ptySocketPath,
+            "pty_vsock_port": Int(VsockControlClient.defaultPtyPort),
+            "active_pty_sessions": ptyBridgeServer?.activeSessionCount ?? 0,
+            "total_pty_sessions": ptyBridgeServer?.totalAcceptedSessions ?? 0,
             "engine_dir": activeEngineDir.path,
             "vm_state": stateDesc,
             "vm_running": isRunning,

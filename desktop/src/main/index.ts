@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,6 +6,7 @@ import type {
   CageContextAction,
   CageId,
   CreateCageProfileInput,
+  CreatePtySessionInput,
   DraftProxyProbeInput,
   ThemeMode,
   UpdateCageProfileInput,
@@ -18,13 +19,17 @@ import {
   sanitizeSuggestedMountName,
   validateAndCanonicalizeWorkspaceHostPath
 } from './cageProfileStore';
-import { EngineHostClient } from './engineHostClient';
+import {
+  EngineHostClient,
+  HEADLESS_IDLE_BALLOON_TARGET_MB
+} from './engineHostClient';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
 import { runStep15Verification } from './verifyStep15';
 import { runStep22ElectronVerification } from './verifyStep22Electron';
 import { runStep23ElectronVerification } from './verifyStep23Electron';
+import { runStep24ElectronVerification } from './verifyStep24Electron';
 
 interface CliOptions {
   liveMode: boolean;
@@ -33,6 +38,7 @@ interface CliOptions {
   verifyStep15: boolean;
   verifyStep22Electron: boolean;
   verifyStep23Electron: boolean;
+  verifyStep24: boolean;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -49,6 +55,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep15 = false;
   let verifyStep22Electron = false;
   let verifyStep23Electron = false;
+  let verifyStep24 = false;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -68,6 +75,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep22Electron = true;
     } else if (arg === '--verify-step-2.3-electron') {
       verifyStep23Electron = true;
+    } else if (arg === '--verify-step-2.4' || arg === '--verify-step-2.4-electron') {
+      verifyStep24 = true;
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -96,7 +105,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep14 ||
     verifyStep15 ||
     verifyStep22Electron ||
-    verifyStep23Electron;
+    verifyStep23Electron ||
+    verifyStep24;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -132,6 +142,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep15,
     verifyStep22Electron,
     verifyStep23Electron,
+    verifyStep24,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -312,6 +323,16 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           accelerator: 'CmdOrCtrl+B',
           click: () => {
             sendToggleSidebar();
+          }
+        },
+        {
+          label: 'Toggle Isolated Terminal / agy Panel',
+          accelerator: 'CmdOrCtrl+J',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.focus();
+              win.webContents.send('workbench:toggle-terminal');
+            }
           }
         },
         { type: 'separator' },
@@ -554,6 +575,19 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
           },
           { type: 'separator' },
           {
+            label: '✦ 在此笼启动 Antigravity CLI (agy)',
+            click: () => {
+              chosen = 'launch-agy';
+            }
+          },
+          {
+            label: '💻 打开此笼隔离终端 (bash)',
+            click: () => {
+              chosen = 'open-terminal';
+            }
+          },
+          { type: 'separator' },
+          {
             label: '编辑代理与时区配置…',
             click: () => {
               chosen = 'edit';
@@ -669,6 +703,74 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       return manager.removeCageWorkspaceMount(payload.cageId, payload.mountNameOrId);
     }
   );
+
+  // ===========================================================================
+  // Step 2.4: Multi-Session PTY Stream & Clipboard Bridge IPCs
+  // ===========================================================================
+  ipcMain.handle('pty:create', async (_event, input?: CreatePtySessionInput) => {
+    return manager.ptyManager.createSession(input ?? {});
+  });
+
+  ipcMain.on(
+    'pty:write',
+    (_event, payload: { sessionId: string; data: string | Uint8Array }) => {
+      if (payload && typeof payload.sessionId === 'string' && payload.data !== undefined) {
+        manager.ptyManager.write(payload.sessionId, payload.data);
+      }
+    }
+  );
+
+  ipcMain.on(
+    'pty:resize',
+    (_event, payload: { sessionId: string; cols: number; rows: number }) => {
+      if (payload && typeof payload.sessionId === 'string') {
+        manager.ptyManager.resize(payload.sessionId, payload.cols, payload.rows);
+      }
+    }
+  );
+
+  ipcMain.handle('pty:close', async (_event, payload: { sessionId: string }) => {
+    if (payload && typeof payload.sessionId === 'string') {
+      await manager.ptyManager.closeSessionAsync(payload.sessionId);
+    }
+  });
+
+  ipcMain.handle('pty:list', (_event, payload?: { cageId?: CageId }) => {
+    return manager.ptyManager.listSessions(payload?.cageId);
+  });
+
+  ipcMain.handle(
+    'workbench:focus-main-renderer',
+    (_event, payload?: { terminalFocused?: boolean }) => {
+      manager.focusMainRenderer(payload?.terminalFocused ?? true);
+    }
+  );
+
+  ipcMain.on(
+    'workbench:set-terminal-focused',
+    (
+      _event,
+      payload?: { focused?: boolean; restoreWebViewFocusWhenUnfocused?: boolean }
+    ) => {
+      manager.setTerminalFocused(
+        Boolean(payload?.focused),
+        Boolean(payload?.restoreWebViewFocusWhenUnfocused)
+      );
+    }
+  );
+
+  ipcMain.handle('workbench:clipboard-read', async () => {
+    return String((await clipboard.readText()) ?? '');
+  });
+
+  ipcMain.handle('workbench:clipboard-write', async (_event, payload: { text: string }) => {
+    const text = String(payload?.text ?? '');
+    if (text.length === 0) {
+      clipboard.clear();
+    } else {
+      await clipboard.writeText(text);
+    }
+  });
 }
 
 async function bootstrap(): Promise<void> {
@@ -711,7 +813,8 @@ async function bootstrap(): Promise<void> {
     cliOptions.verifyStep14 ||
     cliOptions.verifyStep15 ||
     cliOptions.verifyStep22Electron ||
-    cliOptions.verifyStep23Electron;
+    cliOptions.verifyStep23Electron ||
+    cliOptions.verifyStep24;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -764,14 +867,15 @@ async function bootstrap(): Promise<void> {
       try {
         const vmStatus = await engineClient.startHeadlessVM({
           ephemeral_rootfs: true,
-          balloon_target_mb: 384
+          balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
         });
         browserManager.recordEngineBootStatus(vmStatus);
       } catch (err) {
         if (
           cliOptions.verifyStep15 ||
           cliOptions.verifyStep22Electron ||
-          cliOptions.verifyStep23Electron
+          cliOptions.verifyStep23Electron ||
+          cliOptions.verifyStep24
         ) {
           throw err;
         }
@@ -901,6 +1005,33 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-2.3-electron] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep24) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep24ElectronVerification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-2.4] PASS (mode=${report.mode}, autoColdBoot=${report.autoColdStartFromUi.vmAutoBootedOnTerminalOpen}, stty=${report.ptyFeaturesAndCleanReap.resize132x42SttyOutput}, agy=${report.ptyFeaturesAndCleanReap.agyVersionInXterm}, geometryCases=${report.splitGeometryCases.length}/5 aligned)`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-2.4] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

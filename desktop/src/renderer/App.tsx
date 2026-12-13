@@ -17,14 +17,24 @@ import {
   type PreflightResult,
   type ProxyConfigInput,
   type ProxyProtocol,
+  type TerminalTabPreset,
   type ThemeMode,
   type WorkbenchStateSnapshot,
   type WorkspaceMount
 } from '../shared/types';
+import {
+  TerminalSplitPanel,
+  type TerminalSplitPanelHandle
+} from './TerminalSplitPanel';
 
 const STORAGE_KEY_THEME = 'gulugulu.theme';
 const STORAGE_KEY_SIDEBAR_COLLAPSED = 'gulugulu.sidebarCollapsed';
 const STORAGE_KEY_IP_MASKED = 'gulugulu.ipMasked';
+const STORAGE_KEY_TERMINAL_WIDTH = 'gulugulu.terminalSplitWidth';
+const MIN_TERMINAL_PANE_WIDTH = 300;
+const MIN_BROWSER_PANE_WIDTH = 340;
+const SPLITTER_WIDTH_PX = 5;
+const DEFAULT_TERMINAL_PANE_WIDTH = 500;
 
 interface ProfileFormState {
   mode: 'create' | 'edit';
@@ -260,6 +270,21 @@ export function App(): React.JSX.Element {
   const [findVisible, setFindVisible] = useState<boolean>(false);
   const [findQuery, setFindQuery] = useState<string>('');
 
+  const [terminalOpen, setTerminalOpen] = useState<boolean>(false);
+  const [terminalWidthPx, setTerminalWidthPx] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEY_TERMINAL_WIDTH));
+      if (Number.isFinite(saved) && saved >= MIN_TERMINAL_PANE_WIDTH && saved <= 1400) {
+        return Math.round(saved);
+      }
+    } catch {
+      // Ignore
+    }
+    return DEFAULT_TERMINAL_PANE_WIDTH;
+  });
+  const [splitStageWidth, setSplitStageWidth] = useState<number>(1138);
+  const [isDraggingSplitter, setIsDraggingSplitter] = useState<boolean>(false);
+
   const [modalForm, setModalForm] = useState<ProfileFormState | null>(null);
   const [modalSaving, setModalSaving] = useState<boolean>(false);
   const [modalTesting, setModalTesting] = useState<boolean>(false);
@@ -267,6 +292,14 @@ export function App(): React.JSX.Element {
   const [modalError, setModalError] = useState<string | null>(null);
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
 
+  const splitStageRef = useRef<HTMLDivElement | null>(null);
+  const terminalPanelRef = useRef<TerminalSplitPanelHandle | null>(null);
+  const pendingTerminalOpenActionRef = useRef<{
+    cageId?: CageId;
+    mode: 'ensure-bash' | 'new-tab';
+    preset: TerminalTabPreset;
+  } | null>(null);
+  const splitterDragOriginRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -297,6 +330,22 @@ export function App(): React.JSX.Element {
       // Ignore
     }
   }, [ipMasked]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_TERMINAL_WIDTH, String(Math.round(terminalWidthPx)));
+    } catch {
+      // Ignore
+    }
+  }, [terminalWidthPx]);
+
+  const effectiveTerminalWidth = useMemo(() => {
+    const maxAllowed = Math.max(
+      MIN_TERMINAL_PANE_WIDTH,
+      splitStageWidth - MIN_BROWSER_PANE_WIDTH - SPLITTER_WIDTH_PX
+    );
+    return Math.round(Math.min(maxAllowed, Math.max(MIN_TERMINAL_PANE_WIDTH, terminalWidthPx)));
+  }, [terminalWidthPx, splitStageWidth]);
 
   // 1-second ticker for real-time target country IANA clock in bottom status bar
   useEffect(() => {
@@ -365,12 +414,29 @@ export function App(): React.JSX.Element {
       setSidebarCollapsed((prev) => !prev);
     });
 
+    const unsubTerminal = window.gulugulu.onToggleTerminal((opts) => {
+      if (opts?.preset) {
+        pendingTerminalOpenActionRef.current = {
+          mode: 'new-tab',
+          preset: opts.preset
+        };
+        setTerminalOpen(true);
+        return;
+      }
+      if (opts?.forceOpen) {
+        setTerminalOpen(true);
+        return;
+      }
+      setTerminalOpen((prev) => !prev);
+    });
+
     return () => {
       mounted = false;
       unsubState();
       unsubFocusUrl();
       unsubFind();
       unsubSidebar();
+      unsubTerminal();
     };
   }, []);
 
@@ -395,10 +461,196 @@ export function App(): React.JSX.Element {
     }
   }, [activeTab?.id, activeTab?.url, activeCage?.id, addressFocused]);
 
-  // Immediate layout-phase viewport synchronization whenever sidebar/findbar/state changes
+  // Immediate layout-phase viewport synchronization whenever sidebar/findbar/terminal split/state changes
   useLayoutEffect(() => {
+    const stageEl = splitStageRef.current;
+    if (stageEl && stageEl.clientWidth > 0) {
+      setSplitStageWidth(stageEl.clientWidth);
+    }
     syncViewportBounds();
-  }, [syncViewportBounds, sidebarCollapsed, findVisible, Boolean(state), activeCage?.id]);
+  }, [
+    syncViewportBounds,
+    sidebarCollapsed,
+    findVisible,
+    terminalOpen,
+    effectiveTerminalWidth,
+    Boolean(state),
+    activeCage?.id
+  ]);
+
+  useEffect(() => {
+    const stageEl = splitStageRef.current;
+    if (!stageEl) {
+      return;
+    }
+    const updateStageWidth = () => {
+      if (stageEl.clientWidth > 0) {
+        setSplitStageWidth(stageEl.clientWidth);
+      }
+    };
+    updateStageWidth();
+    const stageObserver = new ResizeObserver(updateStageWidth);
+    stageObserver.observe(stageEl);
+    return () => {
+      stageObserver.disconnect();
+    };
+  }, []);
+
+  const openTerminalWithAction = useCallback(
+    (
+      cageId: CageId,
+      mode: 'ensure-bash' | 'new-tab',
+      preset: TerminalTabPreset = 'bash'
+    ) => {
+      if (!cageId) {
+        return;
+      }
+      void window.gulugulu.focusMainRenderer(true);
+      if (!terminalOpen) {
+        pendingTerminalOpenActionRef.current = { cageId, mode, preset };
+        setTerminalOpen(true);
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (mode === 'ensure-bash') {
+          void terminalPanelRef.current?.ensureTabForCage(cageId, preset);
+        } else {
+          void terminalPanelRef.current?.openTabForCage(cageId, preset);
+        }
+      });
+    },
+    [terminalOpen]
+  );
+
+  const handleToggleTerminalPanel = useCallback(
+    (preset?: TerminalTabPreset, targetCageId?: CageId) => {
+      const cid = targetCageId ?? activeCage?.id ?? '';
+      if (preset) {
+        openTerminalWithAction(cid, 'new-tab', preset);
+        return;
+      }
+      setTerminalOpen((prev) => !prev);
+    },
+    [activeCage?.id, openTerminalWithAction]
+  );
+
+  // Coordinate initial tab spawn & native macOS focus pull-back / release when opening or closing the terminal panel
+  const prevTerminalOpenRef = useRef<boolean>(false);
+  useEffect(() => {
+    const justOpened = terminalOpen && !prevTerminalOpenRef.current;
+    const justClosed = !terminalOpen && prevTerminalOpenRef.current;
+    prevTerminalOpenRef.current = terminalOpen;
+
+    if (justClosed) {
+      pendingTerminalOpenActionRef.current = null;
+      window.gulugulu.setTerminalFocused(false, true);
+      return;
+    }
+
+    if (justOpened) {
+      void window.gulugulu.focusMainRenderer(true);
+      const pending = pendingTerminalOpenActionRef.current;
+      pendingTerminalOpenActionRef.current = null;
+      const targetCid = pending?.cageId || activeCage?.id || '';
+      if (!targetCid) {
+        return;
+      }
+      if (pending) {
+        if (pending.mode === 'ensure-bash') {
+          void terminalPanelRef.current?.ensureTabForCage(targetCid, pending.preset);
+        } else {
+          void terminalPanelRef.current?.openTabForCage(targetCid, pending.preset);
+        }
+        return;
+      }
+      const existingCount = activeCage?.ptySessions?.length ?? 0;
+      if (existingCount === 0) {
+        void terminalPanelRef.current?.ensureTabForCage(targetCid, 'bash');
+      } else {
+        requestAnimationFrame(() => {
+          terminalPanelRef.current?.focusActiveTerminal();
+        });
+      }
+    }
+  }, [terminalOpen, activeCage?.id, activeCage?.ptySessions?.length]);
+
+  const applySplitterDragClientX = useCallback((clientX: number) => {
+    const origin = splitterDragOriginRef.current;
+    const stageEl = splitStageRef.current;
+    if (!origin) {
+      return;
+    }
+    const stageW = stageEl && stageEl.clientWidth > 0 ? stageEl.clientWidth : window.innerWidth;
+    const maxW = Math.max(
+      MIN_TERMINAL_PANE_WIDTH,
+      stageW - MIN_BROWSER_PANE_WIDTH - SPLITTER_WIDTH_PX
+    );
+    const delta = clientX - origin.startX;
+    const clamped = Math.round(
+      Math.min(maxW, Math.max(MIN_TERMINAL_PANE_WIDTH, origin.startWidth + delta))
+    );
+    setTerminalWidthPx(clamped);
+  }, []);
+
+  const splitterCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      splitterCleanupRef.current?.();
+      splitterCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleSplitterPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      splitterCleanupRef.current?.();
+
+      splitterDragOriginRef.current = {
+        startX: e.clientX,
+        startWidth: effectiveTerminalWidth
+      };
+      setIsDraggingSplitter(true);
+
+      const onMove = (ev: MouseEvent | PointerEvent) => {
+        applySplitterDragClientX(ev.clientX);
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (splitterCleanupRef.current === cleanup) {
+          splitterCleanupRef.current = null;
+        }
+      };
+      const onUp = () => {
+        cleanup();
+        splitterDragOriginRef.current = null;
+        setIsDraggingSplitter(false);
+      };
+
+      // Attach synchronously on pointerdown so zero frame-0 pointermove events are missed
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('pointercancel', onUp);
+      splitterCleanupRef.current = cleanup;
+
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic PointerEvents in automated verification may not register an active pointerId
+      }
+    },
+    [effectiveTerminalWidth, applySplitterDragClientX]
+  );
+
+  const handleOpenLinkInSameCage = useCallback((cageId: CageId, url: string) => {
+    void window.gulugulu.createTab(url, cageId).then(setState);
+  }, []);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -683,7 +935,19 @@ export function App(): React.JSX.Element {
       if (!action) {
         return;
       }
-      if (action === 'edit') {
+      if (action === 'open-terminal') {
+        if (state?.activeCageId !== cage.id) {
+          const switched = await window.gulugulu.switchCage(cage.id);
+          setState(switched.state);
+        }
+        openTerminalWithAction(cage.id, 'ensure-bash', 'bash');
+      } else if (action === 'launch-agy') {
+        if (state?.activeCageId !== cage.id) {
+          const switched = await window.gulugulu.switchCage(cage.id);
+          setState(switched.state);
+        }
+        openTerminalWithAction(cage.id, 'new-tab', 'agy');
+      } else if (action === 'edit') {
         openEditModal(cage.profile);
       } else if (action === 'retry-preflight') {
         await handleRetryPreflight(cage.id);
@@ -700,7 +964,7 @@ export function App(): React.JSX.Element {
         await handleDeleteCage(cage.id);
       }
     },
-    [openEditModal, handleRetryPreflight, handleDeleteCage]
+    [openEditModal, handleRetryPreflight, handleDeleteCage, state?.activeCageId, openTerminalWithAction]
   );
 
   const handleRefreshLatency = async () => {
@@ -856,6 +1120,23 @@ export function App(): React.JSX.Element {
                       className="cage-card-quick-actions"
                       onClick={(e) => e.stopPropagation()}
                     >
+                      <button
+                        type="button"
+                        data-testid={`cage-terminal-${cid}`}
+                        className="card-mini-btn"
+                        onClick={() => {
+                          void (async () => {
+                            if (state?.activeCageId !== cid) {
+                              const switched = await window.gulugulu.switchCage(cid);
+                              setState(switched.state);
+                            }
+                            openTerminalWithAction(cid, 'ensure-bash', 'bash');
+                          })();
+                        }}
+                        title="打开此笼隔离终端 / agy 分屏面板 (⌘J)"
+                      >
+                        💻
+                      </button>
                       {(cage.preflightStatus === 'passed' || cage.hibernated) && (
                         <button
                           type="button"
@@ -1077,6 +1358,22 @@ export function App(): React.JSX.Element {
             </div>
 
             <div className="hud-right">
+              <button
+                type="button"
+                data-testid="toggle-terminal-btn"
+                className={`hud-terminal-btn ${terminalOpen ? 'active' : ''}`}
+                disabled={!activeCage}
+                onClick={() => handleToggleTerminalPanel()}
+                title="展开/收起当前笼子的五重 Namespace 隔离终端与 agy 分屏面板 (⌘J)"
+              >
+                <span>💻 终端 / agy</span>
+                {activeCage && (activeCage.ptySessions?.length ?? 0) > 0 && (
+                  <span className="terminal-count-badge mono-text">
+                    {activeCage.ptySessions.length}
+                  </span>
+                )}
+              </button>
+
               <div
                 className={`hud-meta-pill memory-pill ${
                   mem && !mem.withinBudget ? 'over-budget' : ''
@@ -1369,13 +1666,41 @@ export function App(): React.JSX.Element {
         </header>
 
         {/* ===================================================================
-            Main 120fps WebContentsView Viewport Anchor
+            Split Workspace Stage: Left Isolated xterm.js Panel + Right 120fps WebContentsView
            =================================================================== */}
-        <main
-          ref={viewportRef}
-          className="browser-viewport"
-          data-testid="browser-viewport"
+        <div
+          ref={splitStageRef}
+          className={`workbench-split-stage ${isDraggingSplitter ? 'dragging-splitter' : ''}`}
+          data-testid="workbench-split-stage"
         >
+          <TerminalSplitPanel
+            ref={terminalPanelRef}
+            visible={terminalOpen}
+            widthPx={effectiveTerminalWidth}
+            theme={theme}
+            activeCage={activeCage}
+            cages={state?.cages ?? {}}
+            onClosePanel={() => setTerminalOpen(false)}
+            onOpenLinkInSameCage={handleOpenLinkInSameCage}
+          />
+
+          {terminalOpen && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖拽调整终端与浏览器分屏宽度"
+              data-testid="terminal-split-resizer"
+              className={`terminal-split-resizer ${isDraggingSplitter ? 'dragging' : ''}`}
+              onPointerDown={handleSplitterPointerDown}
+            />
+          )}
+
+          {/* Main 120fps WebContentsView Viewport Anchor */}
+          <main
+            ref={viewportRef}
+            className="browser-viewport"
+            data-testid="browser-viewport"
+          >
           {!activeCage && state && (
             <div className="guard-stage">
               <div className="guard-card neutral">
@@ -1597,7 +1922,8 @@ export function App(): React.JSX.Element {
               </div>
             </div>
           )}
-        </main>
+          </main>
+        </div>
 
         {/* ===================================================================
             3. Bottom Real-Time Status Bar (28px Slim Telemetry Strip)
