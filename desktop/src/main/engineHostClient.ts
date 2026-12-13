@@ -47,6 +47,31 @@ export interface LocalMockProxyMetricsSnapshot {
   targetPageRequests: number;
   tcpDnsQueries: number;
   rejectedNonTcpCommands: number;
+  oauthAuthorizeRedirects?: number;
+  oauthRejectedRequests?: number;
+}
+
+export interface CageOpenUrlNotification {
+  seq?: number;
+  cage_id: string;
+  url: string;
+  callback_port?: number | null;
+  callback_allowlisted?: boolean;
+  peer_pid?: number;
+  received_at?: string;
+}
+
+export interface CageOAuthCallbackGrantInfo {
+  cage_id: string;
+  port: number;
+  ttl_seconds: number;
+  remaining_hits: number;
+  expires_at: string;
+}
+
+export interface CageOAuthStatusResult {
+  active_grants_by_cage: Record<string, CageOAuthCallbackGrantInfo[]>;
+  recent_open_url_events: CageOpenUrlNotification[];
 }
 
 export interface BindGatewayParams {
@@ -334,6 +359,7 @@ export class EngineHostClient {
   private readBuffer = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly openUrlListeners = new Set<(event: CageOpenUrlNotification) => void>();
   private ioPumpInterval: NodeJS.Timeout | null = null;
   private stopping = false;
   public daemonPid: number | null = null;
@@ -523,6 +549,8 @@ export class EngineHostClient {
   private handleResponseLine(rawLine: string): void {
     let parsed: {
       id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
       ok?: boolean;
       result?: unknown;
       error?: { code?: number; message?: string };
@@ -530,6 +558,39 @@ export class EngineHostClient {
     try {
       parsed = JSON.parse(rawLine);
     } catch (err) {
+      return;
+    }
+
+    if (parsed.id === undefined && typeof parsed.method === 'string') {
+      if (parsed.method === 'cage.open_url' && parsed.params) {
+        const cageId = String(parsed.params.cage_id ?? '').trim();
+        const url = String(parsed.params.url ?? '').trim();
+        if (cageId && url) {
+          const evt: CageOpenUrlNotification = {
+            seq: typeof parsed.params.seq === 'number' ? parsed.params.seq : undefined,
+            cage_id: cageId,
+            url,
+            callback_port:
+              typeof parsed.params.callback_port === 'number'
+                ? parsed.params.callback_port
+                : null,
+            callback_allowlisted: Boolean(parsed.params.callback_allowlisted),
+            peer_pid:
+              typeof parsed.params.peer_pid === 'number' ? parsed.params.peer_pid : undefined,
+            received_at:
+              typeof parsed.params.received_at === 'string'
+                ? parsed.params.received_at
+                : undefined
+          };
+          for (const listener of [...this.openUrlListeners]) {
+            try {
+              listener(evt);
+            } catch {
+              // Isolate listener errors
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -870,6 +931,46 @@ export class EngineHostClient {
       this.ptySocketPath = res.pty_socket_path;
     }
     return res;
+  }
+
+  public onCageOpenUrl(listener: (event: CageOpenUrlNotification) => void): () => void {
+    this.openUrlListeners.add(listener);
+    return () => {
+      this.openUrlListeners.delete(listener);
+    };
+  }
+
+  public async registerOAuthCallback(params: {
+    cage_id: string;
+    port?: number;
+    oauth_url?: string;
+    ttl_s?: number;
+    max_hits?: number;
+  }): Promise<CageOAuthCallbackGrantInfo> {
+    return this.call<CageOAuthCallbackGrantInfo>(
+      'cage.register_oauth_callback',
+      params as unknown as Record<string, unknown>,
+      8000
+    );
+  }
+
+  public async revokeOAuthCallback(
+    cageId: string,
+    port?: number
+  ): Promise<{ ok: boolean; cage_id: string; revoked_port: number | null }> {
+    return this.call(
+      'cage.revoke_oauth_callback',
+      port !== undefined ? { cage_id: cageId, port } : { cage_id: cageId },
+      8000
+    );
+  }
+
+  public async getOAuthStatus(cageId?: string): Promise<CageOAuthStatusResult> {
+    return this.call<CageOAuthStatusResult>(
+      'cage.oauth_status',
+      cageId ? { cage_id: cageId } : {},
+      8000
+    );
   }
 
   public async execInCage(params: CageExecRpcParams): Promise<CageExecRpcResult> {

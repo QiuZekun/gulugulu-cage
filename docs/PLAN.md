@@ -94,7 +94,7 @@
   - 在 `gulugulu-engined` 中实现 `setns` 进入指定笼子五重 Namespace 开启伪终端（PTY），经 `vsock` 与 `gulugulu-engine-host` Unix Domain Socket 桥接至 Electron 前端 **`xterm.js`**（支持多 Tab、WebGL 加速渲染、`SIGWINCH` 窗口大小实时同步与 `[✦ 启动 agy]` 快捷按钮）。
   - **验收标准**：在分屏终端面板运行 `agy` TUI 流畅无闪烁；终端内执行 `date` 与 `curl ifconfig.me` 输出的时区和出口 IP 与右侧同笼 `WebContentsView` 100% 一致。
 
-- [ ] **Step 2.5：打通同笼 OAuth 自动回跳至 `WebContentsView` 闭环**
+- [x] **Step 2.5：打通同笼 OAuth 自动回跳至 `WebContentsView` 闭环**
   - 在笼内注入自定义 `/usr/local/bin/xdg-open` 与 `$BROWSER` 转发器：当 `agy` CLI 发起 Google OAuth 登录 URL 时，经 `vsock` + Unix Socket 通知 Electron 在**同一个笼子的 `WebContentsView` 中自动弹出新标签页**，复用已登录的该国 Google 账号完成授权，并将 localhost OAuth 回调安全桥接回该笼 `netns` 的 `127.0.0.1` 监听端口。
   - **验收标准**：在已登录印度 Google 号的笼子 `xterm.js` 终端首次执行 `agy` 登录，右侧同笼 `WebContentsView` 自动弹出授权标签页，点击确认即刻完成 CLI 认证，全程零跨区泄漏。
 

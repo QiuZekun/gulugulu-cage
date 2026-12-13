@@ -5,6 +5,7 @@ import {
   WebContentsView,
   type Session
 } from 'electron';
+import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   DEFAULT_NURTURE_START_URL,
@@ -35,6 +36,12 @@ import {
   type WorkspaceMountInput
 } from '../shared/types';
 import {
+  buildLanguageListFromPreset,
+  extractOAuthLoopbackCallbackPort,
+  isGoogleAuthHostUrl,
+  writeCageSessionPreloadFile
+} from './cageLockPreloadBuilder';
+import {
   profileToRegionPreset,
   type CageProfileStore
 } from './cageProfileStore';
@@ -44,6 +51,7 @@ import {
   HEADLESS_IDLE_BALLOON_TARGET_MB,
   type CageContainerStatusInfo,
   type CageGatewayEndpointInfo,
+  type CageOpenUrlNotification,
   type EngineHostClient,
   type EnsureCagePtyReadyRpcResult
 } from './engineHostClient';
@@ -66,6 +74,9 @@ export interface ManagedCage {
   partition: string;
   session: Session | null;
   sessionHandlersInstalled: boolean;
+  registeredPreloadScriptId: string | null;
+  registeredPreloadSignature: string | null;
+  preloadLockedAtMs: number;
   gateway: CageGatewayEndpointInfo | null;
   proxyRules: string;
   killSwitchEngaged: boolean;
@@ -89,6 +100,8 @@ export interface ManagedCage {
   activeTabId: string;
   lastObservedAcceptLanguage: string | null;
   lastObservedUserAgent: string | null;
+  lastObservedSecChUa: string | null;
+  lastObservedSecChUaFullVersionList: string | null;
 }
 
 export interface CageBrowserManagerOptions {
@@ -96,10 +109,21 @@ export interface CageBrowserManagerOptions {
   engineClient: EngineHostClient;
   profileStore: CageProfileStore;
   liveMode: boolean;
+  verifyMode?: boolean;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
 }
 
 const ISOLATED_SHORTCUT_WORLD_ID = 999;
+
+function guardDetachBeforeGoogleAuth(wc: Electron.WebContents, targetUrl: string): void {
+  if (!wc.isDestroyed() && wc.debugger.isAttached() && isGoogleAuthHostUrl(targetUrl)) {
+    try {
+      wc.debugger.detach();
+    } catch {
+      // Ignore detach race
+    }
+  }
+}
 
 export class CageBrowserManager {
   private readonly mainWindow: BrowserWindow;
@@ -107,11 +131,16 @@ export class CageBrowserManager {
   public readonly profileStore: CageProfileStore;
   public readonly ptyManager: CagePtyManager;
   public readonly liveMode: boolean;
+  private readonly verifyMode: boolean;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
 
   public readonly chromeVersion: string;
   public readonly chromeMajor: string;
   public readonly spoofedUserAgent: string;
+  public readonly spoofedSecChUa: string;
+  public readonly spoofedSecChUaFullVersionList: string;
+  private readonly preloadBaseDir: string;
+  private readonly unsubscribeOpenUrl: () => void;
 
   private readonly cages = new Map<CageId, ManagedCage>();
   private cageOrder: CageId[] = [];
@@ -153,11 +182,18 @@ export class CageBrowserManager {
     this.engineClient = options.engineClient;
     this.profileStore = options.profileStore;
     this.liveMode = options.liveMode;
+    this.verifyMode = Boolean(options.verifyMode);
     this.onStateChanged = options.onStateChanged;
 
     this.chromeVersion = process.versions.chrome;
     this.chromeMajor = this.chromeVersion.split('.')[0] || '136';
-    this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
+    this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36 Vivaldi/7.3.3635.9`;
+    this.spoofedSecChUa = `"Not:A-Brand";v="8", "Chromium";v="${this.chromeMajor}"`;
+    this.spoofedSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}"`;
+    this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
+    this.unsubscribeOpenUrl = this.engineClient.onCageOpenUrl((evt) => {
+      void this.handleGuestOpenUrl(evt);
+    });
 
     this.ptyManager = new CagePtyManager({
       mainWindow: this.mainWindow,
@@ -191,6 +227,9 @@ export class CageBrowserManager {
       partition: `persist:cage-${profile.id}`,
       session: null,
       sessionHandlersInstalled: false,
+      registeredPreloadScriptId: null,
+      registeredPreloadSignature: null,
+      preloadLockedAtMs: 0,
       gateway: null,
       proxyRules: '',
       killSwitchEngaged: false,
@@ -213,7 +252,9 @@ export class CageBrowserManager {
       tabs: [],
       activeTabId: '',
       lastObservedAcceptLanguage: null,
-      lastObservedUserAgent: null
+      lastObservedUserAgent: null,
+      lastObservedSecChUa: null,
+      lastObservedSecChUaFullVersionList: null
     };
   }
 
@@ -498,35 +539,69 @@ export class CageBrowserManager {
     cage.proxyRules = proxyRules;
     cage.sessionProxySetAtMs = performance.now();
 
-    const acceptLangList = `${cage.preset.locale},en`;
-    ses.setUserAgent(this.spoofedUserAgent, acceptLangList);
-
     if (!cage.sessionHandlersInstalled) {
       ses.webRequest.onBeforeSendHeaders((details, callback) => {
         const headers = { ...details.requestHeaders };
+        let hadSecChUa = false;
+        let hadFullVersionList = false;
+        let hadFullVersion = false;
+
         for (const key of Object.keys(headers)) {
           const lower = key.toLowerCase();
           if (lower === 'accept-language' || lower === 'user-agent') {
             delete headers[key];
+          } else if (lower === 'sec-ch-ua') {
+            hadSecChUa = true;
+            delete headers[key];
+          } else if (lower === 'sec-ch-ua-full-version-list') {
+            hadFullVersionList = true;
+            delete headers[key];
+          } else if (lower === 'sec-ch-ua-full-version') {
+            hadFullVersion = true;
+            delete headers[key];
+          } else if (lower === 'sec-ch-ua-mobile' || lower === 'sec-ch-ua-platform') {
+            delete headers[key];
           }
         }
+
         headers['User-Agent'] = this.spoofedUserAgent;
         headers['Accept-Language'] = cage.preset.acceptLanguage;
 
+        const lowerUrl = details.url.toLowerCase();
+        const isSecureOrLocal =
+          lowerUrl.startsWith('https://') ||
+          lowerUrl.startsWith('http://localhost') ||
+          lowerUrl.startsWith('http://127.0.0.1');
+
+        if (isSecureOrLocal || hadSecChUa) {
+          headers['Sec-CH-UA'] = this.spoofedSecChUa;
+          headers['Sec-CH-UA-Mobile'] = '?0';
+          headers['Sec-CH-UA-Platform'] = '"macOS"';
+          if (hadFullVersionList || isGoogleAuthHostUrl(details.url)) {
+            headers['Sec-CH-UA-Full-Version-List'] = this.spoofedSecChUaFullVersionList;
+          }
+          if (hadFullVersion) {
+            headers['Sec-CH-UA-Full-Version'] = `"${this.chromeVersion}"`;
+          }
+        }
+
         cage.lastObservedUserAgent = headers['User-Agent'];
         cage.lastObservedAcceptLanguage = headers['Accept-Language'];
+        cage.lastObservedSecChUa = headers['Sec-CH-UA'] ?? cage.lastObservedSecChUa;
+        cage.lastObservedSecChUaFullVersionList =
+          headers['Sec-CH-UA-Full-Version-List'] ?? cage.lastObservedSecChUaFullVersionList;
         callback({ requestHeaders: headers });
       });
 
       // Unconditionally and permanently deny HTML5 Geolocation so macOS CoreLocation / Wi-Fi BSSID is NEVER touched.
       ses.setPermissionCheckHandler((_webContents, permission) => {
-        if (permission === 'geolocation') {
+        if (permission === 'geolocation' || permission === 'geolocation-approximate') {
           return false;
         }
         return true;
       });
       ses.setPermissionRequestHandler((_webContents, permission, callback) => {
-        if (permission === 'geolocation') {
+        if (permission === 'geolocation' || permission === 'geolocation-approximate') {
           callback(false);
           return;
         }
@@ -537,6 +612,43 @@ export class CageBrowserManager {
     }
 
     cage.geolocationDeniedHandlerAtMs = performance.now();
+
+    // Register per-cage Main-World IANA Timezone & Locale session preload (`0600`) across all frames
+    // WITHOUT attaching CDP `wc.debugger`, eliminating Google BotGuard `/v3/signin/rejected`.
+    const languages = buildLanguageListFromPreset(
+      cage.preset.locale,
+      cage.preset.acceptLanguage
+    );
+    const preloadSig = JSON.stringify({
+      tz: cage.preset.timezone,
+      locale: cage.preset.locale,
+      languages
+    });
+    if (
+      !cage.registeredPreloadScriptId ||
+      cage.registeredPreloadSignature !== preloadSig
+    ) {
+      if (cage.registeredPreloadScriptId) {
+        try {
+          ses.unregisterPreloadScript(cage.registeredPreloadScriptId);
+        } catch {
+          // Ignore stale preload id
+        }
+        cage.registeredPreloadScriptId = null;
+      }
+      const preloadPath = writeCageSessionPreloadFile(this.preloadBaseDir, {
+        cageId: cage.id,
+        timezone: cage.preset.timezone,
+        locale: cage.preset.locale,
+        languages
+      });
+      cage.registeredPreloadScriptId = ses.registerPreloadScript({
+        type: 'frame',
+        filePath: preloadPath
+      });
+      cage.registeredPreloadSignature = preloadSig;
+    }
+    cage.preloadLockedAtMs = performance.now();
     cage.sessionLocked = true;
   }
 
@@ -669,61 +781,55 @@ export class CageBrowserManager {
     cage.activeTabId = '';
   }
 
-  private buildUserAgentMetadata() {
-    return {
-      brands: [
-        { brand: 'Not:A-Brand', version: '99' },
-        { brand: 'Google Chrome', version: this.chromeMajor },
-        { brand: 'Chromium', version: this.chromeMajor }
-      ],
-      fullVersionList: [
-        { brand: 'Not:A-Brand', version: '99.0.0.0' },
-        { brand: 'Google Chrome', version: this.chromeVersion },
-        { brand: 'Chromium', version: this.chromeVersion }
-      ],
-      fullVersion: this.chromeVersion,
-      platform: 'macOS',
-      platformVersion: '15.0.0',
-      architecture: 'arm',
-      model: '',
-      mobile: false,
-      bitness: '64',
-      wow64: false
-    };
+  /**
+   * Handles Guest `$BROWSER` / `xdg-open` OAuth URL events pushed from `gulugulu-engined` ->
+   * `gulugulu-engine-host`, opening a new locked tab strictly inside the originating `cage_id`'s
+   * own `WebContentsView` (`persist:cage-<cage_id>`).
+   */
+  private async handleGuestOpenUrl(evt: CageOpenUrlNotification): Promise<void> {
+    const cageId = evt.cage_id?.trim();
+    const rawUrl = evt.url?.trim();
+    if (!cageId || !rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return;
+    }
+    if (!this.cages.has(cageId)) {
+      return;
+    }
+    try {
+      await this.createTab(cageId, rawUrl, true);
+    } catch (err) {
+      console.warn(
+        `[gulugulu-desktop] Failed opening guest URL for cage '${cageId}': ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
   }
 
-  private async applyCdpLocks(
-    dbg: Electron.Debugger,
-    preset: CageRegionPreset,
-    sessionId?: string
+  private async maybeRegisterOAuthCallbackFromUrl(
+    cageId: CageId,
+    rawUrl: string
   ): Promise<void> {
-    await dbg.sendCommand(
-      'Emulation.setTimezoneOverride',
-      { timezoneId: preset.timezone },
-      sessionId
-    );
-    await dbg.sendCommand(
-      'Emulation.setLocaleOverride',
-      { locale: preset.cdpLocale },
-      sessionId
-    );
-    await dbg.sendCommand(
-      'Emulation.setUserAgentOverride',
-      {
-        userAgent: this.spoofedUserAgent,
-        acceptLanguage: `${preset.locale},en`,
-        platform: 'MacIntel',
-        userAgentMetadata: this.buildUserAgentMetadata()
-      },
-      sessionId
-    );
+    const port = extractOAuthLoopbackCallbackPort(rawUrl);
+    if (port === null) {
+      return;
+    }
+    try {
+      await this.engineClient.registerOAuthCallback({
+        cage_id: cageId,
+        port,
+        ttl_s: 180
+      });
+    } catch {
+      // Gateway may not be running in standalone offline harnesses; ignore gracefully
+    }
   }
 
   /**
-   * Gate-before-Navigate Phase 2 (Per-Tab WebContentsView Level):
-   * Requires Pre-flight Region Guard to have PASSED, then attaches CDP 1.3 and locks
-   * Timezone, Locale, Chrome UA + Client Hints, WebRTC policy, and same-cage windowOpenHandler
-   * strictly BEFORE calling loadURL().
+   * Gate-before-Navigate Phase 2 (Per-Tab WebContentsView Level, Zero Resident CDP):
+   * Requires Pre-flight Region Guard + Session Proxy + Geolocation Deny + Frame Preload
+   * Timezone/Locale Lock to have completed strictly BEFORE creating the view and calling loadURL(),
+   * keeping `wc.debugger.isAttached() === false` so Google BotGuard never rejects sign-in.
    */
   public async createTab(
     cageId: CageId = this.activeCageId,
@@ -773,24 +879,26 @@ export class CageBrowserManager {
         session: cage.session,
         contextIsolation: true,
         nodeIntegration: false,
+        nodeIntegrationInSubFrames: true,
         sandbox: true,
-        spellcheck: false
+        spellcheck: false,
+        backgroundThrottling: !this.verifyMode
       }
     });
 
     view.setBackgroundColor(this.themeMode === 'light' ? '#f6f7f9' : '#090b10');
     const wc = view.webContents;
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    wc.setUserAgent(this.spoofedUserAgent);
 
-    // Initialize local in-memory blank frame (0 network I/O; session proxy is already locked)
-    // so the RenderFrameHost DevTools target is live before attaching CDP 1.3.
-    await wc.loadURL('about:blank');
-
-    const dbg = wc.debugger;
-    dbg.attach('1.3');
-    await this.applyCdpLocks(dbg, cage.preset);
-    const cdpLockedAtMs = performance.now();
+    // Defensive ensure: zero resident CDP debugger attached before navigation
+    if (wc.debugger.isAttached()) {
+      try {
+        wc.debugger.detach();
+      } catch {
+        // Ignore
+      }
+    }
+    const preloadLockedAtMs = Math.max(cage.preloadLockedAtMs, cage.geolocationDeniedHandlerAtMs);
 
     // Force target="_blank" / window.open() into a new tab inside the EXACT SAME CAGE.
     wc.setWindowOpenHandler(({ url }) => {
@@ -801,14 +909,17 @@ export class CageBrowserManager {
       return { action: 'deny' };
     });
 
+    await this.maybeRegisterOAuthCallbackFromUrl(cage.id, targetUrl);
+
     const firstNavigateAtMs = performance.now();
     const gateSatisfied =
       cage.preflightPassedAtMs > 0 &&
       cage.preflightPassedAtMs <= cage.proxyBoundAtMs &&
       cage.proxyBoundAtMs <= cage.sessionProxySetAtMs &&
       cage.sessionProxySetAtMs <= cage.geolocationDeniedHandlerAtMs &&
-      cage.geolocationDeniedHandlerAtMs <= cdpLockedAtMs &&
-      cdpLockedAtMs <= firstNavigateAtMs;
+      cage.geolocationDeniedHandlerAtMs <= preloadLockedAtMs &&
+      preloadLockedAtMs <= firstNavigateAtMs &&
+      !wc.debugger.isAttached();
 
     if (!gateSatisfied) {
       throw new Error(`Gate-before-Navigate timestamp ordering assertion failed for ${tabId}`);
@@ -827,7 +938,9 @@ export class CageBrowserManager {
         proxyBoundAtMs: cage.proxyBoundAtMs,
         sessionProxySetAtMs: cage.sessionProxySetAtMs,
         geolocationDeniedHandlerAtMs: cage.geolocationDeniedHandlerAtMs,
-        cdpAttachedAndLockedAtMs: cdpLockedAtMs,
+        cdpAttachedAndLockedAtMs: preloadLockedAtMs,
+        preloadLockedAtMs,
+        debuggerAttached: false,
         firstNavigateAtMs,
         gateBeforeNavigateSatisfied: gateSatisfied
       }
@@ -889,12 +1002,28 @@ export class CageBrowserManager {
       this.terminalFocused = false;
     });
 
+    const guardNoDebuggerOnGoogleAuth = (targetNavUrl: string) => {
+      if (wc.debugger.isAttached() && isGoogleAuthHostUrl(targetNavUrl)) {
+        try {
+          wc.debugger.detach();
+        } catch {
+          // Ignore detach race
+        }
+      }
+    };
+
+    wc.on('will-navigate', (_event, url) => {
+      guardNoDebuggerOnGoogleAuth(url);
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
+    });
+
+    wc.on('will-redirect', (_event, url) => {
+      guardNoDebuggerOnGoogleAuth(url);
+    });
+
     wc.on('did-navigate', (_event, url) => {
       tab.url = url;
-      // Re-assert CDP overrides across cross-site RenderFrameHost swaps.
-      if (wc.debugger.isAttached()) {
-        void this.applyCdpLocks(wc.debugger, cage.preset).catch(() => {});
-      }
+      guardNoDebuggerOnGoogleAuth(url);
       this.emitState();
     });
 
@@ -1530,6 +1659,8 @@ export class CageBrowserManager {
       return;
     }
     const targetUrl = this.normalizeInputUrl(rawUrl);
+    guardDetachBeforeGoogleAuth(tab.view.webContents, targetUrl);
+    await this.maybeRegisterOAuthCallbackFromUrl(cage.id, targetUrl);
     tab.url = targetUrl;
     tab.lastError = null;
     this.emitState();
@@ -1903,6 +2034,9 @@ export class CageBrowserManager {
     if (trimmed.toLowerCase().startsWith('whoami.cage.test')) {
       return `http://${trimmed}`;
     }
+    if (/^(localhost|127\.0\.0\.1)(:\d+)?([/:?#].*)?$/i.test(trimmed)) {
+      return `http://${trimmed}`;
+    }
     if (/^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(trimmed)) {
       return `https://${trimmed}`;
     }
@@ -2000,7 +2134,9 @@ export class CageBrowserManager {
       tabs,
       ptySessions: this.ptyManager.listSessions(cage.id),
       lastObservedAcceptLanguage: cage.lastObservedAcceptLanguage,
-      lastObservedUserAgent: cage.lastObservedUserAgent
+      lastObservedUserAgent: cage.lastObservedUserAgent,
+      lastObservedSecChUa: cage.lastObservedSecChUa,
+      lastObservedSecChUaFullVersionList: cage.lastObservedSecChUaFullVersionList
     };
   }
 
@@ -2011,6 +2147,7 @@ export class CageBrowserManager {
   }
 
   public dispose(): void {
+    this.unsubscribeOpenUrl();
     if (this.memoryPollTimer) {
       clearInterval(this.memoryPollTimer);
       this.memoryPollTimer = null;

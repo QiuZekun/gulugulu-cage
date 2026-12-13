@@ -1,0 +1,126 @@
+#!/usr/bin/python3 -S
+"""
+Gulugulu Cage - Isolated Guest `$BROWSER` / `xdg-open` URL Forwarder (`/usr/local/bin/gulugulu-open-url`).
+
+Forwards `http://` / `https://` OAuth & web URLs initiated by `agy` (or any CLI inside a 5-Namespace cage)
+over the per-cage bind-mounted Unix Domain Socket `/run/gulugulu-cage/open-url.sock` to Root `gulugulu-engined`,
+which authenticates `SO_PEERCRED` + `cgroup v2` and routes the URL to the exact same cage's `WebContentsView`
+on the macOS host — while keeping `AF_VSOCK` 100% blocked by seccomp-bpf inside the cage.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+
+OPEN_URL_SOCKET_PATH = "/run/gulugulu-cage/open-url.sock"
+VERSION = "0.2.5"
+
+
+def _extract_target_url(argv: list[str]) -> tuple[str | None, int | None]:
+    for arg in argv:
+        if arg in ("-v", "--version"):
+            sys.stdout.write(f"gulugulu-open-url {VERSION}\n")
+            return None, 0
+        if arg in ("-h", "--help"):
+            sys.stdout.write(
+                "Usage: gulugulu-open-url <http(s)://url>\n"
+                "Opens the URL in a new locked tab inside this cage's host WebContentsView.\n"
+            )
+            return None, 0
+
+    candidates = [a.strip() for a in argv if a.strip() and not a.startswith("-")]
+    if not candidates:
+        sys.stderr.write("gulugulu-open-url: missing target http(s):// URL argument\n")
+        return None, 2
+
+    url = candidates[0]
+    lower = url.lower()
+    if not (lower.startswith("http://") or lower.startswith("https://")):
+        sys.stderr.write(
+            f"gulugulu-open-url: unsupported URL scheme in {url!r} (only http:// and https:// are permitted)\n"
+        )
+        return None, 2
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        sys.stderr.write("gulugulu-open-url: invalid control character in URL\n")
+        return None, 2
+    if len(url) > 8192:
+        sys.stderr.write("gulugulu-open-url: URL exceeds 8192-byte limit\n")
+        return None, 2
+    return url, None
+
+
+def main() -> int:
+    url, early_rc = _extract_target_url(sys.argv[1:])
+    if early_rc is not None:
+        return early_rc
+    assert url is not None
+
+    sock_path = os.environ.get("GULUGULU_OPEN_URL_SOCK", "").strip() or OPEN_URL_SOCKET_PATH
+    if not os.path.exists(sock_path):
+        sys.stderr.write(
+            f"gulugulu-open-url: cage URL channel not available at {sock_path}\n"
+        )
+        return 3
+
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+
+    payload = (
+        json.dumps(
+            {
+                "url": url,
+                "cwd": cwd,
+                "pid": os.getpid(),
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(8.0)
+    try:
+        sock.connect(sock_path)
+        sock.sendall(payload)
+        buf = bytearray()
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    except OSError as exc:
+        sys.stderr.write(
+            f"gulugulu-open-url: failed sending URL to {sock_path}: {exc}\n"
+        )
+        return 4
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    raw_line = bytes(buf).splitlines()[0].decode("utf-8", "replace").strip() if buf else ""
+    if not raw_line:
+        sys.stderr.write("gulugulu-open-url: empty response from cage URL daemon\n")
+        return 4
+
+    try:
+        resp = json.loads(raw_line)
+    except ValueError as exc:
+        sys.stderr.write(f"gulugulu-open-url: invalid daemon response ({exc})\n")
+        return 4
+
+    if not resp.get("ok"):
+        err = resp.get("error") or "unknown_error"
+        sys.stderr.write(f"gulugulu-open-url: daemon rejected request ({err})\n")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

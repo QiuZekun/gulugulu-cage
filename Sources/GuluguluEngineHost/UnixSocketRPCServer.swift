@@ -218,6 +218,26 @@ final class UnixSocketRPCServer: @unchecked Sendable {
         }
     }
 
+    func broadcastNotification(method: String, params: [String: Any]) {
+        let envelope: [String: Any] = [
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        ]
+        guard var data = try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys]) else {
+            return
+        }
+        data.append(0x0A)
+
+        lock.lock()
+        let clients = Array(activeClients.values)
+        lock.unlock()
+
+        for client in clients {
+            _ = client.send(data)
+        }
+    }
+
     private func acceptLoop(serverFD: Int32) {
         while true {
             var clientAddr = sockaddr_un()
@@ -350,6 +370,9 @@ private final class DaemonLifecycleCoordinator {
             )
             try rpcServer.start()
             self.server = rpcServer
+            controller.rpcNotificationBroadcaster = { [weak rpcServer] method, params in
+                rpcServer?.broadcastNotification(method: method, params: params)
+            }
         } catch {
             ptyServer.stopAndCleanupSocketFile()
             self.ptyBridgeServer = nil

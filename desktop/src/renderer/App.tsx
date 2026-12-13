@@ -649,7 +649,11 @@ export function App(): React.JSX.Element {
   );
 
   const handleOpenLinkInSameCage = useCallback((cageId: CageId, url: string) => {
-    void window.gulugulu.createTab(url, cageId).then(setState);
+    const trimmed = url.trim();
+    if (!cageId || !/^https?:\/\//i.test(trimmed)) {
+      return;
+    }
+    void window.gulugulu.createTab(trimmed, cageId).then(setState);
   }, []);
 
   useEffect(() => {

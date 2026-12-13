@@ -13,7 +13,8 @@
     "verify:1.3": "electron . --verify-step-1.3",
     "verify:1.4": "electron . --verify-step-1.4",
     "verify:1.5": "electron . --verify-step-1.5",
-    "verify:2.4": "electron . --verify-step-2.4"
+    "verify:2.4": "electron . --verify-step-2.4",
+    "verify:2.5": "electron . --verify-step-2.5"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",

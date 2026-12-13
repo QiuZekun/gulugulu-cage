@@ -166,6 +166,8 @@ public struct LocalMockProxyMetrics: Sendable, Codable, Equatable {
     public let targetPageRequests: Int
     public let tcpDnsQueries: Int
     public let rejectedNonTcpCommands: Int
+    public let oauthAuthorizeRedirects: Int
+    public let oauthRejectedRequests: Int
 }
 
 public enum LocalMockSocksError: Error, LocalizedError {
@@ -206,6 +208,8 @@ public final class LocalMockSocksServer: @unchecked Sendable {
     private var targetPageRequests: Int = 0
     private var tcpDnsQueries: Int = 0
     private var rejectedNonTcpCommands: Int = 0
+    private var oauthAuthorizeRedirects: Int = 0
+    private var oauthRejectedRequests: Int = 0
 
     private struct HTTPIdentityPayload: Codable {
         let cage_route: String
@@ -246,7 +250,9 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             preflightJsonRequests: preflightJsonRequests,
             targetPageRequests: targetPageRequests,
             tcpDnsQueries: tcpDnsQueries,
-            rejectedNonTcpCommands: rejectedNonTcpCommands
+            rejectedNonTcpCommands: rejectedNonTcpCommands,
+            oauthAuthorizeRedirects: oauthAuthorizeRedirects,
+            oauthRejectedRequests: oauthRejectedRequests
         )
     }
 
@@ -572,7 +578,12 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             let reqParts = firstLine.split(separator: " ")
             let method = reqParts.first.map { $0.uppercased() } ?? "GET"
             let rawPath = reqParts.count >= 2 ? String(reqParts[1]) : "/json"
-            let cleanPath = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+            let fullTargetURLString = rawPath.lowercased().hasPrefix("http://")
+                ? rawPath
+                : "http://whoami.cage.test\(rawPath.hasPrefix("/") ? "" : "/")\(rawPath)"
+            let parsedTargetComps = URLComponents(string: fullTargetURLString)
+            let rawCleanPath = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+            let cleanPath = parsedTargetComps?.path.isEmpty == false ? parsedTargetComps!.path : rawCleanPath
 
             if cleanPath == "/favicon.ico" {
                 let header =
@@ -593,6 +604,126 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 targetPageRequests += 1
             }
             lock.unlock()
+
+            if cleanPath == "/mock-login" {
+                let rawAccount = parsedTargetComps?.queryItems?.first(where: { $0.name == "account" })?.value ?? "user"
+                let safeAccount = rawAccount.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "@" || $0 == "." }
+                let accountVal = safeAccount.isEmpty ? "user" : safeAccount
+                let cookieToken = "\(identity.country):\(accountVal)"
+                let bodyObj: [String: Any] = [
+                    "ok": true,
+                    "logged_in_country": identity.country,
+                    "ip": identity.ip,
+                    "account": accountVal,
+                    "session_cookie": cookieToken
+                ]
+                let bodyData = (try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])) ?? Data("{}".utf8)
+                let header =
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Set-Cookie: gulu_oauth_session=\(cookieToken); Path=/; SameSite=Lax\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: \(connHeader)\r\n" +
+                    "Content-Length: \(bodyData.count)\r\n\r\n"
+                var out = Array(header.utf8)
+                if method != "HEAD" {
+                    out.append(contentsOf: bodyData)
+                }
+                if !Self.writeAll(fd: fd, bytes: out) || !wantsKeepAlive {
+                    return
+                }
+                continue
+            }
+
+            if cleanPath == "/mock-oauth" {
+                let cookies = Self.extractRequestCookies(from: rawReq)
+                let rawSessionCookie = cookies["gulu_oauth_session"] ?? ""
+                let cookieParts = rawSessionCookie.split(separator: ":", maxSplits: 1).map(String.init)
+                let cookieCountry = cookieParts.first?.uppercased() ?? ""
+                let cookieAccount = cookieParts.count >= 2 ? cookieParts[1] : ""
+
+                guard !cookieCountry.isEmpty, cookieCountry == identity.country.uppercased() else {
+                    lock.lock()
+                    oauthRejectedRequests += 1
+                    lock.unlock()
+                    let errBodyObj: [String: Any] = [
+                        "ok": false,
+                        "error": "missing_or_mismatched_oauth_cookie",
+                        "proxy_country": identity.country,
+                        "proxy_ip": identity.ip,
+                        "observed_cookie": rawSessionCookie
+                    ]
+                    let errData = (try? JSONSerialization.data(withJSONObject: errBodyObj, options: [.sortedKeys])) ?? Data("{}".utf8)
+                    let header =
+                        "HTTP/1.1 401 Unauthorized\r\n" +
+                        "Content-Type: application/json; charset=utf-8\r\n" +
+                        "Cache-Control: no-store\r\n" +
+                        "Connection: close\r\n" +
+                        "Content-Length: \(errData.count)\r\n\r\n"
+                    var out = Array(header.utf8)
+                    if method != "HEAD" {
+                        out.append(contentsOf: errData)
+                    }
+                    _ = Self.writeAll(fd: fd, bytes: out)
+                    return
+                }
+
+                let qItems = parsedTargetComps?.queryItems ?? []
+                let rawRedirectURI = qItems.first(where: { $0.name == "redirect_uri" })?.value ?? ""
+                let stateVal = qItems.first(where: { $0.name == "state" })?.value
+
+                guard var redirectComps = URLComponents(string: rawRedirectURI),
+                      redirectComps.scheme?.lowercased() == "http",
+                      let rHost = redirectComps.host?.lowercased(),
+                      (rHost == "127.0.0.1" || rHost == "localhost" || rHost == "::1"),
+                      let rPort = redirectComps.port,
+                      (1024...65535).contains(rPort)
+                else {
+                    lock.lock()
+                    oauthRejectedRequests += 1
+                    lock.unlock()
+                    let errData = Data("{\"ok\":false,\"error\":\"invalid_loopback_redirect_uri\"}".utf8)
+                    let header =
+                        "HTTP/1.1 400 Bad Request\r\n" +
+                        "Content-Type: application/json; charset=utf-8\r\n" +
+                        "Cache-Control: no-store\r\n" +
+                        "Connection: close\r\n" +
+                        "Content-Length: \(errData.count)\r\n\r\n"
+                    var out = Array(header.utf8)
+                    out.append(contentsOf: errData)
+                    _ = Self.writeAll(fd: fd, bytes: out)
+                    return
+                }
+
+                var cbItems = redirectComps.queryItems ?? []
+                if let stateVal, !cbItems.contains(where: { $0.name == "state" }) {
+                    cbItems.append(URLQueryItem(name: "state", value: stateVal))
+                }
+                cbItems.append(URLQueryItem(name: "code", value: "mock_oauth_code_\(identity.country)"))
+                cbItems.append(URLQueryItem(name: "auth_country", value: identity.country))
+                cbItems.append(URLQueryItem(name: "auth_ip", value: identity.ip))
+                if !cookieAccount.isEmpty {
+                    cbItems.append(URLQueryItem(name: "auth_account", value: cookieAccount))
+                }
+                redirectComps.queryItems = cbItems
+
+                guard let finalLocation = redirectComps.url?.absoluteString else {
+                    return
+                }
+
+                lock.lock()
+                oauthAuthorizeRedirects += 1
+                lock.unlock()
+
+                let header =
+                    "HTTP/1.1 302 Found\r\n" +
+                    "Location: \(finalLocation)\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: close\r\n" +
+                    "Content-Length: 0\r\n\r\n"
+                _ = Self.writeAll(fd: fd, bytes: Array(header.utf8))
+                return
+            }
 
             if cleanPath == "/stream" {
                 let header =
@@ -890,6 +1021,23 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         </body>
         </html>
         """
+    }
+
+    private static func extractRequestCookies(from rawRequest: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for line in rawRequest.components(separatedBy: "\r\n") {
+            guard line.lowercased().hasPrefix("cookie:") else { continue }
+            let rawValue = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            for pair in rawValue.split(separator: ";") {
+                let trimmed = pair.trimmingCharacters(in: .whitespaces)
+                let kv = trimmed.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 {
+                    out[String(kv[0]).trimmingCharacters(in: .whitespaces)] =
+                        String(kv[1]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        return out
     }
 
     private static func parseQuestionEnd(in packet: [UInt8], offset: Int) -> Int? {

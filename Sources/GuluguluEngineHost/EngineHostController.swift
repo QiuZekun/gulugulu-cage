@@ -187,13 +187,102 @@ private struct SendableJSONDictBox: @unchecked Sendable {
     let dict: [String: Any]
 }
 
+private final class GuestEventVsockListenerBridge: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    private let handler: @Sendable (Data) async -> Data
+
+    init(handler: @escaping @Sendable (Data) async -> Data) {
+        self.handler = handler
+        super.init()
+    }
+
+    @objc(listener:shouldAcceptNewConnection:fromSocketDevice:)
+    func listener(
+        _ listener: VZVirtioSocketListener,
+        shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+        from socketDevice: VZVirtioSocketDevice
+    ) -> Bool {
+        let dupFD = Darwin.dup(connection.fileDescriptor)
+        guard dupFD >= 0 else {
+            connection.close()
+            return false
+        }
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(dupFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        let retainedConn = PtyVsockConnectionBox(connection)
+        let eventHandler = self.handler
+        spawnDedicatedIOThread(fd: dupFD, retainedConn: retainedConn, handler: eventHandler)
+        return true
+    }
+
+    private func spawnDedicatedIOThread(
+        fd: Int32,
+        retainedConn: PtyVsockConnectionBox,
+        handler: @escaping @Sendable (Data) async -> Data
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var lineBuf = Data()
+            var byte: UInt8 = 0
+            while lineBuf.count < 32768 {
+                let n = Darwin.read(fd, &byte, 1)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 || byte == 0x0A {
+                    break
+                }
+                lineBuf.append(byte)
+            }
+
+            guard !lineBuf.isEmpty else {
+                Darwin.close(fd)
+                retainedConn.connection.close()
+                return
+            }
+
+            let sema = DispatchSemaphore(value: 0)
+            final class ReplyBox: @unchecked Sendable {
+                var data = Data("{\"ok\":false,\"error\":\"unhandled\"}\n".utf8)
+            }
+            let replyBox = ReplyBox()
+            Task {
+                replyBox.data = await handler(lineBuf)
+                sema.signal()
+            }
+            sema.wait()
+
+            replyBox.data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var off = 0
+                while off < rawBuf.count {
+                    let w = Darwin.write(fd, base.advanced(by: off), rawBuf.count - off)
+                    if w < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if w == 0 { break }
+                    off += w
+                }
+            }
+            Darwin.close(fd)
+            retainedConn.connection.close()
+        }
+    }
+}
+
 @MainActor
 final class EngineHostController {
     let options: EngineHostOptions
     weak var ptyBridgeServer: UnixSocketPtyBridgeServer?
+    var rpcNotificationBroadcaster: (@Sendable (String, [String: Any]) -> Void)?
 
     private let vsockClient = VsockControlClient()
     private let proxyMux = CageProxyMultiplexer()
+    private var guestEventVsockListener: VZVirtioSocketListener?
+    private var guestEventListenerDelegate: GuestEventVsockListenerBridge?
+    private var nextOpenUrlEventSeq: Int = 1
+    private var recentOpenUrlEvents: [[String: Any]] = []
 
     private var vmManager: EngineVMManager?
     private var vmTransitionInProgress: Bool = false
@@ -305,6 +394,7 @@ final class EngineHostController {
     func gracefulShutdown() async {
         ptyBridgeServer?.severAllActiveSessions()
         vsockClient.closePersistentConnections()
+        detachGuestEventVsockListener()
         proxyMux.unbindAll()
         mockServerA?.stop()
         mockServerB?.stop()
@@ -439,6 +529,15 @@ final class EngineHostController {
         case "cage.loopback_isolation_probe":
             return (try await handleLoopbackIsolationProbe(params: params), false)
 
+        case "cage.register_oauth_callback":
+            return (try handleRegisterOAuthCallback(params: params), false)
+
+        case "cage.revoke_oauth_callback":
+            return (try handleRevokeOAuthCallback(params: params), false)
+
+        case "cage.oauth_status":
+            return (try handleOAuthStatus(params: params), false)
+
         case "daemon.shutdown":
             return (["shutting_down": true, "daemon_pid": Int(getpid())], true)
 
@@ -549,6 +648,7 @@ final class EngineHostController {
         do {
             let bootInstant = try await manager.start()
             try proxyMux.attachVirtualMachine(vm)
+            try attachGuestEventVsockListener(to: vm)
 
             let ready = try await vsockClient.waitUntilReady(
                 on: vm,
@@ -569,6 +669,7 @@ final class EngineHostController {
             snapshot["already_running"] = false
             return snapshot
         } catch {
+            detachGuestEventVsockListener()
             proxyMux.detachVirtualMachine()
             await manager.stop()
             self.vmManager = nil
@@ -587,6 +688,7 @@ final class EngineHostController {
 
         ptyBridgeServer?.severAllActiveSessions()
         vsockClient.closePersistentConnections()
+        detachGuestEventVsockListener()
         proxyMux.detachVirtualMachine()
 
         if let manager = vmManager {
@@ -1038,6 +1140,7 @@ final class EngineHostController {
         }
         let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
         let timeoutS = Self.extractDouble(from: params["timeout_s"]) ?? 5.0
+        proxyMux.revokeOAuthLoopbackCallbacks(forCage: cageID)
         let resp = try await vsockClient.freezeCage(
             cageID: cageID,
             timeoutSeconds: timeoutS,
@@ -1101,6 +1204,7 @@ final class EngineHostController {
             purgeData: purgeData,
             on: vm
         )
+        proxyMux.revokeOAuthLoopbackCallbacks(forCage: cageID)
         initializedNetnsCages.remove(cageID)
         guestNetStatuses.removeValue(forKey: cageID)
         activeContainerCages.remove(cageID)
@@ -1688,6 +1792,253 @@ final class EngineHostController {
             on: vm
         )
         return try Self.encodeToJSONObject(res)
+    }
+
+    // MARK: - Step 2.5: Same-Cage Guest `$BROWSER`/`xdg-open` Event Receiver & OAuth Loopback Allowlist
+
+    private func attachGuestEventVsockListener(to vm: VZVirtualMachine) throws {
+        detachGuestEventVsockListener()
+        guard let socketDevice = vm.socketDevices.compactMap({ $0 as? VZVirtioSocketDevice }).first else {
+            throw CageProxyError.missingSocketDevice
+        }
+        let bridge = GuestEventVsockListenerBridge { [weak self] rawLine in
+            guard let self else {
+                return Data("{\"ok\":false,\"error\":\"controller_stopped\"}\n".utf8)
+            }
+            return await self.handleIncomingGuestEventLine(rawLine)
+        }
+        let listener = VZVirtioSocketListener()
+        listener.delegate = bridge
+        socketDevice.setSocketListener(listener, forPort: VsockControlClient.defaultGuestEventPort)
+        self.guestEventListenerDelegate = bridge
+        self.guestEventVsockListener = listener
+    }
+
+    private func detachGuestEventVsockListener() {
+        if guestEventVsockListener != nil,
+           let socketDevice = vmManager?.virtualMachine?.socketDevices.compactMap({ $0 as? VZVirtioSocketDevice }).first {
+            socketDevice.removeSocketListener(forPort: VsockControlClient.defaultGuestEventPort)
+        }
+        guestEventVsockListener?.delegate = nil
+        guestEventVsockListener = nil
+        guestEventListenerDelegate = nil
+    }
+
+    private func handleIncomingGuestEventLine(_ rawLine: Data) -> Data {
+        let replyJSON: ([String: Any]) -> Data = { dict in
+            var data = (try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]))
+                ?? Data("{\"ok\":false,\"error\":\"serialization_failed\"}".utf8)
+            data.append(0x0A)
+            return data
+        }
+
+        guard let obj = (try? JSONSerialization.jsonObject(with: rawLine)) as? [String: Any] else {
+            return replyJSON(["ok": false, "error": "invalid_json"])
+        }
+
+        let eventName = (obj["event"] as? String) ?? ""
+        guard eventName == "cage.open_url" else {
+            return replyJSON(["ok": false, "error": "unsupported_event:\(eventName)"])
+        }
+
+        guard let rawCageID = obj["cage_id"] as? String,
+              let cageID = try? WorkspacePathGuard.validateCageID(rawCageID)
+        else {
+            return replyJSON(["ok": false, "error": "invalid_cage_id"])
+        }
+
+        let rawURL = (obj["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerURL = rawURL.lowercased()
+        guard !rawURL.isEmpty,
+              rawURL.count <= 8192,
+              !rawURL.contains("\r"),
+              !rawURL.contains("\n"),
+              (lowerURL.hasPrefix("http://") || lowerURL.hasPrefix("https://"))
+        else {
+            return replyJSON(["ok": false, "error": "invalid_or_disallowed_url"])
+        }
+
+        let isKnownCage = proxyMux.endpointInfo(forCage: cageID) != nil
+            || activeContainerCages.contains(cageID)
+            || initializedNetnsCages.contains(cageID)
+        guard isKnownCage else {
+            return replyJSON(["ok": false, "error": "unknown_or_inactive_cage:\(cageID)"])
+        }
+
+        if proxyMux.isKillSwitchEngaged(forCage: cageID) {
+            return replyJSON(["ok": false, "error": "kill_switch_engaged:\(cageID)"])
+        }
+
+        let callbackPort = Self.extractOAuthLoopbackCallbackPort(from: rawURL)
+        var registeredGrant: CageOAuthCallbackGrant?
+        if let port = callbackPort, proxyMux.endpointInfo(forCage: cageID) != nil {
+            registeredGrant = try? proxyMux.registerOAuthLoopbackCallback(
+                port: port,
+                forCage: cageID,
+                ttlSeconds: 180.0,
+                maxHits: 16
+            )
+        }
+
+        let seq = nextOpenUrlEventSeq
+        nextOpenUrlEventSeq += 1
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let peerPID = Self.extractInt(from: obj["peer_pid"]) ?? 0
+
+        let callbackPortValue: Any = callbackPort.map { Int($0) } ?? NSNull()
+
+        let eventRecord: [String: Any] = [
+            "seq": seq,
+            "cage_id": cageID,
+            "url": rawURL,
+            "callback_port": callbackPortValue,
+            "callback_allowlisted": registeredGrant != nil,
+            "peer_pid": peerPID,
+            "received_at": nowISO
+        ]
+        recentOpenUrlEvents.append(eventRecord)
+        if recentOpenUrlEvents.count > 64 {
+            recentOpenUrlEvents.removeFirst(recentOpenUrlEvents.count - 64)
+        }
+
+        if let broadcaster = rpcNotificationBroadcaster {
+            let box = SendableJSONDictBox(dict: eventRecord)
+            broadcaster("cage.open_url", box.dict)
+        }
+
+        return replyJSON([
+            "ok": true,
+            "seq": seq,
+            "cage_id": cageID,
+            "callback_port": callbackPortValue,
+            "callback_allowlisted": registeredGrant != nil
+        ])
+    }
+
+    private func handleRegisterOAuthCallback(params: [String: Any]) throws -> Any {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+        } catch let err as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(err.localizedDescription)
+        }
+
+        let port: UInt16
+        if let explicitPort = Self.extractUInt16(from: params["port"]), explicitPort > 0 {
+            port = explicitPort
+        } else if let oauthURL = params["oauth_url"] as? String,
+                  let extracted = Self.extractOAuthLoopbackCallbackPort(from: oauthURL) {
+            port = extracted
+        } else {
+            throw EngineHostRPCError.invalidParams(
+                "Provide valid 'port' (1024...65535) or 'oauth_url' with a loopback redirect_uri"
+            )
+        }
+
+        let ttlS = Self.extractDouble(from: params["ttl_s"]) ?? 180.0
+        let maxHits = Self.extractInt(from: params["max_hits"]) ?? 16
+        let grant = try proxyMux.registerOAuthLoopbackCallback(
+            port: port,
+            forCage: cageID,
+            ttlSeconds: ttlS,
+            maxHits: maxHits
+        )
+        return try Self.encodeToJSONObject(grant)
+    }
+
+    private func handleRevokeOAuthCallback(params: [String: Any]) throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String, !rawCageID.isEmpty else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let port = Self.extractUInt16(from: params["port"])
+        proxyMux.revokeOAuthLoopbackCallbacks(forCage: rawCageID, port: port)
+        let revokedPortValue: Any = port.map { Int($0) } ?? NSNull()
+        return [
+            "ok": true,
+            "cage_id": rawCageID,
+            "revoked_port": revokedPortValue
+        ]
+    }
+
+    private func handleOAuthStatus(params: [String: Any]) throws -> [String: Any] {
+        let filterCageID = (params["cage_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var grantsByCage: [String: Any] = [:]
+        if let cid = filterCageID, !cid.isEmpty {
+            grantsByCage[cid] = try Self.encodeToJSONObject(
+                proxyMux.activeOAuthLoopbackCallbacks(forCage: cid)
+            )
+        } else {
+            for ep in proxyMux.allEndpoints() {
+                grantsByCage[ep.cageID] = try Self.encodeToJSONObject(
+                    proxyMux.activeOAuthLoopbackCallbacks(forCage: ep.cageID)
+                )
+            }
+        }
+
+        let filteredEvents: [[String: Any]]
+        if let cid = filterCageID, !cid.isEmpty {
+            filteredEvents = recentOpenUrlEvents.filter { ($0["cage_id"] as? String) == cid }
+        } else {
+            filteredEvents = recentOpenUrlEvents
+        }
+
+        return [
+            "active_grants_by_cage": grantsByCage,
+            "recent_open_url_events": filteredEvents
+        ]
+    }
+
+    /// Extracts an OAuth 2.0 loopback (`127.0.0.1` / `localhost` / `[::1]`) callback port (`1024...65535`)
+    /// from `redirect_uri` (including nested `AccountChooser?continue=...` URLs up to depth 3).
+    static func extractOAuthLoopbackCallbackPort(from rawURL: String, depth: Int = 0) -> UInt16? {
+        guard depth <= 3 else { return nil }
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let queryItems = comps.queryItems,
+              !queryItems.isEmpty
+        else {
+            return nil
+        }
+
+        let redirectKeys: Set<String> = ["redirect_uri", "redirect_url", "callback_url", "callback"]
+        for item in queryItems where redirectKeys.contains(item.name.lowercased()) {
+            guard let rawRedirect = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawRedirect.isEmpty
+            else {
+                continue
+            }
+            let candidates = [rawRedirect, rawRedirect.removingPercentEncoding].compactMap { $0 }
+            for cand in candidates {
+                if let rComps = URLComponents(string: cand),
+                   rComps.scheme?.lowercased() == "http",
+                   let rHost = rComps.host?.lowercased() {
+                    let cleanHost = rHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                    if (cleanHost == "127.0.0.1" || cleanHost == "localhost" || cleanHost == "::1"),
+                       let rPort = rComps.port,
+                       (1024...65535).contains(rPort) {
+                        return UInt16(rPort)
+                    }
+                }
+            }
+        }
+
+        let nestedKeys: Set<String> = ["continue", "next", "return_to", "authurl"]
+        for item in queryItems where nestedKeys.contains(item.name.lowercased()) {
+            if let nestedVal = item.value,
+               let found = extractOAuthLoopbackCallbackPort(from: nestedVal, depth: depth + 1) {
+                return found
+            }
+            if let decoded = item.value?.removingPercentEncoding,
+               decoded != item.value,
+               let found = extractOAuthLoopbackCallbackPort(from: decoded, depth: depth + 1) {
+                return found
+            }
+        }
+
+        return nil
     }
 
     // MARK: - Status Builder & Helpers
