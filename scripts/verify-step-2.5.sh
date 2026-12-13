@@ -428,6 +428,56 @@ try:
     if ok_revoked or code_revoked != 0x02:
         errors.append(f"Revoked OAuth callback port was not re-blocked: ok={ok_revoked}, code={code_revoked}")
 
+    # Verify per-cage DNS-response reverse cache -> upstream SOCKS5 ATYP=0x03 domain upgrade
+    # (preventing residential/ISP SOCKS5 proxies from dropping raw-IP ATYP=0x01 Google connections):
+    if not live_mode:
+        cc_in = rpc.call(
+            "cage.exec",
+            {
+                "cage_id": "cage-in-1",
+                "argv": ["curl", "-fsS", "--max-time", "4", "http://daily-cloudcode-pa.googleapis.com/json"],
+            },
+        )
+        cc_in_json = json.loads((cc_in.get("stdout") or "{}").strip() or "{}")
+        if (
+            int(cc_in.get("exit_code", -1)) != 0
+            or cc_in_json.get("socks_atyp") != "domain"
+            or cc_in_json.get("socks_target_host") != "daily-cloudcode-pa.googleapis.com"
+        ):
+            errors.append(f"cage-in-1 tun0 failed ATYP=0x03 domain upgrade: {cc_in}")
+
+        # Cross-cage reverse-DNS isolation: `cage-us-1` never resolved 198.18.100.10, so raw connect stays ATYP=0x01
+        cross_ip_us = rpc.call(
+            "cage.exec",
+            {
+                "cage_id": "cage-us-1",
+                "argv": ["curl", "-fsS", "--max-time", "4", "http://198.18.100.10/json"],
+            },
+        )
+        cross_ip_us_json = json.loads((cross_ip_us.get("stdout") or "{}").strip() or "{}")
+        if (
+            int(cross_ip_us.get("exit_code", -1)) != 0
+            or cross_ip_us_json.get("socks_atyp") != "ipv4"
+            or cross_ip_us_json.get("socks_target_host") != "198.18.100.10"
+        ):
+            errors.append(f"Cross-cage reverse-DNS cache leaked into cage-us-1: {cross_ip_us}")
+
+        # Unresolved raw IPv4 literal in `cage-in-1` stays ATYP=0x01
+        raw_ip_in = rpc.call(
+            "cage.exec",
+            {
+                "cage_id": "cage-in-1",
+                "argv": ["curl", "-fsS", "--max-time", "4", "http://198.18.200.88/json"],
+            },
+        )
+        raw_ip_in_json = json.loads((raw_ip_in.get("stdout") or "{}").strip() or "{}")
+        if (
+            int(raw_ip_in.get("exit_code", -1)) != 0
+            or raw_ip_in_json.get("socks_atyp") != "ipv4"
+            or raw_ip_in_json.get("socks_target_host") != "198.18.200.88"
+        ):
+            errors.append(f"Unresolved raw IPv4 did not stay ATYP=0x01 in cage-in-1: {raw_ip_in}")
+
     report = {
         "ok": len(errors) == 0,
         "cold_boot_seconds": cold_boot_s,
@@ -443,6 +493,8 @@ try:
     print(f"  Idle Host Footprint   : {idle_fp['total_mb']:.2f} MB <= 250.0 MB {idle_fp['processes_mb']} (coldBoot={cold_boot_s:.3f}s)")
     print(f"  Guest URL Push (5002) : xdg-open -> SO_PEERCRED+cgroup -> cage.open_url (cage=cage-in-1, port={cb_port_in})")
     print(f"  OAuth Loopback (5003) : pre-auth=0x02 BLOCKED | cross-cage(US->IN)=0x02 BLOCKED | same-cage(IN)=200 OK | post-revoke=0x02 BLOCKED")
+    if not live_mode:
+        print("  Reverse-DNS ATYP=0x03 : Guest tun0 domain->ATYP=0x03 ('daily-cloudcode-pa.googleapis.com') | cross-cage isolated=True | raw-IP->ATYP=0x01")
     print("----------------------------------------------------------------------")
 
     if errors:

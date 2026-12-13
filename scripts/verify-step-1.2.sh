@@ -282,6 +282,8 @@ def guest_curl_probe(cage_id: str, target_url: str, max_time_s: int = 4) -> dict
         "ip": parsed.get("ip"),
         "cage_route": parsed.get("cage_route"),
         "dns_pop": parsed.get("dns_pop"),
+        "socks_atyp": parsed.get("socks_atyp"),
+        "socks_target_host": parsed.get("socks_target_host"),
     }
 
 
@@ -550,6 +552,55 @@ try:
             errors.append(f"Cage A DNS TXT attribution mismatch: {dns_txt_a!r}")
         if "country=US" not in dns_txt_b or "dns_pop=LAX-UnitedStates" not in dns_txt_b or "dns_transport=tcp" not in dns_txt_b:
             errors.append(f"Cage B DNS TXT attribution mismatch: {dns_txt_b!r}")
+
+        # Verify Guest tun0 DNS-response reverse cache -> upstream SOCKS5 ATYP=0x03 domain upgrade,
+        # strict cross-cage cache isolation, and raw unresolved IPv4 ATYP=0x01 passthrough:
+        bad_cli_atyp_a = [
+            r for r in results["a_cli_netns"]
+            if r.get("socks_atyp") != "domain" or r.get("socks_target_host") != "whoami.cage.test"
+        ]
+        bad_cli_atyp_b = [
+            r for r in results["b_cli_netns"]
+            if r.get("socks_atyp") != "domain" or r.get("socks_target_host") != "whoami.cage.test"
+        ]
+        if bad_cli_atyp_a or bad_cli_atyp_b:
+            errors.append(
+                f"Expected Guest tun0 domain queries to upgrade upstream SOCKS5 to ATYP=0x03 'whoami.cage.test': "
+                f"badA={bad_cli_atyp_a[:1]}, badB={bad_cli_atyp_b[:1]}"
+            )
+
+        cloudcode_a = guest_curl_probe("cage-a", "http://daily-cloudcode-pa.googleapis.com/json", 4)
+        if (
+            cloudcode_a["rc"] != 0
+            or cloudcode_a.get("socks_atyp") != "domain"
+            or cloudcode_a.get("socks_target_host") != "daily-cloudcode-pa.googleapis.com"
+        ):
+            errors.append(
+                f"Cage A failed ATYP=0x03 upgrade for daily-cloudcode-pa.googleapis.com: {cloudcode_a}"
+            )
+
+        # Cage B never resolved any domain to 198.18.100.10 (Cage B's mock DNS resolves to 198.18.100.20),
+        # so curling raw 198.18.100.10 in Cage B MUST remain ATYP=0x01 ipv4 (0 cross-cage DNS cache leak)!
+        cross_raw_b = guest_curl_probe("cage-b", "http://198.18.100.10/json", 4)
+        if (
+            cross_raw_b["rc"] != 0
+            or cross_raw_b.get("socks_atyp") != "ipv4"
+            or cross_raw_b.get("socks_target_host") != "198.18.100.10"
+        ):
+            errors.append(
+                f"Cross-cage reverse-DNS cache leak detected in Cage B for 198.18.100.10: {cross_raw_b}"
+            )
+
+        # Unresolved raw IPv4 literal in Cage A MUST also pass through as ATYP=0x01 ipv4
+        raw_ip_a = guest_curl_probe("cage-a", "http://198.18.200.99/json", 4)
+        if (
+            raw_ip_a["rc"] != 0
+            or raw_ip_a.get("socks_atyp") != "ipv4"
+            or raw_ip_a.get("socks_target_host") != "198.18.200.99"
+        ):
+            errors.append(
+                f"Unresolved raw IPv4 literal did not remain ATYP=0x01 in Cage A: {raw_ip_a}"
+            )
     else:
         failed_a = [r for r in group_a_all if r["rc"] != 0 or not r["ip"]]
         failed_b = [r for r in group_b_all if r["rc"] != 0 or not r["ip"]]

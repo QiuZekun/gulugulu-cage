@@ -168,6 +168,10 @@ public struct LocalMockProxyMetrics: Sendable, Codable, Equatable {
     public let rejectedNonTcpCommands: Int
     public let oauthAuthorizeRedirects: Int
     public let oauthRejectedRequests: Int
+    public let connectAtypIPv4Count: Int
+    public let connectAtypDomainCount: Int
+    public let lastConnectAtyp: Int
+    public let lastConnectHost: String
 }
 
 public enum LocalMockSocksError: Error, LocalizedError {
@@ -210,6 +214,10 @@ public final class LocalMockSocksServer: @unchecked Sendable {
     private var rejectedNonTcpCommands: Int = 0
     private var oauthAuthorizeRedirects: Int = 0
     private var oauthRejectedRequests: Int = 0
+    private var connectAtypIPv4Count: Int = 0
+    private var connectAtypDomainCount: Int = 0
+    private var lastConnectAtyp: Int = 0
+    private var lastConnectHost: String = ""
 
     private struct HTTPIdentityPayload: Codable {
         let cage_route: String
@@ -219,6 +227,8 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         let city: String
         let asn: String
         let org: String
+        let socks_atyp: String
+        let socks_target_host: String
     }
 
     public init(identity: MockProxyIdentity) {
@@ -252,7 +262,11 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             tcpDnsQueries: tcpDnsQueries,
             rejectedNonTcpCommands: rejectedNonTcpCommands,
             oauthAuthorizeRedirects: oauthAuthorizeRedirects,
-            oauthRejectedRequests: oauthRejectedRequests
+            oauthRejectedRequests: oauthRejectedRequests,
+            connectAtypIPv4Count: connectAtypIPv4Count,
+            connectAtypDomainCount: connectAtypDomainCount,
+            lastConnectAtyp: lastConnectAtyp,
+            lastConnectHost: lastConnectHost
         )
     }
 
@@ -411,7 +425,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         let cmd = reqHead[1]
         let atyp = reqHead[3]
 
-        guard let targetPort = Self.skipAddressAndReadPort(fd: fd, atyp: atyp) else {
+        guard let (targetHost, targetPort) = Self.readTargetAddressAndPort(fd: fd, atyp: atyp) else {
             return
         }
 
@@ -422,6 +436,18 @@ public final class LocalMockSocksServer: @unchecked Sendable {
             lock.unlock()
             _ = Self.writeAll(fd: fd, bytes: [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             return
+        }
+
+        if targetPort != 53 {
+            lock.lock()
+            if atyp == 0x01 {
+                connectAtypIPv4Count += 1
+            } else if atyp == 0x03 {
+                connectAtypDomainCount += 1
+            }
+            lastConnectAtyp = Int(atyp)
+            lastConnectHost = targetHost
+            lock.unlock()
         }
 
         // SOCKS5 CONNECT succeeded (purely served in-process; zero external sockets opened)
@@ -438,7 +464,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         if targetPort == 53 {
             serveTCPDNS(fd: fd)
         } else {
-            serveHTTPIdentity(fd: fd)
+            serveHTTPIdentity(fd: fd, socksAtyp: atyp, socksTargetHost: targetHost)
         }
     }
 
@@ -539,7 +565,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         return resp
     }
 
-    private func serveHTTPIdentity(fd: Int32) {
+    private func serveHTTPIdentity(fd: Int32, socksAtyp: UInt8, socksTargetHost: String) {
         while true {
             // Read until "\r\n\r\n" (or up to 8 KB)
             var reqBuf = [UInt8]()
@@ -762,6 +788,14 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 continue
             }
 
+            let atypLabel: String = {
+                switch socksAtyp {
+                case 0x03: return "domain"
+                case 0x01: return "ipv4"
+                case 0x04: return "ipv6"
+                default: return "unknown"
+                }
+            }()
             let payload = HTTPIdentityPayload(
                 cage_route: identity.cage_route,
                 country: identity.country,
@@ -769,7 +803,9 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 dns_pop: identity.dns_pop,
                 city: identity.city,
                 asn: identity.asn,
-                org: identity.org
+                org: identity.org,
+                socks_atyp: atypLabel,
+                socks_target_host: socksTargetHost
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -1058,25 +1094,42 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         return idx + 4 // QTYPE (2) + QCLASS (2)
     }
 
-    private static func skipAddressAndReadPort(fd: Int32, atyp: UInt8) -> UInt16? {
-        let addrBytesCount: Int
+    private static func readTargetAddressAndPort(fd: Int32, atyp: UInt8) -> (String, UInt16)? {
+        let hostString: String
         switch atyp {
         case 0x01: // IPv4
-            addrBytesCount = 4
+            guard let ip4 = readExact(fd: fd, count: 4) else { return nil }
+            hostString = "\(ip4[0]).\(ip4[1]).\(ip4[2]).\(ip4[3])"
         case 0x04: // IPv6
-            addrBytesCount = 16
+            guard let ip6 = readExact(fd: fd, count: 16) else { return nil }
+            var strBuf = [UInt8](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            let parsed = ip6.withUnsafeBytes { rawPtr -> String? in
+                let cPtr = strBuf.withUnsafeMutableBytes { $0.baseAddress!.assumingMemoryBound(to: CChar.self) }
+                guard inet_ntop(AF_INET6, rawPtr.baseAddress, cPtr, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return nil
+                }
+                let nulIdx = strBuf.firstIndex(of: 0) ?? strBuf.count
+                return String(decoding: strBuf[..<nulIdx], as: UTF8.self)
+            }
+            guard let parsed else { return nil }
+            hostString = parsed
         case 0x03: // Domain
             guard let lenByte = readExact(fd: fd, count: 1) else { return nil }
-            addrBytesCount = Int(lenByte[0])
+            let dLen = Int(lenByte[0])
+            guard let nameBytes = readExact(fd: fd, count: dLen),
+                  let decoded = String(bytes: nameBytes, encoding: .utf8)
+            else {
+                return nil
+            }
+            hostString = decoded
         default:
             return nil
         }
-        guard readExact(fd: fd, count: addrBytesCount) != nil,
-              let portBytes = readExact(fd: fd, count: 2)
-        else {
+        guard let portBytes = readExact(fd: fd, count: 2) else {
             return nil
         }
-        return (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
+        let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
+        return (hostString, port)
     }
 
     private static func readExact(fd: Int32, count: Int) -> [UInt8]? {

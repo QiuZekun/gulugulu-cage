@@ -277,6 +277,8 @@ public struct CageGatewayMetrics: Sendable, Codable, Equatable {
     public let localHttpForwardRequests: Int
     public let rejectedLocalUdpAssociateRequests: Int
     public let udpDnsTranslatedQueries: Int
+    public let vsockDnsDomainUpgradedConnects: Int
+    public let reverseDnsCacheEntries: Int
     public let blockedNonDnsUdpFrames: Int
     public let oauthLoopbackBridgedConnections: Int
     public let rejectedLoopbackRequests: Int
@@ -1350,6 +1352,221 @@ private enum CageProxyWire {
         }
         return reply
     }
+
+    struct DNSResolvedIPv4Mapping: Sendable {
+        let ipv4: String
+        let domain: String
+        let ttlSeconds: Int
+    }
+
+    /// Bounds-safe, compression-loop-proof RFC 1035 DNS response parser extracting `(IPv4 -> QNAME, clampedTTL)`
+    /// mappings from `TYPE=A (1)` / `CLASS=IN (1)` / `RDLENGTH=4` answers so subsequent Guest `tun0` IPv4
+    /// connections can be upgraded back to `ATYP=0x03 DOMAINNAME` when dialing commercial residential proxies.
+    static func extractResolvedIPv4DomainMappings(from packet: [UInt8]) -> [DNSResolvedIPv4Mapping] {
+        guard packet.count >= 12 else { return [] }
+        // Must be QR=1 (response) with RCODE=0 (NOERROR)
+        guard (packet[2] & 0x80) != 0, (packet[3] & 0x0F) == 0 else {
+            return []
+        }
+
+        let qdCount = (Int(packet[4]) << 8) | Int(packet[5])
+        let anCount = (Int(packet[6]) << 8) | Int(packet[7])
+        guard (1...16).contains(qdCount), (1...128).contains(anCount) else {
+            return []
+        }
+
+        var offset = 12
+        var primaryQuestionDomain: String?
+
+        for qIdx in 0..<qdCount {
+            guard let (qName, afterName) = decodeDNSName(in: packet, startOffset: offset),
+                  afterName + 4 <= packet.count
+            else {
+                return []
+            }
+            if qIdx == 0, isValidCacheableDomain(qName) {
+                primaryQuestionDomain = qName
+            }
+            offset = afterName + 4
+        }
+
+        var results: [DNSResolvedIPv4Mapping] = []
+        for _ in 0..<anCount {
+            guard let (rrName, afterName) = decodeDNSName(in: packet, startOffset: offset),
+                  afterName + 10 <= packet.count
+            else {
+                break
+            }
+
+            let rtype = (UInt16(packet[afterName]) << 8) | UInt16(packet[afterName + 1])
+            let rclass = ((UInt16(packet[afterName + 2]) << 8) | UInt16(packet[afterName + 3])) & 0x7FFF
+            let rawTTL = (UInt32(packet[afterName + 4]) << 24)
+                | (UInt32(packet[afterName + 5]) << 16)
+                | (UInt32(packet[afterName + 6]) << 8)
+                | UInt32(packet[afterName + 7])
+            let rdLength = (Int(packet[afterName + 8]) << 8) | Int(packet[afterName + 9])
+            let rdataStart = afterName + 10
+            guard rdataStart + rdLength <= packet.count else {
+                break
+            }
+            offset = rdataStart + rdLength
+
+            if rtype == 1 && rclass == 1 && rdLength == 4 {
+                let o0 = packet[rdataStart]
+                let o1 = packet[rdataStart + 1]
+                let o2 = packet[rdataStart + 2]
+                let o3 = packet[rdataStart + 3]
+                guard isCacheableRoutableIPv4(o0, o1, o2, o3) else {
+                    continue
+                }
+                let domainCandidate = primaryQuestionDomain ?? (isValidCacheableDomain(rrName) ? rrName : nil)
+                guard let validDomain = domainCandidate else {
+                    continue
+                }
+                let clampedTTL = Int(min(600, max(60, rawTTL)))
+                results.append(
+                    DNSResolvedIPv4Mapping(
+                        ipv4: "\(o0).\(o1).\(o2).\(o3)",
+                        domain: validDomain,
+                        ttlSeconds: clampedTTL
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    private static func decodeDNSName(
+        in packet: [UInt8],
+        startOffset: Int
+    ) -> (name: String, nextOffset: Int)? {
+        guard startOffset >= 0, startOffset < packet.count else { return nil }
+        var cur = startOffset
+        var nextOffsetAfterName = -1
+        var jumped = false
+        var pointerJumps = 0
+        let maxPointerJumps = 16
+        var labelCount = 0
+        let maxLabels = 128
+        var asciiOut: [UInt8] = []
+        asciiOut.reserveCapacity(64)
+
+        while true {
+            guard cur < packet.count else { return nil }
+            let lenByte = packet[cur]
+
+            if lenByte == 0 {
+                if !jumped {
+                    nextOffsetAfterName = cur + 1
+                }
+                break
+            }
+
+            let topBits = lenByte & 0xC0
+            if topBits == 0xC0 {
+                guard cur + 1 < packet.count, pointerJumps < maxPointerJumps else {
+                    return nil
+                }
+                let ptr = (Int(lenByte & 0x3F) << 8) | Int(packet[cur + 1])
+                guard ptr < packet.count, ptr != cur else {
+                    return nil
+                }
+                if !jumped {
+                    nextOffsetAfterName = cur + 2
+                    jumped = true
+                }
+                pointerJumps += 1
+                cur = ptr
+                continue
+            } else if topBits != 0 {
+                // Reject reserved/extended DNS label encodings (0x40 / 0x80)
+                return nil
+            }
+
+            let labelLen = Int(lenByte)
+            guard (1...63).contains(labelLen),
+                  cur + 1 + labelLen <= packet.count,
+                  labelCount < maxLabels
+            else {
+                return nil
+            }
+
+            if !asciiOut.isEmpty {
+                asciiOut.append(0x2E) // '.'
+            }
+            for i in 0..<labelLen {
+                var ch = packet[cur + 1 + i]
+                if ch >= 0x41 && ch <= 0x5A {
+                    ch &+= 32 // ASCII lowercase
+                }
+                let isAllowed = (ch >= 0x61 && ch <= 0x7A)
+                    || (ch >= 0x30 && ch <= 0x39)
+                    || ch == 0x2D
+                    || ch == 0x5F
+                guard isAllowed else {
+                    return nil
+                }
+                asciiOut.append(ch)
+            }
+
+            guard asciiOut.count <= 253 else {
+                return nil
+            }
+            labelCount += 1
+            cur += 1 + labelLen
+        }
+
+        guard nextOffsetAfterName >= 0,
+              let decoded = String(bytes: asciiOut, encoding: .utf8)
+        else {
+            return nil
+        }
+        return (decoded, nextOffsetAfterName)
+    }
+
+    private static func isValidCacheableDomain(_ domain: String) -> Bool {
+        guard !domain.isEmpty, domain.count <= 253, domain.contains(".") else {
+            return false
+        }
+        if domain == "localhost" || domain.hasSuffix(".localhost") {
+            return false
+        }
+        var addr4 = in_addr()
+        if domain.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            return false
+        }
+        var addr6 = in6_addr()
+        if domain.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            return false
+        }
+        return true
+    }
+
+    private static func isCacheableRoutableIPv4(
+        _ o0: UInt8,
+        _ o1: UInt8,
+        _ o2: UInt8,
+        _ o3: UInt8
+    ) -> Bool {
+        _ = (o2, o3)
+        if o0 == 0 || o0 == 127 || o0 == 10 || o0 >= 224 {
+            return false
+        }
+        if o0 == 172 && (16...31).contains(o1) {
+            return false
+        }
+        if o0 == 192 && o1 == 168 {
+            return false
+        }
+        if o0 == 169 && o1 == 254 {
+            return false
+        }
+        if o0 == 100 && (64...127).contains(o1) {
+            return false
+        }
+        return true
+    }
 }
 
 // MARK: - Native Non-Blocking Sharded `kqueue` Event Loop Engine
@@ -1458,7 +1675,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
     private static let scratchBufferBytes: Int = 65536
     private static let spliceHighWaterBytes: Int = 131072
     private static let maxReadsPerEventTurn: Int = 4
-    private static let handshakeTimeoutSeconds: Int = 8
+    private static let handshakeTimeoutSeconds: Int = 20
     private static let halfCloseTimeoutSeconds: Int = 30
     private static let maxConcurrentDNSPerSession: Int = 64
 
@@ -2306,10 +2523,13 @@ private final class KqueueProxyShard: @unchecked Sendable {
                                 )
                                 return
                             }
-                            let activeBinding = gateway.recordVsockTCPConnect()
-                            var dstHost = parsedHost
+                            let (activeBinding, upgradedHost) = gateway.recordVsockTCPConnectAndResolveDomain(
+                                requestedHost: parsedHost,
+                                requestedPort: parsedPort
+                            )
+                            var dstHost = upgradedHost
                             var dstPort = parsedPort
-                            if dstHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
+                            if parsedHost == activeBinding.gatewayDNSIPv4 && dstPort == 53 {
                                 dstHost = activeBinding.remoteDNSHost
                                 dstPort = activeBinding.remoteDNSPort
                             }
@@ -3436,6 +3656,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
 
         if let gateway = session.gateway, !gateway.isKillSwitchEngaged(), !session.handle.isSevered {
             if let dnsReply {
+                gateway.recordDNSResolvedMappings(from: dnsReply)
                 let frame = CageProxyWire.encodeHevUDPFrame(rawAddr: sub.rawAddr, payload: dnsReply)
                 queueAndFlushToClient(session: session, bytes: frame)
             } else {
@@ -3802,6 +4023,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
 ///    all active local TCP proxy sockets AND all active `vsock` + upstream sockets via `SO_LINGER` + `shutdown(SHUT_RDWR)`
 ///    and immediately removes them from the non-blocking `kqueue` shards in `< 10ms`.
 private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    private static let maxReverseDNSEntries: Int = 2048
+
     private struct InternalOAuthGrant {
         let port: UInt16
         var expiresAtMonotonic: ContinuousClock.Instant
@@ -3809,6 +4032,12 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         let initialTTLSeconds: Double
         var remainingHits: Int
         var deliveredCount: Int
+    }
+
+    private struct ReverseDNSCacheEntry {
+        var domain: String
+        var expiresAt: ContinuousClock.Instant
+        var lastTouchSeq: UInt64
     }
 
     private let lock = NSLock()
@@ -3822,6 +4051,8 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
 
     private var activeSessions: [UInt64: SharedSessionHandle] = [:]
     private var oauthCallbackGrants: [UInt16: InternalOAuthGrant] = [:]
+    private var reverseDNSCache: [String: ReverseDNSCacheEntry] = [:]
+    private var reverseDNSTouchSeq: UInt64 = 1
 
     private var localAcceptedConnections: Int = 0
     private var vsockAcceptedConnections: Int = 0
@@ -3831,6 +4062,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     private var localHttpForwardRequests: Int = 0
     private var rejectedLocalUdpAssociateRequests: Int = 0
     private var udpDnsTranslatedQueries: Int = 0
+    private var vsockDnsDomainUpgradedConnects: Int = 0
     private var blockedNonDnsUdpFrames: Int = 0
     private var oauthLoopbackBridgedConnections: Int = 0
     private var rejectedLoopbackRequests: Int = 0
@@ -3871,6 +4103,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         socketDeviceRef = attached ? socketDevice : nil
         if !attached {
             oauthCallbackGrants.removeAll()
+            reverseDNSCache.removeAll()
             for (sid, handle) in activeSessions where handle.channel == .vsock {
                 vsockToSever.append(handle)
                 activeSessions.removeValue(forKey: sid)
@@ -4124,6 +4357,9 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     func shutdownGateway() {
         _ = setKillSwitch(engaged: true)
         stopLocalListener()
+        lock.lock()
+        reverseDNSCache.removeAll()
+        lock.unlock()
     }
 
     func updateBinding(
@@ -4146,9 +4382,12 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         if let netns, !netns.isEmpty {
             binding.netns = netns
         }
-        if changed && severOnUpstreamChange {
-            sessionsToSever = Array(activeSessions.values)
-            activeSessions.removeAll()
+        if changed {
+            reverseDNSCache.removeAll()
+            if severOnUpstreamChange {
+                sessionsToSever = Array(activeSessions.values)
+                activeSessions.removeAll()
+            }
         }
         lock.unlock()
 
@@ -4270,6 +4509,8 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             localHttpForwardRequests: localHttpForwardRequests,
             rejectedLocalUdpAssociateRequests: rejectedLocalUdpAssociateRequests,
             udpDnsTranslatedQueries: udpDnsTranslatedQueries,
+            vsockDnsDomainUpgradedConnects: vsockDnsDomainUpgradedConnects,
+            reverseDnsCacheEntries: reverseDNSCache.count,
             blockedNonDnsUdpFrames: blockedNonDnsUdpFrames,
             oauthLoopbackBridgedConnections: oauthLoopbackBridgedConnections,
             rejectedLoopbackRequests: rejectedLoopbackRequests,
@@ -4400,11 +4641,63 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return binding.upstream
     }
 
-    fileprivate func recordVsockTCPConnect() -> CageProxyBinding {
+    fileprivate func recordVsockTCPConnectAndResolveDomain(
+        requestedHost: String,
+        requestedPort: UInt16
+    ) -> (binding: CageProxyBinding, resolvedHost: String) {
+        let now = ContinuousClock.now
         lock.lock()
         defer { lock.unlock() }
         tcpConnectRequests += 1
-        return binding
+
+        if !(requestedHost == binding.gatewayDNSIPv4 && requestedPort == 53),
+           var cached = reverseDNSCache[requestedHost] {
+            if cached.expiresAt > now {
+                reverseDNSTouchSeq &+= 1
+                cached.lastTouchSeq = reverseDNSTouchSeq
+                reverseDNSCache[requestedHost] = cached
+                vsockDnsDomainUpgradedConnects += 1
+                return (binding, cached.domain)
+            } else {
+                reverseDNSCache.removeValue(forKey: requestedHost)
+            }
+        }
+        return (binding, requestedHost)
+    }
+
+    fileprivate func recordDNSResolvedMappings(from dnsPacket: [UInt8]) {
+        let mappings = CageProxyWire.extractResolvedIPv4DomainMappings(from: dnsPacket)
+        guard !mappings.isEmpty else { return }
+        let now = ContinuousClock.now
+
+        lock.lock()
+        defer { lock.unlock() }
+        let gwIP = binding.gatewayDNSIPv4
+        let tunIP = binding.tunIPv4
+
+        for item in mappings where item.ipv4 != gwIP && item.ipv4 != tunIP {
+            reverseDNSTouchSeq &+= 1
+            reverseDNSCache[item.ipv4] = ReverseDNSCacheEntry(
+                domain: item.domain,
+                expiresAt: now.advanced(by: .seconds(item.ttlSeconds)),
+                lastTouchSeq: reverseDNSTouchSeq
+            )
+        }
+
+        if reverseDNSCache.count > Self.maxReverseDNSEntries {
+            // 1. Purge any expired entries first
+            for (ipKey, entry) in reverseDNSCache where entry.expiresAt <= now {
+                reverseDNSCache.removeValue(forKey: ipKey)
+            }
+            // 2. If still above capacity, evict oldest LRU entries down to maxReverseDNSEntries
+            if reverseDNSCache.count > Self.maxReverseDNSEntries {
+                let overflow = reverseDNSCache.count - Self.maxReverseDNSEntries
+                let sortedByLRU = reverseDNSCache.sorted { $0.value.lastTouchSeq < $1.value.lastTouchSeq }
+                for idx in 0..<overflow {
+                    reverseDNSCache.removeValue(forKey: sortedByLRU[idx].key)
+                }
+            }
+        }
     }
 
     fileprivate func recordUdpDnsTranslatedQuery() -> CageProxyBinding {
