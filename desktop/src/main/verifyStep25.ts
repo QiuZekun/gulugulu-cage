@@ -8,6 +8,10 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { CageBrowserManager } from './cageBrowserManager';
+import {
+  isGoogleAuthHostUrl,
+  isGoogleSignInHostUrl
+} from './cageLockPreloadBuilder';
 import type { EngineHostClient } from './engineHostClient';
 
 export interface Step25VerificationReport {
@@ -87,6 +91,16 @@ export interface Step25VerificationReport {
     webrtcLeakedCandidates: string[];
     cookiePersistedInCagePartition: boolean;
     cookieIsolatedFromSiblingCage: boolean;
+    myAccountAudit: {
+      testedUrl: string;
+      finalUrl: string;
+      notRedirectedToNotSupported: boolean;
+      httpUserAgent: string | null;
+      jsUserAgent: string;
+      secChUa: string | null;
+      zeroVivaldiAndElectronInUa: boolean;
+      signInHostMatcherExcludesMyAccountAndGemini: boolean;
+    };
   };
   errors: string[];
 }
@@ -158,7 +172,7 @@ async function startEphemeralMockGoogleSocksAndTlsServer(): Promise<EphemeralMoc
       '[dn]',
       'CN = accounts.google.com',
       '[v3_req]',
-      'subjectAltName = DNS:accounts.google.com,DNS:*.google.com'
+      'subjectAltName = DNS:accounts.google.com,DNS:*.google.com,DNS:myaccount.google.com,DNS:gemini.google.com,DNS:antigravity.google'
     ].join('\n'),
     'utf8'
   );
@@ -199,12 +213,56 @@ async function startEphemeralMockGoogleSocksAndTlsServer(): Promise<EphemeralMoc
       cert: certPem
     },
     (req, res) => {
+      const reqHost = String(req.headers.host ?? '').split(':')[0].toLowerCase();
       const reqUrl = req.url || '/';
-      observedHttpsHeaders[reqUrl] = req.headers;
+      observedHttpsHeaders[`${reqHost}${reqUrl}`] = req.headers;
 
       const ua = String(req.headers['user-agent'] ?? '');
       const secChUa = String(req.headers['sec-ch-ua'] ?? '');
       const secChFull = String(req.headers['sec-ch-ua-full-version-list'] ?? '');
+
+      // Simulate `myaccount.google.com` / `gemini.google.com` / `antigravity.google`:
+      // If `Vivaldi/` or `Electron/` leaks outside `accounts.google.com`, immediately redirect
+      // to `/not-supported` just like Google's production AccountSettingsUi Wiz server!
+      if (reqHost === 'myaccount.google.com') {
+        if (reqUrl.startsWith('/not-supported')) {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store'
+          });
+          res.end('<!doctype html><title>Browser not supported</title><h1>Your browser is no longer supported</h1>');
+          return;
+        }
+        if (/vivaldi|electron/i.test(ua) || /electron/i.test(secChUa)) {
+          res.writeHead(302, {
+            Location: 'https://myaccount.google.com/not-supported',
+            'Cache-Control': 'no-store'
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy':
+            "require-trusted-types-for 'script'; trusted-types 'none'; script-src 'nonce-gulu25myacc' 'strict-dynamic'; object-src 'none'",
+          'Cache-Control': 'no-store'
+        });
+        res.end(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Google Account · Personal info</title></head>
+<body>
+  <h1 id="myaccount-ok">Personal info</h1>
+  <script nonce="gulu25myacc">
+    (() => {
+      if (/vivaldi|electron/i.test(navigator.userAgent)) {
+        location.replace('/not-supported?reason=js_ua_leak');
+      }
+    })();
+  </script>
+</body>
+</html>`);
+        return;
+      }
 
       const leakedElectronHeader =
         /electron/i.test(ua) || /electron/i.test(secChUa) || /electron/i.test(secChFull);
@@ -967,7 +1025,10 @@ for _ in range(${maxRequests}):
       const expectedFp = mockGoogleServer.certFingerprintSha256Base64;
       auditCage.session?.setCertificateVerifyProc((req, callback) => {
         if (
-          req.hostname === 'accounts.google.com' &&
+          (req.hostname === 'accounts.google.com' ||
+            req.hostname === 'myaccount.google.com' ||
+            req.hostname === 'gemini.google.com' ||
+            req.hostname === 'antigravity.google') &&
           req.certificate?.data
         ) {
           const pemBody = req.certificate.data
@@ -1182,6 +1243,79 @@ for _ in range(${maxRequests}):
       );
     }
 
+    // Verify strict sign-in host scoping & clean standard modern Chrome UA on `myaccount.google.com`
+    // (as well as normal non-sign-in sites) so Google NEVER redirects to `/not-supported`!
+    const signInHostMatcherExcludesMyAccountAndGemini =
+      isGoogleSignInHostUrl('https://accounts.google.com/v3/signin/identifier') === true &&
+      isGoogleSignInHostUrl('https://accounts.youtube.com/accounts/SetSID') === true &&
+      isGoogleSignInHostUrl('https://myaccount.google.com/intro/personal-info') === false &&
+      isGoogleSignInHostUrl('https://gemini.google.com/app') === false &&
+      isGoogleSignInHostUrl('https://aistudio.google.com/') === false &&
+      isGoogleSignInHostUrl('https://antigravity.google/') === false &&
+      isGoogleAuthHostUrl('https://myaccount.google.com/intro/personal-info') === true;
+
+    if (!signInHostMatcherExcludesMyAccountAndGemini) {
+      errors.push('isGoogleSignInHostUrl scoping check failed');
+    }
+
+    // Navigate the EXACT SAME tab from `accounts.google.com` -> `myaccount.google.com/intro/personal-info`
+    // (simulating the post-login redirect!) and assert standard Chrome UA with 0 Vivaldi / 0 Electron!
+    const myAccountTargetUrl = 'https://myaccount.google.com/intro/personal-info';
+    await manager.navigateActiveTab(myAccountTargetUrl, auditCageId);
+    await waitForWebContentsIdle(googleTab.view.webContents, liveMode ? 25000 : 12000);
+
+    const myAccountFinalUrl = googleTab.view.webContents.getURL();
+    const notRedirectedToNotSupported = !myAccountFinalUrl.includes('/not-supported');
+    const myAccountJsProbe = (await googleTab.view.webContents.executeJavaScript(
+      `({
+        jsUa: navigator.userAgent,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        lang: navigator.language
+      })`,
+      true
+    )) as { jsUa: string; tz: string; lang: string };
+
+    const myAccountHttpUa = auditCage.lastObservedUserAgent;
+    const myAccountSecChUa = auditCage.lastObservedSecChUa;
+    const expectedStandardChromeUa = manager.spoofedUserAgent;
+    const normalCageTab = manager.getActiveTab('cage-in-1');
+    const normalTabJsUa = normalCageTab
+      ? ((await normalCageTab.view.webContents.executeJavaScript(
+          `navigator.userAgent`,
+          true
+        )) as string)
+      : '';
+
+    const zeroVivaldiAndElectronInUa =
+      myAccountHttpUa === expectedStandardChromeUa &&
+      myAccountJsProbe.jsUa === expectedStandardChromeUa &&
+      normalTabJsUa === expectedStandardChromeUa &&
+      !/vivaldi|electron/i.test(myAccountHttpUa ?? '') &&
+      !/vivaldi|electron/i.test(myAccountJsProbe.jsUa) &&
+      !/vivaldi|electron/i.test(normalTabJsUa) &&
+      Boolean(myAccountSecChUa?.includes('"Google Chrome"')) &&
+      !/vivaldi|electron/i.test(myAccountSecChUa ?? '');
+
+    if (!notRedirectedToNotSupported) {
+      errors.push(
+        `myaccount.google.com redirected to /not-supported: ${myAccountFinalUrl}`
+      );
+    }
+    if (!zeroVivaldiAndElectronInUa) {
+      errors.push(
+        `Standard Chrome UA assertion failed on myaccount.google.com / normal tab: httpUa='${myAccountHttpUa}', jsUa='${myAccountJsProbe.jsUa}', normalTabUa='${normalTabJsUa}', secChUa='${myAccountSecChUa}'`
+      );
+    }
+    if (
+      (myAccountJsProbe.tz !== 'Asia/Kolkata' &&
+        myAccountJsProbe.tz !== 'Asia/Calcutta') ||
+      myAccountJsProbe.lang !== 'en-IN'
+    ) {
+      errors.push(
+        `Timezone/locale lock degraded after navigating to myaccount.google.com: ${JSON.stringify(myAccountJsProbe)}`
+      );
+    }
+
     const report: Step25VerificationReport = {
       ok: errors.length === 0,
       mode: liveMode ? 'live' : 'mock',
@@ -1258,7 +1392,17 @@ for _ in range(${maxRequests}):
         geolocationErrorCode: pageAudit.geoCode,
         webrtcLeakedCandidates: pageAudit.webrtcLeaked,
         cookiePersistedInCagePartition,
-        cookieIsolatedFromSiblingCage
+        cookieIsolatedFromSiblingCage,
+        myAccountAudit: {
+          testedUrl: myAccountTargetUrl,
+          finalUrl: myAccountFinalUrl,
+          notRedirectedToNotSupported,
+          httpUserAgent: myAccountHttpUa,
+          jsUserAgent: myAccountJsProbe.jsUa,
+          secChUa: myAccountSecChUa,
+          zeroVivaldiAndElectronInUa,
+          signInHostMatcherExcludesMyAccountAndGemini
+        }
       },
       errors
     };

@@ -179,10 +179,10 @@ app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_pro
 app.commandLine.appendSwitch('disable-features', 'AsyncDns,DnsOverHttps');
 // 4. Hide Blink AutomationControlled flag so accounts.google.com & gemini.google.com allow normal sign-in.
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
-// 5. Set global default User-Agent before whenReady (strips Electron/<ver> & uses third-party
-//    Chromium browser token matching native Chromium Sec-CH-UA so Google Sign-In never demands
-//    proprietary Chrome Sync/Dice headers or redirects to /v3/signin/rejected).
-app.userAgentFallback = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36 Vivaldi/7.3.3635.9`;
+// 5. Set global default User-Agent before whenReady to clean standard modern Chrome
+//    (zero Electron/<ver>, zero Vivaldi/<ver>) so myaccount.google.com, gemini.google.com,
+//    aistudio.google.com, antigravity.google & all web origins see modern first-class Chrome.
+app.userAgentFallback = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
 
 let mainWindow: BrowserWindow | null = null;
 let engineClient: EngineHostClient | null = null;

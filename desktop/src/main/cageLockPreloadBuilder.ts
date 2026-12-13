@@ -6,6 +6,7 @@ export interface CageWebLockConfig {
   timezone: string;
   locale: string;
   languages: string[];
+  googleSignInUserAgent?: string;
 }
 
 export function buildLanguageListFromPreset(locale: string, acceptLanguage: string): string[] {
@@ -53,7 +54,8 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
   const serializedConfig = JSON.stringify({
     timezone: config.timezone,
     locale: config.locale,
-    languages: config.languages
+    languages: config.languages,
+    googleSignInUserAgent: config.googleSignInUserAgent || ''
   });
 
   return `(() => {
@@ -79,6 +81,25 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         enumerable: true,
         configurable: true
       });
+      if (cfg.googleSignInUserAgent) {
+        const host = (typeof location !== 'undefined' && location.hostname
+          ? location.hostname
+          : ''
+        ).toLowerCase();
+        const isGoogleSignInHost =
+          host === 'accounts.google.com' ||
+          host.endsWith('.accounts.google.com') ||
+          host === 'accounts.youtube.com';
+        if (isGoogleSignInHost) {
+          Object.defineProperty(Navigator.prototype, 'userAgent', {
+            get: function userAgent() {
+              return cfg.googleSignInUserAgent;
+            },
+            enumerable: true,
+            configurable: true
+          });
+        }
+      }
     }
   } catch (_) {}
 
@@ -459,10 +480,13 @@ export function extractOAuthLoopbackCallbackPort(rawUrl: string, depth = 0): num
 }
 
 /**
- * Returns `true` for Google authentication / BotGuard hosts where attaching a CDP debugger
- * triggers `/v3/signin/rejected` ("This browser or app may not be secure").
+ * Strictly matches ONLY Google Sign-In / OAuth authentication hosts (`accounts.google.com`,
+ * `*.accounts.google.com`, `accounts.youtube.com`) that enforce Chrome Sync/Dice UA checks.
+ *
+ * MUST NEVER include `myaccount.google.com`, `gemini.google.com`, `aistudio.google.com`,
+ * or `antigravity.google`, which must always receive the clean standard modern Chrome UA.
  */
-export function isGoogleAuthHostUrl(rawUrl: string): boolean {
+export function isGoogleSignInHostUrl(rawUrl: string): boolean {
   if (!rawUrl) {
     return false;
   }
@@ -471,10 +495,27 @@ export function isGoogleAuthHostUrl(rawUrl: string): boolean {
     return (
       host === 'accounts.google.com' ||
       host.endsWith('.accounts.google.com') ||
-      host === 'accounts.youtube.com' ||
-      host === 'myaccount.google.com' ||
-      host === 'gds.google.com'
+      host === 'accounts.youtube.com'
     );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns `true` for Google authentication & account management hosts where attaching a CDP
+ * debugger must always be prevented / auto-detached.
+ */
+export function isGoogleAuthHostUrl(rawUrl: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  if (isGoogleSignInHostUrl(rawUrl)) {
+    return true;
+  }
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'myaccount.google.com' || host === 'gds.google.com';
   } catch {
     return false;
   }

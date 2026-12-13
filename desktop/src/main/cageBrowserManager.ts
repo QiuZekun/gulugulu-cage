@@ -39,6 +39,7 @@ import {
   buildLanguageListFromPreset,
   extractOAuthLoopbackCallbackPort,
   isGoogleAuthHostUrl,
+  isGoogleSignInHostUrl,
   writeCageSessionPreloadFile
 } from './cageLockPreloadBuilder';
 import {
@@ -137,8 +138,11 @@ export class CageBrowserManager {
   public readonly chromeVersion: string;
   public readonly chromeMajor: string;
   public readonly spoofedUserAgent: string;
+  public readonly googleSignInUserAgent: string;
   public readonly spoofedSecChUa: string;
   public readonly spoofedSecChUaFullVersionList: string;
+  public readonly googleSignInSecChUa: string;
+  public readonly googleSignInSecChUaFullVersionList: string;
   private readonly preloadBaseDir: string;
   private readonly unsubscribeOpenUrl: () => void;
 
@@ -187,9 +191,12 @@ export class CageBrowserManager {
 
     this.chromeVersion = process.versions.chrome;
     this.chromeMajor = this.chromeVersion.split('.')[0] || '136';
-    this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36 Vivaldi/7.3.3635.9`;
-    this.spoofedSecChUa = `"Not:A-Brand";v="8", "Chromium";v="${this.chromeMajor}"`;
-    this.spoofedSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}"`;
+    this.spoofedUserAgent = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
+    this.googleSignInUserAgent = `${this.spoofedUserAgent} Vivaldi/7.3.3635.9`;
+    this.spoofedSecChUa = `"Not:A-Brand";v="8", "Chromium";v="${this.chromeMajor}", "Google Chrome";v="${this.chromeMajor}"`;
+    this.spoofedSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}", "Google Chrome";v="${this.chromeVersion}"`;
+    this.googleSignInSecChUa = `"Not:A-Brand";v="8", "Chromium";v="${this.chromeMajor}"`;
+    this.googleSignInSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}"`;
     this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
     this.unsubscribeOpenUrl = this.engineClient.onCageOpenUrl((evt) => {
       void this.handleGuestOpenUrl(evt);
@@ -564,7 +571,10 @@ export class CageBrowserManager {
           }
         }
 
-        headers['User-Agent'] = this.spoofedUserAgent;
+        const onGoogleSignInHost = isGoogleSignInHostUrl(details.url);
+        headers['User-Agent'] = onGoogleSignInHost
+          ? this.googleSignInUserAgent
+          : this.spoofedUserAgent;
         headers['Accept-Language'] = cage.preset.acceptLanguage;
 
         const lowerUrl = details.url.toLowerCase();
@@ -574,11 +584,15 @@ export class CageBrowserManager {
           lowerUrl.startsWith('http://127.0.0.1');
 
         if (isSecureOrLocal || hadSecChUa) {
-          headers['Sec-CH-UA'] = this.spoofedSecChUa;
+          headers['Sec-CH-UA'] = onGoogleSignInHost
+            ? this.googleSignInSecChUa
+            : this.spoofedSecChUa;
           headers['Sec-CH-UA-Mobile'] = '?0';
           headers['Sec-CH-UA-Platform'] = '"macOS"';
-          if (hadFullVersionList || isGoogleAuthHostUrl(details.url)) {
-            headers['Sec-CH-UA-Full-Version-List'] = this.spoofedSecChUaFullVersionList;
+          if (hadFullVersionList || onGoogleSignInHost) {
+            headers['Sec-CH-UA-Full-Version-List'] = onGoogleSignInHost
+              ? this.googleSignInSecChUaFullVersionList
+              : this.spoofedSecChUaFullVersionList;
           }
           if (hadFullVersion) {
             headers['Sec-CH-UA-Full-Version'] = `"${this.chromeVersion}"`;
@@ -622,7 +636,8 @@ export class CageBrowserManager {
     const preloadSig = JSON.stringify({
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
-      languages
+      languages,
+      signInUa: this.googleSignInUserAgent
     });
     if (
       !cage.registeredPreloadScriptId ||
@@ -640,7 +655,8 @@ export class CageBrowserManager {
         cageId: cage.id,
         timezone: cage.preset.timezone,
         locale: cage.preset.locale,
-        languages
+        languages,
+        googleSignInUserAgent: this.googleSignInUserAgent
       });
       cage.registeredPreloadScriptId = ses.registerPreloadScript({
         type: 'frame',
