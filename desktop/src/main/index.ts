@@ -19,7 +19,10 @@ import {
   sanitizeSuggestedMountName,
   validateAndCanonicalizeWorkspaceHostPath
 } from './cageProfileStore';
-import { EngineHostClient } from './engineHostClient';
+import {
+  EngineHostClient,
+  HEADLESS_IDLE_BALLOON_TARGET_MB
+} from './engineHostClient';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
@@ -726,15 +729,35 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
     }
   );
 
-  ipcMain.handle('pty:close', (_event, payload: { sessionId: string }) => {
+  ipcMain.handle('pty:close', async (_event, payload: { sessionId: string }) => {
     if (payload && typeof payload.sessionId === 'string') {
-      manager.ptyManager.closeSession(payload.sessionId);
+      await manager.ptyManager.closeSessionAsync(payload.sessionId);
     }
   });
 
   ipcMain.handle('pty:list', (_event, payload?: { cageId?: CageId }) => {
     return manager.ptyManager.listSessions(payload?.cageId);
   });
+
+  ipcMain.handle(
+    'workbench:focus-main-renderer',
+    (_event, payload?: { terminalFocused?: boolean }) => {
+      manager.focusMainRenderer(payload?.terminalFocused ?? true);
+    }
+  );
+
+  ipcMain.on(
+    'workbench:set-terminal-focused',
+    (
+      _event,
+      payload?: { focused?: boolean; restoreWebViewFocusWhenUnfocused?: boolean }
+    ) => {
+      manager.setTerminalFocused(
+        Boolean(payload?.focused),
+        Boolean(payload?.restoreWebViewFocusWhenUnfocused)
+      );
+    }
+  );
 
   ipcMain.handle('workbench:clipboard-read', async () => {
     return String((await clipboard.readText()) ?? '');
@@ -844,7 +867,7 @@ async function bootstrap(): Promise<void> {
       try {
         const vmStatus = await engineClient.startHeadlessVM({
           ephemeral_rootfs: true,
-          balloon_target_mb: 384
+          balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
         });
         browserManager.recordEngineBootStatus(vmStatus);
       } catch (err) {

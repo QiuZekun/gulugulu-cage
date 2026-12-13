@@ -60,6 +60,14 @@ export interface Step24ElectronVerificationReport {
   ptyFeaturesAndCleanReap: {
     resize132x42SttyOutput: string;
     agyShortcutLaunched: boolean;
+    agyRealTuiBufferType: string;
+    agyRealTuiRendererMode: string;
+    agyManualFromBashRendered: boolean;
+    agyTabTitleReusedAfterClose: boolean;
+    activePtySessionsMatchedAfterTabClose: boolean;
+    balloonTargetDuringPtyMB: number;
+    balloonTargetIdleReclaimedMB: number;
+    terminalFocusPreservedAgainstWebView: boolean;
     agyVersionInXterm: string;
     ctrlCSigintInterrupted: boolean;
     cmdCCopiedSelection: boolean;
@@ -132,6 +140,14 @@ export async function runStep24ElectronVerification(params: {
 
   let resize132x42SttyOutput = '';
   let agyShortcutLaunched = false;
+  let agyRealTuiBufferType = '';
+  let agyRealTuiRendererMode = '';
+  let agyManualFromBashRendered = false;
+  let agyTabTitleReusedAfterClose = false;
+  let activePtySessionsMatchedAfterTabClose = false;
+  let balloonTargetDuringPtyMB = 0;
+  let balloonTargetIdleReclaimedMB = 0;
+  let terminalFocusPreservedAgainstWebView = false;
   let agyVersionInXterm = '';
   let ctrlCSigintInterrupted = false;
   let cmdCCopiedSelection = false;
@@ -142,12 +158,54 @@ export async function runStep24ElectronVerification(params: {
   let zeroOrphansAfterClose = false;
   const splitGeometryCases: GeometryCaseAudit[] = [];
 
-  const getXtermBuffer = async (sessionId: string): Promise<string> => {
-    const diag = (await mainWindow.webContents.executeJavaScript(
+  interface RendererXtermDiagnostic {
+    sessionId: string;
+    cageId: string;
+    cols: number;
+    rows: number;
+    bufferType: 'normal' | 'alternate';
+    rendererMode: 'webgl' | 'dom-fallback';
+    hasDomFocus: boolean;
+    webglCanvasWidth: number;
+    webglCanvasHeight: number;
+    webglCssWidth: number;
+    webglCssHeight: number;
+    bufferText: string;
+  }
+
+  const getXtermDiagnostic = async (
+    sessionId: string
+  ): Promise<RendererXtermDiagnostic | null> => {
+    return (await mainWindow.webContents.executeJavaScript(
       `window.__guluXtermDiagnostics?.getSessionDiagnostic(${JSON.stringify(sessionId)}) ?? null`,
       true
-    )) as { bufferText: string; cols: number; rows: number } | null;
+    )) as RendererXtermDiagnostic | null;
+  };
+
+  const getXtermBuffer = async (sessionId: string): Promise<string> => {
+    const diag = await getXtermDiagnostic(sessionId);
     return diag?.bufferText ?? '';
+  };
+
+  const isRealAgyTuiDiagnostic = (diag: RendererXtermDiagnostic | null): boolean => {
+    if (!diag || diag.bufferType !== 'alternate') {
+      return false;
+    }
+    if (
+      diag.rendererMode === 'webgl' &&
+      (diag.webglCanvasWidth <= 0 ||
+        diag.webglCanvasHeight <= 0 ||
+        diag.webglCssWidth < 200 ||
+        diag.webglCssHeight < 150)
+    ) {
+      return false;
+    }
+    const txt = diag.bufferText;
+    return (
+      txt.includes('Antigravity CLI') &&
+      (txt.includes('Select login method') || txt.includes('Continue with Google')) &&
+      !txt.includes('✦ Google Antigravity CLI (agy')
+    );
   };
 
   const runCommandInPtyAndCaptureMarker = async (
@@ -176,9 +234,15 @@ export async function runStep24ElectronVerification(params: {
     }, timeoutMs);
 
     if (matched === null) {
-      const latestBuf = await getXtermBuffer(sessionId);
+      const latestDiag = await getXtermDiagnostic(sessionId);
+      const latestBuf = latestDiag?.bufferText ?? '';
       throw new Error(
-        `Timed out waiting for PTY command '${shellCmd}' (${tag}) in ${sessionId}. Buffer tail:\n${latestBuf.slice(-600)}`
+        `Timed out waiting for PTY command '${shellCmd}' (${tag}) in ${sessionId} (priorErrors=${JSON.stringify(errors)}, diag=${JSON.stringify({
+          bufferType: latestDiag?.bufferType,
+          rendererMode: latestDiag?.rendererMode,
+          cols: latestDiag?.cols,
+          rows: latestDiag?.rows
+        })}). Buffer tail:\n${latestBuf.slice(-600)}`
       );
     }
     return matched;
@@ -443,27 +507,154 @@ export async function runStep24ElectronVerification(params: {
     );
     splitGeometryCases.push(geomDraggedNarrower);
 
-    // 3. Click `[✦ 启动 agy]` button in India cage & also open 2 concurrent PTY sessions in US cage!
+    // 3. Real `agy` TUI Render + Dynamic Balloon (>= 1536 MB) + Tab Title Reuse + Zero-Leak Tab Close + Focus Preservation
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="launch-agy-btn"]')?.click(); true;`,
       true
     );
 
-    const agyInSession = await waitForCondition(async () => {
+    const agyInSession1 = await waitForCondition(async () => {
       const list = manager.ptyManager.listSessions('cage-in-1');
       return list.find((s) => s.preset === 'agy') ?? null;
     }, 10000);
 
-    if (!agyInSession) {
+    if (!agyInSession1) {
       errors.push('[✦ 启动 agy] button did not create an agy PTY session in cage-in-1');
     } else {
-      const bannerSeen = await waitForCondition(async () => {
-        const buf = await getXtermBuffer(agyInSession.sessionId);
-        return buf.includes('Google Antigravity CLI') ? buf : null;
-      }, 8000);
-      agyShortcutLaunched = Boolean(bannerSeen);
-      if (!agyShortcutLaunched) {
-        errors.push(`agy tab in xterm.js did not render startup banner`);
+      if (agyInSession1.title !== '✦ agy') {
+        errors.push(`Expected first agy tab title '✦ agy', got '${agyInSession1.title}'`);
+      }
+
+      const realTuiDiag = await waitForCondition(async () => {
+        const diag = await getXtermDiagnostic(agyInSession1.sessionId);
+        return isRealAgyTuiDiagnostic(diag) ? diag : null;
+      }, 10000);
+
+      if (!realTuiDiag) {
+        const lastDiag = await getXtermDiagnostic(agyInSession1.sessionId);
+        errors.push(
+          `[✦ 启动 agy] did not render real alternate-screen agy TUI in xterm.js: ${JSON.stringify(lastDiag)}`
+        );
+      } else {
+        agyRealTuiBufferType = realTuiDiag.bufferType;
+        agyRealTuiRendererMode = realTuiDiag.rendererMode;
+
+        // Verify interactive arrow-key navigation inside real `agy` TUI (`\x1b[B` Down Arrow)
+        manager.ptyManager.write(agyInSession1.sessionId, '\x1b[B');
+        const postArrowDiag = await waitForCondition(async () => {
+          const d = await getXtermDiagnostic(agyInSession1.sessionId);
+          return d && d.bufferType === 'alternate' && d.bufferText.includes('Use enterprise SSO')
+            ? d
+            : null;
+        }, 4000);
+        agyShortcutLaunched = Boolean(postArrowDiag);
+        if (!agyShortcutLaunched) {
+          errors.push('agy TUI did not stay interactive after sending Down Arrow key');
+        }
+      }
+
+      // Verify Virtio-Balloon dynamically expanded to >= 1536 MB during active PTY sessions
+      const activeBalloonSnap = await waitForCondition(async () => {
+        const st = await engineClient.getStatus(false);
+        const b = Number(st.balloon_target_mb ?? 0);
+        return b >= 1536 ? b : null;
+      }, 4000);
+      balloonTargetDuringPtyMB = activeBalloonSnap ?? Number((await engineClient.getStatus(false)).balloon_target_mb ?? 0);
+      if (balloonTargetDuringPtyMB < 1536) {
+        errors.push(
+          `Expected balloon_target_mb >= 1536 during active PTY / agy session, got ${balloonTargetDuringPtyMB}`
+        );
+      }
+
+      // Verify terminal keyboard focus is held by mainWindow / xterm textarea and NOT stolen by WebContentsView
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const pane = document.querySelector('[data-testid="terminal-split-pane"]');
+          pane?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1 }));
+          return true;
+        })()`,
+        true
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      // Trigger mountActiveTabView() paths (modal toggle false / viewport bounds update) while terminal is focused
+      manager.setViewportBounds(manager.getViewportBounds());
+      const focusDiag = await getXtermDiagnostic(agyInSession1.sessionId);
+      terminalFocusPreservedAgainstWebView =
+        manager.isTerminalFocused() && Boolean(focusDiag?.hasDomFocus);
+      if (!terminalFocusPreservedAgainstWebView) {
+        errors.push(
+          `Terminal keyboard focus was lost or stolen by WebContentsView: managerTerminalFocused=${manager.isTerminalFocused()}, hasDomFocus=${focusDiag?.hasDomFocus}`
+        );
+      }
+
+      // Open a 2nd concurrent `agy` tab -> verify it gets `'✦ agy #2'`, then close BOTH `agy` tabs
+      // via DOM `×` buttons -> verify `active_pty_sessions` immediately drops back to 1 (matching remaining bash tab)
+      // AND reopening `agy` reuses the title `'✦ agy'` (NOT `'✦ agy #2'` or `'✦ agy #3'`)!
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="launch-agy-btn"]')?.click(); true;`,
+        true
+      );
+      const agyInSession2 = await waitForCondition(async () => {
+        const list = manager.ptyManager.listSessions('cage-in-1');
+        return list.find((s) => s.preset === 'agy' && s.sessionId !== agyInSession1.sessionId) ?? null;
+      }, 10000);
+
+      const secondTitleWasHash2 = agyInSession2?.title === '✦ agy #2';
+      if (!secondTitleWasHash2) {
+        errors.push(
+          `Expected 2nd concurrent agy tab title '✦ agy #2', got '${agyInSession2?.title ?? 'null'}'`
+        );
+      }
+
+      // Close both `agyInSession1` and `agyInSession2` via actual UI close buttons
+      for (const targetSid of [agyInSession1.sessionId, agyInSession2?.sessionId].filter(
+        Boolean
+      ) as string[]) {
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-session-id=${JSON.stringify(targetSid)}] .tab-close-btn')?.click(); true;`,
+          true
+        );
+      }
+
+      const leakedCheckOk = await waitForCondition(async () => {
+        const feInList = manager.ptyManager.listSessions('cage-in-1');
+        const st = await engineClient.getStatus(true);
+        const hostActive = Number(st.active_pty_sessions ?? -1);
+        const guestActive = Number(
+          (st.guest_status as { active_pty_sessions?: number } | null)?.active_pty_sessions ?? -1
+        );
+        return feInList.length === 1 && hostActive === 1 && guestActive === 1 ? true : null;
+      }, 4000);
+      activePtySessionsMatchedAfterTabClose = Boolean(leakedCheckOk);
+      if (!activePtySessionsMatchedAfterTabClose) {
+        const st = await engineClient.getStatus(true);
+        errors.push(
+          `Closing running agy tabs leaked PTY sessions: frontendTabs=${manager.ptyManager.listSessions().length}, hostActive=${st.active_pty_sessions}, guestStatus=${JSON.stringify(st.guest_status)}`
+        );
+      }
+
+      // Re-click `[✦ 启动 agy]` -> title MUST reuse `'✦ agy'` (not `'✦ agy #2'` / `'✦ agy #3'`) and render real TUI!
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="launch-agy-btn"]')?.click(); true;`,
+        true
+      );
+      const agyReopened = await waitForCondition(async () => {
+        const list = manager.ptyManager.listSessions('cage-in-1');
+        return list.find((s) => s.preset === 'agy') ?? null;
+      }, 10000);
+      const reopenedTuiOk = agyReopened
+        ? await waitForCondition(async () => {
+            const d = await getXtermDiagnostic(agyReopened.sessionId);
+            return isRealAgyTuiDiagnostic(d) ? true : null;
+          }, 10000)
+        : null;
+
+      agyTabTitleReusedAfterClose =
+        secondTitleWasHash2 && agyReopened?.title === '✦ agy' && Boolean(reopenedTuiOk);
+      if (!agyTabTitleReusedAfterClose) {
+        errors.push(
+          `Expected reopened agy tab to reuse title '✦ agy' and render real TUI, got title='${agyReopened?.title ?? 'null'}', tuiOk=${Boolean(reopenedTuiOk)}`
+        );
       }
     }
 
@@ -492,6 +683,37 @@ export async function runStep24ElectronVerification(params: {
       throw new Error('Failed creating first US bash PTY session');
     }
 
+    // Verify manually typing `agy\r` inside an interactive `bash` tab ALSO renders the real alternate-screen `agy` TUI!
+    await runCommandInPtyAndCaptureMarker(usBash1.sessionId, 'US_BASH_READY', 'echo BASH_READY');
+    manager.ptyManager.write(usBash1.sessionId, 'agy\r');
+    const bashManualAgyDiag = await waitForCondition(async () => {
+      const d = await getXtermDiagnostic(usBash1.sessionId);
+      return isRealAgyTuiDiagnostic(d) ? d : null;
+    }, 10000);
+    if (!bashManualAgyDiag) {
+      const d = await getXtermDiagnostic(usBash1.sessionId);
+      errors.push(`Typing 'agy\\r' inside bash did not render real agy TUI: ${JSON.stringify(d)}`);
+    } else {
+      // Exit manual `agy` cleanly via Ctrl+C twice back to normal bash prompt
+      manager.ptyManager.write(usBash1.sessionId, '\x03');
+      await new Promise((r) => setTimeout(r, 140));
+      manager.ptyManager.write(usBash1.sessionId, '\x03');
+      const returnedToNormalBash = await waitForCondition(async () => {
+        const d = await getXtermDiagnostic(usBash1.sessionId);
+        return d && d.bufferType === 'normal' ? true : null;
+      }, 5000);
+      const postExitEcho = await runCommandInPtyAndCaptureMarker(
+        usBash1.sessionId,
+        'POST_MANUAL_AGY',
+        'echo RETURNED_TO_BASH_OK'
+      );
+      agyManualFromBashRendered =
+        Boolean(returnedToNormalBash) && postExitEcho.includes('RETURNED_TO_BASH_OK');
+      if (!agyManualFromBashRendered) {
+        errors.push('Exiting manual agy in bash via Ctrl+C did not return cleanly to normal bash');
+      }
+    }
+
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="new-bash-tab-btn"]')?.click(); true;`,
       true
@@ -502,6 +724,11 @@ export async function runStep24ElectronVerification(params: {
     }, 10000);
     if (!usBash2) {
       throw new Error('Failed creating second concurrent US bash PTY session');
+    }
+    if (usBash1.title !== 'bash' || usBash2.title !== 'bash #2') {
+      errors.push(
+        `Expected US bash tab titles ['bash', 'bash #2'], got ['${usBash1.title}', '${usBash2.title}']`
+      );
     }
 
     const usRenderedTabCages = (await mainWindow.webContents.executeJavaScript(
@@ -794,22 +1021,40 @@ export async function runStep24ElectronVerification(params: {
     const geomCollapsedAfter = await captureGeometryCase('5-collapsed-restored');
     splitGeometryCases.push(geomCollapsedAfter);
 
-    // 6. Close all open PTY sessions across both cages & assert 0 orphan/zombie processes remain in Guest!
-    for (const s of manager.ptyManager.listSessions()) {
-      manager.ptyManager.closeSession(s.sessionId);
-    }
+    // 6. Close all open PTY sessions across both cages & assert 0 orphan/zombie processes,
+    //    0 leaked `active_pty_sessions`, and Virtio-Balloon reclamation back to idle low-water mark (<= 512 MB)!
+    await manager.ptyManager.closeAllSessionsAsync();
 
     const cleanReaped = await waitForCondition(async () => {
-      const [inSt, usSt] = await Promise.all([
+      const [st, inSt, usSt] = await Promise.all([
+        engineClient.getStatus(true),
         engineClient.getContainerStatus('cage-in-1'),
         engineClient.getContainerStatus('cage-us-1')
       ]);
       const inCnt = Number(inSt.process_count ?? -1);
       const usCnt = Number(usSt.process_count ?? -1);
+      const hostActive = Number(st.active_pty_sessions ?? -1);
+      const guestActive = Number(
+        (st.guest_status as { active_pty_sessions?: number } | null)?.active_pty_sessions ?? -1
+      );
+      const balloonAfter = Number(st.balloon_target_mb ?? 9999);
       postCloseInProcessCount = inCnt;
       postCloseUsProcessCount = usCnt;
-      return inCnt === 1 && usCnt === 1 ? true : null;
+      balloonTargetIdleReclaimedMB = balloonAfter;
+      return inCnt === 1 &&
+        usCnt === 1 &&
+        hostActive === 0 &&
+        guestActive === 0 &&
+        balloonAfter <= 512
+        ? true
+        : null;
     }, 5000);
+
+    if (balloonTargetIdleReclaimedMB <= 0 || balloonTargetIdleReclaimedMB > 512) {
+      errors.push(
+        `Expected Virtio-Balloon to reclaim to <= 512 MB after closing all PTYs, got ${balloonTargetIdleReclaimedMB}`
+      );
+    }
 
     const zombieAudit = await engineClient.execInCage({
       cage_id: 'cage-in-1',
@@ -862,6 +1107,14 @@ export async function runStep24ElectronVerification(params: {
     ptyFeaturesAndCleanReap: {
       resize132x42SttyOutput,
       agyShortcutLaunched,
+      agyRealTuiBufferType,
+      agyRealTuiRendererMode,
+      agyManualFromBashRendered,
+      agyTabTitleReusedAfterClose,
+      activePtySessionsMatchedAfterTabClose,
+      balloonTargetDuringPtyMB,
+      balloonTargetIdleReclaimedMB,
+      terminalFocusPreservedAgainstWebView,
       agyVersionInXterm,
       ctrlCSigintInterrupted,
       cmdCCopiedSelection,

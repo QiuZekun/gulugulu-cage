@@ -44,6 +44,7 @@ interface ManagedPtySession {
   socket: net.Socket;
   rxBuffer: Buffer;
   closing: boolean;
+  closePromise: Promise<void> | null;
 }
 
 export interface CagePtyManagerOptions {
@@ -63,7 +64,7 @@ export class CagePtyManager {
 
   private readonly sessions = new Map<string, ManagedPtySession>();
   private readonly sessionsByCage = new Map<CageId, Set<string>>();
-  private readonly perCagePresetCounter = new Map<string, number>();
+  private readonly pendingTitlesByCage = new Map<CageId, Set<string>>();
   private pendingHandshakes = 0;
   private hiddenWindowPumpTimer: NodeJS.Timeout | null = null;
   private disposed = false;
@@ -73,6 +74,20 @@ export class CagePtyManager {
     this.ensureCageReadyForPty = options.ensureCageReadyForPty;
     this.getActiveCageId = options.getActiveCageId;
     this.onSessionsChanged = options.onSessionsChanged;
+  }
+
+  public getActiveLiveSessionCount(): number {
+    let count = 0;
+    for (const sess of this.sessions.values()) {
+      if (!sess.exited && !sess.closing) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  public hasActiveOrPendingSessions(): boolean {
+    return this.pendingHandshakes > 0 || this.getActiveLiveSessionCount() > 0;
   }
 
   public listSessions(cageId?: CageId): PtySessionSnapshot[] {
@@ -111,17 +126,40 @@ export class CagePtyManager {
   }
 
   private nextTabTitle(cageId: CageId, preset: TerminalTabPreset, argv: string[]): string {
-    const key = `${cageId}:${preset}`;
-    const seq = (this.perCagePresetCounter.get(key) ?? 0) + 1;
-    this.perCagePresetCounter.set(key, seq);
+    let baseTitle: string;
     if (preset === 'agy') {
-      return seq === 1 ? '✦ agy' : `✦ agy #${seq}`;
+      baseTitle = '✦ agy';
+    } else if (preset === 'bash') {
+      baseTitle = 'bash';
+    } else {
+      baseTitle = path.basename(argv[0] || 'shell') || 'shell';
     }
-    if (preset === 'bash') {
-      return seq === 1 ? 'bash' : `bash #${seq}`;
+
+    const usedTitles = new Set<string>();
+    const cageIds = this.sessionsByCage.get(cageId);
+    if (cageIds) {
+      for (const sid of cageIds) {
+        const existing = this.sessions.get(sid);
+        if (existing && !existing.closing) {
+          usedTitles.add(existing.title);
+        }
+      }
     }
-    const bin = path.basename(argv[0] || 'shell') || 'shell';
-    return seq === 1 ? bin : `${bin} #${seq}`;
+    const pendingSet = this.pendingTitlesByCage.get(cageId);
+    if (pendingSet) {
+      for (const reserved of pendingSet) {
+        usedTitles.add(reserved);
+      }
+    }
+
+    if (!usedTitles.has(baseTitle)) {
+      return baseTitle;
+    }
+    let seq = 2;
+    while (usedTitles.has(`${baseTitle} #${seq}`)) {
+      seq += 1;
+    }
+    return `${baseTitle} #${seq}`;
   }
 
   public async createSession(input: CreatePtySessionInput = {}): Promise<PtySessionSnapshot> {
@@ -134,14 +172,6 @@ export class CagePtyManager {
       throw new Error('No active account cage selected for PTY session');
     }
 
-    const ready = await this.ensureCageReadyForPty(cageId);
-    if (!ready.pty_socket_path) {
-      throw new Error(`gulugulu-engine-host did not return pty_socket_path for cage '${cageId}'`);
-    }
-
-    const cols = Math.max(2, Math.min(1000, Math.round(input.cols ?? 100)));
-    const rows = Math.max(1, Math.min(500, Math.round(input.rows ?? 30)));
-
     let preset: TerminalTabPreset;
     let argv: string[];
     if (Array.isArray(input.argv) && input.argv.length > 0) {
@@ -149,32 +179,53 @@ export class CagePtyManager {
       argv = input.argv.map((x) => String(x));
     } else if (input.preset === 'agy') {
       preset = 'agy';
-      argv = [
-        '/bin/bash',
-        '-lc',
-        'printf "\\033[1;36m✦ Google Antigravity CLI (agy %s) · %s\\033[0m\\n" "$(agy --version 2>/dev/null || echo ready)" "$(pwd)"; agy; exec /bin/bash -i'
-      ];
+      argv = ['/bin/bash', '-lc', 'exec /usr/local/bin/agy'];
     } else {
       preset = 'bash';
       argv = ['/bin/bash', '-l'];
     }
 
     const title = input.title?.trim() || this.nextTabTitle(cageId, preset, argv);
-    const handshakePayload =
-      JSON.stringify({
-        cage_id: cageId,
-        cols,
-        rows,
-        ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
-        argv,
-        term: 'xterm-256color',
-        ...(input.env ? { env: input.env } : {})
-      }) + '\n';
+    let pendingTitleSet = this.pendingTitlesByCage.get(cageId);
+    if (!pendingTitleSet) {
+      pendingTitleSet = new Set<string>();
+      this.pendingTitlesByCage.set(cageId, pendingTitleSet);
+    }
+    pendingTitleSet.add(title);
 
     this.pendingHandshakes += 1;
     this.syncHiddenWindowPump();
+    this.onSessionsChanged();
+
+    const releaseReservedTitle = () => {
+      const set = this.pendingTitlesByCage.get(cageId);
+      if (set) {
+        set.delete(title);
+        if (set.size === 0) {
+          this.pendingTitlesByCage.delete(cageId);
+        }
+      }
+    };
 
     try {
+      const ready = await this.ensureCageReadyForPty(cageId);
+      if (!ready.pty_socket_path) {
+        throw new Error(`gulugulu-engine-host did not return pty_socket_path for cage '${cageId}'`);
+      }
+
+      const cols = Math.max(2, Math.min(1000, Math.round(input.cols ?? 100)));
+      const rows = Math.max(1, Math.min(500, Math.round(input.rows ?? 30)));
+      const handshakePayload =
+        JSON.stringify({
+          cage_id: cageId,
+          cols,
+          rows,
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          argv,
+          term: 'xterm-256color',
+          ...(input.env ? { env: input.env } : {})
+        }) + '\n';
+
       return await new Promise<PtySessionSnapshot>((resolve, reject) => {
         const sock = net.createConnection({ path: ready.pty_socket_path });
         let handshakeDone = false;
@@ -280,7 +331,8 @@ export class CagePtyManager {
               createdAt: new Date().toISOString(),
               socket: sock,
               rxBuffer: Buffer.alloc(0),
-              closing: false
+              closing: false,
+              closePromise: null
             };
             managedSession = session;
             this.sessions.set(session.sessionId, session);
@@ -290,6 +342,7 @@ export class CagePtyManager {
               this.sessionsByCage.set(cageId, cageSet);
             }
             cageSet.add(session.sessionId);
+            releaseReservedTitle();
             this.syncHiddenWindowPump();
             this.onSessionsChanged();
 
@@ -343,8 +396,10 @@ export class CagePtyManager {
         });
       });
     } finally {
+      releaseReservedTitle();
       this.pendingHandshakes = Math.max(0, this.pendingHandshakes - 1);
       this.syncHiddenWindowPump();
+      this.onSessionsChanged();
     }
   }
 
@@ -455,53 +510,93 @@ export class CagePtyManager {
     session.socket.write(frame);
   }
 
-  public closeSession(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
-    if (!session) {
-      return false;
+  private initiateSessionClose(session: ManagedPtySession): Promise<void> {
+    if (session.closePromise) {
+      return session.closePromise;
     }
     session.closing = true;
-    this.sessions.delete(sessionId);
+    this.sessions.delete(session.sessionId);
     const cageSet = this.sessionsByCage.get(session.cageId);
     if (cageSet) {
-      cageSet.delete(sessionId);
+      cageSet.delete(session.sessionId);
       if (cageSet.size === 0) {
         this.sessionsByCage.delete(session.cageId);
       }
     }
 
-    if (!session.exited && !session.socket.destroyed) {
-      try {
-        const closeFrame = Buffer.alloc(5);
-        closeFrame.writeUInt8(PTY_FRAME_CLOSE, 0);
-        closeFrame.writeUInt32BE(0, 1);
-        session.socket.end(closeFrame);
-        setTimeout(() => {
-          try {
-            if (!session.socket.destroyed) {
-              session.socket.destroy();
-            }
-          } catch {
-            // Ignore
-          }
-        }, 120).unref();
-      } catch {
+    session.closePromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve();
+      };
+
+      if (session.exited || session.socket.destroyed) {
         try {
           session.socket.destroy();
         } catch {
           // Ignore
         }
+        finish();
+        return;
       }
-    } else {
+
+      const forceDestroyTimer = setTimeout(() => {
+        try {
+          if (!session.socket.destroyed) {
+            session.socket.destroy();
+          }
+        } catch {
+          // Ignore
+        }
+        finish();
+      }, 350);
+      forceDestroyTimer.unref();
+
+      session.socket.once('close', () => {
+        clearTimeout(forceDestroyTimer);
+        finish();
+      });
+
       try {
-        session.socket.destroy();
+        const closeFrame = Buffer.alloc(5);
+        closeFrame.writeUInt8(PTY_FRAME_CLOSE, 0);
+        closeFrame.writeUInt32BE(0, 1);
+        session.socket.end(closeFrame);
       } catch {
-        // Ignore
+        clearTimeout(forceDestroyTimer);
+        try {
+          session.socket.destroy();
+        } catch {
+          // Ignore
+        }
+        finish();
       }
-    }
+    });
 
     this.syncHiddenWindowPump();
     this.onSessionsChanged();
+    return session.closePromise;
+  }
+
+  public closeSession(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    void this.initiateSessionClose(session);
+    return true;
+  }
+
+  public async closeSessionAsync(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    await this.initiateSessionClose(session);
     return true;
   }
 
@@ -515,6 +610,11 @@ export class CagePtyManager {
       this.closeSession(sid);
     }
     return copy.length;
+  }
+
+  public async closeAllSessionsAsync(): Promise<void> {
+    const all = [...this.sessions.values()];
+    await Promise.all(all.map((sess) => this.initiateSessionClose(sess)));
   }
 
   private syncHiddenWindowPump(): void {

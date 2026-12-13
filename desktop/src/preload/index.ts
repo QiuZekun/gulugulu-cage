@@ -89,6 +89,17 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.invoke('pty:close', { sessionId }),
   ptyList: (cageId?: CageId): Promise<PtySessionSnapshot[]> =>
     ipcRenderer.invoke('pty:list', { cageId }),
+  focusMainRenderer: (terminalFocused = true): Promise<void> =>
+    ipcRenderer.invoke('workbench:focus-main-renderer', { terminalFocused }),
+  setTerminalFocused: (
+    focused: boolean,
+    restoreWebViewFocusWhenUnfocused = false
+  ): void => {
+    ipcRenderer.send('workbench:set-terminal-focused', {
+      focused,
+      restoreWebViewFocusWhenUnfocused
+    });
+  },
   readClipboardText: (): Promise<string> => ipcRenderer.invoke('workbench:clipboard-read'),
   writeClipboardText: (text: string): Promise<void> =>
     ipcRenderer.invoke('workbench:clipboard-write', { text }),

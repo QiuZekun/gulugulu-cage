@@ -719,7 +719,10 @@ print(
     f"    PASS: Electron xterm.js + WebContentsView verified "
     f"(IN Web/PTY={in_a['webJsTimezone']}=={in_a['ptyDateTzAndOffset']} & {in_a['webExitIp']}=={in_a['ptyExitIp']}, "
     f"US Web/PTY={us_a['webJsTimezone']}=={us_a['ptyDateTzAndOffset']} & {us_a['webExitIp']}=={us_a['ptyExitIp']}, "
-    f"stty='{feat['resize132x42SttyOutput']}', agyShortcut={feat['agyShortcutLaunched']}, agyVer={feat['agyVersionInXterm']}, "
+    f"stty='{feat['resize132x42SttyOutput']}', agyTUI={feat['agyShortcutLaunched']}[{feat['agyRealTuiBufferType']}/{feat['agyRealTuiRendererMode']}], "
+    f"manualBashAgy={feat['agyManualFromBashRendered']}, titleReuse={feat['agyTabTitleReusedAfterClose']}, "
+    f"closeSync={feat['activePtySessionsMatchedAfterTabClose']}, balloon={feat['balloonTargetDuringPtyMB']}->{feat['balloonTargetIdleReclaimedMB']}MB, "
+    f"focusSafe={feat['terminalFocusPreservedAgainstWebView']}, agyVer={feat['agyVersionInXterm']}, "
     f"Ctrl+C={feat['ctrlCSigintInterrupted']}, Cmd+C={feat['cmdCCopiedSelection']}, Cmd+K={feat['cmdKClearedBuffer']}, "
     f"tabIsolation={feat['perCageTabIsolationVerified']}, geometryAligned={rep['allGeometryAligned']})."
 )

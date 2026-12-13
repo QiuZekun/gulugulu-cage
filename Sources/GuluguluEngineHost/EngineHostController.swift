@@ -1451,18 +1451,26 @@ final class EngineHostController {
             }
         }
 
-        // 2. Auto cold-boot headless Linux micro-VM (~0.5-0.7s) if not already running
+        // 2. Auto cold-boot headless Linux micro-VM (~0.5-0.7s) if not already running,
+        //    and expand Virtio-Balloon when requested even if the VM was already running at idle low-water mark.
         var vmColdBooted = false
+        let requestedBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"])
         if !vmWasRunning {
             var bootParams: [String: Any] = [:]
             if let eph = params["ephemeral_rootfs"] as? Bool {
                 bootParams["ephemeral_rootfs"] = eph
             }
-            if let balloonMB = Self.extractUInt64(from: params["balloon_target_mb"]) {
+            if let balloonMB = requestedBalloonMB {
                 bootParams["balloon_target_mb"] = balloonMB
             }
             let bootSnap = try await handleEngineStart(params: bootParams)
             vmColdBooted = !((bootSnap["already_running"] as? Bool) ?? false)
+        }
+        if let balloonMB = requestedBalloonMB, let manager = vmManager, manager.stateDescription == "running" {
+            let currentMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+            if currentMB != balloonMB {
+                try? manager.setBalloonTargetMemory(megabytes: balloonMB)
+            }
         }
 
         let vm = try requireRunningVM()
@@ -1538,11 +1546,16 @@ final class EngineHostController {
             }
         }
 
+        let effectiveBalloonMB = vmManager?.currentBalloonTargetMemoryMB()
+            ?? vmManager?.targetBalloonMemoryMB
+            ?? options.memoryMB
+
         return [
             "ok": true,
             "cage_id": cageID,
             "pty_socket_path": options.ptySocketPath,
             "pty_vsock_port": Int(VsockControlClient.defaultPtyPort),
+            "balloon_target_mb": effectiveBalloonMB,
             "vm_cold_booted": vmColdBooted,
             "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),
             "container_cold_started": containerColdStarted,

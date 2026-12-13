@@ -547,6 +547,11 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 if n == 0 {
                     return
                 }
+                // Offline mock proxy serves plaintext HTTP & TCP-DNS only; close immediately on TLS ClientHello (0x16)
+                // so CLI background HTTPS probes (e.g. `agy` telemetry/update check) fail fast without hanging sockets.
+                if reqBuf.isEmpty && byte == 0x16 {
+                    return
+                }
                 reqBuf.append(byte)
                 let c = reqBuf.count
                 if c >= 4,

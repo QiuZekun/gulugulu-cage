@@ -201,11 +201,26 @@ export interface EnsureCagePtyReadyRpcParams {
   balloon_target_mb?: number;
 }
 
+/**
+ * Low-water Virtio-Balloon ceiling when 0 PTY sessions are active (pure browser mode).
+ * Keeps idle headless micro-VM host `phys_footprint` around ~225 MB (strictly <= 250 MB).
+ */
+export const HEADLESS_IDLE_BALLOON_TARGET_MB = 448;
+
+/**
+ * High-water Virtio-Balloon ceiling while >= 1 PTY terminal session is active or launching.
+ * Gives `agy` (Antigravity CLI) / Node.js / developer toolchains > 1.4 GB `MemAvailable`
+ * on Apple Unified Memory, then automatically reclaims back to `HEADLESS_IDLE_BALLOON_TARGET_MB`
+ * once all PTY sessions close.
+ */
+export const HEADLESS_ACTIVE_PTY_BALLOON_TARGET_MB = 1792;
+
 export interface EnsureCagePtyReadyRpcResult {
   ok: boolean;
   cage_id: string;
   pty_socket_path: string;
   pty_vsock_port: number;
+  balloon_target_mb?: number;
   vm_cold_booted: boolean;
   cold_boot_seconds?: number | null;
   container_cold_started: boolean;
@@ -248,6 +263,14 @@ export interface EngineStatusSnapshot {
   pty_vsock_port?: number;
   active_pty_sessions?: number;
   total_pty_sessions?: number;
+  balloon_target_mb?: number;
+  configured_memory_mb?: number;
+  guest_status?: {
+    active_pty_sessions?: number;
+    user_procs?: number;
+    meminfo_kb?: Record<string, number>;
+    [key: string]: unknown;
+  } | null;
   engine_dir: string;
   vm_state: string;
   vm_running: boolean;
@@ -615,8 +638,19 @@ export class EngineHostClient {
     ephemeral_rootfs?: boolean;
     balloon_target_mb?: number;
     memory_mb?: number;
-  } = { ephemeral_rootfs: true, balloon_target_mb: 384 }): Promise<EngineStatusSnapshot> {
+  } = { ephemeral_rootfs: true, balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB }): Promise<EngineStatusSnapshot> {
     return this.call<EngineStatusSnapshot>('engine.start', params as Record<string, unknown>, 20000);
+  }
+
+  public async setBalloonTarget(targetMemoryMb: number): Promise<{
+    balloon_target_mb: number;
+    configured_memory_mb: number;
+  }> {
+    return this.call(
+      'engine.set_balloon',
+      { target_memory_mb: Math.round(targetMemoryMb) },
+      10000
+    );
   }
 
   public async stopHeadlessVM(): Promise<{

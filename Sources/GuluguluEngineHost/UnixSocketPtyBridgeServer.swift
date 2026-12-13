@@ -225,7 +225,7 @@ final class UnixSocketPtyBridgeServer: @unchecked Sendable {
                 filter: Int16(EVFILT_TIMER),
                 flags: UInt16(EV_ADD | EV_ENABLE),
                 fflags: 0,
-                data: 1000,
+                data: 200,
                 udata: 0,
                 ext: (0, 0)
             )
@@ -774,7 +774,7 @@ final class UnixSocketPtyBridgeServer: @unchecked Sendable {
                 _ = Darwin.shutdown(session.vsockFD, SHUT_WR)
             }
             if session.halfCloseDeadline == nil {
-                session.halfCloseDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+                session.halfCloseDeadline = ContinuousClock.now.advanced(by: .milliseconds(500))
             }
         }
 

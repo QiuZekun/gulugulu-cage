@@ -3632,17 +3632,52 @@ def _discover_nsenter_child_pid(nsenter_pid: int) -> int:
     return 0
 
 
+def _read_proc_stat_ppid_and_sid(pid: int) -> tuple[int, int] | None:
+    try:
+        raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read().strip()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0 or rparen + 2 >= len(raw):
+        return None
+    fields = raw[rparen + 2 :].split()
+    # fields[0] is state (field 3), fields[1] is ppid (field 4), fields[3] is session (field 6)
+    if len(fields) < 4:
+        return None
+    try:
+        if fields[0] in ("Z", "X"):
+            return None
+        return int(fields[1]), int(fields[3])
+    except ValueError:
+        return None
+
+
 def _collect_pty_session_pids(cgroup_path: str, session_leader_pid: int) -> list[int]:
     if session_leader_pid <= 1 or not os.path.isdir(cgroup_path):
         return []
-    matched: list[int] = []
-    for p in read_cgroup_pids(cgroup_path):
-        if p <= 1:
+    cg_pids = [p for p in read_cgroup_pids(cgroup_path) if p > 1]
+    if not cg_pids:
+        return []
+    ppid_by_pid: dict[int, int] = {}
+    matched_set: set[int] = set()
+    for p in cg_pids:
+        meta = _read_proc_stat_ppid_and_sid(p)
+        if meta is None:
             continue
-        sid = _read_proc_stat_session_id(p)
-        if sid == session_leader_pid or p == session_leader_pid:
-            matched.append(p)
-    return matched
+        ppid, sid = meta
+        ppid_by_pid[p] = ppid
+        if p == session_leader_pid or sid == session_leader_pid:
+            matched_set.add(p)
+
+    # Also capture any sub-session descendants whose parent chain inside this cgroup traces to session_leader_pid
+    changed = True
+    while changed:
+        changed = False
+        for p, ppid in ppid_by_pid.items():
+            if p not in matched_set and ppid in matched_set:
+                matched_set.add(p)
+                changed = True
+    return sorted(matched_set)
 
 
 def _signal_pty_session_tree(rec: ActivePtySessionRecord, sig: int) -> list[int]:
@@ -3685,7 +3720,7 @@ def _terminate_single_pty_session(rec: ActivePtySessionRecord) -> None:
         rec.master_fd = -1
 
     try:
-        # Capture child_pid BEFORE closing master_fd or killing nsenter
+        # Capture child_pid BEFORE closing master_fd or touching nsenter
         if rec.child_pid == 0 and rec.popen.poll() is None:
             discovered = _discover_nsenter_child_pid(rec.popen.pid)
             if discovered > 1:
@@ -3698,40 +3733,65 @@ def _terminate_single_pty_session(rec: ActivePtySessionRecord) -> None:
             except OSError:
                 pass
 
-        # 2. Gracefully terminate session process tree (SIGHUP -> SIGTERM -> SIGKILL) & reap nsenter Popen
+        # 2. Terminate the inner 5-NS PTY session process tree BEFORE killing `nsenter` (`rec.popen`)!
+        # Keeping `nsenter` alive while `rec.child_pid` exits lets `nsenter`'s own `waitpid()` reap
+        # the inner session leader immediately, preventing reparenting `<defunct>` zombies to Root PID 1.
         if rec.popen.poll() is None or rec.child_pid > 1:
             _signal_pty_session_tree(rec, signal.SIGHUP)
-            hup_deadline = time.monotonic() + 0.16
+            hup_deadline = time.monotonic() + 0.05
             while time.monotonic() < hup_deadline:
                 if rec.popen.poll() is not None and not _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
                     break
-                time.sleep(0.008)
+                time.sleep(0.005)
 
-            if rec.popen.poll() is None or _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+            if _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
                 _signal_pty_session_tree(rec, signal.SIGTERM)
-                if rec.popen.poll() is None:
-                    try:
-                        rec.popen.terminate()
-                    except OSError:
-                        pass
-                term_deadline = time.monotonic() + 0.16
+                term_deadline = time.monotonic() + 0.06
                 while time.monotonic() < term_deadline:
                     if rec.popen.poll() is not None and not _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
                         break
-                    time.sleep(0.008)
+                    time.sleep(0.005)
 
-            if rec.popen.poll() is None or _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+            if _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
                 _signal_pty_session_tree(rec, signal.SIGKILL)
-                if rec.popen.poll() is None:
-                    try:
-                        rec.popen.kill()
-                    except OSError:
-                        pass
+                kill_deadline = time.monotonic() + 0.05
+                while time.monotonic() < kill_deadline:
+                    if not _collect_pty_session_pids(rec.cgroup_path, rec.child_pid):
+                        break
+                    time.sleep(0.004)
 
-            try:
-                rec.popen.wait(timeout=0.5)
-            except Exception:
-                pass
+            if rec.popen.poll() is None:
+                try:
+                    rec.popen.wait(timeout=0.06)
+                except Exception:
+                    pass
+
+            if rec.popen.poll() is None:
+                try:
+                    rec.popen.terminate()
+                except OSError:
+                    pass
+                try:
+                    rec.popen.wait(timeout=0.06)
+                except Exception:
+                    pass
+
+            if rec.popen.poll() is None:
+                try:
+                    rec.popen.kill()
+                except OSError:
+                    pass
+                try:
+                    rec.popen.wait(timeout=0.2)
+                except Exception:
+                    pass
+
+            # Reap directly if `rec.child_pid` was ever reparented to Root PID 1 (`gulugulu-engined`)
+            if rec.child_pid > 1:
+                try:
+                    os.waitpid(rec.child_pid, os.WNOHANG)
+                except (ChildProcessError, OSError):
+                    pass
     finally:
         with _pty_lock:
             _active_pty_sessions.pop(rec.session_id, None)

@@ -439,6 +439,8 @@ export interface GuluguluWorkbenchAPI {
   ptyResize: (sessionId: string, cols: number, rows: number) => Promise<void>;
   ptyClose: (sessionId: string) => Promise<void>;
   ptyList: (cageId?: CageId) => Promise<PtySessionSnapshot[]>;
+  focusMainRenderer: (terminalFocused?: boolean) => Promise<void>;
+  setTerminalFocused: (focused: boolean, restoreWebViewFocusWhenUnfocused?: boolean) => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<void>;
   onPtyData: (callback: (event: PtyDataEvent) => void) => () => void;

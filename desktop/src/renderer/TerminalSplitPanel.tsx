@@ -85,7 +85,13 @@ export interface XtermSessionDiagnostic {
   cageId: CageId;
   cols: number;
   rows: number;
+  bufferType: 'normal' | 'alternate';
   rendererMode: 'webgl' | 'dom-fallback';
+  hasDomFocus: boolean;
+  webglCanvasWidth: number;
+  webglCanvasHeight: number;
+  webglCssWidth: number;
+  webglCssHeight: number;
   bufferText: string;
 }
 
@@ -168,11 +174,14 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     const instancesRef = useRef<Map<string, MountedXtermInstance>>(new Map());
     const pendingChunksRef = useRef<Map<string, Uint8Array[]>>(new Map());
     const pendingExitRef = useRef<Map<string, number>>(new Map());
+    const closingSessionIdsRef = useRef<Set<string>>(new Set());
     const tabsByCageRef = useRef<Record<CageId, PtySessionSnapshot[]>>(tabsByCage);
     tabsByCageRef.current = tabsByCage;
     const ensureInFlightByCageRef = useRef<Map<CageId, Promise<PtySessionSnapshot | null>>>(
       new Map()
     );
+    const visibleRef = useRef<boolean>(visible);
+    visibleRef.current = visible;
     const themeRef = useRef<ThemeMode>(theme);
     themeRef.current = theme;
 
@@ -192,10 +201,43 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       return activeCageTabs[0]?.sessionId ?? '';
     }, [activeCageId, activeSessionByCage, activeCageTabs]);
 
-    const enableWebglOnVisibleInstance = useCallback((target: MountedXtermInstance) => {
-      // Release WebGL contexts on non-visible instances so multi-tab sessions never hit Chromium's 16-context cap
+    const activeCageIdRef = useRef<string>(activeCageId);
+    activeCageIdRef.current = activeCageId;
+    const activeSessionIdRef = useRef<string>(activeSessionId);
+    activeSessionIdRef.current = activeSessionId;
+
+    const pullNativeFocusToTerminal = useCallback((targetSessionId?: string) => {
+      const sid = targetSessionId ?? activeSessionIdRef.current;
+      const immediateInst = sid ? instancesRef.current.get(sid) : null;
+      if (immediateInst) {
+        immediateInst.term.focus();
+      }
+      void window.gulugulu.focusMainRenderer(true).then(() => {
+        const currentSid = targetSessionId ?? activeSessionIdRef.current;
+        const inst = currentSid ? instancesRef.current.get(currentSid) : null;
+        if (inst && visibleRef.current) {
+          inst.term.focus();
+        }
+      });
+    }, []);
+
+    const isHostSlotVisibleAndMeasured = useCallback((hostEl: HTMLDivElement): boolean => {
+      const stage = stageHostRef.current;
+      if (!stage || stage.clientWidth < 40 || stage.clientHeight < 28) {
+        return false;
+      }
+      if (!hostEl.isConnected || !hostEl.classList.contains('active')) {
+        return false;
+      }
+      if (hostEl.clientWidth < 40 || hostEl.clientHeight < 28) {
+        return false;
+      }
+      return window.getComputedStyle(hostEl).visibility === 'visible';
+    }, []);
+
+    const releaseInactiveWebglContexts = useCallback((keepSessionId: string) => {
       for (const inst of instancesRef.current.values()) {
-        if (inst.sessionId !== target.sessionId && inst.webglAddon) {
+        if (inst.sessionId !== keepSessionId && inst.webglAddon) {
           try {
             inst.webglAddon.dispose();
           } catch {
@@ -205,53 +247,117 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           inst.rendererMode = 'dom-fallback';
         }
       }
+    }, []);
 
-      if (target.webglAddon) {
-        return;
-      }
-      try {
-        const addon = new WebglAddon();
-        addon.onContextLoss(() => {
+    const enableWebglOnVisibleInstance = useCallback(
+      (target: MountedXtermInstance) => {
+        // Strictly never load WebglAddon while hostEl is `visibility: hidden` or unmeasured!
+        // Loading WebglAddon on a hidden slot initializes a 0x0 WebGL2 canvas with an undefined char atlas.
+        if (!visibleRef.current || !isHostSlotVisibleAndMeasured(target.hostEl)) {
+          return;
+        }
+
+        releaseInactiveWebglContexts(target.sessionId);
+
+        if (target.webglAddon) {
+          const existingCanvas = target.hostEl.querySelector(
+            '.xterm-screen canvas'
+          ) as HTMLCanvasElement | null;
+          if (
+            target.webglAddon.textureAtlas &&
+            existingCanvas &&
+            existingCanvas.width > 0 &&
+            existingCanvas.height > 0
+          ) {
+            return;
+          }
           try {
-            addon.dispose();
+            target.webglAddon.dispose();
           } catch {
             // Ignore
           }
-          if (target.webglAddon === addon) {
+          target.webglAddon = null;
+          target.rendererMode = 'dom-fallback';
+        }
+
+        try {
+          const addon = new WebglAddon();
+          addon.onContextLoss(() => {
+            try {
+              addon.dispose();
+            } catch {
+              // Ignore
+            }
+            if (target.webglAddon === addon) {
+              target.webglAddon = null;
+              target.rendererMode = 'dom-fallback';
+              try {
+                target.term.refresh(0, Math.max(0, target.term.rows - 1));
+              } catch {
+                // Ignore
+              }
+            }
+          });
+          target.term.loadAddon(addon);
+
+          const canvas = target.hostEl.querySelector(
+            '.xterm-screen canvas'
+          ) as HTMLCanvasElement | null;
+          if (!addon.textureAtlas || !canvas || canvas.width <= 0 || canvas.height <= 0) {
+            // Cleanly fall back to xterm's built-in DOM renderer so altScreen TUIs never render blank
+            try {
+              addon.dispose();
+            } catch {
+              // Ignore
+            }
             target.webglAddon = null;
             target.rendererMode = 'dom-fallback';
+            return;
           }
-        });
-        target.term.loadAddon(addon);
-        target.webglAddon = addon;
-        target.rendererMode = 'webgl';
-      } catch {
-        target.webglAddon = null;
-        target.rendererMode = 'dom-fallback';
-      }
-    }, []);
 
-    const fitActiveInstance = useCallback(() => {
-      if (!visible || !activeSessionId) {
-        return;
-      }
-      const inst = instancesRef.current.get(activeSessionId);
-      const stage = stageHostRef.current;
-      if (!inst || !stage) {
-        return;
-      }
-      if (stage.clientWidth < 40 || stage.clientHeight < 28) {
-        return;
-      }
-      try {
-        inst.fitAddon.fit();
-        if (inst.term.cols >= 2 && inst.term.rows >= 1) {
-          void window.gulugulu.ptyResize(inst.sessionId, inst.term.cols, inst.term.rows);
+          target.webglAddon = addon;
+          target.rendererMode = 'webgl';
+        } catch {
+          target.webglAddon = null;
+          target.rendererMode = 'dom-fallback';
         }
-      } catch {
-        // Ignore fit errors during transient unmount
-      }
-    }, [visible, activeSessionId]);
+      },
+      [isHostSlotVisibleAndMeasured, releaseInactiveWebglContexts]
+    );
+
+    const syncVisibleInstanceLayoutAndPaint = useCallback(
+      (targetSessionId?: string): boolean => {
+        const sid = targetSessionId ?? activeSessionIdRef.current;
+        if (!visibleRef.current || !sid) {
+          return false;
+        }
+        const inst = instancesRef.current.get(sid);
+        if (!inst || !isHostSlotVisibleAndMeasured(inst.hostEl)) {
+          return false;
+        }
+
+        try {
+          inst.fitAddon.fit();
+          if (inst.term.cols >= 2 && inst.term.rows >= 1) {
+            void window.gulugulu.ptyResize(inst.sessionId, inst.term.cols, inst.term.rows);
+          }
+        } catch {
+          // Ignore transient fit errors
+        }
+
+        enableWebglOnVisibleInstance(inst);
+
+        try {
+          if (inst.term.rows >= 1) {
+            inst.term.refresh(0, inst.term.rows - 1);
+          }
+        } catch {
+          // Ignore refresh errors during unmount
+        }
+        return true;
+      },
+      [isHostSlotVisibleAndMeasured, enableWebglOnVisibleInstance]
+    );
 
     const destroyXtermInstance = useCallback((sessionId: string) => {
       pendingChunksRef.current.delete(sessionId);
@@ -287,9 +393,12 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     }, []);
 
     const ensureXtermMounted = useCallback(
-      (session: PtySessionSnapshot): MountedXtermInstance | null => {
+      (session: PtySessionSnapshot, markInitiallyActive = false): MountedXtermInstance | null => {
         const existing = instancesRef.current.get(session.sessionId);
         if (existing) {
+          if (markInitiallyActive) {
+            existing.hostEl.classList.add('active');
+          }
           return existing;
         }
         const stage = stageHostRef.current;
@@ -298,7 +407,9 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
 
         const hostEl = document.createElement('div');
-        hostEl.className = 'xterm-instance-slot';
+        hostEl.className = markInitiallyActive
+          ? 'xterm-instance-slot active'
+          : 'xterm-instance-slot';
         hostEl.dataset.sessionId = session.sessionId;
         hostEl.dataset.cageId = session.cageId;
         stage.appendChild(hostEl);
@@ -399,6 +510,31 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         const resizeSub = term.onResize(({ cols, rows }) => {
           void window.gulugulu.ptyResize(session.sessionId, cols, rows);
         });
+        const bufferChangeSub = term.buffer.onBufferChange(() => {
+          requestAnimationFrame(() => {
+            const cur = instancesRef.current.get(session.sessionId);
+            if (!cur || !visibleRef.current || activeSessionIdRef.current !== session.sessionId) {
+              return;
+            }
+            if (isHostSlotVisibleAndMeasured(cur.hostEl)) {
+              enableWebglOnVisibleInstance(cur);
+              if (cur.webglAddon) {
+                try {
+                  cur.webglAddon.clearTextureAtlas();
+                } catch {
+                  // Ignore
+                }
+              }
+              try {
+                if (cur.term.rows >= 1) {
+                  cur.term.refresh(0, cur.term.rows - 1);
+                }
+              } catch {
+                // Ignore
+              }
+            }
+          });
+        });
 
         const instance: MountedXtermInstance = {
           sessionId: session.sessionId,
@@ -413,6 +549,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             dataSub.dispose();
             binarySub.dispose();
             resizeSub.dispose();
+            bufferChangeSub.dispose();
           }
         };
 
@@ -447,12 +584,22 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           if (!inst) {
             return null;
           }
+          const canvas = inst.hostEl.querySelector(
+            '.xterm-screen canvas'
+          ) as HTMLCanvasElement | null;
+          const cRect = canvas ? canvas.getBoundingClientRect() : null;
           return {
             sessionId: inst.sessionId,
             cageId: inst.cageId,
             cols: inst.term.cols,
             rows: inst.term.rows,
+            bufferType: inst.term.buffer.active.type === 'alternate' ? 'alternate' : 'normal',
             rendererMode: inst.rendererMode,
+            hasDomFocus: Boolean(inst.term.textarea && document.activeElement === inst.term.textarea),
+            webglCanvasWidth: canvas ? canvas.width : 0,
+            webglCanvasHeight: canvas ? canvas.height : 0,
+            webglCssWidth: cRect ? Math.round(cRect.width) : 0,
+            webglCssHeight: cRect ? Math.round(cRect.height) : 0,
             bufferText: readTerminalBufferText(inst.term)
           };
         },
@@ -535,71 +682,121 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       }
     }, [theme]);
 
-    // Clean up local xterm tabs if a cage was deleted or its sessions were closed by circuit breaker
+    // Reconcile local xterm tabs with authoritative main-process `cages[cid].ptySessions` snapshots
     useEffect(() => {
       setTabsByCage((prev) => {
         let changed = false;
         const next: Record<CageId, PtySessionSnapshot[]> = {};
+
         for (const [cid, list] of Object.entries(prev)) {
           const cageSnap = cages[cid];
-          if (!cageSnap) {
-            changed = true;
-            for (const item of list) {
-              destroyXtermInstance(item.sessionId);
-            }
-            continue;
-          }
-          if (cageSnap.preflightStatus === 'blocked') {
-            if (list.length > 0) {
+          if (!cageSnap || cageSnap.preflightStatus === 'blocked') {
+            if (!cageSnap || list.length > 0) {
               changed = true;
               for (const item of list) {
                 destroyXtermInstance(item.sessionId);
               }
             }
+            if (cageSnap) {
+              next[cid] = [];
+            }
+          }
+        }
+
+        for (const [cid, cageSnap] of Object.entries(cages)) {
+          if (cageSnap.preflightStatus === 'blocked') {
             next[cid] = [];
             continue;
           }
-          next[cid] = list;
+          const authoritative = (cageSnap.ptySessions ?? []).filter(
+            (s) => !closingSessionIdsRef.current.has(s.sessionId)
+          );
+          const prevList = prev[cid] ?? [];
+          const authIds = new Set(authoritative.map((s) => s.sessionId));
+
+          // Remove any destroyed/closed sessions no longer present in authoritative snapshot
+          for (const oldItem of prevList) {
+            if (!authIds.has(oldItem.sessionId)) {
+              changed = true;
+              destroyXtermInstance(oldItem.sessionId);
+            }
+          }
+
+          if (
+            prevList.length !== authoritative.length ||
+            authoritative.some((s, idx) => {
+              const p = prevList[idx];
+              return (
+                !p ||
+                p.sessionId !== s.sessionId ||
+                p.title !== s.title ||
+                p.cols !== s.cols ||
+                p.rows !== s.rows ||
+                p.exited !== s.exited ||
+                p.exitCode !== s.exitCode
+              );
+            })
+          ) {
+            changed = true;
+            next[cid] = authoritative;
+          } else {
+            next[cid] = prevList;
+          }
         }
+
         return changed ? next : prev;
       });
     }, [cages, destroyXtermInstance]);
 
-    // Mount any newly added tab slots & toggle active slot visibility + WebGL + FitAddon
+    // Mount tab DOM slots, strictly toggle `.active` visibility FIRST, then fit + attach WebGL + refresh after layout measurement
     useEffect(() => {
       for (const list of Object.values(tabsByCage)) {
         for (const tab of list) {
-          ensureXtermMounted(tab);
+          const isTargetActive = visible && tab.sessionId === activeSessionId;
+          ensureXtermMounted(tab, isTargetActive);
         }
       }
 
       for (const inst of instancesRef.current.values()) {
         const isCurrent = visible && inst.sessionId === activeSessionId;
         inst.hostEl.classList.toggle('active', isCurrent);
-        if (isCurrent) {
-          enableWebglOnVisibleInstance(inst);
-        }
       }
 
-      if (visible && activeSessionId) {
-        fitActiveInstance();
-        const raf = requestAnimationFrame(() => {
-          fitActiveInstance();
-        });
-        return () => cancelAnimationFrame(raf);
+      if (!visible || !activeSessionId) {
+        releaseInactiveWebglContexts('');
+        return undefined;
       }
-      return undefined;
+
+      releaseInactiveWebglContexts(activeSessionId);
+
+      // Frame 0 + Frame 1 + Frame 2 sync: ensures `.active` (`visibility: visible`) and Chromium's
+      // IntersectionObserver have both flushed before FitAddon, WebglAddon, and `term.refresh` run.
+      let raf2: number | null = null;
+      syncVisibleInstanceLayoutAndPaint(activeSessionId);
+      const raf1 = requestAnimationFrame(() => {
+        syncVisibleInstanceLayoutAndPaint(activeSessionId);
+        raf2 = requestAnimationFrame(() => {
+          syncVisibleInstanceLayoutAndPaint(activeSessionId);
+        });
+      });
+
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2 !== null) {
+          cancelAnimationFrame(raf2);
+        }
+      };
     }, [
       tabsByCage,
       visible,
       activeSessionId,
       widthPx,
       ensureXtermMounted,
-      enableWebglOnVisibleInstance,
-      fitActiveInstance
+      releaseInactiveWebglContexts,
+      syncVisibleInstanceLayoutAndPaint
     ]);
 
-    // Real-time ResizeObserver -> FitAddon -> TIOCSWINSZ / SIGWINCH
+    // Real-time ResizeObserver -> FitAddon -> TIOCSWINSZ / SIGWINCH -> explicit full row refresh
     useEffect(() => {
       const stage = stageHostRef.current;
       if (!stage || !visible) {
@@ -612,7 +809,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
         rafId = requestAnimationFrame(() => {
           rafId = null;
-          fitActiveInstance();
+          syncVisibleInstanceLayoutAndPaint();
         });
       });
       observer.observe(stage);
@@ -622,7 +819,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
         observer.disconnect();
       };
-    }, [visible, fitActiveInstance]);
+    }, [visible, syncVisibleInstanceLayoutAndPaint]);
 
     const openTabForCage = useCallback(
       async (
@@ -635,6 +832,9 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
         setErrorByCage((prev) => ({ ...prev, [cageId]: null }));
         setSpawningByCage((prev) => ({ ...prev, [cageId]: true }));
+        if (visibleRef.current && cageId === activeCageIdRef.current) {
+          void window.gulugulu.focusMainRenderer(true);
+        }
 
         // Estimate initial cols/rows from current split pane geometry before fitAddon refines it
         const stage = stageHostRef.current;
@@ -673,12 +873,10 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             [cageId]: created.sessionId
           }));
 
+          // Focus after React commits `.active` on the newly mounted xterm slot
           requestAnimationFrame(() => {
-            const inst = ensureXtermMounted(created);
-            if (inst) {
-              enableWebglOnVisibleInstance(inst);
-              fitActiveInstance();
-              inst.term.focus();
+            if (visibleRef.current && cageId === activeCageIdRef.current) {
+              pullNativeFocusToTerminal(created.sessionId);
             }
           });
           return created;
@@ -690,7 +888,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           setSpawningByCage((prev) => ({ ...prev, [cageId]: false }));
         }
       },
-      [widthPx, ensureXtermMounted, enableWebglOnVisibleInstance, fitActiveInstance]
+      [widthPx, pullNativeFocusToTerminal]
     );
 
     const ensureTabForCage = useCallback(
@@ -700,11 +898,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
         const existing = tabsByCageRef.current[cageId] ?? [];
         if (existing.length > 0) {
+          const activeSid = activeSessionByCage[cageId] ?? existing[0]?.sessionId;
           requestAnimationFrame(() => {
-            fitActiveInstance();
-            const activeSid = activeSessionByCage[cageId] ?? existing[0]?.sessionId;
+            syncVisibleInstanceLayoutAndPaint(activeSid);
             if (activeSid) {
-              instancesRef.current.get(activeSid)?.term.focus();
+              pullNativeFocusToTerminal(activeSid);
             }
           });
           return;
@@ -720,21 +918,25 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         ensureInFlightByCageRef.current.set(cageId, task);
         await task;
       },
-      [activeSessionByCage, openTabForCage, fitActiveInstance]
+      [activeSessionByCage, openTabForCage, syncVisibleInstanceLayoutAndPaint, pullNativeFocusToTerminal]
     );
 
     const handleCloseTab = useCallback(
       async (cageId: CageId, sessionId: string) => {
+        closingSessionIdsRef.current.add(sessionId);
         destroyXtermInstance(sessionId);
+        let nextFocusSid = '';
         setTabsByCage((prev) => {
           const remaining = (prev[cageId] ?? []).filter((t) => t.sessionId !== sessionId);
           setActiveSessionByCage((prevActive) => {
-            if (prevActive[cageId] !== sessionId) {
+            if (prevActive[cageId] !== sessionId && remaining.some((t) => t.sessionId === prevActive[cageId])) {
+              nextFocusSid = prevActive[cageId];
               return prevActive;
             }
+            nextFocusSid = remaining[remaining.length - 1]?.sessionId ?? '';
             return {
               ...prevActive,
-              [cageId]: remaining[remaining.length - 1]?.sessionId ?? ''
+              [cageId]: nextFocusSid
             };
           });
           return {
@@ -742,16 +944,25 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             [cageId]: remaining
           };
         });
-        await window.gulugulu.ptyClose(sessionId).catch(() => {});
+        try {
+          await window.gulugulu.ptyClose(sessionId);
+        } catch {
+          // Ignore close errors if session already terminated
+        } finally {
+          closingSessionIdsRef.current.delete(sessionId);
+        }
+        if (visibleRef.current && cageId === activeCageIdRef.current && nextFocusSid) {
+          requestAnimationFrame(() => {
+            pullNativeFocusToTerminal(nextFocusSid);
+          });
+        }
       },
-      [destroyXtermInstance]
+      [destroyXtermInstance, pullNativeFocusToTerminal]
     );
 
     const focusActiveTerminal = useCallback(() => {
-      if (activeSessionId) {
-        instancesRef.current.get(activeSessionId)?.term.focus();
-      }
-    }, [activeSessionId]);
+      pullNativeFocusToTerminal(activeSessionId);
+    }, [activeSessionId, pullNativeFocusToTerminal]);
 
     useImperativeHandle(
       ref,
@@ -775,6 +986,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         data-testid="terminal-split-pane"
         data-active-cage-id={activeCageId}
         aria-hidden={!visible}
+        onPointerDownCapture={() => {
+          if (visibleRef.current) {
+            void window.gulugulu.focusMainRenderer(true);
+          }
+        }}
       >
         {/* Terminal Header: Per-Cage Identity Lock + Action Buttons */}
         <div className="terminal-pane-header" data-testid="terminal-pane-header">
@@ -859,7 +1075,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                       [tab.cageId]: tab.sessionId
                     }));
                     requestAnimationFrame(() => {
-                      instancesRef.current.get(tab.sessionId)?.term.focus();
+                      pullNativeFocusToTerminal(tab.sessionId);
                     });
                   }}
                   title={`${tab.title} · cwd=${tab.cwd} · pid=${tab.guestPid}`}

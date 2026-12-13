@@ -294,6 +294,11 @@ export function App(): React.JSX.Element {
 
   const splitStageRef = useRef<HTMLDivElement | null>(null);
   const terminalPanelRef = useRef<TerminalSplitPanelHandle | null>(null);
+  const pendingTerminalOpenActionRef = useRef<{
+    cageId?: CageId;
+    mode: 'ensure-bash' | 'new-tab';
+    preset: TerminalTabPreset;
+  } | null>(null);
   const splitterDragOriginRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
@@ -410,6 +415,14 @@ export function App(): React.JSX.Element {
     });
 
     const unsubTerminal = window.gulugulu.onToggleTerminal((opts) => {
+      if (opts?.preset) {
+        pendingTerminalOpenActionRef.current = {
+          mode: 'new-tab',
+          preset: opts.preset
+        };
+        setTerminalOpen(true);
+        return;
+      }
       if (opts?.forceOpen) {
         setTerminalOpen(true);
         return;
@@ -483,32 +496,76 @@ export function App(): React.JSX.Element {
     };
   }, []);
 
+  const openTerminalWithAction = useCallback(
+    (
+      cageId: CageId,
+      mode: 'ensure-bash' | 'new-tab',
+      preset: TerminalTabPreset = 'bash'
+    ) => {
+      if (!cageId) {
+        return;
+      }
+      void window.gulugulu.focusMainRenderer(true);
+      if (!terminalOpen) {
+        pendingTerminalOpenActionRef.current = { cageId, mode, preset };
+        setTerminalOpen(true);
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (mode === 'ensure-bash') {
+          void terminalPanelRef.current?.ensureTabForCage(cageId, preset);
+        } else {
+          void terminalPanelRef.current?.openTabForCage(cageId, preset);
+        }
+      });
+    },
+    [terminalOpen]
+  );
+
   const handleToggleTerminalPanel = useCallback(
     (preset?: TerminalTabPreset, targetCageId?: CageId) => {
       const cid = targetCageId ?? activeCage?.id ?? '';
       if (preset) {
-        setTerminalOpen(true);
-        if (cid) {
-          requestAnimationFrame(() => {
-            void terminalPanelRef.current?.openTabForCage(cid, preset);
-          });
-        }
+        openTerminalWithAction(cid, 'new-tab', preset);
         return;
       }
       setTerminalOpen((prev) => !prev);
     },
-    [activeCage?.id]
+    [activeCage?.id, openTerminalWithAction]
   );
 
-  // Also ensure an initial bash tab if Cmd+J opened the terminal panel when active cage had 0 tabs
+  // Coordinate initial tab spawn & native macOS focus pull-back / release when opening or closing the terminal panel
   const prevTerminalOpenRef = useRef<boolean>(false);
   useEffect(() => {
     const justOpened = terminalOpen && !prevTerminalOpenRef.current;
+    const justClosed = !terminalOpen && prevTerminalOpenRef.current;
     prevTerminalOpenRef.current = terminalOpen;
-    if (justOpened && activeCage?.id) {
-      const existingCount = activeCage.ptySessions?.length ?? 0;
+
+    if (justClosed) {
+      pendingTerminalOpenActionRef.current = null;
+      window.gulugulu.setTerminalFocused(false, true);
+      return;
+    }
+
+    if (justOpened) {
+      void window.gulugulu.focusMainRenderer(true);
+      const pending = pendingTerminalOpenActionRef.current;
+      pendingTerminalOpenActionRef.current = null;
+      const targetCid = pending?.cageId || activeCage?.id || '';
+      if (!targetCid) {
+        return;
+      }
+      if (pending) {
+        if (pending.mode === 'ensure-bash') {
+          void terminalPanelRef.current?.ensureTabForCage(targetCid, pending.preset);
+        } else {
+          void terminalPanelRef.current?.openTabForCage(targetCid, pending.preset);
+        }
+        return;
+      }
+      const existingCount = activeCage?.ptySessions?.length ?? 0;
       if (existingCount === 0) {
-        void terminalPanelRef.current?.ensureTabForCage(activeCage.id, 'bash');
+        void terminalPanelRef.current?.ensureTabForCage(targetCid, 'bash');
       } else {
         requestAnimationFrame(() => {
           terminalPanelRef.current?.focusActiveTerminal();
@@ -883,19 +940,13 @@ export function App(): React.JSX.Element {
           const switched = await window.gulugulu.switchCage(cage.id);
           setState(switched.state);
         }
-        setTerminalOpen(true);
-        requestAnimationFrame(() => {
-          void terminalPanelRef.current?.ensureTabForCage(cage.id, 'bash');
-        });
+        openTerminalWithAction(cage.id, 'ensure-bash', 'bash');
       } else if (action === 'launch-agy') {
         if (state?.activeCageId !== cage.id) {
           const switched = await window.gulugulu.switchCage(cage.id);
           setState(switched.state);
         }
-        setTerminalOpen(true);
-        requestAnimationFrame(() => {
-          void terminalPanelRef.current?.openTabForCage(cage.id, 'agy');
-        });
+        openTerminalWithAction(cage.id, 'new-tab', 'agy');
       } else if (action === 'edit') {
         openEditModal(cage.profile);
       } else if (action === 'retry-preflight') {
@@ -913,7 +964,7 @@ export function App(): React.JSX.Element {
         await handleDeleteCage(cage.id);
       }
     },
-    [openEditModal, handleRetryPreflight, handleDeleteCage, state?.activeCageId]
+    [openEditModal, handleRetryPreflight, handleDeleteCage, state?.activeCageId, openTerminalWithAction]
   );
 
   const handleRefreshLatency = async () => {
@@ -1079,10 +1130,7 @@ export function App(): React.JSX.Element {
                               const switched = await window.gulugulu.switchCage(cid);
                               setState(switched.state);
                             }
-                            setTerminalOpen(true);
-                            requestAnimationFrame(() => {
-                              void terminalPanelRef.current?.ensureTabForCage(cid, 'bash');
-                            });
+                            openTerminalWithAction(cid, 'ensure-bash', 'bash');
                           })();
                         }}
                         title="打开此笼隔离终端 / agy 分屏面板 (⌘J)"
