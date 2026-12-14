@@ -29,7 +29,7 @@
 
 1. **取长补短的双核混合架构：同等 120fps 原生丝滑 + 原生输入法，多开内存比 `Claude-Cage` 省 70%+**
    - **宿主机层享极致交互**：桌面工作台采用 **Electron + 原生 `WebContentsView`**，直接调用 Apple Silicon **Metal GPU 硬件加速（120fps）**，天然支持 **macOS 原生输入法（系统拼音/微信/搜狗）**、原生快捷键与高清字体渲染，彻底消除 Linux VM 内 2D Virtio-GPU 软渲染与 `fcitx5` 的体验天花板；所有账号笼子共享同一套 Electron Browser/GPU 主进程，仅按 `persist:cage-<id>` 隔离会话与渲染视图。
-   - **底座层守住超低内存护城河**：彻底摒弃 `Claude-Cage`「一个账号起一台 4GB Lima 完整 Debian VM」的笨重做法。全机永远只运行 **1 个自研 Swift 守护进程（`gulugulu-engine-host`）管理的超轻无头 Linux 微内核底座（空载常驻物理内存仅 ~200MB）**；剥离全部 Linux GUI/浏览器/字体包后，引擎分发镜像仅 **~80–120MB（`zstd`）**，冷启动 **< 1 秒**。
+   - **底座层守住超低内存护城河**：彻底摒弃 `Claude-Cage`「一个账号起一台 4GB Lima 完整 Debian VM」的笨重做法。全机永远只运行 **1 个自研 Swift 守护进程（`gulugulu-engine-host`）管理的超轻无头 Linux 微内核底座（空载常驻物理内存仅 ~200–230MB）**；剥离全部 Linux GUI/浏览器/字体包后，纯底座镜像仅 ~87MB、预装官方 `agy` CLI + Node LTS + Python 3 + Git 后的完整分发包仅 **~230MB（`zstd`）**，冷启动 **< 1 秒**。
    - 每个 Google 账号的 CLI 与代码环境是底座内的一个 **Linux 五重 Namespace 硬隔离容器笼子**（`netns` + `mntns` + `utsns` + `pidns` + `ipcns` + `cgroup v2`），`agy` / Node / Python 二进制在物理内存中共享同一份只读内存页：
      - **单账号全功能在线总内存仅 ~0.8 – 1.0 GB**（相比 `Claude-Cage` 的 ~4GB **直降 75%**）；
      - **4 个国家 Google 账号同时在线总内存仅 ~1.9 – 2.6 GB**（比 `Claude-Cage` 单开 1 个账号还省内存，多开综合省 **70%+**）；
@@ -39,10 +39,10 @@
      - 每个账号笼子在宿主机侧拥有专属本地代理网关端口（无任何直连回退代码分支，上游代理断连即物理断网）；
      - 该笼原生浏览器 `WebContentsView` 通过 `session.setProxy()` 强制绑死到该本地代理网关端口；
      - 无头微内核底座零默认 NAT 网卡，该笼 Linux `netns` 内的 `agy` CLI 经唯一虚拟网卡 `tun0` + `hev-socks5-tunnel` + 专属 `vsock` 通道接入**同一个 `CageProxyMultiplexer` 实例**，保证 **Gemini 网页版与 `agy` CLI 100% 共用同一上游代理出口 IP**；
-   - **100% 远端代理 DNS & 禁内置 DoH**：所有 DNS 解析统一经代理隧道走目标国远端 TCP DNS，禁用 Chromium 内置不可控 DoH，斩断本地运营商 EDNS Client Subnet 地理位置泄漏；
+   - **100% 远端代理 DNS、域名透传与禁内置 DoH**：所有 DNS 解析统一经代理隧道走目标国远端 TCP DNS，禁用 Chromium 内置不可控 DoH，斩断本地运营商 EDNS Client Subnet 地理位置泄漏；宿主机 `CageProxyMultiplexer` 采用 4 分片非阻塞 `kqueue` 转发引擎并内置**按笼隔离的 DNS 响应反查域名缓存**，自动将 Guest `tun0` 经 DNS 解析后的 IP 连接还原为 `ATYP=0x03` 域名形式透传上游代理，完整兼容屏蔽纯 IP 直连的商用住宅/ISP 代理；
    - **封堵 QUIC (`UDP:443`)、IPv6 与 WebRTC 非代理 UDP 旁路**：浏览器层强制禁用 QUIC 并锁定 WebRTC `disable_non_proxied_udp`，底座层 `ipv6.disable=1` + 每笼 `nftables` 瞬时阻断非代理 UDP；
    - **彻底隔绝硬件定位信号**：`WebContentsView` 通过 `setPermissionRequestHandler` 全局永久拒绝 `geolocation`（绝不触碰 macOS `CoreLocation` 周边 Wi-Fi BSSID 扫描），无头 Linux VM 物理无无线网卡；
-   - **双端精准对齐的目标国时区与语言锁（CDP + `Mount & UTS Namespace`）**：`WebContentsView` 通过 CDP `Emulation.setTimezoneOverride` 与 `Emulation.setLocaleOverride`（配合 `Accept-Language` 头及隐藏自动化特征）锁死如 `Asia/Kolkata` + `en-IN`；Linux 笼内通过 `mntns` 独立挂载同源 `/etc/localtime`、`LANG` 与持久化随机 `/etc/machine-id`；
+   - **双端精准对齐的目标国时区与语言锁（无常驻 CDP 主世界 Preload + `Mount & UTS Namespace`）**：`WebContentsView` 采用**零常驻 CDP `debugger.attach()` 的全帧主世界 Preload 锁**（彻底规避 Google BotGuard `/v3/signin/rejected`）与路径级 UA 精准分流（`myaccount` / `Gemini` / OAuth v3 全程纯净现代 Chrome UA），锁死如 `Asia/Kolkata` + `en-IN` 与 `Accept-Language`；Linux 笼内通过 `mntns` 独立挂载同源 `/etc/localtime`、`LANG` 与持久化随机 `/etc/machine-id`；
    - **启动前国家一致性熔断（Pre-flight Region Guard）**：若「🇮🇳 印度笼子」误配了英国或美国代理，启动预检直接红灯熔断拦截，绝不放行半个字节脏流量。
 3. **「Gemini 网页版 + Antigravity CLI (`agy`)」同笼 OAuth 一体化工作台**
    - 笼内 `agy` CLI 在 `xterm.js` 终端发起 Google OAuth 登录时，通过 `vsock` + Unix Domain Socket 通知 Electron 自动在**同一笼子的 `WebContentsView` 中弹出新标签页**，直接复用已登录的该国 Google 账号完成授权，并将 OAuth 回调安全桥接回该笼 `netns` 的独立 `127.0.0.1` 端口，全程零跨区风险。
@@ -66,7 +66,7 @@
 | :--- | :--- | :--- |
 | **P1：Google 账号归属地静默漂移（被改区）** | 在宿主机直接登录或普通分流代理下，英国本地 DNS、IPv6/QUIC 旁路、`Europe/London` 系统时钟、`en-GB` 语言头、甚至网页请求系统 Wi-Fi 定位都会持续向 Google 暴露真实位置，几周后账号被强制改区到英国。 | **双端六维锁区护盾**：`persist:cage-<id>` 隔离分区 + 宿主机统一代理网关强制远端 DNS + 禁 IPv6/QUIC/WebRTC/DoH + 永久封禁 Geolocation + CDP 与 Linux `mntns` 同步锁死目标国 IANA 时区（如 `Asia/Kolkata`）与语言（`en-IN`）。 |
 | **P2：网页版与 `agy` CLI 双端出口分裂** | 用指纹浏览器保住了网页走印度 IP，但在 Mac 终端跑 `agy` 却走了英国网络或读到了英国宿主机环境，导致同账号「英印同时在线」触发 Google 风控警告。 | 同账号的 **原生 `WebContentsView`（Gemini 网页版）** 与 **无头微内核 `netns` 笼内的 `agy` CLI** 强制共挂宿主机侧**同一个 `CageProxyMultiplexer` 代理网关实例**，100% 共享同一出口 IP、同一远端 DNS 与同一目标国时区/语言。 |
-| **P3：多开完整 VM 吃爆内存 vs Linux VM 跑浏览器手感妥协** | `Claude-Cage` 每个账号起 4GB Lima VM 导致多开内存爆炸；而把 Chromium 塞进 Linux VM 走 2D Virtio-GPU 软渲染 + `fcitx5` 又无法媲美 macOS 120fps 滚动与原生输入法词库手感。 | **v1.3 双核混合架构**：浏览器上移至宿主机 `WebContentsView` 享受 120fps Metal 加速与 Mac 原生输入法；Linux 底座瘦身为 **~80–120MB 纯无头微内核（常驻仅 ~200MB）** 专司多笼 `netns` CLI 隔离，4 账号同时在线总内存仅 **~1.9 – 2.6GB**。 |
+| **P3：多开完整 VM 吃爆内存 vs Linux VM 跑浏览器手感妥协** | `Claude-Cage` 每个账号起 4GB Lima VM 导致多开内存爆炸；而把 Chromium 塞进 Linux VM 走 2D Virtio-GPU 软渲染 + `fcitx5` 又无法媲美 macOS 120fps 滚动与原生输入法词库手感。 | **v1.3 双核混合架构**：浏览器上移至宿主机 `WebContentsView` 享受 120fps Metal 加速与 Mac 原生输入法；Linux 底座瘦身为 **~230MB（预装 `agy`+开发工具链）纯无头微内核（空载常驻 ~200–230MB）** 专司多笼 `netns` CLI 隔离，4 账号同时在线总内存仅 **~1.9 – 2.6GB**。 |
 | **P4：手滑配错节点或代理掉线瞬间「裸奔」** | 手工切代理时不小心选错英国/美国节点打开了印度号，或者代理软件崩溃回退本地直连，一秒破功。 | **启动前出口国家熔断校验**（国家不符直接红灯拦截）+ **零直连回退网关 Kill Switch**（`CageProxyMultiplexer` 无直连代码路径、底座无默认 NAT 网卡，代理断连立即 100% 断网）。 |
 
 ---
@@ -76,8 +76,9 @@
 ### 5.1 第一版必须有的功能（v1.0 MVP — Must Have）
 
 #### 模块 1：超轻量无头共享微内核底座与多 Google 账号笼子管理
-- **首次引导（Onboarding）与 ~100MB 极简无头 Engine 镜像部署**：
-  - 首次打开提示一键自动下载（或离线导入）极简无头 `linux_arm64` 引擎镜像：底座彻底剥离 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 以及 AI 开发所需的 `agy` CLI、Node.js、Python、Git（`zstd` 压缩包仅 **~80MB – 120MB**，比传统 VM 镜像小 85%+）。
+- **首次引导（Onboarding）与零依赖轻量化无头 Engine 镜像部署**：
+  - 面向零命令行/零虚拟机经验的新手：软件内嵌 Swift `gulugulu-engine-host` 并直接调用 macOS 14+ 原生 `Virtualization.framework`，**无需安装 Docker、Xcode 或任何外部运行环境**。
+  - 首次打开检测到本地尚未部署底座时，弹出新手引导向导一键自动下载（支持断点续传、`SHA-256` 强校验与离线包导入）极简无头 `linux_arm64` 引擎镜像：底座彻底剥离 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 以及预装开箱即用的官方 `agy` CLI、Node.js LTS、Python 3、Git（完整预装工具链 `zstd` 压缩包仅 **~230MB**，比传统多 GB VM 镜像小 90%+）；就绪后衔接创建首个笼子并展示「Google 账号防改区三原则」提示卡。
   - 由常驻守护进程 **`gulugulu-engine-host`**（基于 Swift `GuluguluCore` + `Virtualization.framework`）静默拉起唯一的共享无头微内核底座（冷启动 **< 1 秒**，空载物理内存稳定压在 **~200MB**，配合 Virtio Memory Balloon 实时动态伸缩），通过本地 Unix Domain Socket（JSON-RPC + PTY 流）向 Electron 主进程提供服务。
 - **国家/地区养号模板与秒级新建笼子**：
   - 新建 Cage 时选择**目标锁区国家**（内置 🇮🇳 印度、🇺🇸 美国、🇯🇵 日本、🇸🇬 新加坡、🇹🇷 土耳其、🇹🇼 台湾等模板，自动匹配标准 IANA 时区如 `Asia/Kolkata` 与语言 `en-IN`）。
@@ -102,13 +103,13 @@
   - **防 Google 归属地漂移全套会话锁**：
     - 独立持久化 `session.fromPartition('persist:cage-<id>')`（Cookie、LocalStorage、IndexedDB、Cache、HSTS 与登录态跨笼 100% 物理隔离）；
     - 会话级 `session.setProxy()` 强绑本笼本地网关端口 + 禁用 QUIC 与内置 DoH + 锁定 WebRTC `disable_non_proxied_udp`；
-    - 附加 CDP 会话策略：`Emulation.setTimezoneOverride` 锁死目标国 IANA 时区、`Emulation.setLocaleOverride` 与请求头锁死目标国 `Accept-Language`、`setPermissionRequestHandler` 全局永久拒绝 `geolocation`、隐藏 `navigator.webdriver` 等自动化特征；
+    - **无常驻 CDP 全帧主世界 Preload 时区/语言锁**：通过 `ses.registerPreloadScript({ type: 'frame' })` 在主帧与子帧脚本执行前锁死目标国 IANA 时区（`Intl.DateTimeFormat` + DST 精确 `Date.prototype.*`）与 `navigator.language(s)` + 请求头 `Accept-Language`，彻底避免常驻 `wc.debugger.attach()` 触发 Google BotGuard `/v3/signin/rejected`；结合 `accounts.google.com` 路径级 UA 精准分流确保登录与 OAuth v3 / `myaccount` / `Gemini` 全链路零拦截；`setPermissionRequestHandler` 全局永久拒绝 `geolocation`；
     - 开箱预置 4 个养号核心书签：`Gemini`、`Google AI Studio`、`账号归属地核查 (policies.google.com/terms)`、`IP/DNS 泄漏自检`。
 - **一等公民 B：终端（`xterm.js`）+ 代码编辑器（`Monaco Editor`）+ 项目文件树（面向 Antigravity CLI `agy`）**
   - **内置多标签高性能终端（`xterm.js`）**：经本地 Unix Domain Socket + `vsock` 直连无头底座内对应账号五重 Namespace 笼子的 PTY（支持 WebGL 渲染、`SIGWINCH` 尺寸同步与 `[✦ 启动 agy]` 快捷入口；终端内所见时区、网络、`127.0.0.1`、`HOME` 均严格隔离）。
   - **同笼 OAuth 自动回跳闭环**：笼内 `agy` CLI 发起 Google OAuth 登录 URL 时，由笼内 `$BROWSER` / `xdg-open` 钩子经 `vsock` + Unix Socket 通知 Electron 在**同一个笼子的 `WebContentsView` 中自动弹出新标签页**，直接复用已登录的该国 Google 账号一键确认授权，并将 OAuth 回调安全转发回该笼 `netns` 的 `127.0.0.1` 监听端口。
   - **按笼隔离的 VirtioFS 项目目录挂载**：仅将该笼子显式授权的本地项目文件夹经 VirtioFS 传入底座并 bind-mount 到该笼 `mntns` 的 `/workspace/<project>`（笼子 A 绝看不到授权给笼子 B 的其他项目目录，更看不到宿主机 `~` 或 `~/.ssh`）。
-  - **实时项目文件树与 `Monaco Editor` 代码编辑器**：集成 VS Code 同源 `Monaco Editor`（多文件 Tab、语法高亮、搜索、`Cmd+S` 保存与外部修改自动热重载），由 Electron 主进程监听宿主机授权目录文件事件实时刷新 `agy` 的改码结果。
+  - **实时项目文件树与可开关内置 `Monaco Editor` 代码编辑器**：集成 100% 本地离线打包的 VS Code 同源 `Monaco Editor`（支持一键展开/收起，日常轻量看 `agy` 改码与微调零窗口切换，重度重构随时与外部 VS Code / Antigravity IDE 无缝共用同一宿主机本地目录；提供多文件 Tab、按笼隔离、语法高亮、页内搜索替换、`Cmd+S` 保存、外部修改自动热重载与 SHA-256 未保存冲突保护），由 Electron 主进程通过 macOS 原生 `FSEvents` 监听宿主机授权目录实时刷新。
 - **顶部锁区安全态势栏（Region Lock HUD）与实时状态栏**
   - 实时展示当前笼子的：**锁区绿盾（`🛡️ 🇮🇳 India Locked`）、出口 IP（支持一键打码）、实时代理延迟（ms）、目标国实时时钟与 IANA 时区（`Asia/Kolkata`）、Kill Switch 状态及引擎内存占用**。
 
@@ -159,9 +160,9 @@
 | 层级 | v1.3 定稿技术选型 | 为什么既兼得 120fps 原生体验又极致省内存 |
 | :--- | :--- | :--- |
 | **硬件与系统基线** | **Apple Silicon (`arm64`) + macOS 14.0 Sonoma+** | 原生支持 Metal 120fps GPU 合成、`Virtualization.framework` 16KB 页微内核高速引导与 Virtio 内存气球实时回收。 |
-| **桌面工作台与锁区浏览器** | **Electron + React / TypeScript + 原生 `WebContentsView`**（每笼独立 `session.fromPartition('persist:cage-<id>')` + CDP 时区/语言锁） | 所有账号共享同一套 Electron Browser / GPU 宿主基座，无需在 Linux VM 内重复跑多套图形栈；直接获得 120fps Metal 硬件加速、macOS 原生输入法（系统拼音/微信/搜狗）与原生快捷键手感。 |
-| **常驻虚拟化与网关守护进程** | **Swift 6 `GuluguluCore` (`gulugulu-engine-host`)**（本地 Unix Domain Socket JSON-RPC + PTY 流服务） | 独立持有 `com.apple.security.virtualization` Entitlement，统一编排无头微内核 VM、Virtio Memory Balloon、Keychain 凭证、Pre-flight 国家熔断与 `CageProxyMultiplexer` 代理网关，自身内存开销仅十余 MB。 |
-| **单一共享无头微内核底座** | **单个无头 `VZVirtualMachine`（Debian Trixie `arm64`，Linux 6.12 `arm64-16k` 内核，彻底剥离 Sway/Chromium/fcitx5/字体包，`zstd` 镜像仅 ~80–120MB）** | **全机只交 1 份 Linux 内核内存税（空载常驻 ~200MB）**，冷启动 **< 1 秒**；所有笼子的 `agy` / Node / Python 进程共享同一份内核 Page Cache 与只读代码页，空闲内存通过气球驱动实时归还 macOS。 |
+| **桌面工作台与锁区浏览器** | **Electron + React / TypeScript + 原生 `WebContentsView`**（每笼独立 `session.fromPartition('persist:cage-<id>')` + 无常驻 CDP 全帧主世界时区/语言锁） | 所有账号共享同一套 Electron Browser / GPU 宿主基座，无需在 Linux VM 内重复跑多套图形栈；直接获得 120fps Metal 硬件加速、macOS 原生输入法（系统拼音/微信/搜狗）与原生快捷键手感，同时规避 Google BotGuard 对常驻 CDP 调试器的登录拦截。 |
+| **常驻虚拟化与网关守护进程** | **Swift 6 `GuluguluCore` (`gulugulu-engine-host`)**（本地 Unix Domain Socket JSON-RPC + PTY 流服务） | 独立持有 `com.apple.security.virtualization` Entitlement，统一编排无头微内核 VM、Virtio Memory Balloon、Keychain 凭证、Pre-flight 国家熔断与 4 分片 `kqueue` `CageProxyMultiplexer` 代理网关（含按笼 DNS 反查 `ATYP=0x03` 域名还原），自身内存开销仅十余 MB。 |
+| **单一共享无头微内核底座** | **单个无头 `VZVirtualMachine`（Debian Trixie `arm64`，Linux 6.12 `arm64-16k` 内核，彻底剥离 Sway/Chromium/fcitx5/字体包，预装 `agy`+Node+Python+Git 完整 `zstd` 分发包 ~230MB）** | **全机只交 1 份 Linux 内核内存税（空载常驻 ~200–230MB）**，冷启动 **< 1 秒**；所有笼子的 `agy` / Node / Python 进程共享同一份内核 Page Cache 与只读代码页，空闲内存通过气球驱动实时归还 macOS。 |
 | **多账号 CLI 硬隔离容器层** | **Linux Kernel 五重 Namespaces (`netns` + `mntns` + `utsns` + `pidns` + `ipcns`) + `cgroup v2`**（由底座内轻量守护进程 `gulugulu-engined` 直接编排） | 每个 Google 账号的 CLI 环境拥有独立网络栈、独立 `127.0.0.1`、独立绑定挂载的 `/etc/localtime` 时区与 `/etc/machine-id`、独立 `/home/cage` 与 VirtioFS 子目录挂载；后台闲置笼子 `cgroup.freeze` 一键零 CPU 冻结。 |
 | **Web + CLI 同源零泄漏网关** | **宿主机 `CageProxyMultiplexer`**（对上暴露每笼专属本地代理端口接 `WebContentsView`，对下暴露专属 `vsock` 通道接 Linux `netns` 的 `tun0` + `hev-socks5-tunnel`） | 浏览器与 `agy` CLI 在宿主机网关层 100% 汇入同一上游代理隧道与远端 TCP DNS；网关无直连回退分支、底座零默认 NAT 网卡并锁定 `net.vsock.ns_mode=local`，代理断连即双端物理断网，0 串流、0 泄漏。 |
 | **内置终端、编辑器与 OAuth 桥** | **`xterm.js`**（经 Unix Socket + `vsock` 直连笼内 PTY）+ **`Monaco Editor`**（配合主进程监听宿主机授权目录）+ **同笼 OAuth 路由桥** | 业界最成熟的终端与 VS Code 同源代码编辑体验；笼内 `agy` OAuth 登录自动唤醒同笼 `WebContentsView` 新标签页并安全回传 `127.0.0.1` 授权回调。 |
@@ -171,7 +172,7 @@
 | 内存组成项 / 场景 | Gulugulu Cage (v1.3 双核混合架构) | `Claude-Cage`（Electron + 每账号独立 Lima Debian VM） | 优势对比 |
 | :--- | :--- | :--- | :--- |
 | **宿主工作台共享基座**<br>（Electron 主进程 + React UI + Metal GPU 进程） | **~220 – 280 MB**（全局仅 1 份） | ~250 – 320 MB | 持平，同享 120fps 原生渲染与 Mac 输入法 |
-| **虚拟化底座内存税**<br>（Swift `gulugulu-engine-host` + 无头 Linux 微内核） | **~190 – 220 MB**（全局仅 1 个共享无头底座，镜像 ~80–120MB） | 每个账号独立拉起 1 台完整 Debian 13 VM（单台 ~2.5 – 3.5 GB） | **底座内存税直降 90%+**，且无需重复启动多台 VM |
+| **虚拟化底座内存税**<br>（Swift `gulugulu-engine-host` + 无头 Linux 微内核） | **~200 – 235 MB**（全局仅 1 个共享无头底座，含 `agy`+Node+Python+Git 分发包 ~230MB） | 每个账号独立拉起 1 台完整 Debian 13 VM（单台 ~2.5 – 3.5 GB） | **底座内存税直降 90%+**，且无需重复启动多台 VM |
 | **每新增 1 个活跃账号增量**<br>（独立 `WebContentsView` 分区渲染 Gemini + 笼内 `agy` CLI / `hev-socks5-tunnel`） | **~350 – 520 MB / 账号**<br>（后台冷冻休眠笼子可压至 **< 50 MB**） | **~3.5 – 4.0 GB / 账号** | `agy` 二进制共享内核只读页，无重复 OS 开销 |
 | **单账号全功能在线总内存** | **~0.8 – 1.0 GB** | **~4.0 GB** | **节省 ~75%** |
 | **4 个国家账号同时在线总内存** | **~1.9 – 2.6 GB** | **~12.0 – 16.0 GB** | **节省 75%+（开 4 个号比竞品开 1 个号还小）** |
@@ -182,8 +183,8 @@
 flowchart TB
     subgraph Workbench["macOS Host — Electron 原生工作台 (Apple Silicon Metal 120fps, macOS 14+)"]
         UI["React / TypeScript 工作台外壳 & 顶部锁区 HUD<br/>左侧多笼秒切栏 | 实时文件树 & Monaco Editor | xterm.js 多标签终端"]
-        WCV_IN["🇮🇳 WebContentsView (persist:cage-in)<br/>Mac 原生输入法 | CDP 锁 Asia/Kolkata & en-IN<br/>禁 Geolocation / WebRTC / QUIC / DoH"]
-        WCV_US["🇺🇸 WebContentsView (persist:cage-us)<br/>Mac 原生输入法 | CDP 锁 America/LA & en-US<br/>禁 Geolocation / WebRTC / QUIC / DoH"]
+        WCV_IN["🇮🇳 WebContentsView (persist:cage-in)<br/>Mac 原生输入法 | 主世界 Preload 锁 Asia/Kolkata & en-IN<br/>禁 Geolocation / WebRTC / QUIC / DoH"]
+        WCV_US["🇺🇸 WebContentsView (persist:cage-us)<br/>Mac 原生输入法 | 主世界 Preload 锁 America/LA & en-US<br/>禁 Geolocation / WebRTC / QUIC / DoH"]
     end
 
     subgraph Daemon["macOS Host — Swift 引擎与网关守护进程 (gulugulu-engine-host)"]
@@ -192,7 +193,7 @@ flowchart TB
         ProxyHub["CageProxyMultiplexer (Web + CLI 统一零泄漏代理网关)<br/>每笼专属本地代理端口 + 专属 vsock 通道 | 强制远端 TCP DNS | 物理 Kill Switch"]
     end
 
-    subgraph MicroVM["Single Shared Headless Micro-VM (Linux 6.12 arm64-16k, 镜像 ~100MB, 无默认 NAT, 空载 ~200MB)"]
+    subgraph MicroVM["Single Shared Headless Micro-VM (Linux 6.12 arm64-16k, 预装工具链镜像 ~230MB, 无默认 NAT, 空载 ~230MB)"]
         EngineD["gulugulu-engined (vsock 容器编排 / PTY 分发 / cgroup.freeze / OAuth URL 捕获)"]
 
         subgraph CageIN["🇮🇳 印度 CLI 笼子 (5-NS + cgroup v2)"]
@@ -239,4 +240,4 @@ flowchart TB
 | **1. 跨笼状态串号与侧信道隔离红线（浏览器分区 + Linux 容器双层）** | 多个 Google 账号同时运行在同一个 Electron 实例与同一个共享 Linux 微内核底座中，如何确保 Cookie、缓存、本地端口、进程与代码目录 100% 互不可见？ | 高（架构核心红线） | 1. **浏览器层硬隔离**：每个笼子独占 `session.fromPartition('persist:cage-<id>')`，存储目录、Cookie、IndexedDB、Cache、Service Worker 与代理配置完全隔离；<br>2. **底座层五重 Namespace + `vsock` 锁死**：启用 `CLONE_NEWNET`（独立 `tun0` 与 `127.0.0.1`）、`CLONE_NEWNS`（独立 `/etc/localtime`、`/etc/machine-id` 与按笼 VirtioFS 子目录挂载）、`CLONE_NEWPID`、`CLONE_NEWUTS`、`CLONE_NEWIPC`，并在内核锁定 `net.vsock.ns_mode=local`；<br>3. **同笼 OAuth 定向路由**：OAuth 弹窗与 `127.0.0.1` 回调严格按 `cage_id` 点对点绑定，自动化红线测试验证跨笼零可见。 |
 | **2. 宿主机原生 `WebContentsView` 暴露宿主机真实环境特征风险** | 浏览器上移至 macOS 宿主机后，若页面加载早于代理/CDP 注入，或触发 WebRTC / QUIC / 内置 DoH / 系统定位，可能泄露宿主机英国时区、语言或真实 IP。 | 高（防改区核心红线） | 1. **先锁后开（Gate-before-Navigate）**：在创建任何页面导航前，必须先完成 Pre-flight 出口国校验、`session.setProxy()` 绑定（无 `DIRECT` 回退）以及 CDP `Emulation.setTimezoneOverride` / `setLocaleOverride` 与 `Accept-Language` 拦截注入；<br>2. **全局封死旁路**：Chromium 启动与会话层强制禁用 QUIC 与内置 DoH、锁定 WebRTC `disable_non_proxied_udp`、`setPermissionRequestHandler` 永久拒绝 `geolocation`；<br>3. 纳入 `browserleaks.com`（IP / DNS / JS 时区语言 / WebRTC / Geolocation）自动化回归验收。 |
 | **3. 代理 IP 本身质量与手机端混登导致的改区风险** | 软件能 100% 锁死 Mac 端 Web + CLI 环境，但若用户使用了被 Google 标记的高危万人骑机房 IP，或同时在英国日常手机 App（开着 GPS 定位的 Gmail/YouTube）混登该印度号，仍会被手机信号拖回英国。 | 高 | 1. 启动前预检除了做「出口国家熔断」，同时检测并提示 IP 的 ASN 类型（推荐静态住宅/ISP 代理）；<br>2. 新手引导明确列出「养号防改区三不要」（不要在未隔离手机 App 混登、不要频繁换国家节点、不要用劣质万人骑机房节点）。 |
-| **4. Electron + Swift 守护进程双进程协同与虚拟化权限签名** | `gulugulu-engine-host` 需要 `com.apple.security.virtualization` Entitlement，且需与 Electron 主进程保持可靠生命周期同步；首次启动需下载引擎镜像包。 | 低～中 | 1. `Makefile` 与打包流水线对 `gulugulu-engine-host` 独立附加虚拟化 Entitlements（本地开发一键 Ad-hoc 自签名，正式 `.dmg` 走 Developer ID 签名公证），由 Electron 主进程托管启停与心跳守护；<br>2. 剥离图形栈后无头引擎压缩包仅 **~80–120MB**（几秒即可下完），支持 `SHA-256` 强校验、断点续传与离线手动导入。 |
+| **4. Electron + Swift 守护进程双进程协同与虚拟化权限签名** | `gulugulu-engine-host` 需要 `com.apple.security.virtualization` Entitlement，且需与 Electron 主进程保持可靠生命周期同步；首次启动需下载引擎镜像包。 | 低～中 | 1. `Makefile` 与打包流水线对 `gulugulu-engine-host` 独立附加虚拟化 Entitlements（本地开发一键 Ad-hoc 自签名，正式 `.dmg` 走 Developer ID 签名公证），由 Electron 主进程托管启停与心跳守护；<br>2. 剥离图形栈后预装 `agy`+Node+Python+Git 的无头引擎压缩包仅 **~230MB**（宽带数秒～十余秒下完，零 Docker/Xcode 外部依赖），支持 `SHA-256` 强校验、断点续传与离线手动导入。 |

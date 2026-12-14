@@ -1,6 +1,6 @@
 # Gulugulu Cage 第一版（v1.0）敏捷开发计划
 
-本计划严格对应 [docs/PRD.md](./PRD.md)（v1.3 **「Electron 原生渲染工作台（`WebContentsView`）+ Swift 超轻无头 Linux 微内核底座（`Virtualization.framework` + 多 `netns` 容器）」**双核混合架构），摒弃传统「先画完所有外壳最后调底座」的瀑布流，采用**「先做核心技术拆雷（Spike PoC）→ 实测复盘定稿混合架构 → 再按每做完一刀自己当天就能真正在用（Dogfooding）的 4 个垂直里程碑」**拆解为 **19 个可独立验收的小步骤**。
+本计划严格对应 [docs/PRD.md](./PRD.md)（v1.3 **「Electron 原生渲染工作台（`WebContentsView`）+ Swift 超轻无头 Linux 微内核底座（`Virtualization.framework` + 多 `netns` 容器）」**双核混合架构），摒弃传统「先画完所有外壳最后调底座」的瀑布流，采用**「先做核心技术拆雷（Spike PoC）→ 实测复盘定稿混合架构 → 再按每做完一刀自己当天就能真正在用（Dogfooding）的 4 个垂直里程碑」**拆解为 **20 个可独立验收的小步骤**。
 
 ---
 
@@ -118,20 +118,29 @@
 
 ---
 
-## 里程碑四（v1.0）：新手引导、异常韧性与开源发布打包
+## 里程碑四（v1.0）：零门槛新手引导、异常韧性、全量视觉精修与开源发布打包
 
-> **交付价值**：让任何下载 `.dmg` 的开源用户都能数秒下完 ~100MB 轻量引擎包零门槛开箱即用，并抗住中途断网、Mac 合盖异地唤醒等极端边缘风控场景。
+> **交付价值**：让任何下载 `.dmg` 的纯小白开源用户**零 Docker、零 Xcode、零命令行**即可一键部署 ~230MB 预装 `agy`+Node+Python+Git 的轻量引擎包开箱即用，抗住中途断网与 Mac 合盖异地唤醒等极端边缘风控场景，并在全量前端 UI/UX 精修后正式签名公证发布 `v1.0.0`。
 
-- [ ] **Step 4.1：实现首次打开 Onboarding ~100MB 引擎下载器与「养号防改区提示卡」**
-  - 首次启动检测到本地未部署无头引擎镜像时，弹出引导向导：一键带进度断点续传拉取 **~80–120MB** 极简 `gulugulu-engine` 压缩包（或手动选择离线包导入），严格校验 `manifest.json` 与 `SHA-256`；创建首个笼子时展示简明「Google 账号防改区三原则」提示卡。
-  - **验收标准**：清空本地 Application Support 目录模拟全新用户，从首次启动、几秒内下完 ~100MB 引擎包到成功拉起首个锁区笼子全流程顺畅。
+- [ ] **Step 4.1：实现小白零门槛 Onboarding 引擎下载向导与「养号防改区提示卡」**
+  - 面向无任何开发/虚拟机背景的新手：双击打开 `.app` 自动复用 macOS 系统自带 `Virtualization.framework` 与内嵌 `gulugulu-engine-host`（零 Docker / 零外部依赖）；自动校验硬件与系统基线（Apple Silicon `arm64` + macOS 14+）。
+  - 首次启动检测到本地未部署无头引擎镜像（`vmlinuz` / `initrd.img` / `rootfs.ext4` + `manifest.json` 校验不通过）时，自动进入引导向导：支持一键带实时进度条、速度显示与断点续传（HTTP `Range`）拉取预装 `agy`+开发工具链的 `gulugulu-engine-arm64.tar.zst`（实测 **~230MB**，支持自定义镜像源 URL 与离线 `.tar.zst` / 目录手动导入），严格校验 `manifest.json` 与 `SHA-256` 后原子解压落盘。
+  - 引擎就绪后顺滑衔接「创建你的第一个锁区笼子」引导流，并展示简明易懂的 **「Google 账号防改区三原则」提示卡**（不混登未隔离手机 App、不频繁跨国切换代理、推荐静态住宅/ISP 节点）。
+  - **验收标准**：清空本地 `Application Support` 目录模拟全新小白用户，从首次启动、自动下载/校验解压引擎包到拉起首个锁区笼子全流程零命令行、零报错、断点续传与损坏包 `SHA-256` 拦截全部通过。
 
 - [ ] **Step 4.2：完善运行期代理掉线热重连与 Mac 休眠唤醒（Sleep/Wake）防漏保护**
-  - 后台巡检活跃笼子的上游代理连通性与延迟：一旦节点掉线，顶部 HUD 与状态栏立即变红告警（底层 `CageProxyMultiplexer` 已物理断流零漏包），支持更换或恢复节点后免重启一键热重连。
+  - 后台巡检活跃笼子的上游代理连通性与延迟：一旦节点掉线，顶部 HUD 与状态栏立即变红告警（底层 `CageProxyMultiplexer` 已物理断流零漏包），支持更换或恢复节点后免重启一键热重连（Web + CLI 双端同步恢复）。
   - 监听 macOS 系统休眠与唤醒事件（Electron `powerMonitor` + `gulugulu-engine-host` `NSWorkspace` 通知）：确保 MacBook 合盖休眠再异地开盖唤醒时，先挂起笼子网络请求、同步校准无头 VM 时钟并重新通过 Pre-flight 出口国家校验后，再放行 `WebContentsView` 与笼内 `netns` 流量。
   - **验收标准**：模拟运行中途掐断代理、Mac 休眠唤醒与网络切换，全过程抓包验证 `WebContentsView` 与 `agy` CLI 均 **0 宿主机真实 IP 数据包泄漏**。
 
-- [ ] **Step 4.3：全链路红蓝对抗验收、开源文档与 `.dmg` 签名公证打包**
+- [ ] **Step 4.3：全应用前端 UI / UX 统一视觉精修与交互打磨**
+  - 在 Onboarding、三态工作台、实时文件树、内置可开关 `Monaco Editor`、`xterm.js` 与断网/唤醒告警态全部就位后，集中进行一轮全量 Apple 原生极简视觉精修：
+    - 收敛精简顶部导航栏与状态栏：消除双层顶栏按钮重复与拥挤，将「纯代码省内存挂起 ON/OFF」等低频设置收纳进右上角设置菜单/Popover；
+    - 优化左侧文件树头部排版：修复项目根目录名（如 `Test`）被行内操作图标挤压截断（`T...`）的问题，采用悬停操作与清晰信息层级；
+    - 统一暗色（Obsidian）与亮色（Daylight）双主题的圆角、间距、字体层级、微动效、空状态与报错/冲突提示条质感，确保小屏（13" MacBook）与大屏下均无截断、无重叠、无闪烁。
+  - **验收标准**：全页面暗/亮双主题视觉整洁统一、交互顺滑，`verify-3.1` / `3.2` / `3.3` / `4.1` / `4.2` 全量自动化验收 100% 回归通过。
+
+- [ ] **Step 4.4：全链路红蓝对抗验收、高颜值开源文档与 `.dmg` 签名公证打包**
   - 在非目标国真实宿主机环境（如 `Europe/London` + `en-GB`）下对 4 国并发笼子进行完整防泄漏、跨笼隔离与内存压测（确认 4 笼全功能并发总内存 **≤ 2.8GB**）。
-  - 编写完整开源版 `README.md`（产品实机截图、v1.3 双核混合架构图、Google 锁区防漂移指南、本地源码构建说明），打通 Electron `.app` 与内嵌 `gulugulu-engine-host`（含 `com.apple.security.virtualization` Entitlements）的联合 Developer ID 签名、Apple 公证（Notarization）与 `.dmg` 自动化打包流水线，发布 `v1.0.0` Release。
+  - 编写完整开源版 `README.md`（精修后的高颜值产品实机截图、v1.3 双核混合架构图、Google 锁区防漂移指南、本地源码构建与引擎包发布说明），打通 Electron `.app` 与内嵌 `gulugulu-engine-host`（含 `com.apple.security.virtualization` Entitlements）的联合 Developer ID 签名、Apple 公证（Notarization）与 `.dmg` 自动化打包流水线，发布 `v1.0.0` Release（附 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 资产）。
   - **验收标准**：在一台干净的 Apple Silicon Mac（macOS 14+）上双击安装 `.dmg` 后，无需安装任何开发工具即可开箱完成多国 Google 账号 120fps 锁区养号与 `agy` CLI 隔离开发全流程。
