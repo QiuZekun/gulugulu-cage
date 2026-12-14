@@ -15,8 +15,10 @@ import type {
   WorkspaceFsCreateInput,
   WorkspaceFsDeleteInput,
   WorkspaceFsListDirInput,
+  WorkspaceFsReadFileInput,
   WorkspaceFsRenameInput,
   WorkspaceFsRevealInput,
+  WorkspaceFsWriteFileInput,
   WorkspaceMountInput,
   WorkspaceTreeContextAction,
   WorkspaceTreeContextMenuInput
@@ -44,6 +46,7 @@ import {
   type Step31VerifyPhase
 } from './verifyStep31';
 import { runStep32Verification } from './verifyStep32';
+import { runStep33Verification } from './verifyStep33';
 
 interface CliOptions {
   liveMode: boolean;
@@ -56,6 +59,7 @@ interface CliOptions {
   verifyStep25: boolean;
   verifyStep31: boolean;
   verifyStep32: boolean;
+  verifyStep33: boolean;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
@@ -78,6 +82,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep25 = false;
   let verifyStep31 = false;
   let verifyStep32 = false;
+  let verifyStep33 = false;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
@@ -107,6 +112,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep31 = true;
     } else if (arg === '--verify-step-3.2' || arg === '--verify-step-3.2-electron') {
       verifyStep32 = true;
+    } else if (arg === '--verify-step-3.3' || arg === '--verify-step-3.3-electron') {
+      verifyStep33 = true;
     } else if (arg === '--verify-phase' && i + 1 < argv.length) {
       const p = argv[++i];
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
@@ -153,7 +160,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep24 ||
     verifyStep25 ||
     verifyStep31 ||
-    verifyStep32;
+    verifyStep32 ||
+    verifyStep33;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -195,6 +203,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep25,
     verifyStep31,
     verifyStep32,
+    verifyStep33,
     verifyPhase,
     verifyExpectedLayout,
     verifyOutput,
@@ -218,7 +227,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep24 ||
   cliOptions.verifyStep25 ||
   cliOptions.verifyStep31 ||
-  cliOptions.verifyStep32;
+  cliOptions.verifyStep32 ||
+  cliOptions.verifyStep33;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -414,8 +424,20 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           accelerator: 'CmdOrCtrl+F',
           click: () => {
             if (!win.isDestroyed()) {
+              const mountedWc = manager.getMountedView()?.webContents;
+              const hasLiveMountedWc = Boolean(mountedWc && !mountedWc.isDestroyed());
+              const webViewHadFocus = Boolean(
+                (hasLiveMountedWc && mountedWc!.isFocused()) ||
+                  (hasLiveMountedWc && !manager.isTerminalFocused())
+              );
+              const source: 'webview' | 'workbench' = webViewHadFocus
+                ? 'webview'
+                : 'workbench';
               win.webContents.focus();
-              win.webContents.send('workbench:toggle-find-bar', true);
+              win.webContents.send('workbench:toggle-find-bar', {
+                visible: true,
+                source
+              });
             }
           }
         }
@@ -987,6 +1009,21 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
     }
   );
 
+  // Step 3.3: Safe Host File Read/Write + Binary/Size Guards + SHA-256 Optimistic Concurrency Lock
+  ipcMain.handle(
+    'workspace-fs:read-file',
+    (_event, input: WorkspaceFsReadFileInput) => {
+      return manager.workspaceFileService.readFile(input);
+    }
+  );
+
+  ipcMain.handle(
+    'workspace-fs:write-file',
+    (_event, input: WorkspaceFsWriteFileInput) => {
+      return manager.workspaceFileService.writeFile(input);
+    }
+  );
+
   ipcMain.handle(
     'workspace-fs:context-menu',
     async (
@@ -1250,7 +1287,8 @@ async function bootstrap(): Promise<void> {
           cliOptions.verifyStep24 ||
           cliOptions.verifyStep25 ||
           cliOptions.verifyStep31 ||
-          cliOptions.verifyStep32
+          cliOptions.verifyStep32 ||
+          cliOptions.verifyStep33
         ) {
           throw err;
         }
@@ -1277,6 +1315,34 @@ async function bootstrap(): Promise<void> {
       void shutdownAllAndExit(0);
     }
   });
+
+  const step33ExternalRequests: string[] = [];
+  const step33ConsoleErrors: string[] = [];
+  if (cliOptions.verifyStep33) {
+    const mainWcId = mainWindow.webContents.id;
+    mainWindow.webContents.session.webRequest.onBeforeRequest((details, callback) => {
+      if (details.webContentsId === mainWcId) {
+        const u = details.url;
+        if (
+          !u.startsWith('file://') &&
+          !u.startsWith('blob:') &&
+          !u.startsWith('data:') &&
+          !u.startsWith('devtools://') &&
+          !u.startsWith('chrome-extension://')
+        ) {
+          step33ExternalRequests.push(u);
+        }
+      }
+      callback({});
+    });
+    mainWindow.webContents.on('console-message', (details) => {
+      if (details.level === 'error') {
+        step33ConsoleErrors.push(
+          `${details.sourceId}:${details.lineNumber} ${details.message}`
+        );
+      }
+    });
+  }
 
   await mainWindow.loadFile(rendererHtmlPath);
 
@@ -1498,6 +1564,35 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-3.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep33) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep33Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      preCapturedExternalRequests: step33ExternalRequests,
+      preCapturedConsoleErrors: step33ConsoleErrors,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-3.3] PASS (mode=${report.mode}, lines=${report.largeFileAndShortcuts.renderedLineCount}, workers=${report.largeFileAndShortcuts.spawnedWorkerCount}, extReqs=${report.largeFileAndShortcuts.externalRendererRequestUrls.length}, consoleErrs=${report.largeFileAndShortcuts.rendererConsoleErrors.length}, hotReload=${report.guestCollaboration.cleanHotReloadLatencyMs}ms<500ms, conflictGuard=OK, binaryGuard=OK, crossCageBlocked=OK)`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-3.3] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

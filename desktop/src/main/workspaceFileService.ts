@@ -1,20 +1,29 @@
 import { shell } from 'electron';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  CageId,
-  WorkspaceFsChangedEvent,
-  WorkspaceFsCreateInput,
-  WorkspaceFsDeleteInput,
-  WorkspaceFsDeleteResult,
-  WorkspaceFsEntry,
-  WorkspaceFsListDirInput,
-  WorkspaceFsRenameInput,
-  WorkspaceFsRevealInput,
-  WorkspaceFsRevealResult,
-  WorkspaceMount
+import {
+  MAX_WORKSPACE_READ_FILE_BYTES,
+  WORKSPACE_BINARY_SNIFF_BYTES,
+  type CageId,
+  type WorkspaceFsChangedEvent,
+  type WorkspaceFsCreateInput,
+  type WorkspaceFsDeleteInput,
+  type WorkspaceFsDeleteResult,
+  type WorkspaceFsEntry,
+  type WorkspaceFsListDirInput,
+  type WorkspaceFsReadFileInput,
+  type WorkspaceFsReadFileResult,
+  type WorkspaceFsRenameInput,
+  type WorkspaceFsRevealInput,
+  type WorkspaceFsRevealResult,
+  type WorkspaceFsWriteFileInput,
+  type WorkspaceFsWriteFileResult,
+  type WorkspaceMount
 } from '../shared/types';
 import type { CageProfileStore } from './cageProfileStore';
+
+export const ATOMIC_TEMP_FILE_PREFIX = '.gulugulu-atomic-';
 
 export const DEFAULT_IGNORED_FS_NAMES = new Set<string>([
   '.git',
@@ -96,7 +105,7 @@ export function shouldIgnoreWorkspaceRelativePath(relativePath: string): boolean
   }
   const segments = normalized.split('/');
   for (const seg of segments) {
-    if (DEFAULT_IGNORED_FS_NAMES.has(seg)) {
+    if (DEFAULT_IGNORED_FS_NAMES.has(seg) || seg.startsWith(ATOMIC_TEMP_FILE_PREFIX)) {
       return true;
     }
   }
@@ -826,7 +835,10 @@ export class WorkspaceFileService {
 
     for (const dirent of dirents) {
       const entryName = dirent.name;
-      if (DEFAULT_IGNORED_FS_NAMES.has(entryName)) {
+      if (
+        DEFAULT_IGNORED_FS_NAMES.has(entryName) ||
+        entryName.startsWith(ATOMIC_TEMP_FILE_PREFIX)
+      ) {
         continue;
       }
 
@@ -1151,6 +1163,370 @@ export class WorkspaceFileService {
       ok: true,
       revealedHostPath,
       intercepted: false
+    };
+  }
+
+  // ===========================================================================
+  // Step 3.3: Safe Host File Read/Write + Binary/Size Guards + SHA-256 Lock
+  // ===========================================================================
+
+  private ensureParentDirStrict(
+    mountRootRealPath: string,
+    segments: string[],
+    createMissingDirs: boolean
+  ): { parentRealDir: string; leafName: string; targetLexicalPath: string } {
+    if (!createMissingDirs) {
+      return this.resolveParentDirForNewEntry(mountRootRealPath, segments);
+    }
+
+    if (segments.length === 0) {
+      throw new Error(
+        'Security violation: operation cannot target the authorized workspace mount root'
+      );
+    }
+
+    const leafName = validateSingleEntryName(segments[segments.length - 1]);
+    let currentRealDir = mountRootRealPath;
+
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = validateSingleEntryName(segments[i]);
+      const relSoFar = segments.slice(0, i + 1).join('/');
+      const nextLexical = path.join(currentRealDir, seg);
+      if (!isRealPathInsideRoot(nextLexical, mountRootRealPath)) {
+        throw new Error('Security violation: path escapes authorized workspace root');
+      }
+
+      let lst: fs.Stats | null = null;
+      try {
+        lst = fs.lstatSync(nextLexical);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      if (!lst) {
+        fs.mkdirSync(nextLexical, { mode: 0o755 });
+      } else if (lst.isSymbolicLink()) {
+        this.verifySymlinkStaysInsideRoot(nextLexical, mountRootRealPath, relSoFar);
+      }
+
+      const nextReal = fs.realpathSync(nextLexical);
+      if (!isRealPathInsideRoot(nextReal, mountRootRealPath)) {
+        throw new Error(
+          `Security violation: ancestor '${relSoFar}' escapes authorized workspace root`
+        );
+      }
+      const nextStat = fs.statSync(nextReal);
+      if (!nextStat.isDirectory()) {
+        throw new Error(`Ancestor '${relSoFar}' is not a directory`);
+      }
+      currentRealDir = nextReal;
+    }
+
+    const targetLexicalPath = path.join(currentRealDir, leafName);
+    if (
+      targetLexicalPath === mountRootRealPath ||
+      !isRealPathInsideRoot(targetLexicalPath, mountRootRealPath)
+    ) {
+      throw new Error('Security violation: target path escapes workspace root');
+    }
+
+    return {
+      parentRealDir: currentRealDir,
+      leafName,
+      targetLexicalPath
+    };
+  }
+
+  public readFile(input: WorkspaceFsReadFileInput): WorkspaceFsReadFileResult {
+    const { mountRootRealPath } = this.requireAuthorizedMount(
+      input.cageId,
+      input.mountId,
+      false
+    );
+    const { segments, normalizedRelativePath } = parseSafeRelativeSegments(
+      input.relativePath,
+      { allowEmpty: false }
+    );
+
+    const resolved = this.resolveExistingTargetStrict(mountRootRealPath, segments);
+
+    let targetStat = resolved.targetStat;
+    if (resolved.isSymlink) {
+      try {
+        targetStat = fs.statSync(resolved.realPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          throw new Error(`Target '${normalizedRelativePath}' does not exist`);
+        }
+        throw err;
+      }
+    }
+
+    if (targetStat.isDirectory()) {
+      throw new Error(`'${normalizedRelativePath}' is a directory, not a file`);
+    }
+    if (!targetStat.isFile()) {
+      throw new Error(`'${normalizedRelativePath}' is not a regular file`);
+    }
+
+    const rawMax = Number(input.maxBytes);
+    const maxBytes =
+      Number.isFinite(rawMax) && rawMax > 0
+        ? Math.min(20 * 1024 * 1024, Math.floor(rawMax))
+        : MAX_WORKSPACE_READ_FILE_BYTES;
+
+    const mtimeMs = Math.round(targetStat.mtimeMs);
+    const statSizeBytes = targetStat.size;
+    if (statSizeBytes > maxBytes) {
+      return {
+        content: '',
+        mtimeMs,
+        sizeBytes: statSizeBytes,
+        sha256: '',
+        isBinary: false,
+        tooLarge: true
+      };
+    }
+
+    const buf = fs.readFileSync(resolved.realPath);
+    if (buf.length > maxBytes) {
+      return {
+        content: '',
+        mtimeMs,
+        sizeBytes: buf.length,
+        sha256: '',
+        isBinary: false,
+        tooLarge: true
+      };
+    }
+
+    const sniffLen = Math.min(buf.length, WORKSPACE_BINARY_SNIFF_BYTES);
+    const isBinary = sniffLen > 0 && buf.subarray(0, sniffLen).includes(0x00);
+    if (isBinary) {
+      return {
+        content: '',
+        mtimeMs,
+        sizeBytes: buf.length,
+        sha256: '',
+        isBinary: true,
+        tooLarge: false
+      };
+    }
+
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return {
+      content: buf.toString('utf8'),
+      mtimeMs,
+      sizeBytes: buf.length,
+      sha256,
+      isBinary: false,
+      tooLarge: false
+    };
+  }
+
+  public writeFile(input: WorkspaceFsWriteFileInput): WorkspaceFsWriteFileResult {
+    if (!input || typeof input.content !== 'string') {
+      throw new Error('File content must be a string');
+    }
+    const writeBuf = Buffer.from(input.content, 'utf8');
+    if (writeBuf.length > 25 * 1024 * 1024) {
+      throw new Error('File content exceeds maximum write limit (25 MB)');
+    }
+
+    const { mountRootRealPath } = this.requireAuthorizedMount(
+      input.cageId,
+      input.mountId,
+      true
+    );
+    const { segments, normalizedRelativePath } = parseSafeRelativeSegments(
+      input.relativePath,
+      { allowEmpty: false }
+    );
+
+    const forceWrite = input.force === true;
+    const { targetLexicalPath } = this.ensureParentDirStrict(
+      mountRootRealPath,
+      segments,
+      forceWrite
+    );
+
+    let existingLstat: fs.Stats | null = null;
+    try {
+      existingLstat = fs.lstatSync(targetLexicalPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    let writeTargetPath = targetLexicalPath;
+    let existingTargetStat: fs.Stats | null = null;
+
+    if (existingLstat) {
+      if (existingLstat.isSymbolicLink()) {
+        // Throws a security violation if symlink or broken symlink points outside mountRootRealPath
+        const verifiedReal = this.verifySymlinkStaysInsideRoot(
+          targetLexicalPath,
+          mountRootRealPath,
+          normalizedRelativePath
+        );
+        writeTargetPath = verifiedReal;
+        try {
+          existingTargetStat = fs.statSync(verifiedReal);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw err;
+          }
+          existingTargetStat = null;
+        }
+      } else {
+        const finalReal = fs.realpathSync(targetLexicalPath);
+        if (!isRealPathInsideRoot(finalReal, mountRootRealPath)) {
+          throw new Error(
+            `Security violation: target '${normalizedRelativePath}' escapes authorized workspace root`
+          );
+        }
+        writeTargetPath = finalReal;
+        existingTargetStat = existingLstat;
+      }
+
+      if (existingTargetStat) {
+        if (existingTargetStat.isDirectory()) {
+          throw new Error(`'${normalizedRelativePath}' is a directory, not a file`);
+        }
+        if (!existingTargetStat.isFile()) {
+          throw new Error(`'${normalizedRelativePath}' is not a regular file`);
+        }
+      }
+    }
+
+    // Optimistic Concurrency Lock Check (when force !== true and expectedSha256 is supplied)
+    const expectedSha =
+      typeof input.expectedSha256 === 'string'
+        ? input.expectedSha256.trim().toLowerCase()
+        : '';
+
+    if (!forceWrite && expectedSha.length > 0) {
+      if (!existingTargetStat) {
+        return {
+          ok: false,
+          conflict: true,
+          diskDeleted: true,
+          diskContent: '',
+          diskMtimeMs: 0,
+          diskSizeBytes: 0,
+          diskSha256: '',
+          diskIsBinary: false,
+          diskTooLarge: false
+        };
+      }
+
+      const diskBuf = fs.readFileSync(writeTargetPath);
+      const diskSha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
+      if (diskSha256 !== expectedSha) {
+        const diskTooLarge = diskBuf.length > MAX_WORKSPACE_READ_FILE_BYTES;
+        const sniffLen = Math.min(diskBuf.length, WORKSPACE_BINARY_SNIFF_BYTES);
+        const diskIsBinary =
+          !diskTooLarge && sniffLen > 0 && diskBuf.subarray(0, sniffLen).includes(0x00);
+        const diskContent =
+          !diskTooLarge && !diskIsBinary ? diskBuf.toString('utf8') : '';
+
+        return {
+          ok: false,
+          conflict: true,
+          diskDeleted: false,
+          diskContent,
+          diskMtimeMs: Math.round(existingTargetStat.mtimeMs),
+          diskSizeBytes: diskBuf.length,
+          diskSha256,
+          diskIsBinary,
+          diskTooLarge
+        };
+      }
+    }
+
+    const writeDir = path.dirname(writeTargetPath);
+    if (!isRealPathInsideRoot(writeDir, mountRootRealPath)) {
+      throw new Error('Security violation: write directory escapes authorized workspace root');
+    }
+
+    const preservedMode = existingTargetStat
+      ? existingTargetStat.mode & 0o777 || 0o644
+      : 0o644;
+
+    if (existingTargetStat) {
+      // Permission- & inode-preserving write back for existing files:
+      // Writing in-place + ftruncate + fsync keeps the APFS inode stable so Linux Guest
+      // VirtioFS (`agy`, python, git) observes updated bytes with 0ms FUSE dentry cache lag.
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(writeTargetPath, 'r+');
+        if (writeBuf.length > 0) {
+          fs.writeSync(fd, writeBuf, 0, writeBuf.length, 0);
+        }
+        fs.ftruncateSync(fd, writeBuf.length);
+        fs.fchmodSync(fd, preservedMode);
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close error
+          }
+        }
+        throw err;
+      }
+    } else {
+      // Atomic temp-file + fsync + rename when creating/restoring a non-existent target file
+      const nonce = crypto.randomBytes(6).toString('hex');
+      const tmpPath = path.join(
+        writeDir,
+        `${ATOMIC_TEMP_FILE_PREFIX}${process.pid}-${nonce}.tmp`
+      );
+
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(tmpPath, 'wx', preservedMode);
+        if (writeBuf.length > 0) {
+          fs.writeSync(fd, writeBuf, 0, writeBuf.length, 0);
+        }
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+        fs.chmodSync(tmpPath, preservedMode);
+        fs.renameSync(tmpPath, writeTargetPath);
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close error
+          }
+        }
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp file cleanup error
+        }
+        throw err;
+      }
+    }
+
+    const afterStat = fs.statSync(writeTargetPath);
+    const sha256 = crypto.createHash('sha256').update(writeBuf).digest('hex');
+    this.emitImmediateLocalMutation(input.cageId, input.mountId, [normalizedRelativePath]);
+
+    return {
+      ok: true,
+      conflict: false,
+      mtimeMs: Math.round(afterStat.mtimeMs),
+      sizeBytes: writeBuf.length,
+      sha256
     };
   }
 }

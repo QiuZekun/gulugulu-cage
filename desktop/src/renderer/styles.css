@@ -3196,3 +3196,423 @@ button:disabled {
   background: var(--bg-surface-hover);
   border-color: var(--accent-primary);
 }
+
+/* =============================================================================
+   Step 3.3: Built-in Multi-Tab Monaco Editor Panel (100% Local Offline)
+   ============================================================================= */
+
+.monaco-editor-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-window);
+}
+
+.monaco-tabbar-header {
+  padding: 0 8px 0 6px;
+  gap: 6px;
+}
+
+.monaco-header-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.monaco-tabs-strip {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.monaco-tabs-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.monaco-tab-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  max-width: 220px;
+  padding: 0 5px 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline: none;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+
+.monaco-tab-item:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.monaco-tab-item.active {
+  background: var(--bg-surface-active);
+  border-color: var(--border-active);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+}
+
+.monaco-tab-item.deleted .monaco-tab-filename {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+
+.monaco-tab-lang-badge {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(99, 102, 241, 0.15);
+  color: var(--accent-blue);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.monaco-tab-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.monaco-tab-subpath {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 1;
+}
+
+.monaco-tab-deleted-tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--shield-danger-bg);
+  border: 1px solid var(--shield-danger-border);
+  color: var(--shield-danger-text);
+  font-size: 9px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.monaco-tab-dirty-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-amber);
+  box-shadow: 0 0 5px rgba(245, 158, 11, 0.55);
+  flex-shrink: 0;
+}
+
+.monaco-tab-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.monaco-tab-close-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.monaco-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 22px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.monaco-breadcrumb-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.monaco-breadcrumb-guest {
+  color: var(--accent-blue);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-breadcrumb-sep {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.monaco-breadcrumb-rel {
+  color: var(--text-code);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-breadcrumb-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.monaco-mini-link-btn {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.monaco-mini-link-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.monaco-inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.monaco-inline-banner.warn,
+.monaco-inline-banner.conflict {
+  background: var(--shield-warn-bg);
+  border-bottom-color: var(--shield-warn-border);
+  color: var(--text-primary);
+}
+
+.monaco-inline-banner.deleted {
+  background: var(--shield-danger-bg);
+  border-bottom-color: var(--shield-danger-border);
+  color: var(--text-primary);
+}
+
+.monaco-banner-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.monaco-banner-text code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  color: var(--text-code);
+}
+
+.monaco-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.monaco-banner-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-active);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.monaco-banner-btn:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+}
+
+.monaco-banner-btn.primary {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.monaco-banner-btn.primary:hover:not(:disabled) {
+  background: var(--accent-primary-hover);
+}
+
+.monaco-banner-btn.danger {
+  background: var(--accent-red);
+  border-color: var(--shield-danger-border);
+  color: #ffffff;
+}
+
+.monaco-banner-btn.subtle {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.monaco-stage-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-window);
+}
+
+.monaco-canvas-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: text;
+}
+
+.monaco-canvas-host input,
+.monaco-canvas-host textarea {
+  user-select: text;
+}
+
+.monaco-overlay-stage {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+
+.monaco-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 24px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-topbar);
+  border-top: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.monaco-statusbar-left,
+.monaco-statusbar-right {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.monaco-statusbar-left {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.monaco-statusbar-right {
+  flex-shrink: 0;
+}
+
+.monaco-flash-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.monaco-flash-pill.hot-reload,
+.monaco-flash-pill.saved {
+  background: var(--shield-ok-bg);
+  border: 1px solid var(--shield-ok-border);
+  color: var(--shield-ok-text);
+}
+
+.monaco-dirty-status.dirty {
+  color: var(--shield-warn-text);
+  font-weight: 600;
+}
+
+.monaco-dirty-status.clean {
+  color: var(--text-muted);
+}
+
+.monaco-save-btn {
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.monaco-save-btn.active {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary);
+  color: #ffffff;
+}
+
+.monaco-save-btn:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
