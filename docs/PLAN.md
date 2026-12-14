@@ -128,7 +128,7 @@
   - 引擎就绪后顺滑衔接「创建你的第一个锁区笼子」引导流，并展示简明易懂的 **「Google 账号防改区三原则」提示卡**（不混登未隔离手机 App、不频繁跨国切换代理、推荐静态住宅/ISP 节点）。
   - **验收标准**：清空本地 `Application Support` 目录模拟全新小白用户，从首次启动、自动下载/校验解压引擎包到拉起首个锁区笼子全流程零命令行、零报错、断点续传与损坏包 `SHA-256` 拦截全部通过。
 
-- [ ] **Step 4.2：完善运行期代理掉线热重连与 Mac 休眠唤醒（Sleep/Wake）防漏保护**
+- [x] **Step 4.2：完善运行期代理掉线热重连与 Mac 休眠唤醒（Sleep/Wake）防漏保护**
   - 后台巡检活跃笼子的上游代理连通性与延迟：一旦节点掉线，顶部 HUD 与状态栏立即变红告警（底层 `CageProxyMultiplexer` 已物理断流零漏包），支持更换或恢复节点后免重启一键热重连（Web + CLI 双端同步恢复）。
   - 监听 macOS 系统休眠与唤醒事件（Electron `powerMonitor` + `gulugulu-engine-host` `NSWorkspace` 通知）：确保 MacBook 合盖休眠再异地开盖唤醒时，先挂起笼子网络请求、同步校准无头 VM 时钟并重新通过 Pre-flight 出口国家校验后，再放行 `WebContentsView` 与笼内 `netns` 流量。
   - **验收标准**：模拟运行中途掐断代理、Mac 休眠唤醒与网络切换，全过程抓包验证 `WebContentsView` 与 `agy` CLI 均 **0 宿主机真实 IP 数据包泄漏**。

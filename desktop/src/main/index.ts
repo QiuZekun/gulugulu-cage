@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,9 +8,11 @@ import {
   sanitizeWorkbenchLayoutState,
   type CageContextAction,
   type CageId,
+  type CageReconnectInput,
   type CreateCageProfileInput,
   type CreatePtySessionInput,
   type DraftProxyProbeInput,
+  type EnginePowerEventKind,
   type OnboardingCompleteInput,
   type OnboardingCompleteResult,
   type OnboardingOfflineImportInput,
@@ -59,6 +61,7 @@ import {
 import { runStep32Verification } from './verifyStep32';
 import { runStep33Verification } from './verifyStep33';
 import { runStep41Verification } from './verifyStep41';
+import { runStep42Verification } from './verifyStep42';
 
 interface CliOptions {
   liveMode: boolean;
@@ -73,6 +76,8 @@ interface CliOptions {
   verifyStep32: boolean;
   verifyStep33: boolean;
   verifyStep41: boolean;
+  verifyStep42: boolean;
+  healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
@@ -101,6 +106,8 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep32 = false;
   let verifyStep33 = false;
   let verifyStep41 = false;
+  let verifyStep42 = false;
+  let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
@@ -138,6 +145,18 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep33 = true;
     } else if (arg === '--verify-step-4.1' || arg === '--verify-step-4.1-electron') {
       verifyStep41 = true;
+    } else if (arg === '--verify-step-4.2' || arg === '--verify-step-4.2-electron') {
+      verifyStep42 = true;
+    } else if (arg === '--health-interval-ms' && i + 1 < argv.length) {
+      const parsed = Number(argv[++i]);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        healthCheckIntervalMs = Math.round(parsed);
+      }
+    } else if (arg.startsWith('--health-interval-ms=')) {
+      const parsed = Number(arg.slice('--health-interval-ms='.length));
+      if (Number.isFinite(parsed) && parsed > 0) {
+        healthCheckIntervalMs = Math.round(parsed);
+      }
     } else if (arg === '--simulate-fresh-install') {
       simulateFreshInstall = true;
     } else if (arg === '--force-onboarding') {
@@ -187,6 +206,13 @@ function parseCliOptions(argv: string[]): CliOptions {
     explicitKeychainPath = path.resolve(process.env.GULUGULU_KEYCHAIN_PATH.trim());
   }
 
+  if (!healthCheckIntervalMs && process.env.GULUGULU_HEALTH_INTERVAL_MS?.trim()) {
+    const parsed = Number(process.env.GULUGULU_HEALTH_INTERVAL_MS.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      healthCheckIntervalMs = Math.round(parsed);
+    }
+  }
+
   const isVerifyMode =
     verifyStep13 ||
     verifyStep14 ||
@@ -198,7 +224,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep31 ||
     verifyStep32 ||
     verifyStep33 ||
-    verifyStep41;
+    verifyStep41 ||
+    verifyStep42;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -242,6 +269,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep32,
     verifyStep33,
     verifyStep41,
+    verifyStep42,
+    healthCheckIntervalMs,
     verifyPhase,
     verifyExpectedLayout,
     verifyOutput,
@@ -271,7 +300,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep31 ||
   cliOptions.verifyStep32 ||
   cliOptions.verifyStep33 ||
-  cliOptions.verifyStep41;
+  cliOptions.verifyStep41 ||
+  cliOptions.verifyStep42;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -321,8 +351,13 @@ if (targetUserDataPath) {
 app.commandLine.appendSwitch('disable-quic');
 // 2. Lock WebRTC non-proxied UDP so STUN/ICE never probes host NIC / Wi-Fi local IPs.
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
-// 3. Disable Chromium built-in AsyncDns & DnsOverHttps so 100% of DNS goes via remote SOCKS5 proxy.
-app.commandLine.appendSwitch('disable-features', 'AsyncDns,DnsOverHttps');
+// 3. Disable Chromium built-in AsyncDns, DnsOverHttps & Cast/DIAL LAN MediaRouter mDNS discovery
+//    so 100% of DNS goes via remote SOCKS5 proxy and Chromium never scans local Wi-Fi LAN devices.
+app.commandLine.appendSwitch(
+  'disable-features',
+  'AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider'
+);
+app.commandLine.appendSwitch('disable-background-networking');
 // 4. Hide Blink AutomationControlled flag so accounts.google.com & gemini.google.com allow normal sign-in.
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 // 5. Set global default User-Agent before whenReady to clean standard modern Chrome
@@ -845,6 +880,7 @@ async function ensureEngineRuntimeStarted(
       profileStore,
       liveMode: cliOptions.liveMode,
       verifyMode: isVerifyMode,
+      healthCheckIntervalMs: cliOptions.healthCheckIntervalMs,
       initialOnboardingOverlayOpen: Boolean(options?.onboardingOverlayActive),
       getOnboardingSnapshot: () => onboardingService!.getStateSnapshot(),
       onStateChanged: (snapshot) => {
@@ -894,7 +930,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep31 ||
             cliOptions.verifyStep32 ||
             cliOptions.verifyStep33 ||
-            cliOptions.verifyStep41
+            cliOptions.verifyStep41 ||
+            cliOptions.verifyStep42
           ) {
             throw err;
           }
@@ -1160,7 +1197,9 @@ function registerIpcHandlers(): void {
                 }
               },
           {
-            label: cage.killSwitchEngaged ? '恢复笼子联网（关闭 Kill Switch）' : '物理断流（开启 Kill Switch）',
+            label: cage.manualKillSwitchEngaged
+              ? '恢复笼子联网（关闭手动 Kill Switch）'
+              : '物理断流（开启手动 Kill Switch）',
             enabled: canToggleKill,
             click: () => {
               chosen = 'toggle-kill-switch';
@@ -1786,6 +1825,44 @@ function registerIpcHandlers(): void {
       };
     }
   );
+
+  // ===========================================================================
+  // Step 4.2: Runtime Proxy Health Monitor, Zero-Restart Hot-Reconnect & Sleep/Wake
+  // ===========================================================================
+  ipcMain.handle('cage:reconnect', async (_event, input: CageReconnectInput) => {
+    return requireBrowserManager().reconnectCage(input);
+  });
+
+  ipcMain.handle('cage:check-health-now', async (_event, payload?: { cageId?: CageId }) => {
+    return requireBrowserManager().checkCageHealthNow(payload?.cageId);
+  });
+
+  ipcMain.handle(
+    'cage:set-health-interval',
+    (_event, payload: { intervalMs: number }) => {
+      const manager = requireBrowserManager();
+      const intervalMs = manager.setHealthMonitorIntervalMs(Number(payload?.intervalMs));
+      return {
+        intervalMs,
+        state: manager.getSnapshot()
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'power:simulate-event',
+    async (_event, payload: { event: EnginePowerEventKind }) => {
+      const manager = requireBrowserManager();
+      const raw = String(payload?.event ?? 'resume')
+        .trim()
+        .toLowerCase()
+        .replace(/-/g, '_');
+      const normalized: EnginePowerEventKind =
+        raw === 'suspend' || raw === 'network_change' ? raw : 'resume';
+      await manager.handlePowerEvent(normalized, { source: 'ipc-simulate' });
+      return manager.getSnapshot();
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -1881,6 +1958,22 @@ async function bootstrap(): Promise<void> {
 
   registerIpcHandlers();
   buildOnboardingMacMenu(mainWindow);
+
+  // Step 4.2: Native Electron `powerMonitor` Sleep/Wake bidirectional coordination
+  powerMonitor.on('suspend', () => {
+    if (browserManager && !shuttingDown) {
+      void browserManager
+        .handlePowerEvent('suspend', { source: 'electron-powerMonitor' })
+        .catch(() => {});
+    }
+  });
+  powerMonitor.on('resume', () => {
+    if (browserManager && !shuttingDown) {
+      void browserManager
+        .handlePowerEvent('resume', { source: 'electron-powerMonitor' })
+        .catch(() => {});
+    }
+  });
 
   // Only start gulugulu-engine-host on boot if a verified engine directory already exists!
   // In fresh beginner first-launch mode (or --simulate-fresh-install with clean userData),
@@ -2202,6 +2295,37 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error(`[verify-step-4.1] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep42) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep42Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      const s1 = report.scenario1ProxyDropAndHotReconnect;
+      const s2 = report.scenario2SleepWakeClockAndRegionDrift;
+      const s3 = report.scenario3ZeroLeakSocketAudit;
+      console.log(
+        `[verify-step-4.2] PASS (mode=${report.mode}, dropDetect=${s1.autoDetectedDropElapsedMs}ms, hotReconnect=${s1.hotReconnectElapsedMs}ms, suspendCut=${s2.suspendCutElapsedMs}ms, clockSync=${s2.clockSyncSnapshot?.elapsedMs ?? 0}ms [drift=${s2.clockSyncSnapshot?.driftMs ?? 0}ms], wakeResume=${s2.wake2aResumeElapsedMs}ms, manualKsPreserved=${s2.cageBManualKillSwitchStrictlyPreserved}, vzSockets=${s3.totalHypervisorPublicSockets}, hostEscapes=${s3.totalHostEscapeSockets})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-4.2] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

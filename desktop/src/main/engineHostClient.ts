@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type {
+  EnginePowerEventKind,
+  GuestClockSyncSnapshot,
   HostMemoryFootprintSnapshot,
+  KillSwitchLockReason,
   PreflightFailureCode,
   PreflightResult
 } from '../shared/types';
@@ -103,15 +106,69 @@ export interface CageGatewayEndpointInfo {
   remote_dns_port: number;
   upstream_proxy: string;
   kill_switch_engaged: boolean;
+  manual_kill_switch_engaged?: boolean;
+  kill_switch_reasons?: KillSwitchLockReason[];
 }
 
 export interface CageKillSwitchResult {
   cage_id: string;
   kill_switch_engaged: boolean;
+  manual_kill_switch_engaged?: boolean;
+  kill_switch_reasons?: KillSwitchLockReason[];
   severed_local_sessions: number;
   severed_vsock_sessions: number;
   sever_elapsed_ms: number;
   metrics?: Record<string, unknown>;
+}
+
+export interface ReconnectGatewayRpcParams {
+  cage_id: string;
+  expected_country: string;
+  upstream_proxy: string;
+  timeout_ms?: number;
+  probe_url?: string;
+  keep_sleep_guard_on_unreachable?: boolean;
+}
+
+export interface ReconnectGatewayRpcResult {
+  ok: boolean;
+  reconnected: boolean;
+  cage_id: string;
+  protective_lock_reason: KillSwitchLockReason | null;
+  manual_kill_switch_preserved: boolean;
+  preflight: PreflightResult;
+  gateway: CageGatewayEndpointInfo | null;
+  elapsed_ms: number;
+}
+
+export interface RawClockSyncRpcPayload {
+  ok?: boolean;
+  synced?: boolean;
+  elapsed_ms?: number;
+  vsock_rtt_ms?: number | null;
+  drift_ms?: number;
+  abs_drift_ms?: number;
+  unix_seconds?: number;
+  unix_nanos?: number;
+  before_unix_seconds?: number;
+  before_unix_nanos?: number;
+  utc_iso?: string | null;
+  error?: string | null;
+}
+
+export interface EnginePowerStateNotification {
+  ok?: boolean;
+  seq: number;
+  event: EnginePowerEventKind;
+  source: string;
+  suspended: boolean;
+  vm_running: boolean;
+  locked_cages: string[];
+  severed_local_sessions: number;
+  severed_vsock_sessions: number;
+  requires_preflight_revalidation: boolean;
+  clock_sync: GuestClockSyncSnapshot | null;
+  timestamp: string;
 }
 
 export interface StartCageContainerRpcParams {
@@ -360,6 +417,7 @@ export class EngineHostClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly openUrlListeners = new Set<(event: CageOpenUrlNotification) => void>();
+  private readonly powerStateListeners = new Set<(event: EnginePowerStateNotification) => void>();
   private ioPumpInterval: NodeJS.Timeout | null = null;
   private stopping = false;
   public daemonPid: number | null = null;
@@ -590,6 +648,15 @@ export class EngineHostClient {
             }
           }
         }
+      } else if (parsed.method === 'engine.power_state' && parsed.params) {
+        const evt = EngineHostClient.normalizePowerStatePayload(parsed.params);
+        for (const listener of [...this.powerStateListeners]) {
+          try {
+            listener(evt);
+          } catch {
+            // Isolate listener errors
+          }
+        }
       }
       return;
     }
@@ -763,13 +830,7 @@ export class EngineHostClient {
     };
   }
 
-  public async preflightProbe(params: PreflightProbeRpcParams): Promise<PreflightResult> {
-    const timeoutMs = (params.timeout_ms ?? 7000) + 8000;
-    const raw = await this.call<RawPreflightProbeRpcResponse>(
-      'cage.preflight_probe',
-      params as unknown as Record<string, unknown>,
-      timeoutMs
-    );
+  private static normalizePreflightResponse(raw: RawPreflightProbeRpcResponse): PreflightResult {
     return {
       cageId: raw.cage_id,
       ok: Boolean(raw.ok),
@@ -791,6 +852,69 @@ export class EngineHostClient {
     };
   }
 
+  public static normalizeClockSyncPayload(
+    raw: RawClockSyncRpcPayload | null | undefined
+  ): GuestClockSyncSnapshot | null {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const driftMs = Number(raw.drift_ms ?? 0);
+    const absDriftMs =
+      typeof raw.abs_drift_ms === 'number' ? raw.abs_drift_ms : Math.abs(driftMs);
+    return {
+      ok: Boolean(raw.ok),
+      synced: raw.synced !== undefined ? Boolean(raw.synced) : Boolean(raw.ok),
+      elapsedMs: Number(Number(raw.elapsed_ms ?? 0).toFixed(3)),
+      vsockRttMs: typeof raw.vsock_rtt_ms === 'number' ? Number(raw.vsock_rtt_ms.toFixed(3)) : null,
+      driftMs: Number(driftMs.toFixed(3)),
+      absDriftMs: Number(absDriftMs.toFixed(3)),
+      unixSeconds: Number(raw.unix_seconds ?? 0),
+      unixNanos: Number(raw.unix_nanos ?? 0),
+      utcIso: typeof raw.utc_iso === 'string' ? raw.utc_iso : null,
+      error: typeof raw.error === 'string' && raw.error.length > 0 ? raw.error : null
+    };
+  }
+
+  private static normalizePowerStatePayload(
+    raw: Record<string, unknown>
+  ): EnginePowerStateNotification {
+    const rawEvent = String(raw.event ?? 'resume')
+      .trim()
+      .toLowerCase()
+      .replace(/-/g, '_');
+    const event: EnginePowerEventKind =
+      rawEvent === 'suspend' || rawEvent === 'network_change' ? rawEvent : 'resume';
+    return {
+      ok: raw.ok !== undefined ? Boolean(raw.ok) : true,
+      seq: typeof raw.seq === 'number' ? raw.seq : 0,
+      event,
+      source: typeof raw.source === 'string' ? raw.source : 'rpc',
+      suspended: Boolean(raw.suspended),
+      vm_running: Boolean(raw.vm_running),
+      locked_cages: Array.isArray(raw.locked_cages)
+        ? raw.locked_cages.map((x) => String(x))
+        : [],
+      severed_local_sessions: Number(raw.severed_local_sessions ?? 0),
+      severed_vsock_sessions: Number(raw.severed_vsock_sessions ?? 0),
+      requires_preflight_revalidation: Boolean(raw.requires_preflight_revalidation),
+      clock_sync: EngineHostClient.normalizeClockSyncPayload(
+        raw.clock_sync as RawClockSyncRpcPayload | null | undefined
+      ),
+      timestamp:
+        typeof raw.timestamp === 'string' ? raw.timestamp : new Date().toISOString()
+    };
+  }
+
+  public async preflightProbe(params: PreflightProbeRpcParams): Promise<PreflightResult> {
+    const timeoutMs = (params.timeout_ms ?? 7000) + 8000;
+    const raw = await this.call<RawPreflightProbeRpcResponse>(
+      'cage.preflight_probe',
+      params as unknown as Record<string, unknown>,
+      timeoutMs
+    );
+    return EngineHostClient.normalizePreflightResponse(raw);
+  }
+
   public async bindGateway(params: BindGatewayParams): Promise<CageGatewayEndpointInfo> {
     return this.call<CageGatewayEndpointInfo>(
       'cage.bind_gateway',
@@ -802,10 +926,124 @@ export class EngineHostClient {
     return this.call('cage.unbind_gateway', { cage_id: cageId });
   }
 
-  public async setKillSwitch(cageId: string, engaged: boolean): Promise<CageKillSwitchResult> {
+  public async setKillSwitch(
+    cageId: string,
+    engaged: boolean,
+    options?: {
+      reason?: KillSwitchLockReason;
+      clearProtectiveLocks?: boolean;
+    }
+  ): Promise<CageKillSwitchResult> {
     return this.call<CageKillSwitchResult>('cage.set_kill_switch', {
       cage_id: cageId,
-      engaged
+      engaged,
+      ...(options?.reason ? { reason: options.reason } : {}),
+      ...(options?.clearProtectiveLocks !== undefined
+        ? { clear_protective_locks: Boolean(options.clearProtectiveLocks) }
+        : {})
+    });
+  }
+
+  public async reconnectGateway(
+    params: ReconnectGatewayRpcParams
+  ): Promise<ReconnectGatewayRpcResult> {
+    const timeoutMs = (params.timeout_ms ?? 7000) + 8000;
+    const raw = await this.call<{
+      ok: boolean;
+      reconnected: boolean;
+      cage_id: string;
+      protective_lock_reason?: KillSwitchLockReason | null;
+      manual_kill_switch_preserved?: boolean;
+      preflight: RawPreflightProbeRpcResponse;
+      gateway?: CageGatewayEndpointInfo | null;
+      elapsed_ms?: number;
+    }>('cage.reconnect_gateway', params as unknown as Record<string, unknown>, timeoutMs);
+
+    return {
+      ok: Boolean(raw.ok),
+      reconnected: Boolean(raw.reconnected),
+      cage_id: raw.cage_id,
+      protective_lock_reason: raw.protective_lock_reason ?? null,
+      manual_kill_switch_preserved: Boolean(raw.manual_kill_switch_preserved),
+      preflight: EngineHostClient.normalizePreflightResponse(raw.preflight),
+      gateway: raw.gateway ?? null,
+      elapsed_ms: Number(raw.elapsed_ms ?? 0)
+    };
+  }
+
+  public async powerEvent(
+    event: EnginePowerEventKind
+  ): Promise<EnginePowerStateNotification> {
+    const raw = await this.call<Record<string, unknown>>(
+      'engine.power_event',
+      { event },
+      15000
+    );
+    return EngineHostClient.normalizePowerStatePayload(raw);
+  }
+
+  public async syncGuestClock(params?: {
+    unix_seconds?: number;
+    unix_nanos?: number;
+  }): Promise<GuestClockSyncSnapshot> {
+    const raw = await this.call<RawClockSyncRpcPayload>(
+      'engine.sync_clock',
+      (params ?? {}) as Record<string, unknown>,
+      10000
+    );
+    return (
+      EngineHostClient.normalizeClockSyncPayload(raw) ?? {
+        ok: false,
+        synced: false,
+        elapsedMs: 0,
+        driftMs: 0,
+        absDriftMs: 0,
+        unixSeconds: 0,
+        unixNanos: 0,
+        utcIso: null,
+        error: 'empty_clock_sync_response'
+      }
+    );
+  }
+
+  public onPowerState(
+    listener: (event: EnginePowerStateNotification) => void
+  ): () => void {
+    this.powerStateListeners.add(listener);
+    return () => {
+      this.powerStateListeners.delete(listener);
+    };
+  }
+
+  public async spawnDynamicMockProxy(params: {
+    region: string;
+    port?: number;
+    ip?: string;
+  }): Promise<{
+    ok: boolean;
+    id: string;
+    region: string;
+    host: string;
+    port: number;
+    proxy_url: string;
+    exit_ip: string;
+  }> {
+    return this.call('mock_proxy.control', {
+      action: 'spawn',
+      region: params.region,
+      ...(params.port !== undefined ? { port: params.port } : {}),
+      ...(params.ip ? { ip: params.ip } : {})
+    });
+  }
+
+  public async stopDynamicMockProxy(id: string): Promise<{
+    ok: boolean;
+    id: string;
+    stopped: boolean;
+  }> {
+    return this.call('mock_proxy.control', {
+      action: 'stop',
+      id
     });
   }
 

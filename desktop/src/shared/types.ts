@@ -676,6 +676,86 @@ export type PreflightFailureCode =
   | 'INVALID_PROXY_CONFIG'
   | 'PROBE_FAILED';
 
+export type KillSwitchLockReason =
+  | 'manual'
+  | 'proxy_dropped'
+  | 'region_drift'
+  | 'sleep_guard';
+
+export type CageNetworkHealthState =
+  | 'healthy'
+  | 'proxy_dropped'
+  | 'region_drift'
+  | 'sleep_guard_revalidating'
+  | 'sleep_guard_blocked';
+
+export type EnginePowerEventKind = 'suspend' | 'resume' | 'network_change';
+
+export interface GuestClockSyncSnapshot {
+  ok: boolean;
+  synced: boolean;
+  elapsedMs: number;
+  vsockRttMs?: number | null;
+  driftMs: number;
+  absDriftMs: number;
+  unixSeconds: number;
+  unixNanos: number;
+  utcIso: string | null;
+  error: string | null;
+}
+
+export interface PowerStateSnapshot {
+  seq: number;
+  suspended: boolean;
+  revalidating: boolean;
+  lastEvent: EnginePowerEventKind | null;
+  lastEventSource: string | null;
+  lastEventAt: string | null;
+  lastClockSync: GuestClockSyncSnapshot | null;
+}
+
+export interface CageHealthSnapshot {
+  state: CageNetworkHealthState;
+  consecutiveFailures: number;
+  lastHealthyAt: string | null;
+  lastCheckedAt: string | null;
+  lastErrorReason: string | null;
+  lastErrorCode: PreflightFailureCode | null;
+  reconnecting: boolean;
+}
+
+export interface CageReconnectInput {
+  cageId: CageId;
+  proxy?: ProxyConfigInput;
+  reloadActiveTab?: boolean;
+  timeoutMs?: number;
+}
+
+export interface CageReconnectResult {
+  ok: boolean;
+  reconnected: boolean;
+  cageId: CageId;
+  protectiveLockReason: KillSwitchLockReason | null;
+  manualKillSwitchPreserved: boolean;
+  preflight: PreflightResult;
+  elapsedMs: number;
+  state: WorkbenchStateSnapshot;
+}
+
+export interface CageSingleHealthCheckResult {
+  cageId: CageId;
+  checked: boolean;
+  skippedReason?: string;
+  healthState: CageNetworkHealthState;
+  consecutiveFailures: number;
+  preflight: PreflightResult | null;
+}
+
+export interface CageCheckHealthResult {
+  results: CageSingleHealthCheckResult[];
+  state: WorkbenchStateSnapshot;
+}
+
 export interface PreflightResult {
   cageId: CageId;
   ok: boolean;
@@ -731,6 +811,9 @@ export interface CageStateSnapshot {
   upstreamScheme: string;
   upstreamEndpoint: string;
   killSwitchEngaged: boolean;
+  manualKillSwitchEngaged: boolean;
+  killSwitchReasons: KillSwitchLockReason[];
+  networkHealth: CageHealthSnapshot;
   sessionLocked: boolean;
   hibernated: boolean;
   hibernatedTabCount: number;
@@ -783,6 +866,8 @@ export interface WorkbenchStateSnapshot {
   webViewMounted: boolean;
   engineRuntime: EngineRuntimeStatus;
   memoryFootprint: HostMemoryFootprintSnapshot | null;
+  powerState?: PowerStateSnapshot;
+  healthMonitorIntervalMs?: number;
   onboarding?: OnboardingStateSnapshot;
   cages: Record<CageId, CageStateSnapshot>;
 }
@@ -910,4 +995,12 @@ export interface GuluguluWorkbenchAPI {
   onboardingComplete: (input: OnboardingCompleteInput) => Promise<OnboardingCompleteResult>;
   onOnboardingProgress: (callback: (progress: OnboardingProgressPayload) => void) => () => void;
   onOnboardingOpenGuide: (callback: () => void) => () => void;
+
+  // Step 4.2: Runtime Proxy Health Monitor, Zero-Restart Hot-Reconnect & Sleep/Wake Shield IPCs
+  reconnectCage: (input: CageReconnectInput) => Promise<CageReconnectResult>;
+  checkHealthNow: (cageId?: CageId) => Promise<CageCheckHealthResult>;
+  setHealthCheckInterval: (
+    intervalMs: number
+  ) => Promise<{ intervalMs: number; state: WorkbenchStateSnapshot }>;
+  simulatePowerEvent: (event: EnginePowerEventKind) => Promise<WorkbenchStateSnapshot>;
 }

@@ -18,17 +18,27 @@ import {
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
   sanitizeWorkbenchLayoutState,
+  type CageCheckHealthResult,
+  type CageHealthSnapshot,
   type CageId,
+  type CageNetworkHealthState,
   type CageProfileDTO,
+  type CageReconnectInput,
+  type CageReconnectResult,
   type CageRegionPreset,
+  type CageSingleHealthCheckResult,
   type CageStateSnapshot,
   type CreateCageProfileInput,
   type DraftProxyProbeInput,
+  type EnginePowerEventKind,
   type EngineRuntimeStatus,
   type FindInPageState,
   type GateAuditRecord,
   type HostMemoryFootprintSnapshot,
+  type KillSwitchLockReason,
   type OnboardingStateSnapshot,
+  type PowerStateSnapshot,
+  type PreflightFailureCode,
   type PreflightResult,
   type PreflightStatus,
   type TabSnapshot,
@@ -41,6 +51,11 @@ import {
   type WorkspaceMount,
   type WorkspaceMountInput
 } from '../shared/types';
+import {
+  CageHealthMonitor,
+  DEFAULT_CAGE_HEALTH_INTERVAL_MS,
+  type HealthMonitorCageTarget
+} from './cageHealthMonitor';
 import {
   buildLanguageListFromPreset,
   extractOAuthLoopbackCallbackPort,
@@ -58,8 +73,10 @@ import {
   HEADLESS_IDLE_BALLOON_TARGET_MB,
   type CageContainerStatusInfo,
   type CageGatewayEndpointInfo,
+  type CageKillSwitchResult,
   type CageOpenUrlNotification,
   type EngineHostClient,
+  type EnginePowerStateNotification,
   type EnsureCagePtyReadyRpcResult
 } from './engineHostClient';
 import { WorkspaceFileService } from './workspaceFileService';
@@ -88,6 +105,9 @@ export interface ManagedCage {
   gateway: CageGatewayEndpointInfo | null;
   proxyRules: string;
   killSwitchEngaged: boolean;
+  manualKillSwitchEngaged: boolean;
+  killSwitchReasons: KillSwitchLockReason[];
+  networkHealth: CageHealthSnapshot;
   sessionLocked: boolean;
   hibernated: boolean;
   hibernatedTabUrls: string[];
@@ -104,6 +124,7 @@ export interface ManagedCage {
   sessionProxySetAtMs: number;
   geolocationDeniedHandlerAtMs: number;
   activationPromise: Promise<PreflightResult> | null;
+  reconnectPromise: Promise<CageReconnectResult> | null;
   tabs: ManagedTab[];
   activeTabId: string;
   lastObservedAcceptLanguage: string | null;
@@ -118,6 +139,7 @@ export interface CageBrowserManagerOptions {
   profileStore: CageProfileStore;
   liveMode: boolean;
   verifyMode?: boolean;
+  healthCheckIntervalMs?: number;
   initialOnboardingOverlayOpen?: boolean;
   getOnboardingSnapshot?: () => OnboardingStateSnapshot;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
@@ -159,6 +181,8 @@ export class CageBrowserManager {
   private readonly preloadBaseDir: string;
   private readonly layoutStoreFilePath: string;
   private readonly unsubscribeOpenUrl: () => void;
+  private readonly unsubscribePowerState: () => void;
+  public readonly healthMonitor: CageHealthMonitor;
 
   private readonly cages = new Map<CageId, ManagedCage>();
   private cageOrder: CageId[] = [];
@@ -171,6 +195,19 @@ export class CageBrowserManager {
   private nextTabSeq = 1;
   private themeMode: ThemeMode = 'dark';
   private layoutState: WorkbenchLayoutState;
+
+  private powerCycleEpoch = 0;
+  private lastResumeStartedAtMs = 0;
+  private activeWakeRevalidationPromise: Promise<void> | null = null;
+  private powerState: PowerStateSnapshot = {
+    seq: 0,
+    suspended: false,
+    revalidating: false,
+    lastEvent: null,
+    lastEventSource: null,
+    lastEventAt: null,
+    lastClockSync: null
+  };
 
   private viewportBounds: ViewportBounds = {
     x: 240,
@@ -222,6 +259,55 @@ export class CageBrowserManager {
     this.unsubscribeOpenUrl = this.engineClient.onCageOpenUrl((evt) => {
       void this.handleGuestOpenUrl(evt);
     });
+    this.unsubscribePowerState = this.engineClient.onPowerState((evt) => {
+      void this.handleDaemonPowerStateNotification(evt);
+    });
+
+    this.healthMonitor = new CageHealthMonitor({
+      initialIntervalMs: options.healthCheckIntervalMs ?? DEFAULT_CAGE_HEALTH_INTERVAL_MS,
+      isPaused: () =>
+        this.onboardingOverlayOpen || this.powerState.suspended || this.powerState.revalidating,
+      getEligibleCages: () => this.getHealthEligibleCages(),
+      getTargetForCage: (cageId) => this.getHealthTargetForCage(cageId),
+      probeCage: async (target, timeoutMs) => {
+        const upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(target.cageId);
+        return this.engineClient.preflightProbe({
+          cage_id: target.cageId,
+          expected_country: target.expectedCountry,
+          upstream_proxy: upstreamProxy,
+          timeout_ms: timeoutMs,
+          enforce_kill_switch: false
+        });
+      },
+      onCageHealthy: (cageId, preflight) => {
+        const cage = this.cages.get(cageId);
+        if (!cage || cage.networkHealth.state !== 'healthy') {
+          return;
+        }
+        cage.lastPreflight = preflight;
+        cage.networkHealth = {
+          ...cage.networkHealth,
+          consecutiveFailures: 0,
+          lastHealthyAt: preflight.checkedAt,
+          lastCheckedAt: preflight.checkedAt,
+          lastErrorReason: null,
+          lastErrorCode: null
+        };
+        this.emitState();
+      },
+      onCageTripped: async (cageId, trippedState, preflight, consecutiveFailures) => {
+        const cage = this.cages.get(cageId);
+        if (!cage) {
+          return;
+        }
+        await this.tripRuntimeProtectiveLock(
+          cage,
+          trippedState,
+          preflight,
+          consecutiveFailures
+        );
+      }
+    });
 
     this.ptyManager = new CagePtyManager({
       mainWindow: this.mainWindow,
@@ -259,6 +345,7 @@ export class CageBrowserManager {
     });
 
     this.startMemoryPolling();
+    this.healthMonitor.start();
   }
 
   public syncNewProfilesFromStore(): void {
@@ -405,6 +492,17 @@ export class CageBrowserManager {
       gateway: null,
       proxyRules: '',
       killSwitchEngaged: false,
+      manualKillSwitchEngaged: false,
+      killSwitchReasons: [],
+      networkHealth: {
+        state: 'healthy',
+        consecutiveFailures: 0,
+        lastHealthyAt: null,
+        lastCheckedAt: null,
+        lastErrorReason: null,
+        lastErrorCode: null,
+        reconnecting: false
+      },
       sessionLocked: false,
       hibernated: false,
       hibernatedTabUrls: [],
@@ -421,6 +519,7 @@ export class CageBrowserManager {
       sessionProxySetAtMs: 0,
       geolocationDeniedHandlerAtMs: 0,
       activationPromise: null,
+      reconnectPromise: null,
       tabs: [],
       activeTabId: '',
       lastObservedAcceptLanguage: null,
@@ -572,6 +671,16 @@ export class CageBrowserManager {
       cage.preflightStatus = 'passed';
       cage.lastPreflight = preflight;
       cage.preflightPassedAtMs = performance.now();
+      cage.networkHealth = {
+        state: 'healthy',
+        consecutiveFailures: 0,
+        lastHealthyAt: preflight.checkedAt,
+        lastCheckedAt: preflight.checkedAt,
+        lastErrorReason: null,
+        lastErrorCode: null,
+        reconnecting: false
+      };
+      this.healthMonitor.resetFailures(cage.id);
 
       await this.lockCageSessionWithUpstream(cage, upstreamProxy);
       await this.syncContainerFreezeState(cage, 'thaw');
@@ -611,9 +720,19 @@ export class CageBrowserManager {
     cage.lastPreflight = preflight;
     cage.killSwitchEngaged = true;
     cage.sessionLocked = false;
+    const protectiveReason: KillSwitchLockReason =
+      preflight.code === 'COUNTRY_MISMATCH' ? 'region_drift' : 'proxy_dropped';
+    if (!cage.killSwitchReasons.includes(protectiveReason)) {
+      cage.killSwitchReasons = [...cage.killSwitchReasons, protectiveReason];
+    }
 
     if (cage.gateway) {
-      await this.engineClient.setKillSwitch(cage.id, true).catch(() => {});
+      const ks = await this.engineClient
+        .setKillSwitch(cage.id, true, { reason: protectiveReason })
+        .catch(() => null);
+      if (ks) {
+        this.applyKillSwitchResultToCage(cage, ks);
+      }
     }
     if (cage.session) {
       await cage.session.closeAllConnections().catch(() => {});
@@ -684,8 +803,7 @@ export class CageBrowserManager {
       upstream_proxy: upstreamProxy,
       kill_switch_engaged: false
     });
-    cage.gateway = gw;
-    cage.killSwitchEngaged = gw.kill_switch_engaged;
+    this.applyGatewayEndpointToCage(cage, gw);
     cage.proxyBoundAtMs = performance.now();
 
     const ses = cage.session ?? session.fromPartition(cage.partition);
@@ -863,12 +981,13 @@ export class CageBrowserManager {
     const prev = cage.profile;
     const updated = await this.profileStore.updateProfile(input);
 
-    const securityCriticalChanged =
+    const regionIdentityChanged =
       prev.countryCode !== updated.countryCode ||
       prev.timezone !== updated.timezone ||
       prev.locale !== updated.locale ||
-      prev.acceptLanguage !== updated.acceptLanguage ||
-      input.proxy !== undefined;
+      prev.acceptLanguage !== updated.acceptLanguage;
+    const proxyChanged = input.proxy !== undefined;
+    const securityCriticalChanged = regionIdentityChanged || proxyChanged;
 
     cage.profile = updated;
     cage.preset = profileToRegionPreset(updated);
@@ -882,6 +1001,43 @@ export class CageBrowserManager {
       this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     }
 
+    // Step 4.2 Zero-Restart Hot-Reconnect Path:
+    // When ONLY the upstream proxy node changed on an already-activated, non-hibernated cage
+    // (`regionIdentityChanged === false && cage.sessionLocked && cage.gateway !== null`),
+    // preserve 100% of open WebContentsView tabs, LocalStorage/Cookies, xterm.js PTY sessions,
+    // and Guest 5-NS container (`anchor_pid`)!
+    if (!regionIdentityChanged && proxyChanged && cage.sessionLocked && cage.gateway && !cage.hibernated) {
+      if (cage.session) {
+        await cage.session.closeAllConnections().catch(() => {});
+      }
+      if (this.powerState.suspended) {
+        // System is currently suspended under `sleep_guard`: keep `sleep_guard` physical cut engaged
+        // until `resume` runs wake Pre-flight revalidation against the newly configured proxy.
+        const ks = await this.engineClient
+          .setKillSwitch(cage.id, true, { reason: 'sleep_guard' })
+          .catch(() => null);
+        if (ks) {
+          this.applyKillSwitchResultToCage(cage, ks);
+        }
+        this.emitState();
+        return updated;
+      }
+
+      if (options.reactivateIfActive !== false) {
+        await this.reconnectCage({ cageId: cage.id });
+        return updated;
+      }
+
+      const ks = await this.engineClient
+        .setKillSwitch(cage.id, true, { reason: 'proxy_dropped' })
+        .catch(() => null);
+      if (ks) {
+        this.applyKillSwitchResultToCage(cage, ks);
+      }
+      this.emitState();
+      return updated;
+    }
+
     if (securityCriticalChanged) {
       this.ptyManager.closeAllForCage(cage.id);
       this.teardownCageTabs(cage);
@@ -889,8 +1045,14 @@ export class CageBrowserManager {
       cage.lastPreflight = null;
       cage.sessionLocked = false;
       if (cage.gateway) {
-        await this.engineClient.setKillSwitch(cage.id, true).catch(() => {});
-        cage.killSwitchEngaged = true;
+        const ks = await this.engineClient
+          .setKillSwitch(cage.id, true, { reason: 'proxy_dropped' })
+          .catch(() => null);
+        if (ks) {
+          this.applyKillSwitchResultToCage(cage, ks);
+        } else {
+          cage.killSwitchEngaged = true;
+        }
       }
       if (cage.session) {
         await cage.session.closeAllConnections().catch(() => {});
@@ -1785,15 +1947,28 @@ export class CageBrowserManager {
       enforce_kill_switch: false
     });
     if (probe.blocked || !probe.ok || probe.actualCountry !== cage.profile.countryCode) {
-      await this.enforceCircuitBreakerBlock(cage, {
+      const normalizedBlock: PreflightResult = {
         ...probe,
         ok: false,
         blocked: true,
         code: probe.code === 'OK' ? 'COUNTRY_MISMATCH' : probe.code
-      });
+      };
+      const trippedKind =
+        normalizedBlock.code === 'COUNTRY_MISMATCH' ? 'region_drift' : 'proxy_dropped';
+      await this.tripRuntimeProtectiveLock(cage, trippedKind, normalizedBlock, 1);
       return null;
     }
     cage.lastPreflight = probe;
+    if (cage.networkHealth.state === 'healthy') {
+      cage.networkHealth = {
+        ...cage.networkHealth,
+        consecutiveFailures: 0,
+        lastHealthyAt: probe.checkedAt,
+        lastCheckedAt: probe.checkedAt,
+        lastErrorReason: null,
+        lastErrorCode: null
+      };
+    }
     this.emitState();
     return probe.latencyMs;
   }
@@ -1942,11 +2117,705 @@ export class CageBrowserManager {
     if (!cage.gateway) {
       await this.ensureCageSessionLocked(cageId);
     }
-    const res = await this.engineClient.setKillSwitch(cageId, engaged);
-    cage.killSwitchEngaged = res.kill_switch_engaged;
+    // Strictly manipulate ONLY the user's `'manual'` lock reason — never clears protective locks!
+    const res = await this.engineClient.setKillSwitch(cageId, engaged, {
+      reason: 'manual',
+      clearProtectiveLocks: false
+    });
+    this.applyKillSwitchResultToCage(cage, res);
+    if (!engaged && cage.networkHealth.state === 'healthy') {
+      this.healthMonitor.resetFailures(cageId);
+    }
     if (cage.session) {
       await cage.session.closeAllConnections();
     }
+    this.emitState();
+  }
+
+  // ===========================================================================
+  // Step 4.2: Runtime Proxy Health Monitor, Zero-Restart Hot-Reconnect & Sleep/Wake
+  // ===========================================================================
+
+  private applyGatewayEndpointToCage(
+    cage: ManagedCage,
+    gw: CageGatewayEndpointInfo
+  ): void {
+    cage.gateway = gw;
+    cage.killSwitchEngaged = Boolean(gw.kill_switch_engaged);
+    if (Array.isArray(gw.kill_switch_reasons)) {
+      cage.killSwitchReasons = [...gw.kill_switch_reasons];
+    } else if (!gw.kill_switch_engaged) {
+      cage.killSwitchReasons = [];
+    }
+    if (typeof gw.manual_kill_switch_engaged === 'boolean') {
+      cage.manualKillSwitchEngaged = gw.manual_kill_switch_engaged;
+    } else {
+      cage.manualKillSwitchEngaged = cage.killSwitchReasons.includes('manual');
+    }
+  }
+
+  private applyKillSwitchResultToCage(
+    cage: ManagedCage,
+    ks: CageKillSwitchResult
+  ): void {
+    cage.killSwitchEngaged = Boolean(ks.kill_switch_engaged);
+    if (Array.isArray(ks.kill_switch_reasons)) {
+      cage.killSwitchReasons = [...ks.kill_switch_reasons];
+    } else if (!ks.kill_switch_engaged) {
+      cage.killSwitchReasons = [];
+    }
+    if (typeof ks.manual_kill_switch_engaged === 'boolean') {
+      cage.manualKillSwitchEngaged = ks.manual_kill_switch_engaged;
+    } else {
+      cage.manualKillSwitchEngaged = cage.killSwitchReasons.includes('manual');
+    }
+  }
+
+  private getHealthEligibleCages(): HealthMonitorCageTarget[] {
+    const out: HealthMonitorCageTarget[] = [];
+    for (const cid of this.cageOrder) {
+      const lookup = this.getHealthTargetForCage(cid);
+      if (lookup.target) {
+        out.push(lookup.target);
+      }
+    }
+    return out;
+  }
+
+  private getHealthTargetForCage(cageId: CageId): {
+    target: HealthMonitorCageTarget | null;
+    skippedReason?: string;
+    currentState: CageNetworkHealthState;
+  } {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return { target: null, skippedReason: 'unknown_cage', currentState: 'healthy' };
+    }
+    const currentState = cage.networkHealth.state;
+    if (cage.preflightStatus !== 'passed' || !cage.sessionLocked || !cage.gateway) {
+      return { target: null, skippedReason: 'not_activated', currentState };
+    }
+    if (cage.hibernated) {
+      return { target: null, skippedReason: 'hibernated', currentState };
+    }
+    if (cage.manualKillSwitchEngaged) {
+      return { target: null, skippedReason: 'manual_kill_switch_engaged', currentState };
+    }
+    if (cage.networkHealth.reconnecting || cage.reconnectPromise !== null) {
+      return { target: null, skippedReason: 'reconnecting', currentState };
+    }
+    if (currentState !== 'healthy') {
+      return {
+        target: null,
+        skippedReason: `already_in_${currentState}`,
+        currentState
+      };
+    }
+    return {
+      target: {
+        cageId: cage.id,
+        expectedCountry: cage.profile.countryCode
+      },
+      currentState
+    };
+  }
+
+  /**
+   * Engages a protective zero-leak physical cut (`proxy_dropped` or `region_drift`) on an
+   * already-activated cage while 100% preserving its `WebContentsView` tabs, Cookies/LocalStorage,
+   * `xterm.js` / `agy` PTY sessions, and Guest 5-NS container (`anchor_pid`).
+   */
+  private async tripRuntimeProtectiveLock(
+    cage: ManagedCage,
+    trippedState: 'proxy_dropped' | 'region_drift',
+    preflight: PreflightResult,
+    consecutiveFailures: number
+  ): Promise<void> {
+    const lockReason: KillSwitchLockReason =
+      trippedState === 'region_drift' ? 'region_drift' : 'proxy_dropped';
+
+    if (cage.gateway) {
+      const ks = await this.engineClient
+        .setKillSwitch(cage.id, true, { reason: lockReason })
+        .catch(() => null);
+      if (ks) {
+        this.applyKillSwitchResultToCage(cage, ks);
+      } else {
+        cage.killSwitchEngaged = true;
+        if (!cage.killSwitchReasons.includes(lockReason)) {
+          cage.killSwitchReasons = [...cage.killSwitchReasons, lockReason];
+        }
+      }
+    } else {
+      cage.killSwitchEngaged = true;
+      if (!cage.killSwitchReasons.includes(lockReason)) {
+        cage.killSwitchReasons = [...cage.killSwitchReasons, lockReason];
+      }
+    }
+
+    if (cage.session) {
+      await cage.session.closeAllConnections().catch(() => {});
+    }
+
+    const failCode: PreflightFailureCode =
+      preflight.code === 'OK'
+        ? trippedState === 'region_drift'
+          ? 'COUNTRY_MISMATCH'
+          : 'PROXY_UNREACHABLE'
+        : preflight.code;
+
+    cage.lastPreflight = {
+      ...preflight,
+      ok: false,
+      blocked: true,
+      code: failCode
+    };
+    cage.networkHealth = {
+      ...cage.networkHealth,
+      state: trippedState,
+      consecutiveFailures,
+      lastCheckedAt: preflight.checkedAt,
+      lastErrorCode: failCode,
+      lastErrorReason: preflight.reason,
+      reconnecting: false
+    };
+    this.emitState();
+  }
+
+  public setHealthMonitorIntervalMs(intervalMs: number): number {
+    const applied = this.healthMonitor.setIntervalMs(intervalMs);
+    this.emitState();
+    return applied;
+  }
+
+  public async checkCageHealthNow(cageId?: CageId): Promise<CageCheckHealthResult> {
+    const results: CageSingleHealthCheckResult[] = await this.healthMonitor.checkNow(cageId);
+    return {
+      results,
+      state: this.getSnapshot()
+    };
+  }
+
+  /**
+   * Zero-Restart Hot-Reconnect (`cage:reconnect` -> Swift `cage.reconnect_gateway`):
+   * 1. Optionally updates stored proxy config if `input.proxy` was provided;
+   * 2. Runs strict `PreflightRegionGuard` over the target upstream proxy (zero direct fallback);
+   * 3. On pass: atomically swaps upstream in `CageProxyMultiplexer` on the SAME `local_proxy_port`
+   *    and SAME `vsock_port`, flushes reverse-DNS cache, clears protective locks (`proxy_dropped`,
+   *    `region_drift`, `sleep_guard`), and strictly preserves `manual` lock + all open tabs,
+   *    LocalStorage/Cookies, PTY sessions, VM PID, and Guest container `anchor_pid`!
+   * 4. On failure: keeps protective physical cut locked and updates precise red-shield alert state.
+   */
+  public async reconnectCage(input: CageReconnectInput): Promise<CageReconnectResult> {
+    const cage = this.requireCage(input.cageId);
+    if (cage.reconnectPromise) {
+      return cage.reconnectPromise;
+    }
+
+    cage.reconnectPromise = (async (): Promise<CageReconnectResult> => {
+      const t0 = performance.now();
+
+      if (input.proxy !== undefined) {
+        const updatedProfile = await this.profileStore.updateProfile({
+          id: cage.id,
+          proxy: input.proxy
+        });
+        cage.profile = updatedProfile;
+        cage.preset = profileToRegionPreset(updatedProfile);
+      }
+
+      // If this cage was never activated yet (cold idle / cold boot-blocked), run initial activation.
+      if (!cage.sessionLocked || !cage.gateway) {
+        const pf = await this.activateCage(cage.id);
+        const ok = Boolean(pf.ok && !pf.blocked);
+        return {
+          ok,
+          reconnected: ok,
+          cageId: cage.id,
+          protectiveLockReason: ok
+            ? null
+            : pf.code === 'COUNTRY_MISMATCH'
+              ? 'region_drift'
+              : 'proxy_dropped',
+          manualKillSwitchPreserved: cage.manualKillSwitchEngaged,
+          preflight: pf,
+          elapsedMs: Number((performance.now() - t0).toFixed(2)),
+          state: this.getSnapshot()
+        };
+      }
+
+      cage.networkHealth = {
+        ...cage.networkHealth,
+        reconnecting: true
+      };
+      this.emitState();
+
+      let upstreamProxy: string;
+      try {
+        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+      } catch (err) {
+        const invalidPreflight: PreflightResult = {
+          cageId: cage.id,
+          ok: false,
+          blocked: true,
+          code: 'INVALID_PROXY_CONFIG',
+          expectedCountry: cage.profile.countryCode,
+          actualCountry: null,
+          exitIp: null,
+          city: null,
+          asn: null,
+          org: null,
+          dnsPop: null,
+          latencyMs: null,
+          probeSource: null,
+          redactedProxy: cage.profile.redactedProxyUrl,
+          reason: err instanceof Error ? err.message : String(err),
+          checkedAt: new Date().toISOString()
+        };
+        await this.tripRuntimeProtectiveLock(cage, 'proxy_dropped', invalidPreflight, 1);
+        return {
+          ok: false,
+          reconnected: false,
+          cageId: cage.id,
+          protectiveLockReason: 'proxy_dropped',
+          manualKillSwitchPreserved: cage.manualKillSwitchEngaged,
+          preflight: invalidPreflight,
+          elapsedMs: Number((performance.now() - t0).toFixed(2)),
+          state: this.getSnapshot()
+        };
+      }
+
+      const rpcRes = await this.engineClient.reconnectGateway({
+        cage_id: cage.id,
+        expected_country: cage.profile.countryCode,
+        upstream_proxy: upstreamProxy,
+        timeout_ms: input.timeoutMs ?? 7000
+      });
+
+      if (rpcRes.gateway) {
+        this.applyGatewayEndpointToCage(cage, rpcRes.gateway);
+      }
+      if (cage.session) {
+        await cage.session.closeAllConnections().catch(() => {});
+      }
+
+      if (!rpcRes.ok || !rpcRes.reconnected) {
+        const failCode: PreflightFailureCode =
+          rpcRes.preflight.code === 'OK' ? 'PROXY_UNREACHABLE' : rpcRes.preflight.code;
+        const nextHealthState: CageNetworkHealthState =
+          failCode === 'COUNTRY_MISMATCH' ? 'region_drift' : 'proxy_dropped';
+        cage.lastPreflight = {
+          ...rpcRes.preflight,
+          ok: false,
+          blocked: true,
+          code: failCode
+        };
+        cage.networkHealth = {
+          ...cage.networkHealth,
+          state: nextHealthState,
+          consecutiveFailures: Math.max(1, cage.networkHealth.consecutiveFailures + 1),
+          lastCheckedAt: rpcRes.preflight.checkedAt,
+          lastErrorCode: failCode,
+          lastErrorReason: rpcRes.preflight.reason,
+          reconnecting: false
+        };
+        this.emitState();
+        return {
+          ok: false,
+          reconnected: false,
+          cageId: cage.id,
+          protectiveLockReason: rpcRes.protective_lock_reason ?? 'proxy_dropped',
+          manualKillSwitchPreserved: rpcRes.manual_kill_switch_preserved,
+          preflight: cage.lastPreflight,
+          elapsedMs: Number((performance.now() - t0).toFixed(2)),
+          state: this.getSnapshot()
+        };
+      }
+
+      // Hot-reconnect PASSED!
+      this.healthMonitor.resetFailures(cage.id);
+      cage.preflightStatus = 'passed';
+      cage.lastPreflight = rpcRes.preflight;
+      cage.networkHealth = {
+        state: 'healthy',
+        consecutiveFailures: 0,
+        lastHealthyAt: rpcRes.preflight.checkedAt,
+        lastCheckedAt: rpcRes.preflight.checkedAt,
+        lastErrorReason: null,
+        lastErrorCode: null,
+        reconnecting: false
+      };
+
+      if (input.reloadActiveTab) {
+        this.reload(false, cage.id);
+      }
+      this.emitState();
+
+      return {
+        ok: true,
+        reconnected: true,
+        cageId: cage.id,
+        protectiveLockReason: null,
+        manualKillSwitchPreserved: rpcRes.manual_kill_switch_preserved,
+        preflight: rpcRes.preflight,
+        elapsedMs: Number((performance.now() - t0).toFixed(2)),
+        state: this.getSnapshot()
+      };
+    })();
+
+    try {
+      return await cage.reconnectPromise;
+    } finally {
+      cage.reconnectPromise = null;
+    }
+  }
+
+  private async handleDaemonPowerStateNotification(
+    evt: EnginePowerStateNotification
+  ): Promise<void> {
+    // Only act on unsolicited `nsworkspace` daemon notifications; RPC-initiated events
+    // are already awaited directly by `handlePowerEvent`.
+    if (evt.source === 'rpc') {
+      return;
+    }
+    await this.handlePowerEvent(evt.event, {
+      source: evt.source,
+      daemonPayload: evt
+    });
+  }
+
+  /**
+   * Bidirectional Sleep / Wake & Network-Change Zero-Leak Coordinator:
+   * - `suspend`: Immediately locks all active cages in `sleep_guard` physical cut and closes all
+   *   Chromium `Session` sockets so 0 packets can escape during sleep transition or initial wake instant.
+   * - `resume` / `network_change`: Keeps all cages locked in `sleep_guard`, calibrates headless VM
+   *   Guest clock via `vsock:5000` `sync_clock`, then revalidates each active cage's upstream proxy
+   *   exit country (with brief retry window for Wi-Fi wake delay, 0 retry on `COUNTRY_MISMATCH`),
+   *   strictly preserving any user `manual` Kill Switch!
+   */
+  public async handlePowerEvent(
+    event: EnginePowerEventKind,
+    options?: {
+      source?: string;
+      daemonPayload?: EnginePowerStateNotification;
+    }
+  ): Promise<void> {
+    const source = options?.source ?? 'electron';
+    const nowIso = new Date().toISOString();
+
+    if (event === 'suspend') {
+      this.powerCycleEpoch += 1;
+      this.powerState = {
+        ...this.powerState,
+        suspended: true,
+        revalidating: false,
+        lastEvent: 'suspend',
+        lastEventSource: source,
+        lastEventAt: nowIso
+      };
+
+      for (const cage of this.cages.values()) {
+        if (cage.gateway && cage.preflightStatus === 'passed') {
+          cage.killSwitchEngaged = true;
+          if (!cage.killSwitchReasons.includes('sleep_guard')) {
+            cage.killSwitchReasons = (
+              [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
+            ).sort();
+          }
+          if (!cage.hibernated && !cage.manualKillSwitchEngaged) {
+            cage.networkHealth = {
+              ...cage.networkHealth,
+              state: 'sleep_guard_revalidating',
+              reconnecting: false
+            };
+          }
+        }
+      }
+      this.emitState();
+
+      await Promise.all([
+        options?.daemonPayload
+          ? Promise.resolve(options.daemonPayload)
+          : this.engineClient.powerEvent('suspend').catch(() => null),
+        ...[...this.cages.values()].map((c) =>
+          c.session ? c.session.closeAllConnections().catch(() => {}) : Promise.resolve()
+        )
+      ]).then(([daemonRes]) => {
+        if (daemonRes) {
+          this.powerState = {
+            ...this.powerState,
+            seq: daemonRes.seq || this.powerState.seq,
+            lastEventAt: daemonRes.timestamp || nowIso
+          };
+          this.emitState();
+        }
+      });
+      return;
+    }
+
+    // Coalesce simultaneous `NSWorkspace.didWakeNotification` + Electron `powerMonitor.on('resume')`
+    const nowPerf = performance.now();
+    if (
+      this.activeWakeRevalidationPromise &&
+      nowPerf - this.lastResumeStartedAtMs < 400
+    ) {
+      if (options?.daemonPayload?.clock_sync) {
+        this.powerState = {
+          ...this.powerState,
+          seq: Math.max(this.powerState.seq, options.daemonPayload.seq),
+          lastClockSync: options.daemonPayload.clock_sync
+        };
+        this.emitState();
+      }
+      await this.activeWakeRevalidationPromise;
+      return;
+    }
+
+    const myEpoch = ++this.powerCycleEpoch;
+    this.lastResumeStartedAtMs = nowPerf;
+
+    const job = (async () => {
+      this.powerState = {
+        ...this.powerState,
+        suspended: false,
+        revalidating: true,
+        lastEvent: event,
+        lastEventSource: source,
+        lastEventAt: nowIso
+      };
+
+      // Immediately hold all active non-manual cages in `sleep_guard_revalidating` & flush Chromium sockets
+      for (const cage of this.cages.values()) {
+        if (cage.gateway && cage.preflightStatus === 'passed') {
+          cage.killSwitchEngaged = true;
+          if (!cage.killSwitchReasons.includes('sleep_guard')) {
+            cage.killSwitchReasons = (
+              [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
+            ).sort();
+          }
+          if (!cage.hibernated && !cage.manualKillSwitchEngaged) {
+            cage.networkHealth = {
+              ...cage.networkHealth,
+              state: 'sleep_guard_revalidating',
+              reconnecting: false
+            };
+          }
+        }
+      }
+      this.emitState();
+
+      await Promise.all(
+        [...this.cages.values()].map((c) =>
+          c.session ? c.session.closeAllConnections().catch(() => {}) : Promise.resolve()
+        )
+      );
+
+      const daemonRes =
+        options?.daemonPayload ??
+        (await this.engineClient.powerEvent(event).catch(() => null));
+
+      if (myEpoch !== this.powerCycleEpoch) {
+        return;
+      }
+
+      if (daemonRes) {
+        this.powerState = {
+          ...this.powerState,
+          seq: daemonRes.seq || this.powerState.seq,
+          lastEventAt: daemonRes.timestamp || nowIso,
+          lastClockSync: daemonRes.clock_sync ?? this.powerState.lastClockSync
+        };
+        this.emitState();
+      }
+
+      // Revalidate all bound cages sequentially / deterministically while locked under `sleep_guard`
+      for (const cid of [...this.cageOrder]) {
+        if (myEpoch !== this.powerCycleEpoch) {
+          return;
+        }
+        const cage = this.cages.get(cid);
+        if (!cage || !cage.gateway || cage.preflightStatus !== 'passed') {
+          continue;
+        }
+
+        // CRITICAL SAFETY INVARIANT:
+        // If user explicitly enabled `manual` Kill Switch on this cage, release ONLY `sleep_guard`
+        // so `manual` physical cut remains 100% engaged (0 bytes ever sent or unlocked!).
+        if (cage.manualKillSwitchEngaged) {
+          const ks = await this.engineClient
+            .setKillSwitch(cage.id, false, {
+              reason: 'sleep_guard',
+              clearProtectiveLocks: false
+            })
+            .catch(() => null);
+          if (ks) {
+            this.applyKillSwitchResultToCage(cage, ks);
+          } else {
+            cage.killSwitchReasons = ['manual'];
+            cage.manualKillSwitchEngaged = true;
+            cage.killSwitchEngaged = true;
+          }
+          this.emitState();
+          continue;
+        }
+
+        if (cage.hibernated) {
+          continue;
+        }
+
+        await this.revalidateSingleCageAfterWake(cage, myEpoch);
+      }
+
+      if (myEpoch === this.powerCycleEpoch) {
+        this.powerState = {
+          ...this.powerState,
+          revalidating: false
+        };
+        this.emitState();
+      }
+    })();
+
+    this.activeWakeRevalidationPromise = job;
+    try {
+      await job;
+    } finally {
+      if (this.activeWakeRevalidationPromise === job) {
+        this.activeWakeRevalidationPromise = null;
+      }
+    }
+  }
+
+  private async revalidateSingleCageAfterWake(
+    cage: ManagedCage,
+    expectedEpoch: number
+  ): Promise<void> {
+    let upstreamProxy: string;
+    try {
+      upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+    } catch (err) {
+      const invalidPreflight: PreflightResult = {
+        cageId: cage.id,
+        ok: false,
+        blocked: true,
+        code: 'INVALID_PROXY_CONFIG',
+        expectedCountry: cage.profile.countryCode,
+        actualCountry: null,
+        exitIp: null,
+        city: null,
+        asn: null,
+        org: null,
+        dnsPop: null,
+        latencyMs: null,
+        probeSource: null,
+        redactedProxy: cage.profile.redactedProxyUrl,
+        reason: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString()
+      };
+      cage.lastPreflight = invalidPreflight;
+      cage.networkHealth = {
+        ...cage.networkHealth,
+        state: 'sleep_guard_blocked',
+        consecutiveFailures: 1,
+        lastCheckedAt: invalidPreflight.checkedAt,
+        lastErrorCode: 'INVALID_PROXY_CONFIG',
+        lastErrorReason: invalidPreflight.reason,
+        reconnecting: false
+      };
+      this.emitState();
+      return;
+    }
+
+    // Brief retry window (up to 3 attempts, 350ms backoff) ONLY for transient Wi-Fi wake delays
+    // (`PROXY_UNREACHABLE` / `PROBE_FAILED`); zero retry on `COUNTRY_MISMATCH` or `PROXY_AUTH_FAILED`!
+    const maxAttempts = this.verifyMode ? 2 : 3;
+    const retryBackoffMs = this.verifyMode ? 180 : 450;
+
+    let lastRes = await this.engineClient.reconnectGateway({
+      cage_id: cage.id,
+      expected_country: cage.profile.countryCode,
+      upstream_proxy: upstreamProxy,
+      timeout_ms: 4000,
+      keep_sleep_guard_on_unreachable: true
+    });
+
+    for (let attempt = 2; attempt <= maxAttempts; attempt++) {
+      if (expectedEpoch !== this.powerCycleEpoch) {
+        return;
+      }
+      if (
+        lastRes.ok ||
+        lastRes.preflight.code === 'COUNTRY_MISMATCH' ||
+        lastRes.preflight.code === 'PROXY_AUTH_FAILED' ||
+        lastRes.preflight.code === 'INVALID_PROXY_CONFIG'
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, retryBackoffMs));
+      if (expectedEpoch !== this.powerCycleEpoch) {
+        return;
+      }
+      // Re-resolve in case user edited proxy during wake retry window
+      try {
+        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+      } catch {
+        break;
+      }
+      lastRes = await this.engineClient.reconnectGateway({
+        cage_id: cage.id,
+        expected_country: cage.profile.countryCode,
+        upstream_proxy: upstreamProxy,
+        timeout_ms: 4000,
+        keep_sleep_guard_on_unreachable: true
+      });
+    }
+
+    if (expectedEpoch !== this.powerCycleEpoch) {
+      return;
+    }
+
+    if (lastRes.gateway) {
+      this.applyGatewayEndpointToCage(cage, lastRes.gateway);
+    }
+    if (cage.session) {
+      await cage.session.closeAllConnections().catch(() => {});
+    }
+
+    if (lastRes.ok && lastRes.reconnected) {
+      this.healthMonitor.resetFailures(cage.id);
+      cage.lastPreflight = lastRes.preflight;
+      cage.networkHealth = {
+        state: 'healthy',
+        consecutiveFailures: 0,
+        lastHealthyAt: lastRes.preflight.checkedAt,
+        lastCheckedAt: lastRes.preflight.checkedAt,
+        lastErrorReason: null,
+        lastErrorCode: null,
+        reconnecting: false
+      };
+      this.emitState();
+      return;
+    }
+
+    const failCode: PreflightFailureCode =
+      lastRes.preflight.code === 'OK' ? 'PROXY_UNREACHABLE' : lastRes.preflight.code;
+    const blockedState: CageNetworkHealthState =
+      failCode === 'COUNTRY_MISMATCH' ? 'region_drift' : 'sleep_guard_blocked';
+
+    cage.lastPreflight = {
+      ...lastRes.preflight,
+      ok: false,
+      blocked: true,
+      code: failCode
+    };
+    cage.networkHealth = {
+      ...cage.networkHealth,
+      state: blockedState,
+      consecutiveFailures: Math.max(1, cage.networkHealth.consecutiveFailures + 1),
+      lastCheckedAt: lastRes.preflight.checkedAt,
+      lastErrorCode: failCode,
+      lastErrorReason: lastRes.preflight.reason,
+      reconnecting: false
+    };
     this.emitState();
   }
 
@@ -2337,6 +3206,8 @@ export class CageBrowserManager {
       webViewMounted: this.mountedView !== null,
       engineRuntime,
       memoryFootprint: this.memoryFootprint,
+      powerState: { ...this.powerState },
+      healthMonitorIntervalMs: this.healthMonitor.getIntervalMs(),
       ...(this.getOnboardingSnapshot
         ? { onboarding: this.getOnboardingSnapshot() }
         : {}),
@@ -2373,6 +3244,9 @@ export class CageBrowserManager {
         cage.gateway?.upstream_proxy.split('://')[0] ?? cage.profile.proxy.protocol,
       upstreamEndpoint: cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
       killSwitchEngaged: cage.killSwitchEngaged,
+      manualKillSwitchEngaged: cage.manualKillSwitchEngaged,
+      killSwitchReasons: [...cage.killSwitchReasons],
+      networkHealth: { ...cage.networkHealth },
       sessionLocked: cage.sessionLocked,
       hibernated: cage.hibernated,
       hibernatedTabCount: cage.hibernatedTabUrls.length,
@@ -2400,7 +3274,10 @@ export class CageBrowserManager {
   }
 
   public dispose(): void {
+    this.powerCycleEpoch += 1;
+    this.healthMonitor.dispose();
     this.unsubscribeOpenUrl();
+    this.unsubscribePowerState();
     if (this.memoryPollTimer) {
       clearInterval(this.memoryPollTimer);
       this.memoryPollTimer = null;

@@ -1,10 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  CageCheckHealthResult,
   CageContextAction,
   CageId,
+  CageReconnectInput,
+  CageReconnectResult,
   CreateCageProfileInput,
   CreatePtySessionInput,
   DraftProxyProbeInput,
+  EnginePowerEventKind,
   GuluguluWorkbenchAPI,
   LayoutActionKind,
   OnboardingCompleteInput,
@@ -325,7 +329,19 @@ const api: GuluguluWorkbenchAPI = {
     return () => {
       ipcRenderer.removeListener('onboarding:open-guide', handler);
     };
-  }
+  },
+
+  // Step 4.2: Runtime Proxy Health Monitor, Zero-Restart Hot-Reconnect & Sleep/Wake Shield IPCs
+  reconnectCage: (input: CageReconnectInput): Promise<CageReconnectResult> =>
+    ipcRenderer.invoke('cage:reconnect', input),
+  checkHealthNow: (cageId?: CageId): Promise<CageCheckHealthResult> =>
+    ipcRenderer.invoke('cage:check-health-now', { cageId }),
+  setHealthCheckInterval: (
+    intervalMs: number
+  ): Promise<{ intervalMs: number; state: WorkbenchStateSnapshot }> =>
+    ipcRenderer.invoke('cage:set-health-interval', { intervalMs }),
+  simulatePowerEvent: (event: EnginePowerEventKind): Promise<WorkbenchStateSnapshot> =>
+    ipcRenderer.invoke('power:simulate-event', { event })
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

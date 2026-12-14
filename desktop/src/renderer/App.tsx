@@ -165,7 +165,20 @@ function resolveCageStatusVisual(cage: CageStateSnapshot): {
     return { dotClass: 'checking', badgeIcon: '🟡', shortLabel: '预检中…' };
   }
   if (cage.preflightStatus === 'passed') {
-    if (cage.killSwitchEngaged) {
+    const healthState = cage.networkHealth?.state ?? 'healthy';
+    if (healthState === 'proxy_dropped') {
+      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '代理掉线 · 已断流' };
+    }
+    if (healthState === 'region_drift') {
+      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '出口国漂移 · 已拦截' };
+    }
+    if (healthState === 'sleep_guard_revalidating') {
+      return { dotClass: 'checking', badgeIcon: '🟡', shortLabel: '唤醒复检中…' };
+    }
+    if (healthState === 'sleep_guard_blocked') {
+      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '唤醒未恢复 · 已断流' };
+    }
+    if (cage.manualKillSwitchEngaged || cage.killSwitchEngaged) {
       return { dotClass: 'cut', badgeIcon: '✂️', shortLabel: '已断流' };
     }
     if (cage.hibernated) {
@@ -350,6 +363,8 @@ export function App(): React.JSX.Element {
   const [onboardingProgress, setOnboardingProgress] =
     useState<OnboardingProgressPayload | null>(null);
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
+  const [reconnectingCageId, setReconnectingCageId] = useState<string | null>(null);
+  const [reloadOnReconnect, setReloadOnReconnect] = useState<boolean>(false);
 
   const splitStageRef = useRef<HTMLDivElement | null>(null);
   const codeCenterColRef = useRef<HTMLDivElement | null>(null);
@@ -939,7 +954,8 @@ export function App(): React.JSX.Element {
     effectiveEditorHeight,
     Boolean(state),
     isOnboardingActive,
-    activeCage?.id
+    activeCage?.id,
+    activeCage?.networkHealth?.state
   ]);
 
   useEffect(() => {
@@ -1543,7 +1559,8 @@ export function App(): React.JSX.Element {
         setState(switched.state);
       } else if (modalForm.editId) {
         const targetId = modalForm.editId;
-        const existingProfile = state?.cages[targetId]?.profile;
+        const existingCage = state?.cages[targetId];
+        const existingProfile = existingCage?.profile;
         const proxyUnchanged =
           existingProfile !== undefined &&
           modalForm.protocol === existingProfile.proxy.protocol &&
@@ -1567,8 +1584,20 @@ export function App(): React.JSX.Element {
           workspaceMounts: workspaceMountsInput
         });
         setModalForm(null);
-        const refreshed = await window.gulugulu.getInitialState();
-        setState(refreshed);
+        if (
+          proxyUnchanged &&
+          existingCage?.networkHealth?.state &&
+          existingCage.networkHealth.state !== 'healthy'
+        ) {
+          const recon = await window.gulugulu.reconnectCage({
+            cageId: targetId,
+            reloadActiveTab: reloadOnReconnect
+          });
+          setState(recon.state);
+        } else {
+          const refreshed = await window.gulugulu.getInitialState();
+          setState(refreshed);
+        }
       }
     } catch (err) {
       setModalError(err instanceof Error ? err.message : String(err));
@@ -1614,6 +1643,22 @@ export function App(): React.JSX.Element {
     }
   }, []);
 
+  const handleHotReconnect = useCallback(
+    async (cageId: CageId, forceReloadTab?: boolean) => {
+      setReconnectingCageId(cageId);
+      try {
+        const res = await window.gulugulu.reconnectCage({
+          cageId,
+          reloadActiveTab: forceReloadTab ?? reloadOnReconnect
+        });
+        setState(res.state);
+      } finally {
+        setReconnectingCageId(null);
+      }
+    },
+    [reloadOnReconnect]
+  );
+
   const handleHibernateToggle = useCallback(async (cage: CageStateSnapshot) => {
     if (cage.hibernated) {
       const next = await window.gulugulu.wakeCage(cage.id);
@@ -1655,7 +1700,10 @@ export function App(): React.JSX.Element {
         const next = await window.gulugulu.wakeCage(cage.id);
         setState(next);
       } else if (action === 'toggle-kill-switch') {
-        const next = await window.gulugulu.setKillSwitch(cage.id, !cage.killSwitchEngaged);
+        const next = await window.gulugulu.setKillSwitch(
+          cage.id,
+          !cage.manualKillSwitchEngaged
+        );
         setState(next);
       } else if (action === 'delete') {
         await handleDeleteCage(cage.id);
@@ -1746,8 +1794,20 @@ export function App(): React.JSX.Element {
 
   const onlineCageCount = cageIds.filter((id) => {
     const c = state?.cages[id];
-    return c && c.preflightStatus === 'passed' && !c.killSwitchEngaged;
+    const h = c?.networkHealth?.state ?? 'healthy';
+    return c && c.preflightStatus === 'passed' && !c.killSwitchEngaged && h === 'healthy';
   }).length;
+
+  const activeHealthState = activeCage?.networkHealth?.state ?? 'healthy';
+  const isActiveRuntimeAlert =
+    Boolean(activeCage) &&
+    activeCage!.preflightStatus === 'passed' &&
+    activeHealthState !== 'healthy';
+  const isActiveReconnecting =
+    Boolean(activeCage) &&
+    (reconnectingCageId === activeCage!.id ||
+      Boolean(activeCage!.networkHealth?.reconnecting) ||
+      activeHealthState === 'sleep_guard_revalidating');
 
   if (isOnboardingActive && state?.onboarding) {
     return (
@@ -1987,12 +2047,16 @@ export function App(): React.JSX.Element {
                   <div
                     data-testid="region-lock-hud"
                     className={`hud-shield-pill ${
-                      activeCage.preflightStatus === 'blocked'
+                      activeCage.preflightStatus === 'blocked' ||
+                      activeHealthState === 'proxy_dropped' ||
+                      activeHealthState === 'region_drift' ||
+                      activeHealthState === 'sleep_guard_blocked'
                         ? 'danger'
-                        : activeCage.killSwitchEngaged
-                          ? 'cut'
-                          : activeCage.preflightStatus === 'checking'
-                            ? 'checking'
+                        : activeCage.preflightStatus === 'checking' ||
+                            activeHealthState === 'sleep_guard_revalidating'
+                          ? 'checking'
+                          : activeCage.manualKillSwitchEngaged || activeCage.killSwitchEngaged
+                            ? 'cut'
                             : activeCage.hibernated
                               ? 'hibernated'
                               : activeCage.preflightStatus === 'passed'
@@ -2007,9 +2071,27 @@ export function App(): React.JSX.Element {
                         <span className="hud-sep">·</span>
                         <span>{activeCage.lastPreflight?.code ?? 'BLOCKED'}</span>
                       </>
+                    ) : activeHealthState === 'proxy_dropped' ? (
+                      <>
+                        <span>🚨 代理掉线 · 已物理断流保护</span>
+                      </>
+                    ) : activeHealthState === 'region_drift' ? (
+                      <>
+                        <span>🚨 出口国漂移 · 已拦截</span>
+                        {activeCage.lastPreflight?.actualCountry && (
+                          <>
+                            <span className="hud-sep">·</span>
+                            <span>{activeCage.lastPreflight.actualCountry}</span>
+                          </>
+                        )}
+                      </>
+                    ) : activeHealthState === 'sleep_guard_revalidating' ? (
+                      <span>🛡️ 唤醒复检中… · 0 泄漏锁定</span>
+                    ) : activeHealthState === 'sleep_guard_blocked' ? (
+                      <span>🚨 唤醒未恢复 · 已物理断流保护</span>
                     ) : activeCage.preflightStatus === 'checking' ? (
                       <span>🔄 Pre-flight 出口预检中…</span>
-                    ) : activeCage.killSwitchEngaged ? (
+                    ) : activeCage.manualKillSwitchEngaged || activeCage.killSwitchEngaged ? (
                       <>
                         <span>✂️ 断流警示</span>
                         <span className="hud-sep">·</span>
@@ -2111,15 +2193,15 @@ export function App(): React.JSX.Element {
                 <button
                   type="button"
                   data-testid="hud-kill-switch-btn"
-                  className={`hud-ks-btn ${activeCage.killSwitchEngaged ? 'engaged' : ''}`}
+                  className={`hud-ks-btn ${activeCage.manualKillSwitchEngaged ? 'engaged' : ''}`}
                   onClick={() =>
                     void window.gulugulu
-                      .setKillSwitch(activeCage.id, !activeCage.killSwitchEngaged)
+                      .setKillSwitch(activeCage.id, !activeCage.manualKillSwitchEngaged)
                       .then(setState)
                   }
-                  title="物理级 Kill Switch：一键切断/恢复当前笼子代理网关与全部活跃连接（0 直连回退）"
+                  title="物理级手动 Kill Switch：一键切断/恢复当前笼子代理网关与全部活跃连接（0 直连回退；绝不会被休眠唤醒或热重连误解开）"
                 >
-                  {activeCage.killSwitchEngaged ? '🔌 恢复联网' : '✂️ Kill Switch'}
+                  {activeCage.manualKillSwitchEngaged ? '🔌 恢复联网' : '✂️ Kill Switch'}
                 </button>
               )}
 
@@ -2275,6 +2357,86 @@ export function App(): React.JSX.Element {
             </div>
           </div>
         </header>
+
+        {/* Step 4.2: Non-Blocking Runtime Network Fault & Sleep/Wake Recovery Action Bar */}
+        {isActiveRuntimeAlert && activeCage && (
+          <div
+            className={`runtime-recovery-bar ${
+              activeHealthState === 'sleep_guard_revalidating' ? 'revalidating' : 'danger'
+            }`}
+            data-testid="runtime-recovery-bar"
+            data-health-state={activeHealthState}
+          >
+            <div className="recovery-bar-main">
+              <span
+                className="recovery-bar-badge mono-text"
+                data-testid="recovery-bar-code"
+              >
+                {activeHealthState === 'sleep_guard_revalidating'
+                  ? 'SLEEP_GUARD'
+                  : activeCage.networkHealth.lastErrorCode ??
+                    (activeHealthState === 'region_drift'
+                      ? 'COUNTRY_MISMATCH'
+                      : 'PROXY_UNREACHABLE')}
+              </span>
+              <span className="recovery-bar-title" data-testid="recovery-bar-title">
+                {activeHealthState === 'proxy_dropped'
+                  ? '代理掉线 · 已物理断流保护（Web + CLI 0 宿主机泄漏，标签页与登录态已完整保留）'
+                  : activeHealthState === 'region_drift'
+                    ? `出口国漂移 · 已拦截（期望 ${activeCage.profile.countryCode}，实测 ${
+                        activeCage.lastPreflight?.actualCountry ?? '异常'
+                      }，已死锁断流）`
+                    : activeHealthState === 'sleep_guard_revalidating'
+                      ? `唤醒复检中… 正在校准无头 VM 时钟并核验 ${activeCage.profile.countryCode} 出口一致性`
+                      : '唤醒后代理未恢复 · 已保持物理断流保护（0 脏流量放行）'}
+              </span>
+              {activeCage.networkHealth.lastErrorReason &&
+                activeHealthState !== 'sleep_guard_revalidating' && (
+                  <span
+                    className="recovery-bar-reason"
+                    data-testid="recovery-bar-reason"
+                    title={activeCage.networkHealth.lastErrorReason}
+                  >
+                    {activeCage.networkHealth.lastErrorReason}
+                  </span>
+                )}
+            </div>
+
+            <div className="recovery-bar-actions">
+              <label
+                className="recovery-reload-toggle"
+                title="勾选后，一键热重连校验通过时自动顺手刷新当前浏览器标签页"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="reconnect-reload-checkbox"
+                  checked={reloadOnReconnect}
+                  onChange={(e) => setReloadOnReconnect(e.target.checked)}
+                />
+                <span>重连后刷新网页</span>
+              </label>
+
+              <button
+                type="button"
+                data-testid="hot-reconnect-btn"
+                className="recovery-reconnect-btn"
+                disabled={isActiveReconnecting}
+                onClick={() => void handleHotReconnect(activeCage.id)}
+              >
+                {isActiveReconnecting ? '🔄 热重连验区中…' : '⚡ 一键热重连'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="change-proxy-node-btn"
+                className="recovery-change-node-btn"
+                onClick={() => openEditModal(activeCage.profile)}
+              >
+                更换代理节点
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* ===================================================================
             Unified Three-State Workspace Stage (PRD v1.3 Chapter 6):
@@ -2893,7 +3055,18 @@ export function App(): React.JSX.Element {
         {/* ===================================================================
             3. Bottom Real-Time Status Bar (28px Slim Telemetry Strip)
            =================================================================== */}
-        <footer className="workbench-statusbar" data-testid="workbench-statusbar">
+        <footer
+          className={`workbench-statusbar ${
+            activeHealthState === 'proxy_dropped' ||
+            activeHealthState === 'region_drift' ||
+            activeHealthState === 'sleep_guard_blocked'
+              ? 'alert-danger'
+              : activeHealthState === 'sleep_guard_revalidating'
+                ? 'alert-revalidating'
+                : ''
+          }`}
+          data-testid="workbench-statusbar"
+        >
           <div className="statusbar-left">
             <span className="status-segment" data-testid="status-proxy-connection">
               {!activeCage ? (
@@ -2906,12 +3079,41 @@ export function App(): React.JSX.Element {
                   <span className="cage-dot blocked" />
                   <span>熔断阻断 ({activeCage.lastPreflight?.code ?? 'BLOCKED'})</span>
                 </>
+              ) : activeHealthState === 'proxy_dropped' ? (
+                <>
+                  <span className="cage-dot blocked" />
+                  <span>
+                    代理掉线 · 已物理断流保护 (
+                    {activeCage.networkHealth.lastErrorCode ?? 'PROXY_UNREACHABLE'})
+                  </span>
+                </>
+              ) : activeHealthState === 'region_drift' ? (
+                <>
+                  <span className="cage-dot blocked" />
+                  <span>
+                    出口国漂移 · 已拦截 ({activeCage.lastPreflight?.actualCountry ?? 'MISMATCH'} ≠{' '}
+                    {activeCage.profile.countryCode})
+                  </span>
+                </>
+              ) : activeHealthState === 'sleep_guard_revalidating' ? (
+                <>
+                  <span className="cage-dot checking" />
+                  <span>唤醒复检中… (sleep_guard 锁定)</span>
+                </>
+              ) : activeHealthState === 'sleep_guard_blocked' ? (
+                <>
+                  <span className="cage-dot blocked" />
+                  <span>
+                    唤醒未恢复 · 已物理断流保护 (
+                    {activeCage.networkHealth.lastErrorCode ?? 'BLOCKED'})
+                  </span>
+                </>
               ) : activeCage.preflightStatus === 'checking' ? (
                 <>
                   <span className="cage-dot checking" />
                   <span>出口预检探测中…</span>
                 </>
-              ) : activeCage.killSwitchEngaged ? (
+              ) : activeCage.manualKillSwitchEngaged || activeCage.killSwitchEngaged ? (
                 <>
                   <span className="cage-dot cut" />
                   <span>Kill Switch 已物理断流</span>

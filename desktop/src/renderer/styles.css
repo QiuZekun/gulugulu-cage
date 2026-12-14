@@ -4338,3 +4338,154 @@ button:disabled {
 .engine-inspect-meta-grid .meta-k {
   color: var(--text-secondary);
 }
+
+/* =============================================================================
+   Step 4.2 — Non-Blocking Runtime Proxy Drop / Region Drift / Wake Recovery Bar
+   ============================================================================= */
+
+.runtime-recovery-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--shield-danger-border);
+  background: var(--shield-danger-bg);
+  color: var(--shield-danger-text);
+  flex-shrink: 0;
+}
+
+.runtime-recovery-bar.revalidating {
+  border-bottom-color: var(--shield-warn-border);
+  background: var(--shield-warn-bg);
+  color: var(--shield-warn-text);
+}
+
+.recovery-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.recovery-bar-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: rgba(239, 68, 68, 0.24);
+  border: 1px solid var(--shield-danger-border);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  flex-shrink: 0;
+}
+
+.runtime-recovery-bar.revalidating .recovery-bar-badge {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: var(--shield-warn-border);
+}
+
+.recovery-bar-title {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.recovery-bar-reason {
+  font-size: 11px;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.recovery-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.recovery-reload-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.recovery-reload-toggle input {
+  margin: 0;
+  cursor: pointer;
+}
+
+.recovery-reconnect-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-red);
+  background: var(--accent-red);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 0.12s ease, opacity 0.12s ease;
+}
+
+.recovery-reconnect-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.recovery-reconnect-btn:disabled {
+  opacity: 0.62;
+  cursor: wait;
+}
+
+.recovery-change-node-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.recovery-change-node-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--shield-danger-border);
+}
+
+.workbench-statusbar.alert-danger {
+  background: var(--shield-danger-bg);
+  border-top-color: var(--shield-danger-border);
+  color: var(--shield-danger-text);
+}
+
+.workbench-statusbar.alert-danger .status-segment {
+  color: var(--shield-danger-text);
+}
+
+.workbench-statusbar.alert-revalidating {
+  background: var(--shield-warn-bg);
+  border-top-color: var(--shield-warn-border);
+}
