@@ -18,7 +18,8 @@ import type {
   CreatePtySessionInput,
   PtySessionSnapshot,
   TerminalTabPreset,
-  ThemeMode
+  ThemeMode,
+  WorkspaceLayoutMode
 } from '../shared/types';
 
 const XTERM_DARK_THEME: ITheme = {
@@ -120,6 +121,10 @@ export interface TerminalSplitPanelHandle {
 export interface TerminalSplitPanelProps {
   visible: boolean;
   widthPx: number;
+  heightPx?: number;
+  editorVisible?: boolean;
+  onToggleEditor?: () => void;
+  layoutMode?: WorkspaceLayoutMode;
   theme: ThemeMode;
   activeCage: CageStateSnapshot | null;
   cages: Record<CageId, CageStateSnapshot>;
@@ -159,6 +164,10 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     const {
       visible,
       widthPx,
+      heightPx,
+      editorVisible,
+      onToggleEditor,
+      layoutMode,
       theme,
       activeCage,
       cages,
@@ -454,6 +463,21 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             return true;
           }
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+            // Let global 3-state workspace layout shortcuts (Cmd+Shift+1 / Cmd+Shift+2 / Cmd+Shift+3) bubble
+            if (
+              ev.shiftKey &&
+              (ev.code === 'Digit1' ||
+                ev.code === 'Digit2' ||
+                ev.code === 'Digit3' ||
+                ev.key === '1' ||
+                ev.key === '2' ||
+                ev.key === '3' ||
+                ev.key === '!' ||
+                ev.key === '@' ||
+                ev.key === '#')
+            ) {
+              return false;
+            }
             const key = ev.key.toLowerCase();
             if (key === 'c') {
               if (term.hasSelection()) {
@@ -855,6 +879,9 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       visible,
       activeSessionId,
       widthPx,
+      heightPx,
+      editorVisible,
+      layoutMode,
       ensureXtermMounted,
       releaseInactiveWebglContexts,
       syncVisibleInstanceLayoutAndPaint
@@ -1046,7 +1073,6 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     return (
       <section
         className={`terminal-split-pane ${visible ? 'visible' : 'hidden'}`}
-        style={visible ? { width: `${widthPx}px`, flexBasis: `${widthPx}px` } : undefined}
         data-testid="terminal-split-pane"
         data-active-cage-id={activeCageId}
         aria-hidden={!visible}
@@ -1073,6 +1099,18 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           </div>
 
           <div className="terminal-header-actions">
+            {editorVisible === false && onToggleEditor && (
+              <button
+                type="button"
+                data-testid="terminal-expand-editor-btn"
+                className="terminal-bash-btn"
+                onClick={onToggleEditor}
+                title="展开上方代码编辑器容器位"
+              >
+                📝 展开编辑器
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="launch-agy-btn"

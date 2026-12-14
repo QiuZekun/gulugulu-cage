@@ -6,6 +6,101 @@ export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 
 export type ThemeMode = 'dark' | 'light';
 
+export type WorkspaceLayoutMode = 'web' | 'split' | 'code';
+
+export type LayoutActionKind = 'toggle-file-tree' | 'toggle-editor' | 'toggle-suspend-web';
+
+export interface WorkbenchLayoutState {
+  layoutMode: WorkspaceLayoutMode;
+  browserSplitRatio: number;
+  fileTreeWidth: number;
+  fileTreeVisible: boolean;
+  editorSplitRatio: number;
+  editorVisible: boolean;
+  suspendWebInCodeMode: boolean;
+}
+
+export const MIN_FILE_TREE_WIDTH_PX = 180;
+export const MAX_FILE_TREE_WIDTH_PX = 380;
+export const MIN_BROWSER_SPLIT_RATIO = 0.22;
+export const MAX_BROWSER_SPLIT_RATIO = 0.72;
+export const MIN_EDITOR_SPLIT_RATIO = 0.18;
+export const MAX_EDITOR_SPLIT_RATIO = 0.75;
+
+export const DEFAULT_WORKBENCH_LAYOUT_STATE: WorkbenchLayoutState = {
+  layoutMode: 'web',
+  browserSplitRatio: 0.42,
+  fileTreeWidth: 200,
+  fileTreeVisible: true,
+  editorSplitRatio: 0.34,
+  editorVisible: true,
+  suspendWebInCodeMode: true
+};
+
+export function isWorkspaceLayoutMode(value: unknown): value is WorkspaceLayoutMode {
+  return value === 'web' || value === 'split' || value === 'code';
+}
+
+export function sanitizeWorkbenchLayoutState(
+  raw?: Partial<WorkbenchLayoutState> | null,
+  base: WorkbenchLayoutState = DEFAULT_WORKBENCH_LAYOUT_STATE
+): WorkbenchLayoutState {
+  if (!raw || typeof raw !== 'object') {
+    return { ...base };
+  }
+  const layoutMode: WorkspaceLayoutMode = isWorkspaceLayoutMode(raw.layoutMode)
+    ? raw.layoutMode
+    : base.layoutMode;
+
+  const rawBrowserRatio = Number(raw.browserSplitRatio);
+  const browserSplitRatio = Number.isFinite(rawBrowserRatio)
+    ? Number(
+        Math.min(
+          MAX_BROWSER_SPLIT_RATIO,
+          Math.max(MIN_BROWSER_SPLIT_RATIO, rawBrowserRatio)
+        ).toFixed(4)
+      )
+    : base.browserSplitRatio;
+
+  const rawTreeWidth = Number(raw.fileTreeWidth);
+  const fileTreeWidth = Number.isFinite(rawTreeWidth)
+    ? Math.round(
+        Math.min(MAX_FILE_TREE_WIDTH_PX, Math.max(MIN_FILE_TREE_WIDTH_PX, rawTreeWidth))
+      )
+    : base.fileTreeWidth;
+
+  const fileTreeVisible =
+    typeof raw.fileTreeVisible === 'boolean' ? raw.fileTreeVisible : base.fileTreeVisible;
+
+  const rawEditorRatio = Number(raw.editorSplitRatio);
+  const editorSplitRatio = Number.isFinite(rawEditorRatio)
+    ? Number(
+        Math.min(
+          MAX_EDITOR_SPLIT_RATIO,
+          Math.max(MIN_EDITOR_SPLIT_RATIO, rawEditorRatio)
+        ).toFixed(4)
+      )
+    : base.editorSplitRatio;
+
+  const editorVisible =
+    typeof raw.editorVisible === 'boolean' ? raw.editorVisible : base.editorVisible;
+
+  const suspendWebInCodeMode =
+    typeof raw.suspendWebInCodeMode === 'boolean'
+      ? raw.suspendWebInCodeMode
+      : base.suspendWebInCodeMode;
+
+  return {
+    layoutMode,
+    browserSplitRatio,
+    fileTreeWidth,
+    fileTreeVisible,
+    editorSplitRatio,
+    editorVisible,
+    suspendWebInCodeMode
+  };
+}
+
 export type CageContextAction =
   | 'open-terminal'
   | 'launch-agy'
@@ -305,6 +400,7 @@ export interface TabSnapshot {
   canGoBack: boolean;
   canGoForward: boolean;
   lastError: string | null;
+  backgroundThrottling?: boolean;
 }
 
 export interface GateAuditRecord {
@@ -378,6 +474,8 @@ export interface WorkbenchStateSnapshot {
   bookmarks: BookmarkPreset[];
   regionPresets: RegionPreset[];
   findInPage: FindInPageState;
+  layout: WorkbenchLayoutState;
+  webViewMounted: boolean;
   engineRuntime: EngineRuntimeStatus;
   memoryFootprint: HostMemoryFootprintSnapshot | null;
   cages: Record<CageId, CageStateSnapshot>;
@@ -457,4 +555,16 @@ export interface GuluguluWorkbenchAPI {
   onFocusAddressBar: (callback: () => void) => () => void;
   onToggleFindBar: (callback: (visible: boolean) => void) => () => void;
   onToggleSidebar: (callback: () => void) => () => void;
+
+  // Step 3.1: Three-state workspace layout, splitter persistence & background web throttling IPCs
+  getLayoutState: () => Promise<WorkbenchLayoutState>;
+  updateLayoutState: (patch: Partial<WorkbenchLayoutState>) => Promise<WorkbenchLayoutState>;
+  onSetLayoutMode: (
+    callback: (payload: {
+      mode: WorkspaceLayoutMode;
+      reason?: 'shortcut' | 'menu' | 'oauth' | 'ipc';
+      layout?: WorkbenchLayoutState;
+    }) => void
+  ) => () => void;
+  onLayoutAction: (callback: (action: LayoutActionKind) => void) => () => void;
 }

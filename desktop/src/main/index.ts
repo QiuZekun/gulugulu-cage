@@ -11,6 +11,7 @@ import type {
   ThemeMode,
   UpdateCageProfileInput,
   ViewportBounds,
+  WorkbenchLayoutState,
   WorkspaceMountInput
 } from '../shared/types';
 import { CageBrowserManager } from './cageBrowserManager';
@@ -31,6 +32,10 @@ import { runStep22ElectronVerification } from './verifyStep22Electron';
 import { runStep23ElectronVerification } from './verifyStep23Electron';
 import { runStep24ElectronVerification } from './verifyStep24Electron';
 import { runStep25Verification } from './verifyStep25';
+import {
+  runStep31Verification,
+  type Step31VerifyPhase
+} from './verifyStep31';
 
 interface CliOptions {
   liveMode: boolean;
@@ -41,6 +46,9 @@ interface CliOptions {
   verifyStep23Electron: boolean;
   verifyStep24: boolean;
   verifyStep25: boolean;
+  verifyStep31: boolean;
+  verifyPhase: Step31VerifyPhase;
+  verifyExpectedLayout?: string;
   verifyOutput?: string;
   repoRoot: string;
   customUserDataDir?: string;
@@ -59,6 +67,9 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep23Electron = false;
   let verifyStep24 = false;
   let verifyStep25 = false;
+  let verifyStep31 = false;
+  let verifyPhase: Step31VerifyPhase = 'single';
+  let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
@@ -82,6 +93,22 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep24 = true;
     } else if (arg === '--verify-step-2.5' || arg === '--verify-step-2.5-electron') {
       verifyStep25 = true;
+    } else if (arg === '--verify-step-3.1' || arg === '--verify-step-3.1-electron') {
+      verifyStep31 = true;
+    } else if (arg === '--verify-phase' && i + 1 < argv.length) {
+      const p = argv[++i];
+      if (p === 'pass1' || p === 'pass2' || p === 'single') {
+        verifyPhase = p;
+      }
+    } else if (arg.startsWith('--verify-phase=')) {
+      const p = arg.slice('--verify-phase='.length);
+      if (p === 'pass1' || p === 'pass2' || p === 'single') {
+        verifyPhase = p;
+      }
+    } else if (arg === '--verify-expected-layout' && i + 1 < argv.length) {
+      verifyExpectedLayout = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--verify-expected-layout=')) {
+      verifyExpectedLayout = path.resolve(arg.slice('--verify-expected-layout='.length));
     } else if (arg === '--verify-output' && i + 1 < argv.length) {
       verifyOutput = argv[++i];
     } else if (arg.startsWith('--verify-output=')) {
@@ -112,7 +139,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep22Electron ||
     verifyStep23Electron ||
     verifyStep24 ||
-    verifyStep25;
+    verifyStep25 ||
+    verifyStep31;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -137,9 +165,11 @@ function parseCliOptions(argv: string[]): CliOptions {
     ephemeralKeychainOwned = true;
   }
 
-  const keychainServiceName = isVerifyMode
-    ? `com.gulugulu.cage.proxy.verify-${process.pid}-${tag}`
-    : process.env.GULUGULU_KEYCHAIN_SERVICE?.trim() || 'com.gulugulu.cage.proxy';
+  const keychainServiceName =
+    process.env.GULUGULU_KEYCHAIN_SERVICE?.trim() ||
+    (isVerifyMode
+      ? `com.gulugulu.cage.proxy.verify-${process.pid}-${tag}`
+      : 'com.gulugulu.cage.proxy');
 
   return {
     liveMode,
@@ -150,6 +180,9 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep23Electron,
     verifyStep24,
     verifyStep25,
+    verifyStep31,
+    verifyPhase,
+    verifyExpectedLayout,
     verifyOutput,
     repoRoot,
     customUserDataDir,
@@ -161,6 +194,51 @@ function parseCliOptions(argv: string[]): CliOptions {
 }
 
 const cliOptions = parseCliOptions(process.argv.slice(1));
+
+const isAnyVerifyCliMode =
+  cliOptions.verifyStep13 ||
+  cliOptions.verifyStep14 ||
+  cliOptions.verifyStep15 ||
+  cliOptions.verifyStep22Electron ||
+  cliOptions.verifyStep23Electron ||
+  cliOptions.verifyStep24 ||
+  cliOptions.verifyStep25 ||
+  cliOptions.verifyStep31;
+
+// Anti-Hang Hard Guards for Automated Electron Verification:
+// Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
+if (isAnyVerifyCliMode) {
+  dialog.showErrorBox = (title: string, content: string) => {
+    console.error(`[gulugulu-verify-error-box] ${title}: ${content}`);
+  };
+  const hardTimeoutMs = Math.max(
+    15000,
+    Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || 120000)
+  );
+  const watchdog = setTimeout(() => {
+    console.error(
+      `[gulugulu-desktop] HARD TIMEOUT (${hardTimeoutMs}ms) reached in verify mode; forcing exit(1).`
+    );
+    app.exit(1);
+  }, hardTimeoutMs);
+  watchdog.unref();
+}
+
+process.on('uncaughtException', (err) => {
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  console.error(`[gulugulu-desktop] uncaughtException:\n${msg}`);
+  if (isAnyVerifyCliMode) {
+    void shutdownAllAndExit(1);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  console.error(`[gulugulu-desktop] unhandledRejection:\n${msg}`);
+  if (isAnyVerifyCliMode) {
+    void shutdownAllAndExit(1);
+  }
+});
 
 // Isolate userData when --user-data-dir or --verify-step-1.3 / --verify-step-1.4 is specified.
 const targetUserDataPath = cliOptions.customUserDataDir ?? cliOptions.ephemeralUserDataDir;
@@ -236,6 +314,8 @@ async function shutdownAllAndExit(exitCode = 0): Promise<void> {
 }
 
 function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): void {
+  const currentLayout = manager.getLayoutState();
+
   const sendFocusAddressBar = () => {
     if (!win.isDestroyed()) {
       win.webContents.focus();
@@ -330,14 +410,79 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
       label: 'View',
       submenu: [
         {
-          label: 'Toggle Account Cages Sidebar',
+          label: '🌐 Gemini 网页全屏 (Web Fullscreen)',
+          accelerator: 'Shift+CmdOrCtrl+1',
+          type: 'radio',
+          checked: currentLayout.layoutMode === 'web',
+          click: () => {
+            manager.updateLayoutState(
+              { layoutMode: 'web' },
+              { notifyRendererMode: true, reason: 'menu' }
+            );
+          }
+        },
+        {
+          label: '⚡️ 网页 + agy 分屏 (Web + agy Split)',
+          accelerator: 'Shift+CmdOrCtrl+2',
+          type: 'radio',
+          checked: currentLayout.layoutMode === 'split',
+          click: () => {
+            manager.updateLayoutState(
+              { layoutMode: 'split' },
+              { notifyRendererMode: true, reason: 'menu' }
+            );
+          }
+        },
+        {
+          label: '💻 纯代码开发 (Pure Code Dev)',
+          accelerator: 'Shift+CmdOrCtrl+3',
+          type: 'radio',
+          checked: currentLayout.layoutMode === 'code',
+          click: () => {
+            manager.updateLayoutState(
+              { layoutMode: 'code' },
+              { notifyRendererMode: true, reason: 'menu' }
+            );
+          }
+        },
+        { type: 'separator' },
+        {
+          label: '纯代码模式挂起隐藏网页渲染省内存 (Suspend Hidden Web Renderer)',
+          type: 'checkbox',
+          checked: currentLayout.suspendWebInCodeMode,
+          click: (menuItem) => {
+            manager.updateLayoutState(
+              { suspendWebInCodeMode: menuItem.checked },
+              { notifyRendererMode: true, reason: 'menu' }
+            );
+          }
+        },
+        { type: 'separator' },
+        {
+          label: 'Toggle Account Cages Sidebar (切换账号笼子侧边栏)',
           accelerator: 'CmdOrCtrl+B',
           click: () => {
             sendToggleSidebar();
           }
         },
         {
-          label: 'Toggle Isolated Terminal / agy Panel',
+          label: 'Toggle Project File Tree (切换项目文件树)',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.send('workbench:layout-action', 'toggle-file-tree');
+            }
+          }
+        },
+        {
+          label: 'Toggle Code Editor Slot (切换代码编辑器)',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.send('workbench:layout-action', 'toggle-editor');
+            }
+          }
+        },
+        {
+          label: 'Toggle / Focus Isolated Terminal & agy (切换或聚焦终端)',
           accelerator: 'CmdOrCtrl+J',
           click: () => {
             if (!win.isDestroyed()) {
@@ -782,6 +927,20 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       await clipboard.writeText(text);
     }
   });
+
+  // ===========================================================================
+  // Step 3.1: Three-State Workspace Layout, Splitter Persistence & Throttling
+  // ===========================================================================
+  ipcMain.handle('workbench:get-layout-state', () => {
+    return manager.getLayoutState();
+  });
+
+  ipcMain.handle(
+    'workbench:update-layout-state',
+    (_event, patch: Partial<WorkbenchLayoutState>) => {
+      return manager.updateLayoutState(patch ?? {});
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -819,14 +978,7 @@ async function bootstrap(): Promise<void> {
   });
   await engineClient.start();
 
-  const isVerifyMode =
-    cliOptions.verifyStep13 ||
-    cliOptions.verifyStep14 ||
-    cliOptions.verifyStep15 ||
-    cliOptions.verifyStep22Electron ||
-    cliOptions.verifyStep23Electron ||
-    cliOptions.verifyStep24 ||
-    cliOptions.verifyStep25;
+  const isVerifyMode = isAnyVerifyCliMode;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
   const rendererHtmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -898,7 +1050,8 @@ async function bootstrap(): Promise<void> {
           cliOptions.verifyStep22Electron ||
           cliOptions.verifyStep23Electron ||
           cliOptions.verifyStep24 ||
-          cliOptions.verifyStep25
+          cliOptions.verifyStep25 ||
+          cliOptions.verifyStep31
         ) {
           throw err;
         }
@@ -913,6 +1066,11 @@ async function bootstrap(): Promise<void> {
 
   registerIpcHandlers(browserManager);
   buildNativeMacMenu(browserManager, mainWindow);
+  browserManager.setOnLayoutChangedListener(() => {
+    if (browserManager && mainWindow && !mainWindow.isDestroyed()) {
+      buildNativeMacMenu(browserManager, mainWindow);
+    }
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -1082,6 +1240,38 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-2.5] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep31) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep31Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
+      isolatedKeychainPath: cliOptions.isolatedKeychainPath,
+      phase: cliOptions.verifyPhase,
+      expectedLayoutPath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-3.1] PASS (phase=${report.phase}, mode=${report.mode}, geomSamples=${report.splittersAndGeometry.samples.length}, cols=${report.splittersAndGeometry.xtermColsBeforeDrag}->${report.splittersAndGeometry.xtermColsAfterWiden}, rows=${report.splittersAndGeometry.xtermRowsWithEditorOpen}->${report.splittersAndGeometry.xtermRowsWithEditorCollapsed}, oauthReveal=${report.oauthAutoRevealFromCodeMode.guestOpenUrlMountedOAuthTab && report.oauthAutoRevealFromCodeMode.osc8ClickMountedTargetTab}, persistedMatch=${report.persistenceAcrossRestart?.exactMatch ?? false})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-3.1] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

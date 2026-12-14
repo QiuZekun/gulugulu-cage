@@ -8,7 +8,15 @@ import {
   type SupportedMockRegion
 } from '../shared/regionPresets';
 import {
+  DEFAULT_WORKBENCH_LAYOUT_STATE,
+  MAX_BROWSER_SPLIT_RATIO,
+  MAX_EDITOR_SPLIT_RATIO,
+  MAX_FILE_TREE_WIDTH_PX,
+  MIN_BROWSER_SPLIT_RATIO,
+  MIN_EDITOR_SPLIT_RATIO,
+  MIN_FILE_TREE_WIDTH_PX,
   MOCK_INSPECT_URL,
+  sanitizeWorkbenchLayoutState,
   type CageContextAction,
   type CageId,
   type CageProfileDTO,
@@ -19,7 +27,10 @@ import {
   type ProxyProtocol,
   type TerminalTabPreset,
   type ThemeMode,
+  type ViewportBounds,
+  type WorkbenchLayoutState,
   type WorkbenchStateSnapshot,
+  type WorkspaceLayoutMode,
   type WorkspaceMount
 } from '../shared/types';
 import {
@@ -30,11 +41,17 @@ import {
 const STORAGE_KEY_THEME = 'gulugulu.theme';
 const STORAGE_KEY_SIDEBAR_COLLAPSED = 'gulugulu.sidebarCollapsed';
 const STORAGE_KEY_IP_MASKED = 'gulugulu.ipMasked';
-const STORAGE_KEY_TERMINAL_WIDTH = 'gulugulu.terminalSplitWidth';
-const MIN_TERMINAL_PANE_WIDTH = 300;
+const STORAGE_KEY_LAYOUT = 'gulugulu.workbenchLayout.v1';
+
+const MIN_MIDDLE_CODE_WIDTH = 305;
 const MIN_BROWSER_PANE_WIDTH = 340;
-const SPLITTER_WIDTH_PX = 5;
-const DEFAULT_TERMINAL_PANE_WIDTH = 500;
+const MIN_EDITOR_PANE_HEIGHT = 120;
+const MIN_TERMINAL_PANE_HEIGHT = 180;
+const FILE_TREE_SPLITTER_PX = 4;
+const CODE_BROWSER_SPLITTER_PX = 5;
+const EDITOR_SPLITTER_PX = 5;
+
+type ActiveSplitterDragKind = 'filetree' | 'browser' | 'editor' | null;
 
 interface ProfileFormState {
   mode: 'create' | 'edit';
@@ -175,6 +192,33 @@ function readInitialBoolean(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
+function readInitialLayoutState(): { state: WorkbenchLayoutState; hadLocalSaved: boolean } {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_LAYOUT);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkbenchLayoutState>;
+      return {
+        state: sanitizeWorkbenchLayoutState(parsed, DEFAULT_WORKBENCH_LAYOUT_STATE),
+        hadLocalSaved: true
+      };
+    }
+  } catch {
+    // Ignore storage parse errors
+  }
+  return {
+    state: { ...DEFAULT_WORKBENCH_LAYOUT_STATE },
+    hadLocalSaved: false
+  };
+}
+
+function persistLocalLayoutState(next: WorkbenchLayoutState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_LAYOUT, JSON.stringify(next));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 function toMockRegionForCountry(countryCode: string): SupportedMockRegion {
   const lower = countryCode.trim().toLowerCase();
   return isSupportedMockRegion(lower) ? lower : 'in';
@@ -270,20 +314,15 @@ export function App(): React.JSX.Element {
   const [findVisible, setFindVisible] = useState<boolean>(false);
   const [findQuery, setFindQuery] = useState<string>('');
 
-  const [terminalOpen, setTerminalOpen] = useState<boolean>(false);
-  const [terminalWidthPx, setTerminalWidthPx] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem(STORAGE_KEY_TERMINAL_WIDTH));
-      if (Number.isFinite(saved) && saved >= MIN_TERMINAL_PANE_WIDTH && saved <= 1400) {
-        return Math.round(saved);
-      }
-    } catch {
-      // Ignore
-    }
-    return DEFAULT_TERMINAL_PANE_WIDTH;
-  });
+  const initialLayoutMetaRef = useRef(readInitialLayoutState());
+  const [layout, setLayout] = useState<WorkbenchLayoutState>(
+    () => initialLayoutMetaRef.current.state
+  );
   const [splitStageWidth, setSplitStageWidth] = useState<number>(1138);
-  const [isDraggingSplitter, setIsDraggingSplitter] = useState<boolean>(false);
+  const [splitStageHeight, setSplitStageHeight] = useState<number>(780);
+  const [codeCenterHeight, setCodeCenterHeight] = useState<number>(780);
+  const [activeDragKind, setActiveDragKind] = useState<ActiveSplitterDragKind>(null);
+  const [mountingDirQuick, setMountingDirQuick] = useState<boolean>(false);
 
   const [modalForm, setModalForm] = useState<ProfileFormState | null>(null);
   const [modalSaving, setModalSaving] = useState<boolean>(false);
@@ -293,13 +332,19 @@ export function App(): React.JSX.Element {
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
 
   const splitStageRef = useRef<HTMLDivElement | null>(null);
+  const codeCenterColRef = useRef<HTMLDivElement | null>(null);
   const terminalPanelRef = useRef<TerminalSplitPanelHandle | null>(null);
   const pendingTerminalOpenActionRef = useRef<{
     cageId?: CageId;
     mode: 'ensure-bash' | 'new-tab';
     preset: TerminalTabPreset;
   } | null>(null);
-  const splitterDragOriginRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const layoutStateRef = useRef<WorkbenchLayoutState>(layout);
+  layoutStateRef.current = layout;
+  const activeCageIdRef = useRef<CageId>('');
+  const lastCmdJTimestampRef = useRef<number>(0);
+  const viewportSyncRafRef = useRef<number | null>(null);
+  const lastSentBoundsRef = useRef<ViewportBounds | null>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -331,21 +376,142 @@ export function App(): React.JSX.Element {
     }
   }, [ipMasked]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_TERMINAL_WIDTH, String(Math.round(terminalWidthPx)));
-    } catch {
-      // Ignore
-    }
-  }, [terminalWidthPx]);
+  const commitLayoutPatch = useCallback(
+    async (
+      patch: Partial<WorkbenchLayoutState>,
+      options?: { syncMain?: boolean }
+    ): Promise<WorkbenchLayoutState> => {
+      const next = sanitizeWorkbenchLayoutState(patch, layoutStateRef.current);
+      layoutStateRef.current = next;
+      setLayout(next);
+      persistLocalLayoutState(next);
+      if (options?.syncMain !== false) {
+        try {
+          const authoritative = await window.gulugulu.updateLayoutState(next);
+          layoutStateRef.current = authoritative;
+          setLayout(authoritative);
+          persistLocalLayoutState(authoritative);
+          return authoritative;
+        } catch {
+          // Ignore transient IPC errors during shutdown
+        }
+      }
+      return next;
+    },
+    []
+  );
 
-  const effectiveTerminalWidth = useMemo(() => {
-    const maxAllowed = Math.max(
-      MIN_TERMINAL_PANE_WIDTH,
-      splitStageWidth - MIN_BROWSER_PANE_WIDTH - SPLITTER_WIDTH_PX
+  // Compute clamped pixel geometry for all 3 columns & vertical editor/terminal panes
+  const isCodeWorkspaceVisible = layout.layoutMode !== 'web';
+  const isBrowserColumnVisible = layout.layoutMode !== 'code';
+
+  const effectiveFileTreeWidth = useMemo(() => {
+    if (!layout.fileTreeVisible) {
+      return 0;
+    }
+    const desired = Math.min(
+      MAX_FILE_TREE_WIDTH_PX,
+      Math.max(MIN_FILE_TREE_WIDTH_PX, Math.round(layout.fileTreeWidth))
     );
-    return Math.round(Math.min(maxAllowed, Math.max(MIN_TERMINAL_PANE_WIDTH, terminalWidthPx)));
-  }, [terminalWidthPx, splitStageWidth]);
+    const reservedRight =
+      layout.layoutMode === 'split'
+        ? CODE_BROWSER_SPLITTER_PX + MIN_BROWSER_PANE_WIDTH
+        : 0;
+    const maxFitting = Math.max(
+      140,
+      splitStageWidth - reservedRight - MIN_MIDDLE_CODE_WIDTH - FILE_TREE_SPLITTER_PX
+    );
+    return Math.round(Math.min(desired, maxFitting));
+  }, [layout.fileTreeVisible, layout.fileTreeWidth, layout.layoutMode, splitStageWidth]);
+
+  const effectiveFileTreeWidthRef = useRef<number>(effectiveFileTreeWidth);
+  effectiveFileTreeWidthRef.current = effectiveFileTreeWidth;
+
+  const { effectiveBrowserWidth, effectiveCodeWorkspaceWidth, effectiveMiddleColumnWidth } =
+    useMemo(() => {
+      const treeFootprint = layout.fileTreeVisible
+        ? effectiveFileTreeWidth + FILE_TREE_SPLITTER_PX
+        : 0;
+
+      if (layout.layoutMode === 'web') {
+        return {
+          effectiveBrowserWidth: splitStageWidth,
+          effectiveCodeWorkspaceWidth: 0,
+          effectiveMiddleColumnWidth: MIN_MIDDLE_CODE_WIDTH
+        };
+      }
+
+      if (layout.layoutMode === 'code') {
+        return {
+          effectiveBrowserWidth: 0,
+          effectiveCodeWorkspaceWidth: splitStageWidth,
+          effectiveMiddleColumnWidth: Math.max(
+            MIN_MIDDLE_CODE_WIDTH,
+            splitStageWidth - treeFootprint
+          )
+        };
+      }
+
+      // 'split' mode: Left FileTree + Center Editor/Terminal + Right 120fps WebContentsView
+      const minCodeWidth = Math.min(
+        Math.max(260, splitStageWidth - CODE_BROWSER_SPLITTER_PX - 260),
+        treeFootprint + MIN_MIDDLE_CODE_WIDTH
+      );
+      const minBrowserWidth = Math.min(
+        MIN_BROWSER_PANE_WIDTH,
+        Math.max(240, splitStageWidth - CODE_BROWSER_SPLITTER_PX - minCodeWidth)
+      );
+      const maxBrowserWidth = Math.max(
+        minBrowserWidth,
+        splitStageWidth - CODE_BROWSER_SPLITTER_PX - minCodeWidth
+      );
+      const desiredBrowserWidth = Math.round(splitStageWidth * layout.browserSplitRatio);
+      const clampedBrowserWidth = Math.min(
+        maxBrowserWidth,
+        Math.max(minBrowserWidth, desiredBrowserWidth)
+      );
+      const codeWidth = Math.max(
+        0,
+        splitStageWidth - CODE_BROWSER_SPLITTER_PX - clampedBrowserWidth
+      );
+      const middleWidth = Math.max(MIN_MIDDLE_CODE_WIDTH, codeWidth - treeFootprint);
+
+      return {
+        effectiveBrowserWidth: clampedBrowserWidth,
+        effectiveCodeWorkspaceWidth: codeWidth,
+        effectiveMiddleColumnWidth: middleWidth
+      };
+    }, [
+      layout.layoutMode,
+      layout.fileTreeVisible,
+      layout.browserSplitRatio,
+      effectiveFileTreeWidth,
+      splitStageWidth
+    ]);
+
+  const { effectiveEditorHeight, effectiveTerminalHeight } = useMemo(() => {
+    const totalH = codeCenterHeight > 60 ? codeCenterHeight : splitStageHeight;
+    if (!layout.editorVisible) {
+      return {
+        effectiveEditorHeight: 0,
+        effectiveTerminalHeight: Math.max(MIN_TERMINAL_PANE_HEIGHT, totalH)
+      };
+    }
+    const maxEditorH = Math.max(
+      MIN_EDITOR_PANE_HEIGHT,
+      totalH - EDITOR_SPLITTER_PX - MIN_TERMINAL_PANE_HEIGHT
+    );
+    const desiredEditorH = Math.round(totalH * layout.editorSplitRatio);
+    const editorH = Math.min(maxEditorH, Math.max(MIN_EDITOR_PANE_HEIGHT, desiredEditorH));
+    const termH = Math.max(
+      MIN_TERMINAL_PANE_HEIGHT,
+      totalH - EDITOR_SPLITTER_PX - editorH
+    );
+    return {
+      effectiveEditorHeight: editorH,
+      effectiveTerminalHeight: termH
+    };
+  }, [layout.editorVisible, layout.editorSplitRatio, codeCenterHeight, splitStageHeight]);
 
   // 1-second ticker for real-time target country IANA clock in bottom status bar
   useEffect(() => {
@@ -355,12 +521,22 @@ export function App(): React.JSX.Element {
     return () => window.clearInterval(timer);
   }, []);
 
-  const syncViewportBounds = useCallback(() => {
+  const syncViewportBoundsNow = useCallback((force = false) => {
+    if (viewportSyncRafRef.current !== null) {
+      cancelAnimationFrame(viewportSyncRafRef.current);
+      viewportSyncRafRef.current = null;
+    }
+    if (layoutStateRef.current.layoutMode === 'code') {
+      return;
+    }
     const el = viewportRef.current;
     if (!el) {
       return;
     }
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
     const winW = window.innerWidth;
     const winH = window.innerHeight;
     const x = Math.max(0, Math.round(rect.left));
@@ -370,25 +546,175 @@ export function App(): React.JSX.Element {
     const rightInset = Math.max(0, Math.round(winW - (rect.left + rect.width)));
     const bottomInset = Math.max(0, Math.round(winH - (rect.top + rect.height)));
 
-    void window.gulugulu.setViewportBounds({
+    const prev = lastSentBoundsRef.current;
+    if (
+      !force &&
+      prev &&
+      prev.x === x &&
+      prev.y === y &&
+      prev.width === width &&
+      prev.height === height &&
+      prev.rightInset === rightInset &&
+      prev.bottomInset === bottomInset
+    ) {
+      return;
+    }
+
+    const nextBounds: ViewportBounds = {
       x,
       y,
       width,
       height,
       rightInset,
       bottomInset
-    });
+    };
+    lastSentBoundsRef.current = nextBounds;
+    void window.gulugulu.setViewportBounds(nextBounds);
   }, []);
+
+  const scheduleViewportBoundsSync = useCallback(() => {
+    if (layoutStateRef.current.layoutMode === 'code') {
+      return;
+    }
+    if (viewportSyncRafRef.current !== null) {
+      return;
+    }
+    viewportSyncRafRef.current = requestAnimationFrame(() => {
+      viewportSyncRafRef.current = null;
+      syncViewportBoundsNow(false);
+    });
+  }, [syncViewportBoundsNow]);
+
+  useEffect(() => {
+    return () => {
+      if (viewportSyncRafRef.current !== null) {
+        cancelAnimationFrame(viewportSyncRafRef.current);
+        viewportSyncRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const switchLayoutMode = useCallback(
+    async (targetMode: WorkspaceLayoutMode) => {
+      const prevMode = layoutStateRef.current.layoutMode;
+      await commitLayoutPatch({ layoutMode: targetMode });
+      if (targetMode === 'web') {
+        pendingTerminalOpenActionRef.current = null;
+        window.gulugulu.setTerminalFocused(false, true);
+        syncViewportBoundsNow(true);
+      } else if (targetMode === 'code') {
+        void window.gulugulu.focusMainRenderer(true);
+        requestAnimationFrame(() => {
+          terminalPanelRef.current?.focusActiveTerminal();
+        });
+      } else if (targetMode === 'split' && prevMode === 'code') {
+        requestAnimationFrame(() => {
+          syncViewportBoundsNow(true);
+        });
+      }
+    },
+    [commitLayoutPatch, syncViewportBoundsNow]
+  );
+
+  const openTerminalWithAction = useCallback(
+    (
+      cageId: CageId,
+      mode: 'ensure-bash' | 'new-tab',
+      preset: TerminalTabPreset = 'bash'
+    ) => {
+      if (!cageId) {
+        return;
+      }
+      void window.gulugulu.focusMainRenderer(true);
+      if (layoutStateRef.current.layoutMode === 'web') {
+        pendingTerminalOpenActionRef.current = { cageId, mode, preset };
+        void commitLayoutPatch({ layoutMode: 'split' });
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (mode === 'ensure-bash') {
+          void terminalPanelRef.current?.ensureTabForCage(cageId, preset);
+        } else {
+          void terminalPanelRef.current?.openTabForCage(cageId, preset);
+        }
+      });
+    },
+    [commitLayoutPatch]
+  );
+
+  const triggerCmdJShortcut = useCallback(() => {
+    const now = performance.now();
+    if (now - lastCmdJTimestampRef.current < 80) {
+      return;
+    }
+    lastCmdJTimestampRef.current = now;
+
+    const cid = activeCageIdRef.current;
+    const currentMode = layoutStateRef.current.layoutMode;
+    if (currentMode === 'web') {
+      if (cid) {
+        pendingTerminalOpenActionRef.current = {
+          cageId: cid,
+          mode: 'ensure-bash',
+          preset: 'bash'
+        };
+      }
+      void commitLayoutPatch({ layoutMode: 'split' });
+      return;
+    }
+
+    if (currentMode === 'split') {
+      pendingTerminalOpenActionRef.current = null;
+      void commitLayoutPatch({ layoutMode: 'web' });
+      window.gulugulu.setTerminalFocused(false, true);
+      return;
+    }
+
+    // currentMode === 'code': keep pure code mode and focus / ensure terminal input
+    void window.gulugulu.focusMainRenderer(true);
+    if (cid) {
+      requestAnimationFrame(() => {
+        void terminalPanelRef.current?.ensureTabForCage(cid, 'bash');
+      });
+    }
+  }, [commitLayoutPatch]);
+
+  const handleToggleTerminalPanel = useCallback(
+    (preset?: TerminalTabPreset, targetCageId?: CageId) => {
+      const cid = targetCageId ?? activeCageIdRef.current;
+      if (preset) {
+        openTerminalWithAction(cid, 'new-tab', preset);
+        return;
+      }
+      triggerCmdJShortcut();
+    },
+    [openTerminalWithAction, triggerCmdJShortcut]
+  );
 
   useEffect(() => {
     let mounted = true;
     void window.gulugulu.getInitialState().then((initial) => {
-      if (mounted) {
-        setState(initial);
+      if (!mounted) {
+        return;
+      }
+      activeCageIdRef.current = initial.activeCageId || '';
+      setState(initial);
+      if (initial.layout) {
+        const isMainDefault =
+          JSON.stringify(initial.layout) === JSON.stringify(DEFAULT_WORKBENCH_LAYOUT_STATE);
+        if (initialLayoutMetaRef.current.hadLocalSaved && isMainDefault) {
+          void window.gulugulu.updateLayoutState(layoutStateRef.current).catch(() => {});
+        } else {
+          const synced = sanitizeWorkbenchLayoutState(initial.layout);
+          layoutStateRef.current = synced;
+          setLayout(synced);
+          persistLocalLayoutState(synced);
+        }
       }
     });
 
     const unsubState = window.gulugulu.onStateChanged((next) => {
+      activeCageIdRef.current = next.activeCageId || '';
       setState(next);
     });
 
@@ -415,19 +741,50 @@ export function App(): React.JSX.Element {
     });
 
     const unsubTerminal = window.gulugulu.onToggleTerminal((opts) => {
+      const cid = activeCageIdRef.current;
       if (opts?.preset) {
-        pendingTerminalOpenActionRef.current = {
-          mode: 'new-tab',
-          preset: opts.preset
-        };
-        setTerminalOpen(true);
+        openTerminalWithAction(cid, 'new-tab', opts.preset);
         return;
       }
       if (opts?.forceOpen) {
-        setTerminalOpen(true);
+        openTerminalWithAction(cid, 'ensure-bash', 'bash');
         return;
       }
-      setTerminalOpen((prev) => !prev);
+      triggerCmdJShortcut();
+    });
+
+    const unsubSetLayoutMode = window.gulugulu.onSetLayoutMode((payload) => {
+      const next = payload.layout
+        ? sanitizeWorkbenchLayoutState(payload.layout, layoutStateRef.current)
+        : sanitizeWorkbenchLayoutState({ layoutMode: payload.mode }, layoutStateRef.current);
+      layoutStateRef.current = next;
+      setLayout(next);
+      persistLocalLayoutState(next);
+
+      if (next.layoutMode === 'web') {
+        pendingTerminalOpenActionRef.current = null;
+        window.gulugulu.setTerminalFocused(false, true);
+      } else if (next.layoutMode === 'code') {
+        void window.gulugulu.focusMainRenderer(true);
+        requestAnimationFrame(() => {
+          terminalPanelRef.current?.focusActiveTerminal();
+        });
+      }
+      requestAnimationFrame(() => {
+        syncViewportBoundsNow(true);
+      });
+    });
+
+    const unsubLayoutAction = window.gulugulu.onLayoutAction((action) => {
+      if (action === 'toggle-file-tree') {
+        void commitLayoutPatch({ fileTreeVisible: !layoutStateRef.current.fileTreeVisible });
+      } else if (action === 'toggle-editor') {
+        void commitLayoutPatch({ editorVisible: !layoutStateRef.current.editorVisible });
+      } else if (action === 'toggle-suspend-web') {
+        void commitLayoutPatch({
+          suspendWebInCodeMode: !layoutStateRef.current.suspendWebInCodeMode
+        });
+      }
     });
 
     return () => {
@@ -437,8 +794,51 @@ export function App(): React.JSX.Element {
       unsubFind();
       unsubSidebar();
       unsubTerminal();
+      unsubSetLayoutMode();
+      unsubLayoutAction();
     };
-  }, []);
+  }, [
+    commitLayoutPatch,
+    openTerminalWithAction,
+    syncViewportBoundsNow,
+    triggerCmdJShortcut
+  ]);
+
+  // Global renderer keyboard shortcuts: ⌘⇧1 (web), ⌘⇧2 (split), ⌘⇧3 (code), ⌘J (smart terminal/split toggle)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      if (e.shiftKey) {
+        if (e.code === 'Digit1' || e.key === '1' || e.key === '!') {
+          e.preventDefault();
+          void switchLayoutMode('web');
+          return;
+        }
+        if (e.code === 'Digit2' || e.key === '2' || e.key === '@') {
+          e.preventDefault();
+          void switchLayoutMode('split');
+          return;
+        }
+        if (e.code === 'Digit3' || e.key === '3' || e.key === '#') {
+          e.preventDefault();
+          void switchLayoutMode('code');
+          return;
+        }
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        triggerCmdJShortcut();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [switchLayoutMode, triggerCmdJShortcut]);
 
   const isModalOpen = modalForm !== null;
   useEffect(() => {
@@ -447,6 +847,7 @@ export function App(): React.JSX.Element {
 
   const activeCage =
     state && state.activeCageId ? state.cages[state.activeCageId] ?? null : null;
+  activeCageIdRef.current = activeCage?.id ?? '';
   const activeTab = activeCage
     ? activeCage.tabs.find((t) => t.id === activeCage.activeTabId) ?? activeCage.tabs[0] ?? null
     : null;
@@ -461,85 +862,86 @@ export function App(): React.JSX.Element {
     }
   }, [activeTab?.id, activeTab?.url, activeCage?.id, addressFocused]);
 
-  // Immediate layout-phase viewport synchronization whenever sidebar/findbar/terminal split/state changes
+  // Immediate layout-phase viewport synchronization whenever 3-state mode, splitters, sidebar, or findbar changes
   useLayoutEffect(() => {
     const stageEl = splitStageRef.current;
-    if (stageEl && stageEl.clientWidth > 0) {
-      setSplitStageWidth(stageEl.clientWidth);
+    if (stageEl) {
+      if (stageEl.clientWidth > 0) {
+        setSplitStageWidth(stageEl.clientWidth);
+      }
+      if (stageEl.clientHeight > 0) {
+        setSplitStageHeight(stageEl.clientHeight);
+      }
     }
-    syncViewportBounds();
+    const centerEl = codeCenterColRef.current;
+    if (centerEl && centerEl.clientHeight > 0) {
+      setCodeCenterHeight(centerEl.clientHeight);
+    }
+    syncViewportBoundsNow(true);
+    scheduleViewportBoundsSync();
   }, [
-    syncViewportBounds,
+    syncViewportBoundsNow,
+    scheduleViewportBoundsSync,
     sidebarCollapsed,
     findVisible,
-    terminalOpen,
-    effectiveTerminalWidth,
+    layout.layoutMode,
+    layout.fileTreeVisible,
+    layout.editorVisible,
+    effectiveFileTreeWidth,
+    effectiveBrowserWidth,
+    effectiveCodeWorkspaceWidth,
+    effectiveEditorHeight,
     Boolean(state),
     activeCage?.id
   ]);
 
   useEffect(() => {
     const stageEl = splitStageRef.current;
+    const centerEl = codeCenterColRef.current;
     if (!stageEl) {
       return;
     }
-    const updateStageWidth = () => {
+    let rafId: number | null = null;
+    const measureStage = () => {
       if (stageEl.clientWidth > 0) {
         setSplitStageWidth(stageEl.clientWidth);
       }
-    };
-    updateStageWidth();
-    const stageObserver = new ResizeObserver(updateStageWidth);
-    stageObserver.observe(stageEl);
-    return () => {
-      stageObserver.disconnect();
-    };
-  }, []);
-
-  const openTerminalWithAction = useCallback(
-    (
-      cageId: CageId,
-      mode: 'ensure-bash' | 'new-tab',
-      preset: TerminalTabPreset = 'bash'
-    ) => {
-      if (!cageId) {
-        return;
+      if (stageEl.clientHeight > 0) {
+        setSplitStageHeight(stageEl.clientHeight);
       }
-      void window.gulugulu.focusMainRenderer(true);
-      if (!terminalOpen) {
-        pendingTerminalOpenActionRef.current = { cageId, mode, preset };
-        setTerminalOpen(true);
-        return;
+      if (centerEl && centerEl.clientHeight > 0) {
+        setCodeCenterHeight(centerEl.clientHeight);
       }
-      requestAnimationFrame(() => {
-        if (mode === 'ensure-bash') {
-          void terminalPanelRef.current?.ensureTabForCage(cageId, preset);
-        } else {
-          void terminalPanelRef.current?.openTabForCage(cageId, preset);
-        }
+      scheduleViewportBoundsSync();
+    };
+    measureStage();
+    const observer = new ResizeObserver(() => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measureStage();
       });
-    },
-    [terminalOpen]
-  );
-
-  const handleToggleTerminalPanel = useCallback(
-    (preset?: TerminalTabPreset, targetCageId?: CageId) => {
-      const cid = targetCageId ?? activeCage?.id ?? '';
-      if (preset) {
-        openTerminalWithAction(cid, 'new-tab', preset);
-        return;
+    });
+    observer.observe(stageEl);
+    if (centerEl) {
+      observer.observe(centerEl);
+    }
+    return () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
       }
-      setTerminalOpen((prev) => !prev);
-    },
-    [activeCage?.id, openTerminalWithAction]
-  );
+      observer.disconnect();
+    };
+  }, [scheduleViewportBoundsSync]);
 
-  // Coordinate initial tab spawn & native macOS focus pull-back / release when opening or closing the terminal panel
-  const prevTerminalOpenRef = useRef<boolean>(false);
+  // Coordinate pending PTY tab actions & native macOS focus when entering/leaving code workspace
+  const prevCodeVisibleRef = useRef<boolean>(isCodeWorkspaceVisible);
   useEffect(() => {
-    const justOpened = terminalOpen && !prevTerminalOpenRef.current;
-    const justClosed = !terminalOpen && prevTerminalOpenRef.current;
-    prevTerminalOpenRef.current = terminalOpen;
+    const justOpened = isCodeWorkspaceVisible && !prevCodeVisibleRef.current;
+    const justClosed = !isCodeWorkspaceVisible && prevCodeVisibleRef.current;
+    prevCodeVisibleRef.current = isCodeWorkspaceVisible;
 
     if (justClosed) {
       pendingTerminalOpenActionRef.current = null;
@@ -548,49 +950,27 @@ export function App(): React.JSX.Element {
     }
 
     if (justOpened) {
-      void window.gulugulu.focusMainRenderer(true);
       const pending = pendingTerminalOpenActionRef.current;
       pendingTerminalOpenActionRef.current = null;
-      const targetCid = pending?.cageId || activeCage?.id || '';
-      if (!targetCid) {
-        return;
-      }
       if (pending) {
+        void window.gulugulu.focusMainRenderer(true);
+        const targetCid = pending.cageId || activeCage?.id || '';
+        if (!targetCid) {
+          return;
+        }
         if (pending.mode === 'ensure-bash') {
           void terminalPanelRef.current?.ensureTabForCage(targetCid, pending.preset);
         } else {
           void terminalPanelRef.current?.openTabForCage(targetCid, pending.preset);
         }
-        return;
-      }
-      const existingCount = activeCage?.ptySessions?.length ?? 0;
-      if (existingCount === 0) {
-        void terminalPanelRef.current?.ensureTabForCage(targetCid, 'bash');
-      } else {
+      } else if (layout.layoutMode === 'code') {
+        void window.gulugulu.focusMainRenderer(true);
         requestAnimationFrame(() => {
           terminalPanelRef.current?.focusActiveTerminal();
         });
       }
     }
-  }, [terminalOpen, activeCage?.id, activeCage?.ptySessions?.length]);
-
-  const applySplitterDragClientX = useCallback((clientX: number) => {
-    const origin = splitterDragOriginRef.current;
-    const stageEl = splitStageRef.current;
-    if (!origin) {
-      return;
-    }
-    const stageW = stageEl && stageEl.clientWidth > 0 ? stageEl.clientWidth : window.innerWidth;
-    const maxW = Math.max(
-      MIN_TERMINAL_PANE_WIDTH,
-      stageW - MIN_BROWSER_PANE_WIDTH - SPLITTER_WIDTH_PX
-    );
-    const delta = clientX - origin.startX;
-    const clamped = Math.round(
-      Math.min(maxW, Math.max(MIN_TERMINAL_PANE_WIDTH, origin.startWidth + delta))
-    );
-    setTerminalWidthPx(clamped);
-  }, []);
+  }, [isCodeWorkspaceVisible, layout.layoutMode, activeCage?.id]);
 
   const splitterCleanupRef = useRef<(() => void) | null>(null);
 
@@ -601,42 +981,52 @@ export function App(): React.JSX.Element {
     };
   }, []);
 
-  const handleSplitterPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
+  const startManagedSplitterDrag = useCallback(
+    (
+      e: React.PointerEvent<HTMLDivElement>,
+      kind: Exclude<ActiveSplitterDragKind, null>,
+      onPointerMove: (ev: MouseEvent | PointerEvent) => void
+    ) => {
       e.preventDefault();
       splitterCleanupRef.current?.();
+      setActiveDragKind(kind);
 
-      splitterDragOriginRef.current = {
-        startX: e.clientX,
-        startWidth: effectiveTerminalWidth
-      };
-      setIsDraggingSplitter(true);
+      // Mount full-window transparent anti-swallow shield synchronously on frame 0 (zero React batch delay)
+      const shieldEl = document.createElement('div');
+      shieldEl.dataset.testid = 'splitter-drag-shield';
+      shieldEl.className = `splitter-drag-shield ${
+        kind === 'editor' ? 'row-cursor' : 'col-cursor'
+      }`;
+      document.body.appendChild(shieldEl);
 
-      const onMove = (ev: MouseEvent | PointerEvent) => {
-        applySplitterDragClientX(ev.clientX);
-      };
       const cleanup = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('mouseup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        shieldEl.remove();
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('mousemove', onPointerMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('mouseup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+        window.removeEventListener('blur', onUp);
         if (splitterCleanupRef.current === cleanup) {
           splitterCleanupRef.current = null;
         }
       };
+
       const onUp = () => {
         cleanup();
-        splitterDragOriginRef.current = null;
-        setIsDraggingSplitter(false);
+        setActiveDragKind(null);
+        void window.gulugulu.updateLayoutState(layoutStateRef.current).catch(() => {});
+        syncViewportBoundsNow(true);
       };
 
-      // Attach synchronously on pointerdown so zero frame-0 pointermove events are missed
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('mouseup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      // Capture-phase window listeners + full-window transparent shield prevent native WebContentsView
+      // or child canvases from ever swallowing pointermove / pointerup events mid-drag.
+      window.addEventListener('pointermove', onPointerMove, true);
+      window.addEventListener('mousemove', onPointerMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('mouseup', onUp, true);
+      window.addEventListener('pointercancel', onUp, true);
+      window.addEventListener('blur', onUp);
       splitterCleanupRef.current = cleanup;
 
       try {
@@ -645,33 +1035,189 @@ export function App(): React.JSX.Element {
         // Synthetic PointerEvents in automated verification may not register an active pointerId
       }
     },
-    [effectiveTerminalWidth, applySplitterDragClientX]
+    [syncViewportBoundsNow]
   );
 
-  const handleOpenLinkInSameCage = useCallback((cageId: CageId, url: string) => {
-    const trimmed = url.trim();
-    if (!cageId || !/^https?:\/\//i.test(trimmed)) {
+  const handleFileTreeResizerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const startX = e.clientX;
+      const startWidth = effectiveFileTreeWidthRef.current || layoutStateRef.current.fileTreeWidth;
+      startManagedSplitterDrag(e, 'filetree', (ev) => {
+        const raw = Math.round(startWidth + (ev.clientX - startX));
+        const clamped = Math.min(
+          MAX_FILE_TREE_WIDTH_PX,
+          Math.max(MIN_FILE_TREE_WIDTH_PX, raw)
+        );
+        const next = sanitizeWorkbenchLayoutState(
+          { fileTreeWidth: clamped },
+          layoutStateRef.current
+        );
+        layoutStateRef.current = next;
+        setLayout(next);
+        persistLocalLayoutState(next);
+      });
+    },
+    [startManagedSplitterDrag]
+  );
+
+  const handleBrowserResizerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const startX = e.clientX;
+      const startCodeWidth = effectiveCodeWorkspaceWidth;
+      const fallbackStageW = splitStageWidth;
+      startManagedSplitterDrag(e, 'browser', (ev) => {
+        const stageEl = splitStageRef.current;
+        const stageW =
+          stageEl && stageEl.clientWidth > 0 ? stageEl.clientWidth : fallbackStageW;
+        const treeFootprint = layoutStateRef.current.fileTreeVisible
+          ? effectiveFileTreeWidthRef.current + FILE_TREE_SPLITTER_PX
+          : 0;
+        const minCodeW = Math.min(
+          Math.max(260, stageW - CODE_BROWSER_SPLITTER_PX - 260),
+          treeFootprint + MIN_MIDDLE_CODE_WIDTH
+        );
+        const minBrowserW = Math.min(
+          MIN_BROWSER_PANE_WIDTH,
+          Math.max(240, stageW - CODE_BROWSER_SPLITTER_PX - minCodeW)
+        );
+        const maxCodeW = Math.max(
+          minCodeW,
+          stageW - CODE_BROWSER_SPLITTER_PX - minBrowserW
+        );
+        const nextCodeW = Math.round(
+          Math.min(maxCodeW, Math.max(minCodeW, startCodeWidth + (ev.clientX - startX)))
+        );
+        const nextBrowserW = Math.max(
+          minBrowserW,
+          stageW - CODE_BROWSER_SPLITTER_PX - nextCodeW
+        );
+        const nextRatio = Number(
+          Math.min(
+            MAX_BROWSER_SPLIT_RATIO,
+            Math.max(MIN_BROWSER_SPLIT_RATIO, nextBrowserW / Math.max(1, stageW))
+          ).toFixed(4)
+        );
+        const next = sanitizeWorkbenchLayoutState(
+          { browserSplitRatio: nextRatio },
+          layoutStateRef.current
+        );
+        layoutStateRef.current = next;
+        setLayout(next);
+        persistLocalLayoutState(next);
+      });
+    },
+    [effectiveCodeWorkspaceWidth, splitStageWidth, startManagedSplitterDrag]
+  );
+
+  const handleEditorResizerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const startY = e.clientY;
+      const startEditorHeight = effectiveEditorHeight;
+      const fallbackColH = codeCenterHeight > 60 ? codeCenterHeight : splitStageHeight;
+      startManagedSplitterDrag(e, 'editor', (ev) => {
+        const colEl = codeCenterColRef.current;
+        const colH = colEl && colEl.clientHeight > 60 ? colEl.clientHeight : fallbackColH;
+        const maxEditorH = Math.max(
+          MIN_EDITOR_PANE_HEIGHT,
+          colH - EDITOR_SPLITTER_PX - MIN_TERMINAL_PANE_HEIGHT
+        );
+        const nextEditorH = Math.round(
+          Math.min(
+            maxEditorH,
+            Math.max(MIN_EDITOR_PANE_HEIGHT, startEditorHeight + (ev.clientY - startY))
+          )
+        );
+        const nextRatio = Number(
+          Math.min(
+            MAX_EDITOR_SPLIT_RATIO,
+            Math.max(MIN_EDITOR_SPLIT_RATIO, nextEditorH / Math.max(1, colH))
+          ).toFixed(4)
+        );
+        const next = sanitizeWorkbenchLayoutState(
+          { editorSplitRatio: nextRatio },
+          layoutStateRef.current
+        );
+        layoutStateRef.current = next;
+        setLayout(next);
+        persistLocalLayoutState(next);
+      });
+    },
+    [effectiveEditorHeight, codeCenterHeight, splitStageHeight, startManagedSplitterDrag]
+  );
+
+  const handleOpenLinkInSameCage = useCallback(
+    (cageId: CageId, url: string) => {
+      const trimmed = url.trim();
+      if (!cageId || !/^https?:\/\//i.test(trimmed)) {
+        return;
+      }
+      void (async () => {
+        // Step 3.1 + Step 2.5 OAuth / OSC 8 Seamless Linkage:
+        // Automatically switch from `code` -> `split` so newly opened OAuth / OSC 8 tab is immediately visible!
+        if (layoutStateRef.current.layoutMode === 'code') {
+          await commitLayoutPatch({ layoutMode: 'split' });
+        }
+        if (activeCageIdRef.current && activeCageIdRef.current !== cageId) {
+          const switched = await window.gulugulu.switchCage(cageId);
+          setState(switched.state);
+        }
+        const next = await window.gulugulu.createTab(trimmed, cageId);
+        setState(next);
+        requestAnimationFrame(() => {
+          syncViewportBoundsNow(true);
+        });
+      })();
+    },
+    [commitLayoutPatch, syncViewportBoundsNow]
+  );
+
+  const handleQuickMountLocalDirectory = useCallback(async () => {
+    if (!activeCage || mountingDirQuick) {
       return;
     }
-    void window.gulugulu.createTab(trimmed, cageId).then(setState);
-  }, []);
+    setMountingDirQuick(true);
+    try {
+      const picked = await window.gulugulu.pickWorkspaceDirectory();
+      if (!picked) {
+        return;
+      }
+      if (activeCage.profile.workspaceMounts.some((m) => m.hostPath === picked.hostPath)) {
+        return;
+      }
+      const usedNames = new Set(activeCage.profile.workspaceMounts.map((m) => m.name));
+      let mountName = picked.suggestedName || 'project';
+      let suffix = 2;
+      while (usedNames.has(mountName)) {
+        mountName = `${picked.suggestedName}-${suffix++}`.slice(0, 64);
+      }
+      await window.gulugulu.addWorkspaceMount(activeCage.id, {
+        name: mountName,
+        hostPath: picked.hostPath,
+        readOnly: false
+      });
+      const refreshed = await window.gulugulu.getInitialState();
+      setState(refreshed);
+    } finally {
+      setMountingDirQuick(false);
+    }
+  }, [activeCage, mountingDirQuick]);
 
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) {
       return;
     }
-    syncViewportBounds();
+    syncViewportBoundsNow(false);
     const observer = new ResizeObserver(() => {
-      syncViewportBounds();
+      scheduleViewportBoundsSync();
     });
     observer.observe(el);
-    window.addEventListener('resize', syncViewportBounds);
+    window.addEventListener('resize', scheduleViewportBoundsSync);
     return () => {
       observer.disconnect();
-      window.removeEventListener('resize', syncViewportBounds);
+      window.removeEventListener('resize', scheduleViewportBoundsSync);
     };
-  }, [syncViewportBounds]);
+  }, [syncViewportBoundsNow, scheduleViewportBoundsSync, isBrowserColumnVisible]);
 
   const openCreateModal = useCallback(() => {
     setModalError(null);
@@ -1365,10 +1911,10 @@ export function App(): React.JSX.Element {
               <button
                 type="button"
                 data-testid="toggle-terminal-btn"
-                className={`hud-terminal-btn ${terminalOpen ? 'active' : ''}`}
+                className={`hud-terminal-btn ${isCodeWorkspaceVisible ? 'active' : ''}`}
                 disabled={!activeCage}
                 onClick={() => handleToggleTerminalPanel()}
-                title="展开/收起当前笼子的五重 Namespace 隔离终端与 agy 分屏面板 (⌘J)"
+                title="切换分屏终端或聚焦当前笼子的五重 Namespace 隔离终端与 agy (⌘J)"
               >
                 <span>💻 终端 / agy</span>
                 {activeCage && (activeCage.ptySessions?.length ?? 0) > 0 && (
@@ -1431,280 +1977,648 @@ export function App(): React.JSX.Element {
             </div>
           </div>
 
-          {/* Row 2: Multi-Tab Strip (Supports +, Close, Switch & Drag-to-Reorder) */}
-          <div className="tabstrip-row" data-testid="browser-tabstrip">
-            <div className="tabs-scroll">
-              {activeCage?.tabs.map((tab, idx) => {
-                const isTabActive = tab.id === activeCage.activeTabId;
-                return (
-                  <div
-                    key={tab.id}
-                    draggable
-                    data-testid={`browser-tab-${idx}`}
-                    className={`tab-pill ${isTabActive ? 'active' : ''} ${
-                      dragTabIndex === idx ? 'dragging' : ''
-                    }`}
-                    onDragStart={(e) => {
-                      setDragTabIndex(idx);
-                      e.dataTransfer.effectAllowed = 'move';
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = 'move';
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      if (dragTabIndex !== null && dragTabIndex !== idx) {
-                        void window.gulugulu.reorderTabs(dragTabIndex, idx).then(setState);
-                      }
-                      setDragTabIndex(null);
-                    }}
-                    onDragEnd={() => setDragTabIndex(null)}
-                    onClick={() => void window.gulugulu.switchTab(tab.id).then(setState)}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        void window.gulugulu.closeTab(tab.id).then(setState);
-                      }
-                    }}
-                    title={tab.url}
-                  >
-                    <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
-                      {tab.isLoading ? '◌' : activeCage.profile.flag}
-                    </span>
-                    <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
-                    <button
-                      type="button"
-                      className="tab-close-btn"
-                      aria-label="Close Tab"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void window.gulugulu.closeTab(tab.id).then(setState);
-                      }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
-
-              {isBrowserActive && (
+          {/* Row 2: Three-State Workspace Layout Bar (PRD v1.3 Chapter 6) */}
+          <div className="workspace-mode-bar" data-testid="workspace-mode-bar">
+            <div className="mode-bar-left">
+              <span className="mode-bar-caption">模式切换</span>
+              <div
+                className="layout-segmented-control"
+                role="tablist"
+                aria-label="Workspace Layout Mode"
+                data-testid="layout-mode-segmented"
+              >
                 <button
                   type="button"
-                  data-testid="new-tab-btn"
-                  className="new-tab-icon-btn"
-                  title="在当前笼子内新建标签页 (⌘T)"
-                  onClick={() => void window.gulugulu.createTab().then(setState)}
+                  role="tab"
+                  aria-selected={layout.layoutMode === 'web'}
+                  data-testid="layout-mode-web"
+                  className={`layout-seg-btn ${layout.layoutMode === 'web' ? 'active' : ''}`}
+                  onClick={() => void switchLayoutMode('web')}
+                  title="隐藏代码工作区，120fps 原生锁区浏览器铺满 100% 主区域沉浸养号 / 刷 Gemini (⌘⇧1)"
                 >
-                  +
+                  <span>🌐 网页全屏</span>
+                  <kbd className="seg-kbd">⌘⇧1</kbd>
                 </button>
-              )}
-            </div>
-          </div>
 
-          {/* Row 3: Streamlined Navigation + Centered Omnibox + Compact 4 Nurture Bookmarks */}
-          <div className="browser-control-row" data-testid="browser-control-row">
-            <div className="nav-btn-group">
-              <button
-                type="button"
-                className="nav-icon-btn"
-                disabled={!isBrowserActive || !activeTab?.canGoBack}
-                onClick={() => void window.gulugulu.goBack().then(setState)}
-                title="后退 (⌘[)"
-              >
-                ←
-              </button>
-              <button
-                type="button"
-                className="nav-icon-btn"
-                disabled={!isBrowserActive || !activeTab?.canGoForward}
-                onClick={() => void window.gulugulu.goForward().then(setState)}
-                title="前进 (⌘])"
-              >
-                →
-              </button>
-              <button
-                type="button"
-                className="nav-icon-btn"
-                disabled={!isBrowserActive}
-                onClick={() => void window.gulugulu.reload().then(setState)}
-                title="刷新 (⌘R)"
-              >
-                ↻
-              </button>
-            </div>
-
-            <form className="omnibox-capsule" onSubmit={(e) => void handleAddressSubmit(e)}>
-              <span
-                className="partition-lock-chip"
-                data-testid="omnibox-partition-badge"
-                title={`独立持久化会话分区: ${activeCage?.partition ?? 'persist:cage'}`}
-              >
-                🔒 {activeCage ? activeCage.id : 'isolated'}
-              </span>
-              <input
-                ref={addressInputRef}
-                type="text"
-                data-testid="omnibox-input"
-                className="omnibox-input"
-                disabled={!isBrowserActive}
-                value={addressInput}
-                onChange={(e) => setAddressInput(e.target.value)}
-                onFocus={(e) => {
-                  setAddressFocused(true);
-                  e.currentTarget.select();
-                }}
-                onBlur={() => setAddressFocused(false)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.currentTarget.blur();
-                  }
-                }}
-                placeholder={
-                  isBrowserActive
-                    ? '输入网址或搜索词（120fps Metal · macOS 原生输入法 · ⌘L）'
-                    : '锁区预检通过并唤醒视图后可安全访问网页'
-                }
-                spellCheck={false}
-              />
-              {activeTab?.lastError && (
-                <span className="omnibox-err-tag" title={activeTab.lastError}>
-                  {activeCage?.killSwitchEngaged === true ? '已断流' : '加载失败'}
-                </span>
-              )}
-            </form>
-
-            <div className="bookmarks-compact-bar" data-testid="preset-bookmarks-bar">
-              {(state?.bookmarks ?? []).map((bm) => (
                 <button
-                  key={bm.id}
                   type="button"
-                  data-testid={`bookmark-${bm.id}`}
-                  data-bookmark-url={bm.url}
-                  className="bookmark-pill"
-                  disabled={!isBrowserActive}
-                  onClick={(e) => void handleBookmarkClick(bm.url, e.metaKey)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1 && isBrowserActive) {
-                      e.preventDefault();
-                      void handleBookmarkClick(bm.url, true);
+                  role="tab"
+                  aria-selected={layout.layoutMode === 'split'}
+                  data-testid="layout-mode-split"
+                  className={`layout-seg-btn ${layout.layoutMode === 'split' ? 'active' : ''}`}
+                  onClick={() => void switchLayoutMode('split')}
+                  title="一体化分屏：左项目文件树 + 中上编辑器位 / 中下 xterm.js 终端 + 右侧 120fps 原生锁区浏览器 (⌘⇧2)"
+                >
+                  <span>⚡️ 网页 + agy 分屏</span>
+                  <kbd className="seg-kbd">⌘⇧2</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={layout.layoutMode === 'code'}
+                  data-testid="layout-mode-code"
+                  className={`layout-seg-btn ${layout.layoutMode === 'code' ? 'active' : ''}`}
+                  onClick={() => void switchLayoutMode('code')}
+                  title="从窗口安全摘除右侧 WebContentsView（保留登录态与标签页），纯代码与 agy 独占 100% 主区 (⌘⇧3)"
+                >
+                  <span>💻 纯代码开发</span>
+                  <kbd className="seg-kbd">⌘⇧3</kbd>
+                </button>
+              </div>
+            </div>
+
+            <div className="mode-bar-right">
+              {isCodeWorkspaceVisible && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="toggle-filetree-btn"
+                    className={`layout-aux-toggle ${layout.fileTreeVisible ? 'active' : ''}`}
+                    onClick={() =>
+                      void commitLayoutPatch({ fileTreeVisible: !layout.fileTreeVisible })
                     }
-                  }}
-                  title={`${bm.label} — ${bm.url}（⌘+点击在新标签页打开）`}
-                >
-                  <span className="bm-icon">{bm.icon}</span>
-                  <span>{bm.label}</span>
-                </button>
-              ))}
+                    title={
+                      layout.fileTreeVisible
+                        ? '收起左侧项目文件树面板'
+                        : '展开左侧项目文件树面板'
+                    }
+                  >
+                    <span>📁 文件树</span>
+                  </button>
 
-              {isActiveCageMock && (
-                <button
-                  type="button"
-                  data-testid="bookmark-mock-selftest"
-                  className="bookmark-pill mock-pill"
-                  disabled={!isBrowserActive}
-                  onClick={(e) => void handleBookmarkClick(MOCK_INSPECT_URL, e.metaKey)}
-                  title={`${MOCK_INSPECT_URL}（离线六维锁区自检页）`}
-                >
-                  <span>🧪</span>
-                  <span>自检</span>
-                </button>
+                  <button
+                    type="button"
+                    data-testid="toggle-editor-btn"
+                    className={`layout-aux-toggle ${layout.editorVisible ? 'active' : ''}`}
+                    onClick={() =>
+                      void commitLayoutPatch({ editorVisible: !layout.editorVisible })
+                    }
+                    title={
+                      layout.editorVisible
+                        ? '收起代码编辑器位，让下方 xterm.js 终端独占 100% 纵高'
+                        : '展开代码编辑器容器位（Step 3.3 Monaco Editor 插槽）'
+                    }
+                  >
+                    <span>📝 编辑器</span>
+                  </button>
+                </>
               )}
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={layout.suspendWebInCodeMode}
+                data-testid="toggle-suspend-web-btn"
+                className={`layout-aux-toggle saver-toggle ${
+                  layout.suspendWebInCodeMode ? 'active' : ''
+                } ${
+                  layout.layoutMode === 'code' && layout.suspendWebInCodeMode
+                    ? 'throttling-now'
+                    : ''
+                }`}
+                onClick={() =>
+                  void commitLayoutPatch({
+                    suspendWebInCodeMode: !layout.suspendWebInCodeMode
+                  })
+                }
+                title="纯代码模式后台省内存挂起开关：进入「💻 纯代码开发」隐藏浏览器时，自动启用后台渲染节流（setBackgroundThrottling）降低空闲 CPU/GPU 与内存占用，切回网页 0 刷新秒回"
+              >
+                <span>🍃 纯代码省内存挂起</span>
+                <span className="saver-state-tag mono-text">
+                  {layout.suspendWebInCodeMode ? 'ON' : 'OFF'}
+                </span>
+              </button>
             </div>
           </div>
-
-          {/* Optional Find-in-Page Bar (Cmd+F) */}
-          {findVisible && (
-            <div className="findbar-row" data-testid="find-in-page-bar">
-              <span className="find-label">页内查找</span>
-              <input
-                ref={findInputRef}
-                type="text"
-                className="find-input"
-                value={findQuery}
-                onChange={(e) => handleFindChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void window.gulugulu.findInPage(findQuery, !e.shiftKey, true);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    handleCloseFind();
-                  }
-                }}
-                placeholder="输入查找关键词（Enter 下一个，Shift+Enter 上一个，Esc 关闭）"
-              />
-              <span className="find-count">
-                {state?.findInPage.matches
-                  ? `${state.findInPage.activeMatchOrdinal} / ${state.findInPage.matches}`
-                  : findQuery
-                    ? '0 / 0'
-                    : ''}
-              </span>
-              <button
-                type="button"
-                className="nav-icon-btn small"
-                onClick={() => void window.gulugulu.findInPage(findQuery, false, true)}
-                title="上一个"
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                className="nav-icon-btn small"
-                onClick={() => void window.gulugulu.findInPage(findQuery, true, true)}
-                title="下一个"
-              >
-                ↓
-              </button>
-              <button
-                type="button"
-                className="nav-icon-btn small"
-                onClick={handleCloseFind}
-                title="关闭 (Esc)"
-              >
-                ×
-              </button>
-            </div>
-          )}
         </header>
 
         {/* ===================================================================
-            Split Workspace Stage: Left Isolated xterm.js Panel + Right 120fps WebContentsView
+            Unified Three-State Workspace Stage (PRD v1.3 Chapter 6):
+            - 'web'  : 100% Right 120fps WebContentsView Browser Column
+            - 'split': Left FileTree + Center (Editor / xterm.js) + Right Browser Column
+            - 'code' : 100% Code Workspace (WebContentsView safely detached)
            =================================================================== */}
         <div
           ref={splitStageRef}
-          className={`workbench-split-stage ${isDraggingSplitter ? 'dragging-splitter' : ''}`}
+          className={`workbench-split-stage mode-${layout.layoutMode} ${
+            activeDragKind ? `dragging-splitter dragging-${activeDragKind}` : ''
+          }`}
           data-testid="workbench-split-stage"
+          data-layout-mode={layout.layoutMode}
         >
-          <TerminalSplitPanel
-            ref={terminalPanelRef}
-            visible={terminalOpen}
-            widthPx={effectiveTerminalWidth}
-            theme={theme}
-            activeCage={activeCage}
-            cages={state?.cages ?? {}}
-            onClosePanel={() => setTerminalOpen(false)}
-            onOpenLinkInSameCage={handleOpenLinkInSameCage}
-          />
+          {/* Left + Center Code Workspace (Always mounted in React so xterm.js PTY state NEVER drops) */}
+          <div
+            className={`code-workspace-shell ${!isCodeWorkspaceVisible ? 'hidden' : ''}`}
+            style={
+              layout.layoutMode === 'split'
+                ? {
+                    width: `${effectiveCodeWorkspaceWidth}px`,
+                    flex: `0 0 ${effectiveCodeWorkspaceWidth}px`
+                  }
+                : layout.layoutMode === 'code'
+                  ? { flex: '1 1 auto', width: '100%' }
+                  : undefined
+            }
+            data-testid="code-workspace-shell"
+          >
+            {/* Column 1: Project File Tree Container Slot (Step 3.2 FSEvents Ready) */}
+            {layout.fileTreeVisible && (
+              <>
+                <aside
+                  className="filetree-slot-pane"
+                  style={{
+                    width: `${effectiveFileTreeWidth}px`,
+                    flex: `0 0 ${effectiveFileTreeWidth}px`
+                  }}
+                  data-testid="filetree-slot-pane"
+                >
+                  <div className="slot-pane-header" data-testid="filetree-pane-header">
+                    <div className="slot-pane-title-group">
+                      <span className="slot-pane-title">📁 项目文件树</span>
+                      {activeCage && (
+                        <span className="slot-count-chip mono-text">
+                          {activeCage.profile.workspaceMounts.length}
+                        </span>
+                      )}
+                    </div>
+                    <div className="slot-pane-actions">
+                      <button
+                        type="button"
+                        data-testid="collapse-filetree-btn"
+                        className="icon-ghost-btn small"
+                        onClick={() => void commitLayoutPatch({ fileTreeVisible: false })}
+                        title="收起项目文件树面板"
+                        aria-label="收起项目文件树面板"
+                      >
+                        ⇤
+                      </button>
+                    </div>
+                  </div>
 
-          {terminalOpen && (
+                  <div className="filetree-body" data-testid="filetree-mounts-list">
+                    {!activeCage ? (
+                      <div className="filetree-empty-card">
+                        请先在左侧选择或新建 Google 账号锁区笼子。
+                      </div>
+                    ) : activeCage.profile.workspaceMounts.length === 0 ? (
+                      <div className="filetree-empty-card" data-testid="filetree-empty-mounts">
+                        <div className="filetree-empty-title">尚未授权本地项目目录</div>
+                        <p className="filetree-empty-desc">
+                          每个笼子仅能访问显式挂载到 <code>/workspace/&lt;项目&gt;</code>{' '}
+                          的目录，跨笼与宿主机 <code>~</code> 物理隔离。
+                        </p>
+                      </div>
+                    ) : (
+                      activeCage.profile.workspaceMounts.map((ws) => (
+                        <div
+                          key={ws.id}
+                          className="filetree-mount-card"
+                          data-testid={`filetree-mount-item-${ws.name}`}
+                        >
+                          <div className="filetree-mount-top">
+                            <span className="filetree-folder-icon">▼ 📂</span>
+                            <span
+                              className="filetree-mount-name mono-text"
+                              title={`/workspace/${ws.name}`}
+                            >
+                              {ws.name}
+                            </span>
+                            <span className={`filetree-rw-tag ${ws.readOnly ? 'ro' : 'rw'}`}>
+                              {ws.readOnly ? 'RO' : 'RW'}
+                            </span>
+                          </div>
+                          <div className="filetree-mount-guest mono-text">
+                            笼内: /workspace/{ws.name}
+                          </div>
+                          <div
+                            className="filetree-mount-host mono-text"
+                            title={ws.hostPath}
+                          >
+                            {ws.hostPath}
+                          </div>
+                        </div>
+                      ))
+                    )}
+
+                    <div className="filetree-step-slot-note">
+                      <span>🌲 实时目录树插槽</span>
+                      <span>Step 3.2 接入主进程 FSEvents 监听自动刷新</span>
+                    </div>
+                  </div>
+
+                  <div className="filetree-footer">
+                    <button
+                      type="button"
+                      data-testid="filetree-add-mount-btn"
+                      className="filetree-mount-btn"
+                      disabled={!activeCage || mountingDirQuick}
+                      onClick={() => void handleQuickMountLocalDirectory()}
+                      title="选择本地项目文件夹并通过 VirtioFS 隔离挂载至当前笼子 /workspace/<名称>"
+                    >
+                      <span>＋</span>
+                      <span>{mountingDirQuick ? '授权挂载中…' : '挂载本地目录'}</span>
+                    </button>
+                    {activeCage && activeCage.profile.workspaceMounts.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="filetree-manage-mounts-btn"
+                        className="icon-ghost-btn small"
+                        onClick={() => openEditModal(activeCage.profile)}
+                        title="管理此笼子已挂载的本地目录与只读权限"
+                      >
+                        ⚙
+                      </button>
+                    )}
+                  </div>
+                </aside>
+
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="拖拽调整项目文件树宽度"
+                  data-testid="filetree-split-resizer"
+                  className={`pane-resizer vertical ${
+                    activeDragKind === 'filetree' ? 'dragging' : ''
+                  }`}
+                  onPointerDown={handleFileTreeResizerPointerDown}
+                />
+              </>
+            )}
+
+            {/* Column 2: Middle Code Column (Top: Monaco Editor Slot + Vertical Resizer + Bottom: xterm.js) */}
+            <div
+              ref={codeCenterColRef}
+              className="code-center-column"
+              data-testid="code-center-column"
+            >
+              {layout.editorVisible && (
+                <>
+                  <section
+                    className="editor-slot-pane"
+                    style={{
+                      height: `${effectiveEditorHeight}px`,
+                      flex: `0 0 ${effectiveEditorHeight}px`
+                    }}
+                    data-testid="editor-slot-pane"
+                  >
+                    <div className="slot-pane-header" data-testid="editor-pane-header">
+                      <div className="slot-pane-title-group">
+                        {!layout.fileTreeVisible && (
+                          <button
+                            type="button"
+                            data-testid="editor-expand-filetree-btn"
+                            className="icon-ghost-btn small"
+                            onClick={() => void commitLayoutPatch({ fileTreeVisible: true })}
+                            title="展开左侧项目文件树面板"
+                          >
+                            ⇥
+                          </button>
+                        )}
+                        <span className="slot-pane-title">📝 代码编辑器</span>
+                        <span className="editor-slot-badge mono-text">Monaco Editor Slot</span>
+                      </div>
+
+                      <div className="slot-pane-actions">
+                        <button
+                          type="button"
+                          data-testid="collapse-editor-btn"
+                          className="editor-collapse-btn"
+                          onClick={() => void commitLayoutPatch({ editorVisible: false })}
+                          title="一键收起编辑器容器位，让下方 xterm.js 终端独占 100% 纵高畅跑 agy"
+                        >
+                          <span>收起编辑器</span>
+                          <span>▾</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="editor-slot-body" data-testid="editor-slot-body">
+                      <div className="editor-placeholder-card">
+                        <div className="editor-placeholder-top">
+                          <span className="editor-placeholder-pill mono-text">
+                            Step 3.3 · Monaco Editor
+                          </span>
+                          {activeCage && activeCage.profile.workspaceMounts[0] && (
+                            <span className="editor-workspace-tag mono-text">
+                              📂 /workspace/{activeCage.profile.workspaceMounts[0].name}
+                            </span>
+                          )}
+                        </div>
+                        <p className="editor-placeholder-desc">
+                          内置多标签代码编辑器容器已就绪（将在 Step 3.3 接入 VS Code 同源{' '}
+                          <code>Monaco Editor</code> 与 <code>agy</code> 改码热重载）。当前可点击右上角「收起编辑器」让下方终端独占 100% 纵高。
+                        </p>
+                      </div>
+                    </div>
+                  </section>
+
+                  <div
+                    role="separator"
+                    aria-orientation="horizontal"
+                    aria-label="拖拽调整代码编辑器与终端高度比例"
+                    data-testid="editor-split-resizer"
+                    className={`pane-resizer horizontal ${
+                      activeDragKind === 'editor' ? 'dragging' : ''
+                    }`}
+                    onPointerDown={handleEditorResizerPointerDown}
+                  />
+                </>
+              )}
+
+              <TerminalSplitPanel
+                ref={terminalPanelRef}
+                visible={isCodeWorkspaceVisible}
+                widthPx={effectiveMiddleColumnWidth}
+                heightPx={effectiveTerminalHeight}
+                editorVisible={layout.editorVisible}
+                onToggleEditor={() =>
+                  void commitLayoutPatch({ editorVisible: !layout.editorVisible })
+                }
+                layoutMode={layout.layoutMode}
+                theme={theme}
+                activeCage={activeCage}
+                cages={state?.cages ?? {}}
+                onClosePanel={() => void switchLayoutMode('web')}
+                onOpenLinkInSameCage={handleOpenLinkInSameCage}
+              />
+            </div>
+          </div>
+
+          {/* Horizontal Resizer between Code Workspace & Right 120fps WebContentsView Browser Column */}
+          {layout.layoutMode === 'split' && (
             <div
               role="separator"
               aria-orientation="vertical"
-              aria-label="拖拽调整终端与浏览器分屏宽度"
+              aria-label="拖拽调整代码工作区与浏览器分屏宽度"
               data-testid="terminal-split-resizer"
-              className={`terminal-split-resizer ${isDraggingSplitter ? 'dragging' : ''}`}
-              onPointerDown={handleSplitterPointerDown}
+              className={`terminal-split-resizer ${
+                activeDragKind === 'browser' ? 'dragging' : ''
+              }`}
+              onPointerDown={handleBrowserResizerPointerDown}
             />
           )}
 
-          {/* Main 120fps WebContentsView Viewport Anchor */}
-          <main
-            ref={viewportRef}
-            className="browser-viewport"
-            data-testid="browser-viewport"
+          {/* Column 3: Right 120fps Native WebContentsView Browser Column (Strictly aligned with WebContentsView) */}
+          <div
+            className={`browser-column ${!isBrowserColumnVisible ? 'hidden' : ''}`}
+            style={
+              layout.layoutMode === 'split'
+                ? {
+                    width: `${effectiveBrowserWidth}px`,
+                    flex: `0 0 ${effectiveBrowserWidth}px`
+                  }
+                : layout.layoutMode === 'web'
+                  ? { flex: '1 1 auto', width: '100%' }
+                  : undefined
+            }
+            data-testid="browser-column"
           >
+            <div className="browser-chrome-header" data-testid="browser-chrome-header">
+              {/* Multi-Tab Strip (Supports +, Close, Switch & Drag-to-Reorder) */}
+              <div className="tabstrip-row" data-testid="browser-tabstrip">
+                <div className="tabs-scroll">
+                  {activeCage?.tabs.map((tab, idx) => {
+                    const isTabActive = tab.id === activeCage.activeTabId;
+                    return (
+                      <div
+                        key={tab.id}
+                        draggable
+                        data-testid={`browser-tab-${idx}`}
+                        className={`tab-pill ${isTabActive ? 'active' : ''} ${
+                          dragTabIndex === idx ? 'dragging' : ''
+                        }`}
+                        onDragStart={(e) => {
+                          setDragTabIndex(idx);
+                          e.dataTransfer.effectAllowed = 'move';
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragTabIndex !== null && dragTabIndex !== idx) {
+                            void window.gulugulu.reorderTabs(dragTabIndex, idx).then(setState);
+                          }
+                          setDragTabIndex(null);
+                        }}
+                        onDragEnd={() => setDragTabIndex(null)}
+                        onClick={() => void window.gulugulu.switchTab(tab.id).then(setState)}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            void window.gulugulu.closeTab(tab.id).then(setState);
+                          }
+                        }}
+                        title={tab.url}
+                      >
+                        <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
+                          {tab.isLoading ? '◌' : activeCage.profile.flag}
+                        </span>
+                        <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
+                        <button
+                          type="button"
+                          className="tab-close-btn"
+                          aria-label="Close Tab"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void window.gulugulu.closeTab(tab.id).then(setState);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {isBrowserActive && (
+                    <button
+                      type="button"
+                      data-testid="new-tab-btn"
+                      className="new-tab-icon-btn"
+                      title="在当前笼子内新建标签页 (⌘T)"
+                      onClick={() => void window.gulugulu.createTab().then(setState)}
+                    >
+                      +
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Streamlined Navigation + Centered Omnibox + Compact 4 Nurture Bookmarks */}
+              <div className="browser-control-row" data-testid="browser-control-row">
+                <div className="nav-btn-group">
+                  <button
+                    type="button"
+                    className="nav-icon-btn"
+                    disabled={!isBrowserActive || !activeTab?.canGoBack}
+                    onClick={() => void window.gulugulu.goBack().then(setState)}
+                    title="后退 (⌘[)"
+                  >
+                    ←
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-icon-btn"
+                    disabled={!isBrowserActive || !activeTab?.canGoForward}
+                    onClick={() => void window.gulugulu.goForward().then(setState)}
+                    title="前进 (⌘])"
+                  >
+                    →
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-icon-btn"
+                    disabled={!isBrowserActive}
+                    onClick={() => void window.gulugulu.reload().then(setState)}
+                    title="刷新 (⌘R)"
+                  >
+                    ↻
+                  </button>
+                </div>
+
+                <form className="omnibox-capsule" onSubmit={(e) => void handleAddressSubmit(e)}>
+                  <span
+                    className="partition-lock-chip"
+                    data-testid="omnibox-partition-badge"
+                    title={`独立持久化会话分区: ${activeCage?.partition ?? 'persist:cage'}`}
+                  >
+                    🔒 {activeCage ? activeCage.id : 'isolated'}
+                  </span>
+                  <input
+                    ref={addressInputRef}
+                    type="text"
+                    data-testid="omnibox-input"
+                    className="omnibox-input"
+                    disabled={!isBrowserActive}
+                    value={addressInput}
+                    onChange={(e) => setAddressInput(e.target.value)}
+                    onFocus={(e) => {
+                      setAddressFocused(true);
+                      e.currentTarget.select();
+                    }}
+                    onBlur={() => setAddressFocused(false)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    placeholder={
+                      isBrowserActive
+                        ? '输入网址或搜索词（120fps Metal · macOS 原生输入法 · ⌘L）'
+                        : '锁区预检通过并唤醒视图后可安全访问网页'
+                    }
+                    spellCheck={false}
+                  />
+                  {activeTab?.lastError && (
+                    <span className="omnibox-err-tag" title={activeTab.lastError}>
+                      {activeCage?.killSwitchEngaged === true ? '已断流' : '加载失败'}
+                    </span>
+                  )}
+                </form>
+
+                <div className="bookmarks-compact-bar" data-testid="preset-bookmarks-bar">
+                  {(state?.bookmarks ?? []).map((bm) => (
+                    <button
+                      key={bm.id}
+                      type="button"
+                      data-testid={`bookmark-${bm.id}`}
+                      data-bookmark-url={bm.url}
+                      className="bookmark-pill"
+                      disabled={!isBrowserActive}
+                      onClick={(e) => void handleBookmarkClick(bm.url, e.metaKey)}
+                      onAuxClick={(e) => {
+                        if (e.button === 1 && isBrowserActive) {
+                          e.preventDefault();
+                          void handleBookmarkClick(bm.url, true);
+                        }
+                      }}
+                      title={`${bm.label} — ${bm.url}（⌘+点击在新标签页打开）`}
+                    >
+                      <span className="bm-icon">{bm.icon}</span>
+                      <span>{bm.label}</span>
+                    </button>
+                  ))}
+
+                  {isActiveCageMock && (
+                    <button
+                      type="button"
+                      data-testid="bookmark-mock-selftest"
+                      className="bookmark-pill mock-pill"
+                      disabled={!isBrowserActive}
+                      onClick={(e) => void handleBookmarkClick(MOCK_INSPECT_URL, e.metaKey)}
+                      title={`${MOCK_INSPECT_URL}（离线六维锁区自检页）`}
+                    >
+                      <span>🧪</span>
+                      <span>自检</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Optional Find-in-Page Bar (Cmd+F) */}
+              {findVisible && (
+                <div className="findbar-row" data-testid="find-in-page-bar">
+                  <span className="find-label">页内查找</span>
+                  <input
+                    ref={findInputRef}
+                    type="text"
+                    className="find-input"
+                    value={findQuery}
+                    onChange={(e) => handleFindChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void window.gulugulu.findInPage(findQuery, !e.shiftKey, true);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        handleCloseFind();
+                      }
+                    }}
+                    placeholder="输入查找关键词（Enter 下一个，Shift+Enter 上一个，Esc 关闭）"
+                  />
+                  <span className="find-count">
+                    {state?.findInPage.matches
+                      ? `${state.findInPage.activeMatchOrdinal} / ${state.findInPage.matches}`
+                      : findQuery
+                        ? '0 / 0'
+                        : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="nav-icon-btn small"
+                    onClick={() => void window.gulugulu.findInPage(findQuery, false, true)}
+                    title="上一个"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-icon-btn small"
+                    onClick={() => void window.gulugulu.findInPage(findQuery, true, true)}
+                    title="下一个"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    className="nav-icon-btn small"
+                    onClick={handleCloseFind}
+                    title="关闭 (Esc)"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Main 120fps WebContentsView Viewport Anchor */}
+            <main
+              ref={viewportRef}
+              className="browser-viewport"
+              data-testid="browser-viewport"
+            >
           {!activeCage && state && (
             <div className="guard-stage">
               <div className="guard-card neutral">
@@ -1926,7 +2840,8 @@ export function App(): React.JSX.Element {
               </div>
             </div>
           )}
-          </main>
+            </main>
+          </div>
         </div>
 
         {/* ===================================================================
