@@ -40,6 +40,7 @@ let package = Package(
             name: "GuluguluEngineHost",
             dependencies: ["GuluguluCore"],
             linkerSettings: [
+                .linkedFramework("AppKit"),
                 .linkedFramework("Virtualization")
             ]
         )

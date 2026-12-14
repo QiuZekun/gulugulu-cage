@@ -307,6 +307,16 @@ _netns_to_cage_id: dict[str, str] = {}
 _cage_id_to_netns: dict[str, str] = {}
 
 
+CLOCK_REALTIME = 0
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_nsec", ctypes.c_long),
+    ]
+
+
 def _load_ns_libc() -> ctypes.CDLL:
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     libc.setns.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -325,10 +335,64 @@ def _load_ns_libc() -> ctypes.CDLL:
     libc.umount2.restype = ctypes.c_int
     libc.sethostname.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     libc.sethostname.restype = ctypes.c_int
+    libc.clock_gettime.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
+    libc.clock_gettime.restype = ctypes.c_int
+    libc.clock_settime.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
+    libc.clock_settime.restype = ctypes.c_int
     return libc
 
 
 _NS_LIBC = _load_ns_libc()
+
+
+def sync_system_clock(unix_seconds: int, unix_nanos: int = 0) -> dict[str, Any]:
+    """
+    In-place Guest VM wall-clock calibration (`clock_settime(CLOCK_REALTIME, ...)`)
+    driven exclusively over `AF_VSOCK:5000` from macOS Host — zero NTP / zero network sockets.
+    """
+    sec = int(unix_seconds)
+    nsec = int(unix_nanos)
+    if nsec < 0 or nsec >= 1_000_000_000:
+        carry, nsec = divmod(nsec, 1_000_000_000)
+        sec += carry
+    if sec < 946_684_800:
+        raise ValueError(f"refusing invalid pre-2000 UTC timestamp unix_seconds={sec}")
+
+    before_ts = _Timespec()
+    if _NS_LIBC.clock_gettime(CLOCK_REALTIME, ctypes.byref(before_ts)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"clock_gettime(CLOCK_REALTIME) failed: {os.strerror(err)}")
+
+    target_ts = _Timespec(tv_sec=sec, tv_nsec=nsec)
+    if _NS_LIBC.clock_settime(CLOCK_REALTIME, ctypes.byref(target_ts)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"clock_settime(CLOCK_REALTIME) failed: {os.strerror(err)}")
+
+    after_ts = _Timespec()
+    if _NS_LIBC.clock_gettime(CLOCK_REALTIME, ctypes.byref(after_ts)) != 0:
+        after_ts = target_ts
+
+    before_ns = int(before_ts.tv_sec) * 1_000_000_000 + int(before_ts.tv_nsec)
+    target_ns = sec * 1_000_000_000 + nsec
+    after_ns = int(after_ts.tv_sec) * 1_000_000_000 + int(after_ts.tv_nsec)
+    drift_ms = round((target_ns - before_ns) / 1_000_000.0, 3)
+    abs_drift_ms = round(abs(target_ns - before_ns) / 1_000_000.0, 3)
+    utc_iso = (
+        time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(after_ts.tv_sec)))
+        + f".{int(after_ts.tv_nsec) // 1_000_000:03d}Z"
+    )
+    return {
+        "ok": True,
+        "before_unix_seconds": int(before_ts.tv_sec),
+        "before_unix_nanos": int(before_ts.tv_nsec),
+        "unix_seconds": int(after_ts.tv_sec),
+        "unix_nanos": int(after_ts.tv_nsec),
+        "before_epoch_ms": round(before_ns / 1_000_000.0, 3),
+        "after_epoch_ms": round(after_ns / 1_000_000.0, 3),
+        "drift_ms": drift_ms,
+        "abs_drift_ms": abs_drift_ms,
+        "utc_iso": utc_iso,
+    }
 
 
 def _checked_mount(
@@ -3846,6 +3910,13 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if cmd == "drop_caches":
             drop_caches()
             return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
+
+        if cmd == "sync_clock":
+            raw_sec = req.get("unix_seconds")
+            if raw_sec is None:
+                raise ValueError("missing required integer field 'unix_seconds'")
+            raw_nsec = req.get("unix_nanos", 0)
+            return reply(sync_system_clock(int(raw_sec), int(raw_nsec)))
 
         if cmd == "shutdown":
             return reply({"ok": True, "shutting_down": True}, should_shutdown=True)

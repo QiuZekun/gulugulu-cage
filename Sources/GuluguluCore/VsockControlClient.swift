@@ -638,6 +638,20 @@ public struct EngineComponentAuditResponse: Sendable, Codable, Equatable {
     public let missing_modules: [String]
 }
 
+public struct GuestClockSyncResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let before_unix_seconds: Int64?
+    public let before_unix_nanos: Int64?
+    public let unix_seconds: Int64
+    public let unix_nanos: Int64
+    public let before_epoch_ms: Double?
+    public let after_epoch_ms: Double?
+    public let drift_ms: Double
+    public let abs_drift_ms: Double?
+    public let utc_iso: String?
+}
+
 public struct VsockTimedResult<Value: Sendable>: Sendable {
     public let value: Value
     public let rttMilliseconds: Double
@@ -1190,6 +1204,44 @@ public final class VsockControlClient {
             throw VsockControlError.guestError(res.error ?? "audit_engine_components failed")
         }
         return res
+    }
+
+    /// Calibrates Guest Linux `CLOCK_REALTIME` in-place over `AF_VSOCK:5000` (zero external NTP / zero network sockets).
+    public func syncGuestClock(
+        on vm: VZVirtualMachine,
+        overrideUnixSeconds: Int64? = nil,
+        overrideUnixNanos: Int64? = nil
+    ) async throws -> VsockTimedResult<GuestClockSyncResponse> {
+        let targetSec: Int64
+        let targetNsec: Int64
+        if let overrideUnixSeconds {
+            targetSec = overrideUnixSeconds
+            targetNsec = overrideUnixNanos ?? 0
+        } else {
+            var ts = Darwin.timespec()
+            if Darwin.clock_gettime(CLOCK_REALTIME, &ts) == 0 {
+                targetSec = Int64(ts.tv_sec)
+                targetNsec = Int64(ts.tv_nsec)
+            } else {
+                let now = Date().timeIntervalSince1970
+                let secPart = floor(now)
+                targetSec = Int64(secPart)
+                targetNsec = Int64((now - secPart) * 1_000_000_000.0)
+            }
+        }
+        let timed = try await request(
+            [
+                "cmd": "sync_clock",
+                "unix_seconds": targetSec,
+                "unix_nanos": targetNsec
+            ],
+            on: vm,
+            as: GuestClockSyncResponse.self
+        )
+        if !timed.value.ok {
+            throw VsockControlError.guestError(timed.value.error ?? "sync_clock failed")
+        }
+        return timed
     }
 
     /// Polls `vsock:5000` right after VM cold start until `spike-agent` answers `ping`.

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -338,6 +339,8 @@ private final class DaemonLifecycleCoordinator {
     private var ptyBridgeServer: UnixSocketPtyBridgeServer?
     private var sigintSource: DispatchSourceSignal?
     private var sigtermSource: DispatchSourceSignal?
+    private var willSleepObserver: NSObjectProtocol?
+    private var didWakeObserver: NSObjectProtocol?
     private var isShuttingDown = false
 
     init(options: EngineHostOptions) throws {
@@ -380,6 +383,7 @@ private final class DaemonLifecycleCoordinator {
         }
 
         installSignalHandlers()
+        installWorkspacePowerObservers()
 
         fputs(
             "[gulugulu-engine-host] Ready (PID=\(getpid()), socket=\(controller.options.socketPath) [0600], ptySocket=\(controller.options.ptySocketPath) [0600], engineDir=\(controller.options.engineDir.path))\n",
@@ -413,9 +417,50 @@ private final class DaemonLifecycleCoordinator {
         self.sigtermSource = termSrc
     }
 
+    private func installWorkspacePowerObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        self.willSleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isShuttingDown else { return }
+                await self.controller.handleSystemPowerNotification(
+                    event: "suspend",
+                    source: "nsworkspace"
+                )
+            }
+        }
+
+        self.didWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isShuttingDown else { return }
+                await self.controller.handleSystemPowerNotification(
+                    event: "resume",
+                    source: "nsworkspace"
+                )
+            }
+        }
+    }
+
     func initiateGracefulShutdown(reason: String) async {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = willSleepObserver {
+            wsCenter.removeObserver(obs)
+            willSleepObserver = nil
+        }
+        if let obs = didWakeObserver {
+            wsCenter.removeObserver(obs)
+            didWakeObserver = nil
+        }
 
         fputs("[gulugulu-engine-host] Shutting down (\(reason))...\n", stderr)
         ptyBridgeServer?.stopAndCleanupSocketFile()

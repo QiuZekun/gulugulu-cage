@@ -298,6 +298,9 @@ final class EngineHostController {
     private var mockServerA: LocalMockSocksServer?
     private var mockServerB: LocalMockSocksServer?
     private var extraMockServers: [String: LocalMockSocksServer] = [:]
+    private var dynamicMockServers: [String: LocalMockSocksServer] = [:]
+    private var knownDynamicMockURLs: Set<String> = []
+    private var nextDynamicMockSeq: Int = 1
 
     private var initializedNetnsCages: Set<String> = []
     private var guestNetStatuses: [String: GuestCageNetStatus] = [:]
@@ -305,6 +308,13 @@ final class EngineHostController {
     private var guestContainerStatuses: [String: GuestCageContainerStatusResponse] = [:]
     private var workspaceMountsByCage: [String: [String: CageWorkspaceMountEntry]] = [:]
     private var workspaceMountOrderByCage: [String: [String]] = [:]
+
+    private var powerEventSeq: Int = 0
+    private var systemSuspended: Bool = false
+    private var lastPowerEvent: String?
+    private var lastPowerEventSource: String?
+    private var lastPowerEventAt: String?
+    private var lastClockSyncResult: [String: Any]?
 
     init(options: EngineHostOptions) throws {
         self.options = options
@@ -404,6 +414,11 @@ final class EngineHostController {
             srv.stop()
         }
         extraMockServers.removeAll()
+        for (_, srv) in dynamicMockServers {
+            srv.stop()
+        }
+        dynamicMockServers.removeAll()
+        knownDynamicMockURLs.removeAll()
 
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
@@ -475,11 +490,23 @@ final class EngineHostController {
             let res = try await vsockClient.probeRootZeroNetwork(targets: targets, on: vm)
             return (try Self.encodeToJSONObject(res), false)
 
+        case "engine.power_event":
+            return (try await handlePowerEvent(params: params, source: "rpc"), false)
+
+        case "engine.sync_clock":
+            return (try await handleSyncClock(params: params), false)
+
+        case "mock_proxy.control":
+            return (try handleMockProxyControl(params: params), false)
+
         case "cage.preflight_probe":
             return (try await handlePreflightProbe(params: params), false)
 
         case "cage.bind_gateway":
             return (try handleBindGateway(params: params), false)
+
+        case "cage.reconnect_gateway":
+            return (try await handleReconnectGateway(params: params), false)
 
         case "cage.unbind_gateway":
             return (try handleUnbindGateway(params: params), false)
@@ -800,6 +827,12 @@ final class EngineHostController {
             for (_, srv) in extraMockServers where trimmed.caseInsensitiveCompare(srv.socks5URLString) == .orderedSame {
                 return (srv.socks5URLString, true)
             }
+            for (_, srv) in dynamicMockServers where trimmed.caseInsensitiveCompare(srv.socks5URLString) == .orderedSame {
+                return (srv.socks5URLString, true)
+            }
+            if knownDynamicMockURLs.contains(lower) {
+                return (trimmed, true)
+            }
             // Any other explicit external socks5:// or http:// proxy is NEVER treated as mock,
             // even when gulugulu-engine-host was started with --mock-proxies!
             return (trimmed, false)
@@ -864,7 +897,11 @@ final class EngineHostController {
                 checkedAt: ISO8601DateFormatter().string(from: Date())
             )
             if enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
-                _ = try? proxyMux.setKillSwitch(engaged: true, forCage: resolvedCageID)
+                _ = try? proxyMux.setKillSwitch(
+                    engaged: true,
+                    reason: .proxyDropped,
+                    forCage: resolvedCageID
+                )
             }
             return try Self.encodeToJSONObject(failed)
         }
@@ -881,7 +918,13 @@ final class EngineHostController {
         }.value
 
         if probeResult.blocked, enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
-            _ = try? proxyMux.setKillSwitch(engaged: true, forCage: resolvedCageID)
+            let protectiveReason: CageKillSwitchReason =
+                (probeResult.code == .countryMismatch) ? .regionDrift : .proxyDropped
+            _ = try? proxyMux.setKillSwitch(
+                engaged: true,
+                reason: protectiveReason,
+                forCage: resolvedCageID
+            )
         }
 
         return try Self.encodeToJSONObject(probeResult)
@@ -948,13 +991,417 @@ final class EngineHostController {
         guard let engaged = params["engaged"] as? Bool else {
             throw EngineHostRPCError.invalidParams("Missing boolean 'engaged'")
         }
+        let reason: CageKillSwitchReason
+        if let rawReason = (params["reason"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawReason.isEmpty {
+            guard let parsed = CageKillSwitchReason(rawValue: rawReason) else {
+                throw EngineHostRPCError.invalidParams(
+                    "Invalid kill switch 'reason' '\(rawReason)' (expected manual | proxy_dropped | region_drift | sleep_guard)"
+                )
+            }
+            reason = parsed
+        } else {
+            reason = .manual
+        }
+        let clearProtective = (params["clear_protective_locks"] as? Bool) ?? false
 
-        let ksResult = try proxyMux.setKillSwitch(engaged: engaged, forCage: cageID)
+        let ksResult = try proxyMux.setKillSwitch(
+            engaged: engaged,
+            reason: reason,
+            clearProtectiveLocks: clearProtective,
+            forCage: cageID
+        )
         var dict = (try Self.encodeToJSONObject(ksResult) as? [String: Any]) ?? [:]
         if let metrics = proxyMux.metrics(forCage: cageID) {
             dict["metrics"] = try Self.encodeToJSONObject(metrics)
         }
         return dict
+    }
+
+    // MARK: - Step 4.2: Zero-Restart Hot-Reconnect Gateway & macOS Sleep/Wake Power Shield
+
+    private func handleReconnectGateway(params: [String: Any]) async throws -> [String: Any] {
+        let t0 = ContinuousClock.now
+        guard let rawCageID = params["cage_id"] as? String,
+              !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID = rawCageID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let rawExpectedCountry = params["expected_country"] as? String,
+              !rawExpectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty ISO-2 string 'expected_country'")
+        }
+        let cleanExpected = rawExpectedCountry
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+
+        let explicitProbeURL = params["probe_url"] as? String
+        let timeoutMs = Self.extractInt(from: params["timeout_ms"]) ?? 7000
+        let keepSleepGuardOnUnreachable = (params["keep_sleep_guard_on_unreachable"] as? Bool) ?? false
+
+        let resolvedProxy: (rawURL: String, isMock: Bool)
+        let parsedEndpoint: UpstreamProxyEndpoint
+        do {
+            resolvedProxy = try resolveUpstreamProxyURL(cageID: cageID, params: params)
+            parsedEndpoint = try UpstreamProxyEndpoint.parse(resolvedProxy.rawURL)
+        } catch {
+            let failedPreflight = PreflightProbeResult(
+                cageID: cageID,
+                ok: false,
+                blocked: true,
+                code: .invalidProxyConfig,
+                expectedCountry: cleanExpected,
+                actualCountry: nil,
+                exitIP: nil,
+                city: nil,
+                asn: nil,
+                org: nil,
+                dnsPop: nil,
+                latencyMs: nil,
+                probeSource: nil,
+                redactedProxy: PreflightRegionGuard.redactRawURL((params["upstream_proxy"] as? String) ?? ""),
+                reason: error.localizedDescription,
+                checkedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let fallbackReason: CageKillSwitchReason = keepSleepGuardOnUnreachable ? .sleepGuard : .proxyDropped
+            if proxyMux.endpointInfo(forCage: cageID) != nil {
+                _ = try? proxyMux.transitionProtectiveLock(to: fallbackReason, forCage: cageID)
+            }
+            let dur = t0.duration(to: ContinuousClock.now)
+            let elapsedMs = Double(dur.components.seconds) * 1000.0
+                + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+            return [
+                "ok": false,
+                "reconnected": false,
+                "cage_id": cageID,
+                "protective_lock_reason": fallbackReason.rawValue,
+                "manual_kill_switch_preserved": proxyMux.isManualKillSwitchEngaged(forCage: cageID),
+                "preflight": try Self.encodeToJSONObject(failedPreflight),
+                "gateway": try proxyMux.endpointInfo(forCage: cageID).map { try Self.encodeToJSONObject($0) } ?? NSNull(),
+                "elapsed_ms": elapsedMs
+            ]
+        }
+
+        let probeResult = await Task.detached(priority: .userInitiated) {
+            PreflightRegionGuard.probe(
+                cageID: cageID,
+                expectedCountry: cleanExpected,
+                rawProxyURL: resolvedProxy.rawURL,
+                mockMode: resolvedProxy.isMock,
+                explicitProbeURL: explicitProbeURL,
+                timeoutMs: timeoutMs
+            )
+        }.value
+
+        let dur = t0.duration(to: ContinuousClock.now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+
+        if probeResult.blocked || !probeResult.ok || probeResult.actualCountry != cleanExpected {
+            let normalizedPreflight: PreflightProbeResult
+            if probeResult.code == .ok && probeResult.actualCountry != cleanExpected {
+                normalizedPreflight = PreflightProbeResult(
+                    cageID: probeResult.cageID,
+                    ok: false,
+                    blocked: true,
+                    isMock: probeResult.isMock,
+                    code: .countryMismatch,
+                    expectedCountry: cleanExpected,
+                    actualCountry: probeResult.actualCountry,
+                    exitIP: probeResult.exitIP,
+                    city: probeResult.city,
+                    asn: probeResult.asn,
+                    org: probeResult.org,
+                    dnsPop: probeResult.dnsPop,
+                    latencyMs: probeResult.latencyMs,
+                    probeSource: probeResult.probeSource,
+                    redactedProxy: probeResult.redactedProxy,
+                    reason: probeResult.reason,
+                    checkedAt: probeResult.checkedAt
+                )
+            } else {
+                normalizedPreflight = probeResult
+            }
+
+            let targetLockReason: CageKillSwitchReason
+            if normalizedPreflight.code == .countryMismatch {
+                targetLockReason = .regionDrift
+            } else if keepSleepGuardOnUnreachable {
+                targetLockReason = .sleepGuard
+            } else {
+                targetLockReason = .proxyDropped
+            }
+
+            if proxyMux.endpointInfo(forCage: cageID) != nil {
+                _ = try? proxyMux.transitionProtectiveLock(to: targetLockReason, forCage: cageID)
+            }
+
+            return [
+                "ok": false,
+                "reconnected": false,
+                "cage_id": cageID,
+                "protective_lock_reason": targetLockReason.rawValue,
+                "manual_kill_switch_preserved": proxyMux.isManualKillSwitchEngaged(forCage: cageID),
+                "preflight": try Self.encodeToJSONObject(normalizedPreflight),
+                "gateway": try proxyMux.endpointInfo(forCage: cageID).map { try Self.encodeToJSONObject($0) } ?? NSNull(),
+                "elapsed_ms": elapsedMs
+            ]
+        }
+
+        let remoteDNSHost = (params["remote_dns_host"] as? String) ?? options.remoteDNSHost
+        let remoteDNSPort = Self.extractUInt16(from: params["remote_dns_port"]) ?? 53
+        let updatedGateway = try proxyMux.hotReconnectGateway(
+            forCage: cageID,
+            upstream: parsedEndpoint,
+            remoteDNSHost: remoteDNSHost,
+            remoteDNSPort: remoteDNSPort
+        )
+
+        return [
+            "ok": true,
+            "reconnected": true,
+            "cage_id": cageID,
+            "protective_lock_reason": NSNull(),
+            "manual_kill_switch_preserved": updatedGateway.manualKillSwitchEngaged,
+            "preflight": try Self.encodeToJSONObject(probeResult),
+            "gateway": try Self.encodeToJSONObject(updatedGateway),
+            "elapsed_ms": elapsedMs
+        ]
+    }
+
+    private func handleSyncClock(params: [String: Any]) async throws -> [String: Any] {
+        let vm = try requireRunningVM()
+        let overrideSec = Self.extractInt64(from: params["unix_seconds"])
+        let overrideNsec = Self.extractInt64(from: params["unix_nanos"])
+        let t0 = ContinuousClock.now
+        let timed = try await vsockClient.syncGuestClock(
+            on: vm,
+            overrideUnixSeconds: overrideSec,
+            overrideUnixNanos: overrideNsec
+        )
+        let dur = t0.duration(to: ContinuousClock.now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+        var dict = (try Self.encodeToJSONObject(timed.value) as? [String: Any]) ?? [:]
+        dict["synced"] = true
+        dict["elapsed_ms"] = elapsedMs
+        dict["vsock_rtt_ms"] = timed.rttMilliseconds
+        self.lastClockSyncResult = dict
+        return dict
+    }
+
+    private func handleMockProxyControl(params: [String: Any]) throws -> [String: Any] {
+        guard options.mockProxies else {
+            throw EngineHostRPCError.engineStateError(
+                "mock_proxy.control is only available when gulugulu-engine-host runs with --mock-proxies"
+            )
+        }
+        let action = ((params["action"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch action {
+        case "spawn":
+            let regionCode = ((params["region"] as? String) ?? "IN")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            guard let baseIdentity = MockProxyIdentity.forRegionCode(regionCode) else {
+                throw EngineHostRPCError.invalidParams("Unsupported mock proxy region '\(regionCode)'")
+            }
+            let customIP = (params["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let seq = nextDynamicMockSeq
+            nextDynamicMockSeq += 1
+            let mockID = "dyn-mock-\(regionCode.lowercased())-\(seq)"
+            let identity = MockProxyIdentity(
+                cageRoute: mockID,
+                country: baseIdentity.country,
+                ip: (customIP?.isEmpty == false) ? customIP! : baseIdentity.ip,
+                dnsPop: baseIdentity.dns_pop,
+                resolvedTargetIPv4: baseIdentity.resolvedTargetIPv4,
+                city: baseIdentity.city,
+                asn: baseIdentity.asn,
+                org: baseIdentity.org
+            )
+            let server = LocalMockSocksServer(identity: identity)
+            let requestedPort = Self.extractUInt16(from: params["port"]) ?? 0
+            let boundPort = try server.start(port: requestedPort)
+            dynamicMockServers[mockID] = server
+            knownDynamicMockURLs.insert(server.socks5URLString.lowercased())
+            return [
+                "ok": true,
+                "id": mockID,
+                "region": identity.country,
+                "host": "127.0.0.1",
+                "port": Int(boundPort),
+                "proxy_url": server.socks5URLString,
+                "exit_ip": identity.ip
+            ]
+
+        case "stop":
+            guard let mockID = (params["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !mockID.isEmpty
+            else {
+                throw EngineHostRPCError.invalidParams("Missing non-empty string 'id' for mock_proxy.control stop")
+            }
+            if let srv = dynamicMockServers.removeValue(forKey: mockID) {
+                srv.stop()
+                return [
+                    "ok": true,
+                    "id": mockID,
+                    "stopped": true
+                ]
+            }
+            return [
+                "ok": true,
+                "id": mockID,
+                "stopped": false
+            ]
+
+        case "metrics":
+            guard let mockID = (params["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let srv = dynamicMockServers[mockID]
+            else {
+                throw EngineHostRPCError.invalidParams("Unknown dynamic mock proxy id")
+            }
+            return [
+                "ok": true,
+                "id": mockID,
+                "metrics": try Self.encodeToJSONObject(srv.metrics())
+            ]
+
+        default:
+            throw EngineHostRPCError.invalidParams(
+                "Unsupported mock_proxy.control action '\(action)' (expected spawn | stop | metrics)"
+            )
+        }
+    }
+
+    func handleSystemPowerNotification(event: String, source: String) async {
+        _ = try? await handlePowerEvent(params: ["event": event], source: source)
+    }
+
+    private func handlePowerEvent(params: [String: Any], source: String) async throws -> [String: Any] {
+        let rawEvent = ((params["event"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        guard rawEvent == "suspend" || rawEvent == "resume" || rawEvent == "network_change" else {
+            throw EngineHostRPCError.invalidParams(
+                "Invalid power 'event' '\(rawEvent)' (expected suspend | resume | network_change)"
+            )
+        }
+
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        powerEventSeq += 1
+        let seq = powerEventSeq
+        lastPowerEvent = rawEvent
+        lastPowerEventSource = source
+        lastPowerEventAt = nowISO
+
+        // Lock-First Zero-Leak Invariant:
+        // On suspend, resume, AND network_change, ALL bound cage gateways are held in `sleep_guard`
+        // physical cut (0 bytes allowed out!) until Electron explicitly completes per-cage Pre-flight
+        // country revalidation via `cage.reconnect_gateway`.
+        let lockResults = proxyMux.engageProtectiveLockForAllCages(.sleepGuard)
+        let lockedCageIDs = lockResults.map(\.cageID)
+        let totalSeveredLocal = lockResults.reduce(0) { $0 + $1.severedLocalSessions }
+        let totalSeveredVsock = lockResults.reduce(0) { $0 + $1.severedVsockSessions }
+
+        if rawEvent == "suspend" {
+            systemSuspended = true
+            let payload: [String: Any] = [
+                "ok": true,
+                "seq": seq,
+                "event": rawEvent,
+                "source": source,
+                "suspended": true,
+                "vm_running": (vmManager?.stateDescription == "running" && vmManager?.virtualMachine != nil),
+                "locked_cages": lockedCageIDs,
+                "severed_local_sessions": totalSeveredLocal,
+                "severed_vsock_sessions": totalSeveredVsock,
+                "requires_preflight_revalidation": false,
+                "clock_sync": NSNull(),
+                "timestamp": nowISO
+            ]
+            if let broadcaster = rpcNotificationBroadcaster {
+                let box = SendableJSONDictBox(dict: payload)
+                broadcaster("engine.power_state", box.dict)
+            }
+            return payload
+        }
+
+        // `resume` or `network_change`:
+        if rawEvent == "resume" {
+            systemSuspended = false
+        }
+        vsockClient.closePersistentConnections()
+
+        let vmIsRunning = (vmManager?.stateDescription == "running" && vmManager?.virtualMachine != nil)
+        var clockSyncValue: Any = NSNull()
+        if vmIsRunning, let vm = vmManager?.virtualMachine {
+            let syncStart = ContinuousClock.now
+            do {
+                let timedSync = try await vsockClient.syncGuestClock(on: vm)
+                let syncDur = syncStart.duration(to: ContinuousClock.now)
+                let syncElapsedMs = Double(syncDur.components.seconds) * 1000.0
+                    + Double(syncDur.components.attoseconds) / 1_000_000_000_000_000.0
+                let syncDict: [String: Any] = [
+                    "ok": true,
+                    "synced": true,
+                    "elapsed_ms": syncElapsedMs,
+                    "vsock_rtt_ms": timedSync.rttMilliseconds,
+                    "drift_ms": timedSync.value.drift_ms,
+                    "abs_drift_ms": timedSync.value.abs_drift_ms ?? abs(timedSync.value.drift_ms),
+                    "unix_seconds": timedSync.value.unix_seconds,
+                    "unix_nanos": timedSync.value.unix_nanos,
+                    "utc_iso": timedSync.value.utc_iso ?? NSNull(),
+                    "error": NSNull()
+                ]
+                self.lastClockSyncResult = syncDict
+                clockSyncValue = syncDict
+            } catch {
+                let syncDur = syncStart.duration(to: ContinuousClock.now)
+                let syncElapsedMs = Double(syncDur.components.seconds) * 1000.0
+                    + Double(syncDur.components.attoseconds) / 1_000_000_000_000_000.0
+                let errDict: [String: Any] = [
+                    "ok": false,
+                    "synced": false,
+                    "elapsed_ms": syncElapsedMs,
+                    "drift_ms": 0.0,
+                    "abs_drift_ms": 0.0,
+                    "unix_seconds": 0,
+                    "unix_nanos": 0,
+                    "utc_iso": NSNull(),
+                    "error": error.localizedDescription
+                ]
+                self.lastClockSyncResult = errDict
+                clockSyncValue = errDict
+            }
+        }
+
+        let payload: [String: Any] = [
+            "ok": true,
+            "seq": seq,
+            "event": rawEvent,
+            "source": source,
+            "suspended": systemSuspended,
+            "vm_running": vmIsRunning,
+            "locked_cages": lockedCageIDs,
+            "severed_local_sessions": totalSeveredLocal,
+            "severed_vsock_sessions": totalSeveredVsock,
+            "requires_preflight_revalidation": true,
+            "clock_sync": clockSyncValue,
+            "timestamp": nowISO
+        ]
+        if let broadcaster = rpcNotificationBroadcaster {
+            let box = SendableJSONDictBox(dict: payload)
+            broadcaster("engine.power_state", box.dict)
+        }
+        return payload
     }
 
     private func handleSetupNetns(params: [String: Any]) async throws -> Any {
@@ -1589,10 +2036,6 @@ final class EngineHostController {
         if proxyMux.binding(forCage: cageID) == nil || hasExplicitProxy {
             var bindParams = params
             bindParams["cage_id"] = cageID
-            if bindParams["kill_switch_engaged"] == nil,
-               let existingEP = proxyMux.endpointInfo(forCage: cageID) {
-                bindParams["kill_switch_engaged"] = existingEP.killSwitchEngaged
-            }
             _ = try handleBindGateway(params: bindParams)
         }
 
@@ -2180,6 +2623,14 @@ final class EngineHostController {
             "balloon_target_mb": balloonMB,
             "phys_footprint": footprintSample.map(Self.formatFootprintDict) ?? NSNull(),
             "guest_status": try guestStatus.map { try Self.encodeToJSONObject($0) } ?? NSNull(),
+            "power_state": [
+                "seq": powerEventSeq,
+                "suspended": systemSuspended,
+                "last_event": lastPowerEvent.map { $0 as Any } ?? NSNull(),
+                "last_event_source": lastPowerEventSource.map { $0 as Any } ?? NSNull(),
+                "last_event_at": lastPowerEventAt.map { $0 as Any } ?? NSNull(),
+                "last_clock_sync": lastClockSyncResult.map { $0 as Any } ?? NSNull()
+            ],
             "cages": cagesList,
             "mock_proxies": mockDict
         ]
@@ -2262,6 +2713,14 @@ final class EngineHostController {
         if let v = raw as? Int, v >= 0 { return UInt64(v) }
         if let n = raw as? NSNumber, n.int64Value >= 0 { return n.uint64Value }
         if let s = raw as? String { return UInt64(s) }
+        return nil
+    }
+
+    private static func extractInt64(from raw: Any?) -> Int64? {
+        if let v = raw as? Int64 { return v }
+        if let v = raw as? Int { return Int64(v) }
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String { return Int64(s) }
         return nil
     }
 

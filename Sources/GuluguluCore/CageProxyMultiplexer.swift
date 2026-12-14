@@ -184,6 +184,26 @@ public struct CageProxyBinding: Sendable, Codable, Equatable {
     }
 }
 
+/// Distinct physical Kill Switch lock sources.
+/// - `.manual`: Explicitly toggled by the user; MUST NEVER be cleared by automatic wake/reconnect recovery!
+/// - `.proxyDropped` / `.regionDrift` / `.sleepGuard`: System-enforced protective zero-leak locks.
+public enum CageKillSwitchReason: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
+    case manual = "manual"
+    case proxyDropped = "proxy_dropped"
+    case regionDrift = "region_drift"
+    case sleepGuard = "sleep_guard"
+
+    public static let protectiveReasons: Set<CageKillSwitchReason> = [
+        .proxyDropped,
+        .regionDrift,
+        .sleepGuard
+    ]
+
+    public var isProtectiveSystemLock: Bool {
+        self != .manual
+    }
+}
+
 /// Unified Host Web (`127.0.0.1:<local_proxy_port>`) + Guest CLI (`vsock:<vsock_port>`) endpoint descriptor.
 public struct CageGatewayEndpointInfo: Sendable, Codable, Equatable {
     public let cageID: String
@@ -203,6 +223,8 @@ public struct CageGatewayEndpointInfo: Sendable, Codable, Equatable {
     public let remoteDNSPort: UInt16
     public let upstreamProxy: String
     public let killSwitchEngaged: Bool
+    public let manualKillSwitchEngaged: Bool
+    public let killSwitchReasons: [String]
 
     enum CodingKeys: String, CodingKey {
         case cageID = "cage_id"
@@ -222,12 +244,16 @@ public struct CageGatewayEndpointInfo: Sendable, Codable, Equatable {
         case remoteDNSPort = "remote_dns_port"
         case upstreamProxy = "upstream_proxy"
         case killSwitchEngaged = "kill_switch_engaged"
+        case manualKillSwitchEngaged = "manual_kill_switch_engaged"
+        case killSwitchReasons = "kill_switch_reasons"
     }
 }
 
 public struct CageKillSwitchResult: Sendable, Codable, Equatable {
     public let cageID: String
     public let killSwitchEngaged: Bool
+    public let manualKillSwitchEngaged: Bool
+    public let killSwitchReasons: [String]
     public let severedLocalSessions: Int
     public let severedVsockSessions: Int
     public let severElapsedMs: Double
@@ -235,6 +261,8 @@ public struct CageKillSwitchResult: Sendable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case cageID = "cage_id"
         case killSwitchEngaged = "kill_switch_engaged"
+        case manualKillSwitchEngaged = "manual_kill_switch_engaged"
+        case killSwitchReasons = "kill_switch_reasons"
         case severedLocalSessions = "severed_local_sessions"
         case severedVsockSessions = "severed_vsock_sessions"
         case severElapsedMs = "sever_elapsed_ms"
@@ -265,6 +293,8 @@ public struct CageGatewayMetrics: Sendable, Codable, Equatable {
     public let vsockAttached: Bool
     public let upstreamProxy: String
     public let killSwitchEngaged: Bool
+    public let manualKillSwitchEngaged: Bool
+    public let killSwitchReasons: [String]
     public let activeSessions: Int
     public let activeLocalSessions: Int
     public let activeVsockSessions: Int
@@ -4047,7 +4077,10 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     private var localListenerRunning: Bool = false
     private var vsockAttachedFlag: Bool = false
     private weak var socketDeviceRef: VZVirtioSocketDevice?
-    private var killSwitchEngaged: Bool = false
+    private var killSwitchReasons: Set<CageKillSwitchReason> = []
+    private var killSwitchEngaged: Bool {
+        !killSwitchReasons.isEmpty
+    }
 
     private var activeSessions: [UInt64: SharedSessionHandle] = [:]
     private var oauthCallbackGrants: [UInt16: InternalOAuthGrant] = [:]
@@ -4355,7 +4388,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     }
 
     func shutdownGateway() {
-        _ = setKillSwitch(engaged: true)
+        _ = setKillSwitch(engaged: true, reason: .proxyDropped)
         stopLocalListener()
         lock.lock()
         reverseDNSCache.removeAll()
@@ -4394,16 +4427,67 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         Self.severHandles(sessionsToSever)
     }
 
+    /// Atomically updates upstream proxy endpoint after Pre-flight Region Guard passes, unconditionally
+    /// flushing per-cage reverse-DNS domain mappings and clearing ONLY protective system locks
+    /// (`proxy_dropped`, `region_drift`, `sleep_guard`) while strictly preserving any user `manual` lock
+    /// and keeping identical `localBoundPort` + `vsockPort`.
+    func hotReconnectUpstream(
+        _ upstream: UpstreamProxyEndpoint,
+        remoteDNSHost: String? = nil,
+        remoteDNSPort: UInt16? = nil
+    ) -> CageGatewayEndpointInfo {
+        UpstreamProxyAddressResolver.shared.invalidate(host: upstream.host, port: upstream.port)
+
+        var sessionsToSever: [SharedSessionHandle] = []
+        lock.lock()
+        let oldUpstream = binding.upstream
+        binding.upstream = upstream
+        if let remoteDNSHost, !remoteDNSHost.isEmpty {
+            binding.remoteDNSHost = remoteDNSHost
+        }
+        if let remoteDNSPort, remoteDNSPort > 0 {
+            binding.remoteDNSPort = remoteDNSPort
+        }
+        reverseDNSCache.removeAll()
+        sessionsToSever = Array(activeSessions.values)
+        activeSessions.removeAll()
+        killSwitchReasons.subtract(CageKillSwitchReason.protectiveReasons)
+        lock.unlock()
+
+        if oldUpstream != upstream {
+            UpstreamProxyAddressResolver.shared.invalidate(host: oldUpstream.host, port: oldUpstream.port)
+        }
+        Self.severHandles(sessionsToSever)
+        return endpointInfo()
+    }
+
     @discardableResult
-    func setKillSwitch(engaged: Bool) -> CageKillSwitchResult {
+    func setKillSwitch(
+        engaged: Bool,
+        reason: CageKillSwitchReason = .manual,
+        clearProtectiveLocks: Bool = false
+    ) -> CageKillSwitchResult {
         let t0 = ContinuousClock.now
         var sessionsToSever: [SharedSessionHandle] = []
         var cageIDCopy = ""
+        var effectiveEngaged = false
+        var manualEngaged = false
+        var sortedReasons: [String] = []
 
         lock.lock()
         cageIDCopy = binding.cageID
-        killSwitchEngaged = engaged
         if engaged {
+            killSwitchReasons.insert(reason)
+        } else {
+            killSwitchReasons.remove(reason)
+            if clearProtectiveLocks {
+                killSwitchReasons.subtract(CageKillSwitchReason.protectiveReasons)
+            }
+        }
+        effectiveEngaged = !killSwitchReasons.isEmpty
+        manualEngaged = killSwitchReasons.contains(.manual)
+        sortedReasons = killSwitchReasons.map(\.rawValue).sorted()
+        if engaged || effectiveEngaged {
             oauthCallbackGrants.removeAll()
             sessionsToSever = Array(activeSessions.values)
             activeSessions.removeAll()
@@ -4429,9 +4513,92 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
 
         return CageKillSwitchResult(
             cageID: cageIDCopy,
-            killSwitchEngaged: engaged,
+            killSwitchEngaged: effectiveEngaged,
+            manualKillSwitchEngaged: manualEngaged,
+            killSwitchReasons: sortedReasons,
             severedLocalSessions: severedLocal,
             severedVsockSessions: severedVsock,
+            severElapsedMs: elapsedMs
+        )
+    }
+
+    /// Atomically replaces any active protective lock reason with `protectiveReason` under `lock`
+    /// (0-nanosecond unlock window, strictly preserving `.manual` if set).
+    @discardableResult
+    func transitionProtectiveLock(to protectiveReason: CageKillSwitchReason) -> CageKillSwitchResult {
+        precondition(protectiveReason.isProtectiveSystemLock)
+        let t0 = ContinuousClock.now
+        var sessionsToSever: [SharedSessionHandle] = []
+        var cageIDCopy = ""
+        var manualEngaged = false
+        var sortedReasons: [String] = []
+
+        lock.lock()
+        cageIDCopy = binding.cageID
+        killSwitchReasons.subtract(CageKillSwitchReason.protectiveReasons)
+        killSwitchReasons.insert(protectiveReason)
+        manualEngaged = killSwitchReasons.contains(.manual)
+        sortedReasons = killSwitchReasons.map(\.rawValue).sorted()
+        oauthCallbackGrants.removeAll()
+        sessionsToSever = Array(activeSessions.values)
+        activeSessions.removeAll()
+        lock.unlock()
+
+        var severedLocal = 0
+        var severedVsock = 0
+        for handle in sessionsToSever {
+            switch handle.channel {
+            case .localProxy:
+                severedLocal += 1
+            case .vsock:
+                severedVsock += 1
+            }
+        }
+
+        Self.severHandles(sessionsToSever)
+
+        let dur = t0.duration(to: ContinuousClock.now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+
+        return CageKillSwitchResult(
+            cageID: cageIDCopy,
+            killSwitchEngaged: true,
+            manualKillSwitchEngaged: manualEngaged,
+            killSwitchReasons: sortedReasons,
+            severedLocalSessions: severedLocal,
+            severedVsockSessions: severedVsock,
+            severElapsedMs: elapsedMs
+        )
+    }
+
+    @discardableResult
+    func clearProtectiveLocks() -> CageKillSwitchResult {
+        let t0 = ContinuousClock.now
+        var cageIDCopy = ""
+        var effectiveEngaged = false
+        var manualEngaged = false
+        var sortedReasons: [String] = []
+
+        lock.lock()
+        cageIDCopy = binding.cageID
+        killSwitchReasons.subtract(CageKillSwitchReason.protectiveReasons)
+        effectiveEngaged = !killSwitchReasons.isEmpty
+        manualEngaged = killSwitchReasons.contains(.manual)
+        sortedReasons = killSwitchReasons.map(\.rawValue).sorted()
+        lock.unlock()
+
+        let dur = t0.duration(to: ContinuousClock.now)
+        let elapsedMs = Double(dur.components.seconds) * 1000.0
+            + Double(dur.components.attoseconds) / 1_000_000_000_000_000.0
+
+        return CageKillSwitchResult(
+            cageID: cageIDCopy,
+            killSwitchEngaged: effectiveEngaged,
+            manualKillSwitchEngaged: manualEngaged,
+            killSwitchReasons: sortedReasons,
+            severedLocalSessions: 0,
+            severedVsockSessions: 0,
             severElapsedMs: elapsedMs
         )
     }
@@ -4450,11 +4617,24 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return killSwitchEngaged
     }
 
+    func isManualKillSwitchEngaged() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return killSwitchReasons.contains(.manual)
+    }
+
+    func currentKillSwitchReasons() -> Set<CageKillSwitchReason> {
+        lock.lock()
+        defer { lock.unlock() }
+        return killSwitchReasons
+    }
+
     func endpointInfo() -> CageGatewayEndpointInfo {
         lock.lock()
         defer { lock.unlock() }
         let host = "127.0.0.1"
         let port = localBoundPort
+        let sortedReasons = killSwitchReasons.map(\.rawValue).sorted()
         return CageGatewayEndpointInfo(
             cageID: binding.cageID,
             netns: binding.netns,
@@ -4472,7 +4652,9 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             remoteDNSHost: binding.remoteDNSHost,
             remoteDNSPort: binding.remoteDNSPort,
             upstreamProxy: binding.upstream.redactedDescription,
-            killSwitchEngaged: killSwitchEngaged
+            killSwitchEngaged: killSwitchEngaged,
+            manualKillSwitchEngaged: killSwitchReasons.contains(.manual),
+            killSwitchReasons: sortedReasons
         )
     }
 
@@ -4489,6 +4671,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
                 activeVsock += 1
             }
         }
+        let sortedReasons = killSwitchReasons.map(\.rawValue).sorted()
         return CageGatewayMetrics(
             cageID: binding.cageID,
             localProxyHost: "127.0.0.1",
@@ -4497,6 +4680,8 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             vsockAttached: vsockAttachedFlag,
             upstreamProxy: binding.upstream.redactedDescription,
             killSwitchEngaged: killSwitchEngaged,
+            manualKillSwitchEngaged: killSwitchReasons.contains(.manual),
+            killSwitchReasons: sortedReasons,
             activeSessions: activeSessions.count,
             activeLocalSessions: activeLocal,
             activeVsockSessions: activeVsock,
@@ -4769,7 +4954,8 @@ public final class CageProxyMultiplexer: ObservableObject {
         preferredLocalPort: UInt16 = 0,
         explicitVsockPort: UInt32? = nil,
         explicitGatewayDNSIPv4: String? = nil,
-        killSwitchEngaged: Bool? = nil
+        killSwitchEngaged: Bool? = nil,
+        killSwitchReason: CageKillSwitchReason = .proxyDropped
     ) throws -> CageGatewayEndpointInfo {
         let trimmedID = cageID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
@@ -4789,7 +4975,12 @@ public final class CageProxyMultiplexer: ObservableObject {
             )
             _ = try existing.gateway.startLocalListener(preferredPort: preferredLocalPort)
             if let killSwitchEngaged {
-                _ = existing.gateway.setKillSwitch(engaged: killSwitchEngaged)
+                if killSwitchEngaged {
+                    _ = existing.gateway.setKillSwitch(engaged: true, reason: killSwitchReason)
+                } else {
+                    // Never clear user `.manual` lock automatically on gateway rebind!
+                    _ = existing.gateway.clearProtectiveLocks()
+                }
             }
             if let socketDevice = attachedSocketDevice, !existing.vsockMounted {
                 socketDevice.setSocketListener(existing.listener, forPort: existing.gateway.vsockPort)
@@ -4829,7 +5020,7 @@ public final class CageProxyMultiplexer: ObservableObject {
 
         let gateway = CageUnifiedGateway(binding: binding)
         if let killSwitchEngaged, killSwitchEngaged {
-            _ = gateway.setKillSwitch(engaged: true)
+            _ = gateway.setKillSwitch(engaged: true, reason: killSwitchReason)
         }
         _ = try gateway.startLocalListener(preferredPort: preferredLocalPort)
 
@@ -4920,17 +5111,87 @@ public final class CageProxyMultiplexer: ObservableObject {
     }
 
     @discardableResult
-    public func setKillSwitch(engaged: Bool, forCage cageID: String) throws -> CageKillSwitchResult {
+    public func setKillSwitch(
+        engaged: Bool,
+        reason: CageKillSwitchReason = .manual,
+        clearProtectiveLocks: Bool = false,
+        forCage cageID: String
+    ) throws -> CageKillSwitchResult {
         guard let entry = entries[cageID] else {
             throw CageProxyError.unknownCage(cageID)
         }
-        let result = entry.gateway.setKillSwitch(engaged: engaged)
+        let result = entry.gateway.setKillSwitch(
+            engaged: engaged,
+            reason: reason,
+            clearProtectiveLocks: clearProtectiveLocks
+        )
         objectWillChange.send()
         return result
     }
 
+    @discardableResult
+    public func transitionProtectiveLock(
+        to protectiveReason: CageKillSwitchReason,
+        forCage cageID: String
+    ) throws -> CageKillSwitchResult {
+        guard let entry = entries[cageID] else {
+            throw CageProxyError.unknownCage(cageID)
+        }
+        let result = entry.gateway.transitionProtectiveLock(to: protectiveReason)
+        objectWillChange.send()
+        return result
+    }
+
+    @discardableResult
+    public func engageProtectiveLockForAllCages(_ reason: CageKillSwitchReason) -> [CageKillSwitchResult] {
+        precondition(reason.isProtectiveSystemLock)
+        var results: [CageKillSwitchResult] = []
+        for cageID in entries.keys.sorted() {
+            if let entry = entries[cageID] {
+                results.append(entry.gateway.setKillSwitch(engaged: true, reason: reason))
+            }
+        }
+        if !results.isEmpty {
+            objectWillChange.send()
+        }
+        return results
+    }
+
+    @discardableResult
+    public func hotReconnectGateway(
+        forCage cageID: String,
+        upstream: UpstreamProxyEndpoint,
+        remoteDNSHost: String? = nil,
+        remoteDNSPort: UInt16? = nil
+    ) throws -> CageGatewayEndpointInfo {
+        if let entry = entries[cageID] {
+            let info = entry.gateway.hotReconnectUpstream(
+                upstream,
+                remoteDNSHost: remoteDNSHost,
+                remoteDNSPort: remoteDNSPort
+            )
+            objectWillChange.send()
+            return info
+        }
+        return try bindGateway(
+            cageID: cageID,
+            upstream: upstream,
+            remoteDNSHost: remoteDNSHost ?? "8.8.8.8",
+            remoteDNSPort: remoteDNSPort ?? 53,
+            killSwitchEngaged: false
+        )
+    }
+
     public func isKillSwitchEngaged(forCage cageID: String) -> Bool {
         entries[cageID]?.gateway.isKillSwitchEngaged() ?? false
+    }
+
+    public func isManualKillSwitchEngaged(forCage cageID: String) -> Bool {
+        entries[cageID]?.gateway.isManualKillSwitchEngaged() ?? false
+    }
+
+    public func killSwitchReasons(forCage cageID: String) -> Set<CageKillSwitchReason> {
+        entries[cageID]?.gateway.currentKillSwitchReasons() ?? []
     }
 
     @discardableResult
