@@ -22,9 +22,13 @@ import type {
   WorkspaceFsDeleteResult,
   WorkspaceFsEntry,
   WorkspaceFsListDirInput,
+  WorkspaceFsReadFileInput,
+  WorkspaceFsReadFileResult,
   WorkspaceFsRenameInput,
   WorkspaceFsRevealInput,
   WorkspaceFsRevealResult,
+  WorkspaceFsWriteFileInput,
+  WorkspaceFsWriteFileResult,
   WorkspaceLayoutMode,
   WorkspaceMountInput,
   WorkspaceTreeContextAction,
@@ -171,8 +175,19 @@ const api: GuluguluWorkbenchAPI = {
     };
   },
 
-  onToggleFindBar: (callback: (visible: boolean) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, visible: boolean) => callback(visible);
+  onToggleFindBar: (
+    callback: (visible: boolean, source?: 'webview' | 'workbench') => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: boolean | { visible: boolean; source?: 'webview' | 'workbench' }
+    ) => {
+      if (typeof payload === 'boolean') {
+        callback(payload, undefined);
+      } else if (payload && typeof payload === 'object') {
+        callback(Boolean(payload.visible), payload.source);
+      }
+    };
     ipcRenderer.on('workbench:toggle-find-bar', handler);
     return () => {
       ipcRenderer.removeListener('workbench:toggle-find-bar', handler);
@@ -251,7 +266,13 @@ const api: GuluguluWorkbenchAPI = {
     return () => {
       ipcRenderer.removeListener('workspace-fs:changed', handler);
     };
-  }
+  },
+
+  // Step 3.3: Safe host file read/write with binary/size guards & SHA-256 optimistic concurrency lock IPCs
+  workspaceReadFile: (input: WorkspaceFsReadFileInput): Promise<WorkspaceFsReadFileResult> =>
+    ipcRenderer.invoke('workspace-fs:read-file', input),
+  workspaceWriteFile: (input: WorkspaceFsWriteFileInput): Promise<WorkspaceFsWriteFileResult> =>
+    ipcRenderer.invoke('workspace-fs:write-file', input)
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

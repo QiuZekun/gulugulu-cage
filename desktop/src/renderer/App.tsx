@@ -30,18 +30,20 @@ import {
   type ViewportBounds,
   type WorkbenchLayoutState,
   type WorkbenchStateSnapshot,
+  type WorkspaceFsEntryKind,
   type WorkspaceLayoutMode,
   type WorkspaceMount,
   type WorkspaceSelectedFile
 } from '../shared/types';
 import {
+  MonacoEditorPanel,
+  type MonacoEditorPanelHandle
+} from './MonacoEditorPanel';
+import {
   TerminalSplitPanel,
   type TerminalSplitPanelHandle
 } from './TerminalSplitPanel';
-import {
-  formatFileSizeShort,
-  WorkspaceFileTreePanel
-} from './WorkspaceFileTreePanel';
+import { WorkspaceFileTreePanel } from './WorkspaceFileTreePanel';
 
 const STORAGE_KEY_THEME = 'gulugulu.theme';
 const STORAGE_KEY_SIDEBAR_COLLAPSED = 'gulugulu.sidebarCollapsed';
@@ -341,6 +343,7 @@ export function App(): React.JSX.Element {
 
   const splitStageRef = useRef<HTMLDivElement | null>(null);
   const codeCenterColRef = useRef<HTMLDivElement | null>(null);
+  const editorPanelRef = useRef<MonacoEditorPanelHandle | null>(null);
   const terminalPanelRef = useRef<TerminalSplitPanelHandle | null>(null);
   const pendingTerminalOpenActionRef = useRef<{
     cageId?: CageId;
@@ -734,7 +737,17 @@ export function App(): React.JSX.Element {
       }
     });
 
-    const unsubFind = window.gulugulu.onToggleFindBar((visible) => {
+    const unsubFind = window.gulugulu.onToggleFindBar((visible, source) => {
+      if (
+        visible &&
+        source !== 'webview' &&
+        layoutStateRef.current.layoutMode !== 'web' &&
+        layoutStateRef.current.editorVisible &&
+        editorPanelRef.current?.hasEditorFocus()
+      ) {
+        editorPanelRef.current.triggerFind();
+        return;
+      }
       setFindVisible(visible);
       if (visible) {
         requestAnimationFrame(() => {
@@ -1216,10 +1229,66 @@ export function App(): React.JSX.Element {
       if (!targetCid) {
         return;
       }
-      setSelectedFilesByCage((prev) => ({
-        ...prev,
-        [targetCid]: file
-      }));
+      setSelectedFilesByCage((prev) => {
+        const cur = prev[targetCid] ?? null;
+        if (cur === null && file === null) {
+          return prev;
+        }
+        if (
+          cur &&
+          file &&
+          cur.cageId === file.cageId &&
+          cur.mountId === file.mountId &&
+          cur.relativePath === file.relativePath &&
+          cur.sizeBytes === file.sizeBytes &&
+          cur.mtimeMs === file.mtimeMs &&
+          cur.readOnly === file.readOnly &&
+          cur.isSymlink === file.isSymlink
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [targetCid]: file
+        };
+      });
+    },
+    []
+  );
+
+  const handleOpenWorkspaceFileInEditor = useCallback(
+    (file: WorkspaceSelectedFile) => {
+      handleSelectWorkspaceFile(file);
+      if (!layoutStateRef.current.editorVisible) {
+        void commitLayoutPatch({ editorVisible: true });
+      }
+      void editorPanelRef.current?.openFileTab(file);
+    },
+    [commitLayoutPatch, handleSelectWorkspaceFile]
+  );
+
+  const handleBeforeWorkspaceRename = useCallback(
+    (cageId: CageId, mountId: string, oldRelativePath: string) => {
+      editorPanelRef.current?.notifyBeforeRename(cageId, mountId, oldRelativePath);
+    },
+    []
+  );
+
+  const handleWorkspaceEntryRenamed = useCallback(
+    (payload: {
+      cageId: CageId;
+      mountId: string;
+      oldRelativePath: string;
+      newRelativePath: string;
+      kind: WorkspaceFsEntryKind;
+    }) => {
+      editorPanelRef.current?.renameOpenTabs(
+        payload.cageId,
+        payload.mountId,
+        payload.oldRelativePath,
+        payload.newRelativePath,
+        payload.kind
+      );
     },
     []
   );
@@ -2183,6 +2252,9 @@ export function App(): React.JSX.Element {
                   mountingDirQuick={mountingDirQuick}
                   selectedFile={activeSelectedFile}
                   onSelectFile={handleSelectWorkspaceFile}
+                  onOpenFile={handleOpenWorkspaceFileInEditor}
+                  onBeforeRenameEntry={handleBeforeWorkspaceRename}
+                  onEntryRenamed={handleWorkspaceEntryRenamed}
                   onCollapsePanel={() => void commitLayoutPatch({ fileTreeVisible: false })}
                   onQuickMountDirectory={() => void handleQuickMountLocalDirectory()}
                   onOpenManageMountsModal={openEditModal}
@@ -2202,178 +2274,37 @@ export function App(): React.JSX.Element {
               </>
             )}
 
-            {/* Column 2: Middle Code Column (Top: Monaco Editor Slot + Vertical Resizer + Bottom: xterm.js) */}
+            {/* Column 2: Middle Code Column (Top: Built-in Monaco Editor + Vertical Resizer + Bottom: xterm.js) */}
             <div
               ref={codeCenterColRef}
               className="code-center-column"
               data-testid="code-center-column"
             >
+              <MonacoEditorPanel
+                ref={editorPanelRef}
+                visible={layout.editorVisible}
+                codeWorkspaceVisible={isCodeWorkspaceVisible}
+                heightPx={effectiveEditorHeight}
+                fileTreeVisible={layout.fileTreeVisible}
+                theme={theme}
+                activeCage={activeCage}
+                cages={state?.cages ?? {}}
+                onExpandFileTree={() => void commitLayoutPatch({ fileTreeVisible: true })}
+                onCollapseEditor={() => void commitLayoutPatch({ editorVisible: false })}
+                onActiveFileChange={handleSelectWorkspaceFile}
+              />
+
               {layout.editorVisible && (
-                <>
-                  <section
-                    className="editor-slot-pane"
-                    style={{
-                      height: `${effectiveEditorHeight}px`,
-                      flex: `0 0 ${effectiveEditorHeight}px`
-                    }}
-                    data-testid="editor-slot-pane"
-                  >
-                    <div className="slot-pane-header" data-testid="editor-pane-header">
-                      <div className="slot-pane-title-group">
-                        {!layout.fileTreeVisible && (
-                          <button
-                            type="button"
-                            data-testid="editor-expand-filetree-btn"
-                            className="icon-ghost-btn small"
-                            onClick={() => void commitLayoutPatch({ fileTreeVisible: true })}
-                            title="展开左侧项目文件树面板"
-                          >
-                            ⇥
-                          </button>
-                        )}
-                        <span className="slot-pane-title">📝 代码编辑器</span>
-                        {activeSelectedFile ? (
-                          <span
-                            className="editor-active-file-tab mono-text"
-                            data-testid="editor-selected-file-tab"
-                            title={activeSelectedFile.guestFullPath}
-                          >
-                            <span>{activeSelectedFile.name}</span>
-                            <button
-                              type="button"
-                              className="editor-tab-clear-btn"
-                              onClick={() => handleSelectWorkspaceFile(null)}
-                              title="关闭选中文件预览"
-                              aria-label="关闭选中文件"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        ) : (
-                          <span className="editor-slot-badge mono-text">
-                            Monaco Editor Slot
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="slot-pane-actions">
-                        <button
-                          type="button"
-                          data-testid="collapse-editor-btn"
-                          className="editor-collapse-btn"
-                          onClick={() => void commitLayoutPatch({ editorVisible: false })}
-                          title="一键收起编辑器容器位，让下方 xterm.js 终端独占 100% 纵高畅跑 agy"
-                        >
-                          <span>收起编辑器</span>
-                          <span>▾</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="editor-slot-body" data-testid="editor-slot-body">
-                      {activeSelectedFile ? (
-                        <div
-                          className="editor-placeholder-card selected-file"
-                          data-testid="editor-selected-file-card"
-                        >
-                          <div className="editor-placeholder-top">
-                            <span className="editor-placeholder-pill mono-text">
-                              Step 3.3 · Monaco Ready
-                            </span>
-                            <span
-                              className="editor-workspace-tag mono-text"
-                              data-testid="editor-selected-guest-path"
-                            >
-                              {activeSelectedFile.guestFullPath}
-                            </span>
-                            <span
-                              className={`filetree-rw-tag ${
-                                activeSelectedFile.readOnly ? 'ro' : 'rw'
-                              }`}
-                            >
-                              {activeSelectedFile.readOnly ? 'RO' : 'RW'}
-                            </span>
-                          </div>
-
-                          <div className="editor-selected-summary">
-                            <div className="editor-selected-rel-row">
-                              <span className="editor-selected-label">相对路径:</span>
-                              <code
-                                className="mono-text"
-                                data-testid="editor-selected-relative-path"
-                              >
-                                {activeSelectedFile.relativePath}
-                              </code>
-                            </div>
-                            <div
-                              className="editor-selected-meta-row mono-text"
-                              data-testid="editor-selected-file-meta"
-                            >
-                              <span>
-                                大小: {formatFileSizeShort(activeSelectedFile.sizeBytes)}
-                              </span>
-                              <span>·</span>
-                              <span>
-                                修改时间:{' '}
-                                {new Date(activeSelectedFile.mtimeMs).toLocaleTimeString(
-                                  'en-GB',
-                                  { hour12: false }
-                                )}
-                              </span>
-                              <button
-                                type="button"
-                                data-testid="editor-selected-reveal-btn"
-                                className="editor-inline-reveal-btn"
-                                onClick={() =>
-                                  void window.gulugulu.workspaceRevealInFinder({
-                                    cageId: activeSelectedFile.cageId,
-                                    mountId: activeSelectedFile.mountId,
-                                    relativePath: activeSelectedFile.relativePath
-                                  })
-                                }
-                              >
-                                ↗ 在 Finder 中显示
-                              </button>
-                            </div>
-                          </div>
-
-                          <p className="editor-placeholder-desc">
-                            已就绪对接 Step 3.3 <code>Monaco Editor</code>（多标签编辑、{' '}
-                            <code>⌘S</code> 保存与笼内 <code>agy</code> 外部修改自动热重载）。
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="editor-placeholder-card">
-                          <div className="editor-placeholder-top">
-                            <span className="editor-placeholder-pill mono-text">
-                              Step 3.3 · Monaco Editor
-                            </span>
-                            {activeCage && activeCage.profile.workspaceMounts[0] && (
-                              <span className="editor-workspace-tag mono-text">
-                                📂 /workspace/{activeCage.profile.workspaceMounts[0].name}
-                              </span>
-                            )}
-                          </div>
-                          <p className="editor-placeholder-desc">
-                            从左侧项目文件树点击任意文件即可预览路径与元信息（将在 Step 3.3 直接在{' '}
-                            <code>Monaco Editor</code> 中打开并支持 <code>agy</code> 改码热重载）。
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  </section>
-
-                  <div
-                    role="separator"
-                    aria-orientation="horizontal"
-                    aria-label="拖拽调整代码编辑器与终端高度比例"
-                    data-testid="editor-split-resizer"
-                    className={`pane-resizer horizontal ${
-                      activeDragKind === 'editor' ? 'dragging' : ''
-                    }`}
-                    onPointerDown={handleEditorResizerPointerDown}
-                  />
-                </>
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="拖拽调整代码编辑器与终端高度比例"
+                  data-testid="editor-split-resizer"
+                  className={`pane-resizer horizontal ${
+                    activeDragKind === 'editor' ? 'dragging' : ''
+                  }`}
+                  onPointerDown={handleEditorResizerPointerDown}
+                />
               )}
 
               <TerminalSplitPanel
@@ -2412,6 +2343,9 @@ export function App(): React.JSX.Element {
           {/* Column 3: Right 120fps Native WebContentsView Browser Column (Strictly aligned with WebContentsView) */}
           <div
             className={`browser-column ${!isBrowserColumnVisible ? 'hidden' : ''}`}
+            onPointerDownCapture={() => {
+              window.gulugulu.setTerminalFocused(false, false);
+            }}
             style={
               layout.layoutMode === 'split'
                 ? {

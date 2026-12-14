@@ -17,6 +17,19 @@ export interface WorkspaceFileTreePanelProps {
   mountingDirQuick: boolean;
   selectedFile: WorkspaceSelectedFile | null;
   onSelectFile: (file: WorkspaceSelectedFile | null) => void;
+  onOpenFile?: (file: WorkspaceSelectedFile) => void;
+  onBeforeRenameEntry?: (
+    cageId: CageId,
+    mountId: string,
+    oldRelativePath: string
+  ) => void;
+  onEntryRenamed?: (payload: {
+    cageId: CageId;
+    mountId: string;
+    oldRelativePath: string;
+    newRelativePath: string;
+    kind: WorkspaceFsEntryKind;
+  }) => void;
   onCollapsePanel: () => void;
   onQuickMountDirectory: () => void;
   onOpenManageMountsModal: (profile: CageProfileDTO) => void;
@@ -117,6 +130,9 @@ export function WorkspaceFileTreePanel(
     mountingDirQuick,
     selectedFile,
     onSelectFile,
+    onOpenFile,
+    onBeforeRenameEntry,
+    onEntryRenamed,
     onCollapsePanel,
     onQuickMountDirectory,
     onOpenManageMountsModal,
@@ -548,9 +564,9 @@ export function WorkspaceFileTreePanel(
           (m) => m.id === inlineCreate.mountId
         );
         if (mount && activeCageRef.current?.id === inlineCreate.cageId) {
-          onSelectFile(
-            buildSelectedFilePayload(inlineCreate.cageId, mount, created)
-          );
+          const payload = buildSelectedFilePayload(inlineCreate.cageId, mount, created);
+          onSelectFile(payload);
+          onOpenFile?.(payload);
         }
       }
     } catch (err) {
@@ -596,11 +612,19 @@ export function WorkspaceFileTreePanel(
     try {
       const oldRel = inlineRename.relativePath;
       const parentRel = parentRelPathOf(oldRel);
+      onBeforeRenameEntry?.(inlineRename.cageId, inlineRename.mountId, oldRel);
       const renamed = await window.gulugulu.workspaceRename({
         cageId: inlineRename.cageId,
         mountId: inlineRename.mountId,
         relativePath: oldRel,
         newName
+      });
+      onEntryRenamed?.({
+        cageId: inlineRename.cageId,
+        mountId: inlineRename.mountId,
+        oldRelativePath: oldRel,
+        newRelativePath: renamed.relativePath,
+        kind: renamed.kind
       });
 
       const scopeKey = makeScopeKey(inlineRename.cageId, inlineRename.mountId);
@@ -1034,7 +1058,9 @@ export function WorkspaceFileTreePanel(
                     if (isDir) {
                       handleToggleDirectory(cageId, mount.id, entry.relativePath);
                     } else {
-                      onSelectFile(buildSelectedFilePayload(cageId, mount, entry));
+                      const payload = buildSelectedFilePayload(cageId, mount, entry);
+                      onSelectFile(payload);
+                      onOpenFile?.(payload);
                     }
                   }}
                   onContextMenu={(e) =>
@@ -1046,7 +1072,9 @@ export function WorkspaceFileTreePanel(
                       if (isDir) {
                         handleToggleDirectory(cageId, mount.id, entry.relativePath);
                       } else {
-                        onSelectFile(buildSelectedFilePayload(cageId, mount, entry));
+                        const payload = buildSelectedFilePayload(cageId, mount, entry);
+                        onSelectFile(payload);
+                        onOpenFile?.(payload);
                       }
                     }
                   }}

@@ -386,6 +386,54 @@ export interface WorkspaceFsRevealResult {
   intercepted: boolean;
 }
 
+export const MAX_WORKSPACE_READ_FILE_BYTES = 5 * 1024 * 1024;
+export const WORKSPACE_BINARY_SNIFF_BYTES = 8192;
+
+export interface WorkspaceFsReadFileInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath: string;
+  maxBytes?: number;
+}
+
+export interface WorkspaceFsReadFileResult {
+  content: string;
+  mtimeMs: number;
+  sizeBytes: number;
+  sha256: string;
+  isBinary: boolean;
+  tooLarge: boolean;
+}
+
+export interface WorkspaceFsWriteFileInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath: string;
+  content: string;
+  expectedSha256?: string;
+  force?: boolean;
+}
+
+export type WorkspaceFsWriteFileResult =
+  | {
+      ok: true;
+      conflict?: false;
+      mtimeMs: number;
+      sizeBytes: number;
+      sha256: string;
+    }
+  | {
+      ok: false;
+      conflict: true;
+      diskDeleted?: boolean;
+      diskContent: string;
+      diskMtimeMs: number;
+      diskSizeBytes?: number;
+      diskSha256: string;
+      diskIsBinary?: boolean;
+      diskTooLarge?: boolean;
+    };
+
 /**
  * Redacted proxy configuration DTO returned to renderer / IPC callers.
  * NEVER contains a plaintext proxy password or credential-bearing full URL.
@@ -655,7 +703,9 @@ export interface GuluguluWorkbenchAPI {
 
   onStateChanged: (callback: (state: WorkbenchStateSnapshot) => void) => () => void;
   onFocusAddressBar: (callback: () => void) => () => void;
-  onToggleFindBar: (callback: (visible: boolean) => void) => () => void;
+  onToggleFindBar: (
+    callback: (visible: boolean, source?: 'webview' | 'workbench') => void
+  ) => () => void;
   onToggleSidebar: (callback: () => void) => () => void;
 
   // Step 3.1: Three-state workspace layout, splitter persistence & background web throttling IPCs
@@ -681,4 +731,8 @@ export interface GuluguluWorkbenchAPI {
     input: WorkspaceTreeContextMenuInput
   ) => Promise<WorkspaceTreeContextAction | null>;
   onWorkspaceFsChanged: (callback: (event: WorkspaceFsChangedEvent) => void) => () => void;
+
+  // Step 3.3: Safe host file read/write with binary/size guards & SHA-256 optimistic concurrency lock IPCs
+  workspaceReadFile: (input: WorkspaceFsReadFileInput) => Promise<WorkspaceFsReadFileResult>;
+  workspaceWriteFile: (input: WorkspaceFsWriteFileInput) => Promise<WorkspaceFsWriteFileResult>;
 }
