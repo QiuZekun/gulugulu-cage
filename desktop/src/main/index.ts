@@ -347,6 +347,9 @@ if (targetUserDataPath) {
 // =============================================================================
 // Global Anti-Leakage & Anti-Bot Chromium Switches (MUST run before whenReady)
 // =============================================================================
+// 0. Strip host macOS UI locale (e.g. zh-CN) so Chromium ICU default locale,
+//    Web/Service Workers, and native HTML form controls never fall back to zh-CN.
+app.commandLine.appendSwitch('lang', 'en-US');
 // 1. Disable QUIC / UDP:443 bypass so all HTTP/3 attempts stay over TCP SOCKS5 tunnel.
 app.commandLine.appendSwitch('disable-quic');
 // 2. Lock WebRTC non-proxied UDP so STUN/ICE never probes host NIC / Wi-Fi local IPs.
