@@ -284,6 +284,108 @@ export interface WorkspaceMountInput {
   readOnly?: boolean;
 }
 
+export type WorkspaceFsEntryKind = 'directory' | 'file';
+
+export interface WorkspaceFsEntry {
+  name: string;
+  relativePath: string;
+  kind: WorkspaceFsEntryKind;
+  sizeBytes: number;
+  mtimeMs: number;
+  isSymlink: boolean;
+}
+
+/**
+ * Real-time debounced macOS FSEvents change payload pushed from Electron main process
+ * (`workspace-fs:changed`), driving both Step 3.2 partial tree refresh and Step 3.3
+ * Monaco Editor external modification hot-reload / conflict detection.
+ */
+export interface WorkspaceFsChangedEvent {
+  cageId: CageId;
+  mountId: string;
+  changedRelativePaths: string[];
+  affectedDirs: string[];
+  eventAtMs: number;
+}
+
+export interface WorkspaceSelectedFile {
+  cageId: CageId;
+  mountId: string;
+  mountName: string;
+  guestMountPath: string;
+  relativePath: string;
+  guestFullPath: string;
+  name: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  readOnly: boolean;
+  isSymlink: boolean;
+}
+
+export type WorkspaceTreeContextTargetKind = 'mount' | 'directory' | 'file';
+
+export type WorkspaceTreeContextAction =
+  | 'new-file'
+  | 'new-folder'
+  | 'rename'
+  | 'reveal-in-finder'
+  | 'refresh'
+  | 'delete'
+  | 'unmount';
+
+export interface WorkspaceTreeContextMenuInput {
+  cageId: CageId;
+  mountId: string;
+  mountName: string;
+  relativePath: string;
+  targetKind: WorkspaceTreeContextTargetKind;
+  readOnly: boolean;
+}
+
+export interface WorkspaceFsListDirInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath?: string;
+}
+
+export interface WorkspaceFsCreateInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath: string;
+}
+
+export interface WorkspaceFsRenameInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath: string;
+  newName?: string;
+  newRelativePath?: string;
+}
+
+export interface WorkspaceFsDeleteInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath: string;
+}
+
+export interface WorkspaceFsDeleteResult {
+  ok: boolean;
+  deletedRelativePath: string;
+  method: 'trash' | 'rm';
+}
+
+export interface WorkspaceFsRevealInput {
+  cageId: CageId;
+  mountId: string;
+  relativePath?: string;
+}
+
+export interface WorkspaceFsRevealResult {
+  ok: boolean;
+  revealedHostPath: string;
+  intercepted: boolean;
+}
+
 /**
  * Redacted proxy configuration DTO returned to renderer / IPC callers.
  * NEVER contains a plaintext proxy password or credential-bearing full URL.
@@ -567,4 +669,16 @@ export interface GuluguluWorkbenchAPI {
     }) => void
   ) => () => void;
   onLayoutAction: (callback: (action: LayoutActionKind) => void) => () => void;
+
+  // Step 3.2: Per-cage isolated Workspace File Tree CRUD, Finder integration & FSEvents real-time watch IPCs
+  workspaceListDir: (input: WorkspaceFsListDirInput) => Promise<WorkspaceFsEntry[]>;
+  workspaceCreateFile: (input: WorkspaceFsCreateInput) => Promise<WorkspaceFsEntry>;
+  workspaceCreateDir: (input: WorkspaceFsCreateInput) => Promise<WorkspaceFsEntry>;
+  workspaceRename: (input: WorkspaceFsRenameInput) => Promise<WorkspaceFsEntry>;
+  workspaceDelete: (input: WorkspaceFsDeleteInput) => Promise<WorkspaceFsDeleteResult>;
+  workspaceRevealInFinder: (input: WorkspaceFsRevealInput) => Promise<WorkspaceFsRevealResult>;
+  showWorkspaceContextMenu: (
+    input: WorkspaceTreeContextMenuInput
+  ) => Promise<WorkspaceTreeContextAction | null>;
+  onWorkspaceFsChanged: (callback: (event: WorkspaceFsChangedEvent) => void) => () => void;
 }

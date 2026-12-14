@@ -12,7 +12,14 @@ import type {
   UpdateCageProfileInput,
   ViewportBounds,
   WorkbenchLayoutState,
-  WorkspaceMountInput
+  WorkspaceFsCreateInput,
+  WorkspaceFsDeleteInput,
+  WorkspaceFsListDirInput,
+  WorkspaceFsRenameInput,
+  WorkspaceFsRevealInput,
+  WorkspaceMountInput,
+  WorkspaceTreeContextAction,
+  WorkspaceTreeContextMenuInput
 } from '../shared/types';
 import { CageBrowserManager } from './cageBrowserManager';
 import {
@@ -36,6 +43,7 @@ import {
   runStep31Verification,
   type Step31VerifyPhase
 } from './verifyStep31';
+import { runStep32Verification } from './verifyStep32';
 
 interface CliOptions {
   liveMode: boolean;
@@ -47,6 +55,7 @@ interface CliOptions {
   verifyStep24: boolean;
   verifyStep25: boolean;
   verifyStep31: boolean;
+  verifyStep32: boolean;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
@@ -68,6 +77,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep24 = false;
   let verifyStep25 = false;
   let verifyStep31 = false;
+  let verifyStep32 = false;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
@@ -95,6 +105,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep25 = true;
     } else if (arg === '--verify-step-3.1' || arg === '--verify-step-3.1-electron') {
       verifyStep31 = true;
+    } else if (arg === '--verify-step-3.2' || arg === '--verify-step-3.2-electron') {
+      verifyStep32 = true;
     } else if (arg === '--verify-phase' && i + 1 < argv.length) {
       const p = argv[++i];
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
@@ -140,7 +152,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep23Electron ||
     verifyStep24 ||
     verifyStep25 ||
-    verifyStep31;
+    verifyStep31 ||
+    verifyStep32;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -181,6 +194,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep24,
     verifyStep25,
     verifyStep31,
+    verifyStep32,
     verifyPhase,
     verifyExpectedLayout,
     verifyOutput,
@@ -203,7 +217,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep23Electron ||
   cliOptions.verifyStep24 ||
   cliOptions.verifyStep25 ||
-  cliOptions.verifyStep31;
+  cliOptions.verifyStep31 ||
+  cliOptions.verifyStep32;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -941,6 +956,189 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       return manager.updateLayoutState(patch ?? {});
     }
   );
+
+  // ===========================================================================
+  // Step 3.2: Per-Cage Authorized Workspace File Tree CRUD, Finder & Context Menu
+  // ===========================================================================
+  ipcMain.handle('workspace-fs:list-dir', (_event, input: WorkspaceFsListDirInput) => {
+    return manager.workspaceFileService.listDir(input);
+  });
+
+  ipcMain.handle('workspace-fs:create-file', (_event, input: WorkspaceFsCreateInput) => {
+    return manager.workspaceFileService.createFile(input);
+  });
+
+  ipcMain.handle('workspace-fs:create-dir', (_event, input: WorkspaceFsCreateInput) => {
+    return manager.workspaceFileService.createDir(input);
+  });
+
+  ipcMain.handle('workspace-fs:rename', (_event, input: WorkspaceFsRenameInput) => {
+    return manager.workspaceFileService.renameEntry(input);
+  });
+
+  ipcMain.handle('workspace-fs:delete', async (_event, input: WorkspaceFsDeleteInput) => {
+    return manager.workspaceFileService.deleteEntry(input);
+  });
+
+  ipcMain.handle(
+    'workspace-fs:reveal-in-finder',
+    (_event, input: WorkspaceFsRevealInput) => {
+      return manager.workspaceFileService.revealInFinder(input);
+    }
+  );
+
+  ipcMain.handle(
+    'workspace-fs:context-menu',
+    async (
+      _event,
+      input: WorkspaceTreeContextMenuInput
+    ): Promise<WorkspaceTreeContextAction | null> => {
+      const win = mainWindow;
+      if (!win || win.isDestroyed() || !input) {
+        return null;
+      }
+      // Verify the mount belongs to the requested cage before displaying context menu
+      const cage = manager.findManagedCage(input.cageId);
+      const mount = cage?.profile.workspaceMounts.find((m) => m.id === input.mountId);
+      if (!cage || !mount) {
+        return null;
+      }
+
+      const writable = !mount.readOnly;
+      const targetKind = input.targetKind;
+      const relLabel = input.relativePath || `/workspace/${mount.name}`;
+
+      return new Promise<WorkspaceTreeContextAction | null>((resolve) => {
+        let chosen: WorkspaceTreeContextAction | null = null;
+        let template: Electron.MenuItemConstructorOptions[];
+
+        if (targetKind === 'mount') {
+          template = [
+            {
+              label: `📂 ${mount.name} (/workspace/${mount.name})`,
+              enabled: false
+            },
+            { type: 'separator' },
+            {
+              label: '新建文件…',
+              enabled: writable,
+              click: () => {
+                chosen = 'new-file';
+              }
+            },
+            {
+              label: '新建文件夹…',
+              enabled: writable,
+              click: () => {
+                chosen = 'new-folder';
+              }
+            },
+            { type: 'separator' },
+            {
+              label: '刷新项目文件树',
+              click: () => {
+                chosen = 'refresh';
+              }
+            },
+            {
+              label: '在 Finder 中显示',
+              click: () => {
+                chosen = 'reveal-in-finder';
+              }
+            },
+            { type: 'separator' },
+            {
+              label: '从此笼卸载目录',
+              click: () => {
+                chosen = 'unmount';
+              }
+            }
+          ];
+        } else if (targetKind === 'directory') {
+          template = [
+            {
+              label: `📁 ${relLabel}`,
+              enabled: false
+            },
+            { type: 'separator' },
+            {
+              label: '在此新建文件…',
+              enabled: writable,
+              click: () => {
+                chosen = 'new-file';
+              }
+            },
+            {
+              label: '在此新建文件夹…',
+              enabled: writable,
+              click: () => {
+                chosen = 'new-folder';
+              }
+            },
+            { type: 'separator' },
+            {
+              label: '重命名…',
+              enabled: writable,
+              click: () => {
+                chosen = 'rename';
+              }
+            },
+            {
+              label: '在 Finder 中显示',
+              click: () => {
+                chosen = 'reveal-in-finder';
+              }
+            },
+            { type: 'separator' },
+            {
+              label: '删除文件夹…',
+              enabled: writable,
+              click: () => {
+                chosen = 'delete';
+              }
+            }
+          ];
+        } else {
+          template = [
+            {
+              label: `📄 ${relLabel}`,
+              enabled: false
+            },
+            { type: 'separator' },
+            {
+              label: '重命名…',
+              enabled: writable,
+              click: () => {
+                chosen = 'rename';
+              }
+            },
+            {
+              label: '在 Finder 中显示',
+              click: () => {
+                chosen = 'reveal-in-finder';
+              }
+            },
+            { type: 'separator' },
+            {
+              label: '删除文件…',
+              enabled: writable,
+              click: () => {
+                chosen = 'delete';
+              }
+            }
+          ];
+        }
+
+        const menu = Menu.buildFromTemplate(template);
+        menu.popup({
+          window: win,
+          callback: () => {
+            resolve(chosen);
+          }
+        });
+      });
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -1051,7 +1249,8 @@ async function bootstrap(): Promise<void> {
           cliOptions.verifyStep23Electron ||
           cliOptions.verifyStep24 ||
           cliOptions.verifyStep25 ||
-          cliOptions.verifyStep31
+          cliOptions.verifyStep31 ||
+          cliOptions.verifyStep32
         ) {
           throw err;
         }
@@ -1272,6 +1471,33 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error(`[verify-step-3.1] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep32) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep32Verification({
+      mainWindow,
+      engineClient,
+      manager: browserManager,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-3.2] PASS (mode=${report.mode}, batchCreate=${report.realtimeSync.batchCreateSyncMs}ms<300ms, batchDelete=${report.realtimeSync.batchDeleteSyncMs}ms<300ms, srcExpanded=${report.realtimeSync.expandedSrcPreservedAfterBatch}, crud=OK, crossCageBlocked=OK, symlinkEscapeBlocked=OK, watchersZeroOnTeardown=${report.securityAndWatchers.watcherZeroAfterDispose})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-3.2] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
