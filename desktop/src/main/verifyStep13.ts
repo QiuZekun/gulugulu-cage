@@ -9,6 +9,73 @@ import {
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { EngineHostClient } from './engineHostClient';
 
+interface IntlConstructorLocalePair {
+  defaultCall: string;
+  emptyArrayCall: string;
+  explicitTargetCall: string;
+}
+
+interface LocaleZeroLeakAudit {
+  expectedLocale: string;
+  navigatorLanguage: string;
+  navigatorLanguages: string[];
+  intlConstructors: {
+    DateTimeFormat: IntlConstructorLocalePair;
+    NumberFormat: IntlConstructorLocalePair;
+    Collator: IntlConstructorLocalePair;
+    PluralRules: IntlConstructorLocalePair;
+    RelativeTimeFormat: IntlConstructorLocalePair;
+    ListFormat: IntlConstructorLocalePair;
+    DisplayNames: IntlConstructorLocalePair;
+    Segmenter: IntlConstructorLocalePair;
+  };
+  formatting: {
+    numberDefault: string;
+    numberEmptyArray: string;
+    bigIntDefault: string;
+    bigIntEmptyArray: string;
+    arrayDefault: string;
+    arrayEmptyArray: string;
+    dateToLocaleStringDefault: string;
+    dateToLocaleStringEmptyArray: string;
+    dateToLocaleDateStringEmptyArray: string;
+    dateToLocaleTimeStringEmptyArray: string;
+    localeCompareDefault: number;
+    localeCompareEmptyArray: number;
+    toLocaleLowerCaseDefault: string;
+    toLocaleLowerCaseEmptyArray: string;
+    toLocaleUpperCaseDefault: string;
+    toLocaleUpperCaseEmptyArray: string;
+  };
+  worker: {
+    ok: boolean;
+    error: string | null;
+    language: string;
+    languages: string[];
+    intlDateTimeFormatLocale: string;
+    intlDateTimeFormatEmptyArrayLocale: string;
+    numberEmptyArray: string;
+  };
+  iframe: {
+    ok: boolean;
+    error: string | null;
+    language: string;
+    languages: string[];
+    intlConstructors: {
+      DateTimeFormat: IntlConstructorLocalePair;
+      NumberFormat: IntlConstructorLocalePair;
+      Collator: IntlConstructorLocalePair;
+      PluralRules: IntlConstructorLocalePair;
+      RelativeTimeFormat: IntlConstructorLocalePair;
+      ListFormat: IntlConstructorLocalePair;
+      DisplayNames: IntlConstructorLocalePair;
+      Segmenter: IntlConstructorLocalePair;
+    } | null;
+    numberDefault: string;
+    numberEmptyArray: string;
+  };
+}
+
 interface InPageProbeResult {
   href: string;
   fetchOk: boolean;
@@ -24,6 +91,7 @@ interface InPageProbeResult {
   intlLocale: string;
   language: string;
   languages: string[];
+  localeAudit: LocaleZeroLeakAudit;
   userAgent: string;
   uaBrands: Array<{ brand: string; version: string }>;
   webdriver: unknown;
@@ -130,7 +198,8 @@ async function waitForTabLoaded(wc: WebContents, timeoutMs = 15000): Promise<voi
 
 async function runInPageEnvironmentProbe(
   wc: WebContents,
-  probeFetchUrl: string
+  probeFetchUrl: string,
+  expectedLocale: string
 ): Promise<InPageProbeResult> {
   const script = `(async () => {
     let fetchOk = false;
@@ -147,11 +216,212 @@ async function runInPageEnvironmentProbe(
       fetchError = String(err && err.message ? err.message : err);
     }
 
+    const collectIntlMatrix = (win, targetLoc) => {
+      const I = win.Intl;
+      return {
+        DateTimeFormat: {
+          defaultCall: new I.DateTimeFormat().resolvedOptions().locale,
+          emptyArrayCall: new I.DateTimeFormat([]).resolvedOptions().locale,
+          explicitTargetCall: new I.DateTimeFormat(targetLoc).resolvedOptions().locale
+        },
+        NumberFormat: {
+          defaultCall: new I.NumberFormat().resolvedOptions().locale,
+          emptyArrayCall: new I.NumberFormat([]).resolvedOptions().locale,
+          explicitTargetCall: new I.NumberFormat(targetLoc).resolvedOptions().locale
+        },
+        Collator: {
+          defaultCall: new I.Collator().resolvedOptions().locale,
+          emptyArrayCall: new I.Collator([]).resolvedOptions().locale,
+          explicitTargetCall: new I.Collator(targetLoc).resolvedOptions().locale
+        },
+        PluralRules: {
+          defaultCall: new I.PluralRules().resolvedOptions().locale,
+          emptyArrayCall: new I.PluralRules([]).resolvedOptions().locale,
+          explicitTargetCall: new I.PluralRules(targetLoc).resolvedOptions().locale
+        },
+        RelativeTimeFormat: {
+          defaultCall: new I.RelativeTimeFormat().resolvedOptions().locale,
+          emptyArrayCall: new I.RelativeTimeFormat([]).resolvedOptions().locale,
+          explicitTargetCall: new I.RelativeTimeFormat(targetLoc).resolvedOptions().locale
+        },
+        ListFormat: {
+          defaultCall: new I.ListFormat().resolvedOptions().locale,
+          emptyArrayCall: new I.ListFormat([]).resolvedOptions().locale,
+          explicitTargetCall: new I.ListFormat(targetLoc).resolvedOptions().locale
+        },
+        DisplayNames: {
+          defaultCall: new I.DisplayNames(undefined, { type: 'region' }).resolvedOptions().locale,
+          emptyArrayCall: new I.DisplayNames([], { type: 'region' }).resolvedOptions().locale,
+          explicitTargetCall: new I.DisplayNames(targetLoc, { type: 'region' }).resolvedOptions().locale
+        },
+        Segmenter: {
+          defaultCall: new I.Segmenter().resolvedOptions().locale,
+          emptyArrayCall: new I.Segmenter([]).resolvedOptions().locale,
+          explicitTargetCall: new I.Segmenter(targetLoc).resolvedOptions().locale
+        }
+      };
+    };
+
+    const targetLocale = ${JSON.stringify(expectedLocale)};
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const timezoneOffsetMinutes = new Date().getTimezoneOffset();
     const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
     const language = navigator.language;
     const languages = Array.from(navigator.languages || []);
+    const intlConstructors = collectIntlMatrix(window, targetLocale);
+    const fixedDate = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+    const formatting = {
+      numberDefault: (123456.78).toLocaleString(),
+      numberEmptyArray: (123456.78).toLocaleString([]),
+      bigIntDefault: BigInt(1234567).toLocaleString(),
+      bigIntEmptyArray: BigInt(1234567).toLocaleString([]),
+      arrayDefault: [123456.78].toLocaleString(),
+      arrayEmptyArray: [123456.78].toLocaleString([]),
+      dateToLocaleStringDefault: fixedDate.toLocaleString(),
+      dateToLocaleStringEmptyArray: fixedDate.toLocaleString([]),
+      dateToLocaleDateStringEmptyArray: fixedDate.toLocaleDateString([]),
+      dateToLocaleTimeStringEmptyArray: fixedDate.toLocaleTimeString([]),
+      localeCompareDefault: 'a'.localeCompare('b'),
+      localeCompareEmptyArray: 'a'.localeCompare('b', []),
+      toLocaleLowerCaseDefault: 'HELLO'.toLocaleLowerCase(),
+      toLocaleLowerCaseEmptyArray: 'HELLO'.toLocaleLowerCase([]),
+      toLocaleUpperCaseDefault: 'hello'.toLocaleUpperCase(),
+      toLocaleUpperCaseEmptyArray: 'hello'.toLocaleUpperCase([])
+    };
+
+    const worker = await new Promise((resolve) => {
+      let blobUrl = null;
+      try {
+        const workerSrc = [
+          "self.postMessage({",
+          "  ok: true,",
+          "  error: null,",
+          "  language: self.navigator.language,",
+          "  languages: Array.from(self.navigator.languages || []),",
+          "  intlDateTimeFormatLocale: new Intl.DateTimeFormat().resolvedOptions().locale,",
+          "  intlDateTimeFormatEmptyArrayLocale: new Intl.DateTimeFormat([]).resolvedOptions().locale,",
+          "  numberEmptyArray: (123456.78).toLocaleString([])",
+          "});"
+        ].join("\\n");
+        blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
+        const w = new Worker(blobUrl);
+        const finish = (payload) => {
+          try { w.terminate(); } catch (_) {}
+          if (blobUrl) {
+            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+          }
+          resolve(payload);
+        };
+        const timer = setTimeout(() => {
+          finish({
+            ok: false,
+            error: 'Blob Web Worker timed out',
+            language: '',
+            languages: [],
+            intlDateTimeFormatLocale: '',
+            intlDateTimeFormatEmptyArrayLocale: '',
+            numberEmptyArray: ''
+          });
+        }, 3000);
+        w.onmessage = (ev) => {
+          clearTimeout(timer);
+          finish(ev.data);
+        };
+        w.onerror = (ev) => {
+          clearTimeout(timer);
+          finish({
+            ok: false,
+            error: String((ev && ev.message) || 'Blob Web Worker error'),
+            language: '',
+            languages: [],
+            intlDateTimeFormatLocale: '',
+            intlDateTimeFormatEmptyArrayLocale: '',
+            numberEmptyArray: ''
+          });
+        };
+      } catch (err) {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        }
+        resolve({
+          ok: false,
+          error: String(err && err.message ? err.message : err),
+          language: '',
+          languages: [],
+          intlDateTimeFormatLocale: '',
+          intlDateTimeFormatEmptyArrayLocale: '',
+          numberEmptyArray: ''
+        });
+      }
+    });
+
+    const iframe = await new Promise((resolve) => {
+      const el = document.createElement('iframe');
+      el.style.display = 'none';
+      const cleanup = () => {
+        try { el.remove(); } catch (_) {}
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve({
+          ok: false,
+          error: 'iframe load timed out',
+          language: '',
+          languages: [],
+          intlConstructors: null,
+          numberDefault: '',
+          numberEmptyArray: ''
+        });
+      }, 4000);
+      el.onload = () => {
+        clearTimeout(timer);
+        try {
+          const subWin = el.contentWindow;
+          if (!subWin) {
+            throw new Error('iframe contentWindow unavailable');
+          }
+          const subMatrix = collectIntlMatrix(subWin, targetLocale);
+          const subNum = subWin.eval('(123456.78).toLocaleString()');
+          const subNumEmpty = subWin.eval('(123456.78).toLocaleString([])');
+          const res = {
+            ok: true,
+            error: null,
+            language: subWin.navigator.language,
+            languages: Array.from(subWin.navigator.languages || []),
+            intlConstructors: subMatrix,
+            numberDefault: subNum,
+            numberEmptyArray: subNumEmpty
+          };
+          cleanup();
+          resolve(res);
+        } catch (err) {
+          cleanup();
+          resolve({
+            ok: false,
+            error: String(err && err.message ? err.message : err),
+            language: '',
+            languages: [],
+            intlConstructors: null,
+            numberDefault: '',
+            numberEmptyArray: ''
+          });
+        }
+      };
+      const sep = location.href.includes('?') ? '&' : '?';
+      el.src = location.href + sep + 'gulu_subframe_locale_audit=1';
+      (document.body || document.documentElement).appendChild(el);
+    });
+
+    const localeAudit = {
+      expectedLocale: ${JSON.stringify(expectedLocale)},
+      navigatorLanguage: language,
+      navigatorLanguages: languages,
+      intlConstructors,
+      formatting,
+      worker,
+      iframe
+    };
+
     const userAgent = navigator.userAgent;
     const uaBrands = (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands))
       ? navigator.userAgentData.brands.map((b) => ({ brand: b.brand, version: b.version }))
@@ -233,6 +503,7 @@ async function runInPageEnvironmentProbe(
       intlLocale,
       language,
       languages,
+      localeAudit,
       userAgent,
       uaBrands,
       webdriver,
@@ -309,6 +580,7 @@ export async function runStep13Verification(params: {
     errors.push(`Expected arm64 architecture, got ${process.arch}`);
   }
   const cliSwitches = {
+    lang: app.commandLine.getSwitchValue('lang'),
     'disable-quic': app.commandLine.hasSwitch('disable-quic'),
     'force-webrtc-ip-handling-policy': app.commandLine.getSwitchValue(
       'force-webrtc-ip-handling-policy'
@@ -317,6 +589,9 @@ export async function runStep13Verification(params: {
     'disable-blink-features': app.commandLine.getSwitchValue('disable-blink-features')
   };
 
+  if (cliSwitches.lang !== 'en-US') {
+    errors.push(`Expected Chromium switch --lang=en-US, got '${cliSwitches.lang}'`);
+  }
   if (!cliSwitches['disable-quic']) {
     errors.push('Missing Chromium switch --disable-quic');
   }
@@ -429,8 +704,16 @@ export async function runStep13Verification(params: {
   // 3. Proxy Exit & Anti-Location-Drift Telemetry Assertions
   // ---------------------------------------------------------------------------
   const [probeA, probeB] = await Promise.all([
-    runInPageEnvironmentProbe(tabA.view.webContents, `${probeJsonUrl}?t=${Date.now()}-a`),
-    runInPageEnvironmentProbe(tabB.view.webContents, `${probeJsonUrl}?t=${Date.now()}-b`)
+    runInPageEnvironmentProbe(
+      tabA.view.webContents,
+      `${probeJsonUrl}?t=${Date.now()}-a`,
+      'en-IN'
+    ),
+    runInPageEnvironmentProbe(
+      tabB.view.webContents,
+      `${probeJsonUrl}?t=${Date.now()}-b`,
+      'en-US'
+    )
   ]);
 
   if (!probeA.fetchOk || !probeA.fetchData) {
@@ -501,6 +784,257 @@ export async function runStep13Verification(params: {
     errors.push(
       `Cage B outgoing Accept-Language expected 'en-US...', got '${cageB.lastObservedAcceptLanguage}'`
     );
+  }
+
+  // Full 3-Layer Secondary Locale Zero-Leak Matrix Assertions (Main Frame + 8x Intl ()/([]) + toLocale* + Blob Worker + iframe)
+  const containsZhLeak = (value: string): boolean => /(?:^|[-_])zh(?:$|[-_])/i.test(value.trim());
+
+  const auditCageLocaleZeroLeak = (
+    label: string,
+    audit: LocaleZeroLeakAudit,
+    expectedLocale: string,
+    expectedFormattedNumber: string,
+    expectedFormattedBigInt: string
+  ) => {
+    const expectedPrimaryLang = expectedLocale.split('-')[0].toLowerCase();
+
+    if (
+      audit.navigatorLanguage !== expectedLocale ||
+      containsZhLeak(audit.navigatorLanguage)
+    ) {
+      errors.push(
+        `${label} navigator.language expected '${expectedLocale}' (0 zh), got '${audit.navigatorLanguage}'`
+      );
+    }
+    if (
+      audit.navigatorLanguages.length === 0 ||
+      audit.navigatorLanguages[0] !== expectedLocale ||
+      audit.navigatorLanguages.some((item) => containsZhLeak(item) || item.includes(';'))
+    ) {
+      errors.push(
+        `${label} navigator.languages invalid or leaked zh: ${JSON.stringify(audit.navigatorLanguages)}`
+      );
+    }
+
+    const regionExactCtors = new Set([
+      'DateTimeFormat',
+      'NumberFormat',
+      'RelativeTimeFormat',
+      'ListFormat',
+      'DisplayNames',
+      'Segmenter'
+    ]);
+
+    const validateIntlMatrix = (
+      scopeLabel: string,
+      matrix: LocaleZeroLeakAudit['intlConstructors']
+    ) => {
+      for (const [ctorName, pair] of Object.entries(matrix)) {
+        const mustMatchExactRegion = regionExactCtors.has(ctorName);
+        const validCanonicalTarget = mustMatchExactRegion
+          ? pair.explicitTargetCall === expectedLocale
+          : pair.explicitTargetCall === expectedLocale ||
+            pair.explicitTargetCall.toLowerCase() === expectedPrimaryLang;
+        if (!validCanonicalTarget || containsZhLeak(pair.explicitTargetCall)) {
+          errors.push(
+            `${scopeLabel} Intl.${ctorName}('${expectedLocale}') unexpected CLDR locale '${pair.explicitTargetCall}'`
+          );
+        }
+        if (
+          pair.defaultCall !== pair.explicitTargetCall ||
+          containsZhLeak(pair.defaultCall)
+        ) {
+          errors.push(
+            `${scopeLabel} Intl.${ctorName}() resolvedOptions().locale expected '${pair.explicitTargetCall}', got '${pair.defaultCall}'`
+          );
+        }
+        if (
+          pair.emptyArrayCall !== pair.explicitTargetCall ||
+          containsZhLeak(pair.emptyArrayCall)
+        ) {
+          errors.push(
+            `${scopeLabel} Intl.${ctorName}([]) resolvedOptions().locale expected '${pair.explicitTargetCall}', got '${pair.emptyArrayCall}'`
+          );
+        }
+      }
+    };
+
+    validateIntlMatrix(label, audit.intlConstructors);
+
+    if (
+      audit.formatting.numberDefault !== expectedFormattedNumber ||
+      audit.formatting.numberEmptyArray !== expectedFormattedNumber
+    ) {
+      errors.push(
+        `${label} (123456.78).toLocaleString() / ([]) expected '${expectedFormattedNumber}', got default='${audit.formatting.numberDefault}', emptyArray='${audit.formatting.numberEmptyArray}'`
+      );
+    }
+    if (
+      audit.formatting.bigIntDefault !== expectedFormattedBigInt ||
+      audit.formatting.bigIntEmptyArray !== expectedFormattedBigInt
+    ) {
+      errors.push(
+        `${label} BigInt(1234567).toLocaleString() / ([]) expected '${expectedFormattedBigInt}', got default='${audit.formatting.bigIntDefault}', emptyArray='${audit.formatting.bigIntEmptyArray}'`
+      );
+    }
+    if (
+      audit.formatting.arrayDefault !== expectedFormattedNumber ||
+      audit.formatting.arrayEmptyArray !== expectedFormattedNumber
+    ) {
+      errors.push(
+        `${label} [123456.78].toLocaleString() / ([]) expected '${expectedFormattedNumber}', got default='${audit.formatting.arrayDefault}', emptyArray='${audit.formatting.arrayEmptyArray}'`
+      );
+    }
+    if (
+      /[\u4e00-\u9fff]/.test(audit.formatting.dateToLocaleStringDefault) ||
+      /[\u4e00-\u9fff]/.test(audit.formatting.dateToLocaleStringEmptyArray) ||
+      /[\u4e00-\u9fff]/.test(audit.formatting.dateToLocaleDateStringEmptyArray) ||
+      /[\u4e00-\u9fff]/.test(audit.formatting.dateToLocaleTimeStringEmptyArray)
+    ) {
+      errors.push(
+        `${label} Date.prototype.toLocale* leaked Chinese characters: ${JSON.stringify(audit.formatting)}`
+      );
+    }
+    if (
+      audit.formatting.localeCompareDefault >= 0 ||
+      audit.formatting.localeCompareEmptyArray >= 0 ||
+      audit.formatting.toLocaleLowerCaseDefault !== 'hello' ||
+      audit.formatting.toLocaleLowerCaseEmptyArray !== 'hello' ||
+      audit.formatting.toLocaleUpperCaseDefault !== 'HELLO' ||
+      audit.formatting.toLocaleUpperCaseEmptyArray !== 'HELLO'
+    ) {
+      errors.push(
+        `${label} String.prototype.localeCompare / toLocaleLowerCase / toLocaleUpperCase ()/([]) unexpected output: ${JSON.stringify(audit.formatting)}`
+      );
+    }
+
+    // Blob Web Worker assertion
+    if (!audit.worker.ok) {
+      errors.push(`${label} Blob Web Worker probe failed: ${audit.worker.error}`);
+    } else {
+      if (
+        audit.worker.language !== expectedLocale ||
+        containsZhLeak(audit.worker.language)
+      ) {
+        errors.push(
+          `${label} Blob Web Worker self.navigator.language expected '${expectedLocale}' (0 zh), got '${audit.worker.language}'`
+        );
+      }
+      if (
+        audit.worker.languages.length === 0 ||
+        audit.worker.languages[0] !== expectedLocale ||
+        audit.worker.languages.some((item) => containsZhLeak(item) || item.includes(';'))
+      ) {
+        errors.push(
+          `${label} Blob Web Worker self.navigator.languages invalid or leaked zh: ${JSON.stringify(audit.worker.languages)}`
+        );
+      }
+      const workerIntlPrimary = audit.worker.intlDateTimeFormatLocale
+        .split('-')[0]
+        .toLowerCase();
+      const workerIntlEmptyPrimary = audit.worker.intlDateTimeFormatEmptyArrayLocale
+        .split('-')[0]
+        .toLowerCase();
+      if (
+        containsZhLeak(audit.worker.intlDateTimeFormatLocale) ||
+        containsZhLeak(audit.worker.intlDateTimeFormatEmptyArrayLocale) ||
+        workerIntlPrimary !== expectedPrimaryLang ||
+        workerIntlEmptyPrimary !== expectedPrimaryLang ||
+        audit.worker.numberEmptyArray !== expectedFormattedNumber
+      ) {
+        errors.push(
+          `${label} Blob Web Worker Intl/toLocaleString mismatch or leaked zh: ()='${audit.worker.intlDateTimeFormatLocale}', ([])='${audit.worker.intlDateTimeFormatEmptyArrayLocale}', num='${audit.worker.numberEmptyArray}'`
+        );
+      }
+    }
+
+    // iframe subframe assertion
+    if (!audit.iframe.ok || !audit.iframe.intlConstructors) {
+      errors.push(`${label} iframe subframe locale probe failed: ${audit.iframe.error}`);
+    } else {
+      if (
+        audit.iframe.language !== expectedLocale ||
+        containsZhLeak(audit.iframe.language) ||
+        audit.iframe.languages[0] !== expectedLocale ||
+        audit.iframe.languages.some((item) => containsZhLeak(item))
+      ) {
+        errors.push(
+          `${label} iframe navigator.language(s) expected '${expectedLocale}' (0 zh), got '${audit.iframe.language}' (${JSON.stringify(audit.iframe.languages)})`
+        );
+      }
+      validateIntlMatrix(`${label} iframe`, audit.iframe.intlConstructors);
+      if (
+        audit.iframe.numberDefault !== expectedFormattedNumber ||
+        audit.iframe.numberEmptyArray !== expectedFormattedNumber
+      ) {
+        errors.push(
+          `${label} iframe (123456.78).toLocaleString() / ([]) expected '${expectedFormattedNumber}', got default='${audit.iframe.numberDefault}', emptyArray='${audit.iframe.numberEmptyArray}'`
+        );
+      }
+    }
+  };
+
+  auditCageLocaleZeroLeak('Cage A (en-IN)', probeA.localeAudit, 'en-IN', '1,23,456.78', '12,34,567');
+  auditCageLocaleZeroLeak('Cage B (en-US)', probeB.localeAudit, 'en-US', '123,456.78', '1,234,567');
+
+  // Verify dynamic cage profile country/locale update re-locks Session Accept-Language, Worker & 8x Intl (US -> JP)
+  if (!liveMode) {
+    const editCageId = 'cage-locale-hot-update';
+    try {
+      await manager.createCageProfile({
+        id: editCageId,
+        name: 'Locale Update Audit Cage',
+        countryCode: 'US',
+        timezone: 'America/Los_Angeles',
+        locale: 'en-US',
+        acceptLanguage: 'en-US,en;q=0.9',
+        startUrl: MOCK_INSPECT_URL,
+        proxy: { protocol: 'mock', host: 'us', port: 1080 }
+      });
+      manager.switchCage(editCageId);
+      const pfInit = await manager.activateCage(editCageId, MOCK_INSPECT_URL);
+      if (!pfInit.ok || pfInit.blocked) {
+        errors.push(`Failed activating ${editCageId} as US: ${JSON.stringify(pfInit)}`);
+      }
+      await manager.updateCageProfile(
+        {
+          id: editCageId,
+          countryCode: 'JP',
+          timezone: 'Asia/Tokyo',
+          locale: 'ja-JP',
+          acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7',
+          proxy: { protocol: 'mock', host: 'jp', port: 1080 }
+        },
+        { reactivateIfActive: true }
+      );
+      const jpTab = manager.getActiveTab(editCageId);
+      if (!jpTab) {
+        errors.push(`Missing active tab after updating ${editCageId} to JP`);
+      } else {
+        await waitForTabLoaded(jpTab.view.webContents, 10000);
+        const probeJp = await runInPageEnvironmentProbe(
+          jpTab.view.webContents,
+          `${probeJsonUrl}?t=${Date.now()}-jp`,
+          'ja-JP'
+        );
+        const jpManaged = manager.getManagedCage(editCageId);
+        if (!jpManaged.lastObservedAcceptLanguage?.startsWith('ja-JP')) {
+          errors.push(
+            `Updated JP cage Accept-Language expected 'ja-JP...', got '${jpManaged.lastObservedAcceptLanguage}'`
+          );
+        }
+        auditCageLocaleZeroLeak(
+          'Edited Cage (US->JP ja-JP)',
+          probeJp.localeAudit,
+          'ja-JP',
+          '123,456.78',
+          '1,234,567'
+        );
+      }
+    } finally {
+      await manager.deleteCageProfile(editCageId, { autoActivateNext: false });
+      manager.switchCage('cage-a');
+    }
   }
 
   // Clean Chrome UA & navigator.webdriver === false & Geolocation PERMISSION_DENIED & WebRTC 0 leak

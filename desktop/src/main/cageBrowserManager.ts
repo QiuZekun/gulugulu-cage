@@ -100,6 +100,7 @@ export interface ManagedCage {
   session: Session | null;
   sessionHandlersInstalled: boolean;
   registeredPreloadScriptId: string | null;
+  registeredSwPreloadScriptId: string | null;
   registeredPreloadSignature: string | null;
   preloadLockedAtMs: number;
   gateway: CageGatewayEndpointInfo | null;
@@ -487,6 +488,7 @@ export class CageBrowserManager {
       session: null,
       sessionHandlersInstalled: false,
       registeredPreloadScriptId: null,
+      registeredSwPreloadScriptId: null,
       registeredPreloadSignature: null,
       preloadLockedAtMs: 0,
       gateway: null,
@@ -794,6 +796,49 @@ export class CageBrowserManager {
     }
   }
 
+  private applyCageSessionLocaleLock(ses: Session, cage: ManagedCage): void {
+    const desiredLanguages = buildLanguageListFromPreset(
+      cage.preset.locale,
+      cage.preset.acceptLanguage
+    );
+    // Electron's `ses.setUserAgent(ua, acceptLanguages)` requires a comma-separated
+    // ordered list of clean language codes without `;q=` weights (e.g. "en-IN,en").
+    ses.setUserAgent(this.spoofedUserAgent, desiredLanguages.join(','));
+
+    try {
+      const available = Array.isArray(ses.availableSpellCheckerLanguages)
+        ? ses.availableSpellCheckerLanguages
+        : [];
+      if (available.length > 0) {
+        const availableByLower = new Map<string, string>();
+        for (const code of available) {
+          if (typeof code === 'string' && code.trim()) {
+            availableByLower.set(code.trim().toLowerCase(), code);
+          }
+        }
+        const matched: string[] = [];
+        for (const candidate of desiredLanguages) {
+          const hit = availableByLower.get(candidate.toLowerCase());
+          if (hit && !matched.includes(hit)) {
+            matched.push(hit);
+          }
+        }
+        if (matched.length === 0) {
+          const fallbackEn =
+            availableByLower.get('en-us') ?? availableByLower.get('en');
+          if (fallbackEn) {
+            matched.push(fallbackEn);
+          }
+        }
+        if (matched.length > 0) {
+          ses.setSpellCheckerLanguages(matched);
+        }
+      }
+    } catch {
+      // Silently degrade on macOS / builds where native NSSpellChecker rejects explicit language lists
+    }
+  }
+
   private async lockCageSessionWithUpstream(
     cage: ManagedCage,
     upstreamProxy: string
@@ -808,6 +853,7 @@ export class CageBrowserManager {
 
     const ses = cage.session ?? session.fromPartition(cage.partition);
     cage.session = ses;
+    this.applyCageSessionLocaleLock(ses, cage);
 
     const proxyRules = `socks5://127.0.0.1:${gw.local_proxy_port}`;
     await ses.setProxy({
@@ -920,7 +966,7 @@ export class CageBrowserManager {
       cage.preset.acceptLanguage
     );
     const preloadSig = JSON.stringify({
-      v: 2,
+      v: 3,
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
       languages,
@@ -938,6 +984,14 @@ export class CageBrowserManager {
         }
         cage.registeredPreloadScriptId = null;
       }
+      if (cage.registeredSwPreloadScriptId) {
+        try {
+          ses.unregisterPreloadScript(cage.registeredSwPreloadScriptId);
+        } catch {
+          // Ignore stale service-worker preload id
+        }
+        cage.registeredSwPreloadScriptId = null;
+      }
       const preloadPath = writeCageSessionPreloadFile(this.preloadBaseDir, {
         cageId: cage.id,
         timezone: cage.preset.timezone,
@@ -949,6 +1003,14 @@ export class CageBrowserManager {
         type: 'frame',
         filePath: preloadPath
       });
+      try {
+        cage.registeredSwPreloadScriptId = ses.registerPreloadScript({
+          type: 'service-worker',
+          filePath: preloadPath
+        });
+      } catch {
+        cage.registeredSwPreloadScriptId = null;
+      }
       cage.registeredPreloadSignature = preloadSig;
     }
     cage.preloadLockedAtMs = performance.now();
@@ -991,6 +1053,9 @@ export class CageBrowserManager {
 
     cage.profile = updated;
     cage.preset = profileToRegionPreset(updated);
+    if (regionIdentityChanged && cage.session) {
+      this.applyCageSessionLocaleLock(cage.session, cage);
+    }
 
     if (input.workspaceMounts !== undefined) {
       await this.reconcileCageWorkspaceMountsWithEngine(

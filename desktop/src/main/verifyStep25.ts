@@ -1165,6 +1165,9 @@ for _ in range(${maxRequests}):
         const dateStr = new Date().toString();
         const lang = navigator.language;
         const langs = Array.from(navigator.languages || []);
+        const dtfEmptyLocale = new Intl.DateTimeFormat([]).resolvedOptions().locale;
+        const nfEmptyLocale = new Intl.NumberFormat([]).resolvedOptions().locale;
+        const inFormattedNum = (123456.78).toLocaleString([]);
         const webdriver = navigator.webdriver;
         const ua = navigator.userAgent;
 
@@ -1214,6 +1217,9 @@ for _ in range(${maxRequests}):
           dateStr,
           lang,
           langs,
+          dtfEmptyLocale,
+          nfEmptyLocale,
+          inFormattedNum,
           webdriver,
           ua,
           geoPerm,
@@ -1229,6 +1235,9 @@ for _ in range(${maxRequests}):
       dateStr: string;
       lang: string;
       langs: string[];
+      dtfEmptyLocale: string;
+      nfEmptyLocale: string;
+      inFormattedNum: string;
       webdriver: unknown;
       ua: string;
       geoPerm: string;
@@ -1288,6 +1297,15 @@ for _ in range(${maxRequests}):
     if (pageAudit.lang !== 'en-IN' || pageAudit.langs[0] !== 'en-IN') {
       errors.push(
         `Locale lock degraded without CDP on accounts.google.com: lang=${pageAudit.lang}, langs=${JSON.stringify(pageAudit.langs)}`
+      );
+    }
+    if (
+      pageAudit.dtfEmptyLocale !== 'en-IN' ||
+      pageAudit.nfEmptyLocale !== 'en-IN' ||
+      pageAudit.inFormattedNum !== '1,23,456.78'
+    ) {
+      errors.push(
+        `Secondary Intl([]) / toLocaleString([]) locale lock degraded on accounts.google.com: dtfEmpty=${pageAudit.dtfEmptyLocale}, nfEmpty=${pageAudit.nfEmptyLocale}, num=${pageAudit.inFormattedNum}`
       );
     }
     if (pageAudit.webdriver !== false) {
