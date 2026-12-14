@@ -471,7 +471,10 @@ export class CageProfileStore {
     return [...REGION_PRESETS];
   }
 
-  public async initialize(options: { liveMode: boolean }): Promise<CageProfileDTO[]> {
+  public async initialize(options: {
+    liveMode: boolean;
+    skipDefaultSeed?: boolean;
+  }): Promise<CageProfileDTO[]> {
     fs.mkdirSync(this.userDataDir, { recursive: true, mode: 0o700 });
 
     if (fs.existsSync(this.profilesFilePath)) {
@@ -501,9 +504,23 @@ export class CageProfileStore {
       }
     }
 
-    // Seed initial default India (cage-a) & United States (cage-b) cages on first boot.
     this.profiles = [];
     this.loaded = true;
+
+    if (options.skipDefaultSeed) {
+      return [];
+    }
+
+    return this.seedDefaultDemoProfiles({ liveMode: options.liveMode });
+  }
+
+  public async seedDefaultDemoProfiles(options: {
+    liveMode: boolean;
+  }): Promise<CageProfileDTO[]> {
+    this.ensureLoaded();
+    if (this.profiles.length > 0) {
+      return this.listProfiles();
+    }
 
     const defaultStartUrl = options.liveMode ? DEFAULT_NURTURE_START_URL : MOCK_INSPECT_URL;
     const cageAProxyInput: ProxyConfigInput = options.liveMode

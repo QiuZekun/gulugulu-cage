@@ -122,7 +122,7 @@
 
 > **交付价值**：让任何下载 `.dmg` 的纯小白开源用户**零 Docker、零 Xcode、零命令行**即可一键部署 ~230MB 预装 `agy`+Node+Python+Git 的轻量引擎包开箱即用，抗住中途断网与 Mac 合盖异地唤醒等极端边缘风控场景，并在全量前端 UI/UX 精修后正式签名公证发布 `v1.0.0`。
 
-- [ ] **Step 4.1：实现小白零门槛 Onboarding 引擎下载向导与「养号防改区提示卡」**
+- [x] **Step 4.1：实现小白零门槛 Onboarding 引擎下载向导与「养号防改区提示卡」**
   - 面向无任何开发/虚拟机背景的新手：双击打开 `.app` 自动复用 macOS 系统自带 `Virtualization.framework` 与内嵌 `gulugulu-engine-host`（零 Docker / 零外部依赖）；自动校验硬件与系统基线（Apple Silicon `arm64` + macOS 14+）。
   - 首次启动检测到本地未部署无头引擎镜像（`vmlinuz` / `initrd.img` / `rootfs.ext4` + `manifest.json` 校验不通过）时，自动进入引导向导：支持一键带实时进度条、速度显示与断点续传（HTTP `Range`）拉取预装 `agy`+开发工具链的 `gulugulu-engine-arm64.tar.zst`（实测 **~230MB**，支持自定义镜像源 URL 与离线 `.tar.zst` / 目录手动导入），严格校验 `manifest.json` 与 `SHA-256` 后原子解压落盘。
   - 引擎就绪后顺滑衔接「创建你的第一个锁区笼子」引导流，并展示简明易懂的 **「Google 账号防改区三原则」提示卡**（不混登未隔离手机 App、不频繁跨国切换代理、推荐静态住宅/ISP 节点）。

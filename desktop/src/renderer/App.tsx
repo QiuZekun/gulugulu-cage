@@ -22,6 +22,7 @@ import {
   type CageProfileDTO,
   type CageStateSnapshot,
   type HostMemoryFootprintSnapshot,
+  type OnboardingProgressPayload,
   type PreflightResult,
   type ProxyConfigInput,
   type ProxyProtocol,
@@ -39,6 +40,11 @@ import {
   MonacoEditorPanel,
   type MonacoEditorPanelHandle
 } from './MonacoEditorPanel';
+import {
+  AntiDriftPrinciplesCard,
+  EngineAndGuideModal,
+  OnboardingWizard
+} from './OnboardingWizard';
 import {
   TerminalSplitPanel,
   type TerminalSplitPanelHandle
@@ -339,6 +345,10 @@ export function App(): React.JSX.Element {
   const [modalTesting, setModalTesting] = useState<boolean>(false);
   const [modalProbeResult, setModalProbeResult] = useState<PreflightResult | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [modalShowPrinciples, setModalShowPrinciples] = useState<boolean>(false);
+  const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
+  const [onboardingProgress, setOnboardingProgress] =
+    useState<OnboardingProgressPayload | null>(null);
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
 
   const splitStageRef = useRef<HTMLDivElement | null>(null);
@@ -808,6 +818,14 @@ export function App(): React.JSX.Element {
       }
     });
 
+    const unsubOnboardingProgress = window.gulugulu.onOnboardingProgress((p) => {
+      setOnboardingProgress(p);
+    });
+
+    const unsubOpenGuide = window.gulugulu.onOnboardingOpenGuide(() => {
+      setGuideModalOpen(true);
+    });
+
     return () => {
       mounted = false;
       unsubState();
@@ -817,6 +835,8 @@ export function App(): React.JSX.Element {
       unsubTerminal();
       unsubSetLayoutMode();
       unsubLayoutAction();
+      unsubOnboardingProgress();
+      unsubOpenGuide();
     };
   }, [
     commitLayoutPatch,
@@ -825,8 +845,13 @@ export function App(): React.JSX.Element {
     triggerCmdJShortcut
   ]);
 
+  const isOnboardingActive = Boolean(state?.onboarding?.onboardingActive);
+
   // Global renderer keyboard shortcuts: ⌘⇧1 (web), ⌘⇧2 (split), ⌘⇧3 (code), ⌘J (smart terminal/split toggle)
   useEffect(() => {
+    if (isOnboardingActive) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.metaKey || e.ctrlKey || e.altKey) {
         return;
@@ -859,9 +884,9 @@ export function App(): React.JSX.Element {
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [switchLayoutMode, triggerCmdJShortcut]);
+  }, [isOnboardingActive, switchLayoutMode, triggerCmdJShortcut]);
 
-  const isModalOpen = modalForm !== null;
+  const isModalOpen = modalForm !== null || guideModalOpen || isOnboardingActive;
   useEffect(() => {
     void window.gulugulu.setModalOpen(isModalOpen);
   }, [isModalOpen]);
@@ -913,6 +938,7 @@ export function App(): React.JSX.Element {
     effectiveCodeWorkspaceWidth,
     effectiveEditorHeight,
     Boolean(state),
+    isOnboardingActive,
     activeCage?.id
   ]);
 
@@ -955,7 +981,7 @@ export function App(): React.JSX.Element {
       }
       observer.disconnect();
     };
-  }, [scheduleViewportBoundsSync]);
+  }, [scheduleViewportBoundsSync, isOnboardingActive]);
 
   // Coordinate pending PTY tab actions & native macOS focus when entering/leaving code workspace
   const prevCodeVisibleRef = useRef<boolean>(isCodeWorkspaceVisible);
@@ -1338,7 +1364,7 @@ export function App(): React.JSX.Element {
       observer.disconnect();
       window.removeEventListener('resize', scheduleViewportBoundsSync);
     };
-  }, [syncViewportBoundsNow, scheduleViewportBoundsSync, isBrowserColumnVisible]);
+  }, [syncViewportBoundsNow, scheduleViewportBoundsSync, isBrowserColumnVisible, isOnboardingActive]);
 
   const openCreateModal = useCallback(() => {
     setModalError(null);
@@ -1723,6 +1749,22 @@ export function App(): React.JSX.Element {
     return c && c.preflightStatus === 'passed' && !c.killSwitchEngaged;
   }).length;
 
+  if (isOnboardingActive && state?.onboarding) {
+    return (
+      <OnboardingWizard
+        onboarding={state.onboarding}
+        progress={onboardingProgress ?? state.onboarding.progress}
+        liveMode={state.liveMode}
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        onCompleted={(nextState) => {
+          setOnboardingProgress(null);
+          setState(nextState);
+        }}
+      />
+    );
+  }
+
   return (
     <div className={`workbench-layout ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {/* =====================================================================
@@ -1874,9 +1916,18 @@ export function App(): React.JSX.Element {
             </button>
 
             <div
-              className="engine-mini-card"
+              className="engine-mini-card interactive-engine-card"
               data-testid="engine-status-card"
-              title={memTooltip}
+              role="button"
+              tabIndex={0}
+              onClick={() => setGuideModalOpen(true)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setGuideModalOpen(true);
+                }
+              }}
+              title={`${memTooltip}\n点击查看「Google 账号防改区三原则」与引擎完整性校验`}
             >
               <div className="engine-mini-row">
                 <span className="engine-mini-title">
@@ -2071,6 +2122,17 @@ export function App(): React.JSX.Element {
                   {activeCage.killSwitchEngaged ? '🔌 恢复联网' : '✂️ Kill Switch'}
                 </button>
               )}
+
+              <button
+                type="button"
+                data-testid="open-guide-modal-btn"
+                className="icon-ghost-btn"
+                onClick={() => setGuideModalOpen(true)}
+                title="打开 Google 账号防改区三原则 & 内置引擎状态校验"
+                aria-label="防改区指南与引擎状态"
+              >
+                🛡️
+              </button>
 
               {activeCage && (
                 <button
@@ -2970,6 +3032,23 @@ export function App(): React.JSX.Element {
             </div>
 
             <form className="modal-body" onSubmit={(e) => void handleSaveProfileModal(e)}>
+              <div className="modal-principles-collapse-wrap">
+                <button
+                  type="button"
+                  className="modal-principles-toggle"
+                  data-testid="modal-toggle-principles-btn"
+                  onClick={() => setModalShowPrinciples((prev) => !prev)}
+                >
+                  <span>
+                    🛡️ Google 账号防改区三原则（严禁跨端混登 · 固定目标国 · 优选静态住宅代理）
+                  </span>
+                  <span className="toggle-chevron">
+                    {modalShowPrinciples ? '▾ 收起' : '▸ 展开查看'}
+                  </span>
+                </button>
+                {modalShowPrinciples && <AntiDriftPrinciplesCard compact />}
+              </div>
+
               <div className="form-section">
                 <label className="form-label">
                   1. 选择目标锁区国家/地区预设模板（自动匹配标准 IANA 时区与 Locale）
@@ -3380,6 +3459,13 @@ export function App(): React.JSX.Element {
             </form>
           </div>
         </div>
+      )}
+
+      {guideModalOpen && (
+        <EngineAndGuideModal
+          onboarding={state?.onboarding}
+          onClose={() => setGuideModalOpen(false)}
+        />
       )}
     </div>
   );
