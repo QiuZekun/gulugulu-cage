@@ -53,7 +53,9 @@ export class KeychainSecretStore {
     fs.chmodSync(parentDir, 0o700);
 
     if (!this.isolatedKeychainPassphrase) {
-      this.isolatedKeychainPassphrase = crypto.randomBytes(24).toString('hex');
+      this.isolatedKeychainPassphrase =
+        process.env.GULUGULU_KEYCHAIN_PASSPHRASE?.trim() ||
+        crypto.randomBytes(24).toString('hex');
     }
 
     if (!fs.existsSync(this.isolatedKeychainPath)) {

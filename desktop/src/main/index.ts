@@ -2,27 +2,37 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  CageContextAction,
-  CageId,
-  CreateCageProfileInput,
-  CreatePtySessionInput,
-  DraftProxyProbeInput,
-  ThemeMode,
-  UpdateCageProfileInput,
-  ViewportBounds,
-  WorkbenchLayoutState,
-  WorkspaceFsCreateInput,
-  WorkspaceFsDeleteInput,
-  WorkspaceFsListDirInput,
-  WorkspaceFsReadFileInput,
-  WorkspaceFsRenameInput,
-  WorkspaceFsRevealInput,
-  WorkspaceFsWriteFileInput,
-  WorkspaceMountInput,
-  WorkspaceTreeContextAction,
-  WorkspaceTreeContextMenuInput
+import {
+  DEFAULT_WORKBENCH_LAYOUT_STATE,
+  PRESET_BOOKMARKS,
+  sanitizeWorkbenchLayoutState,
+  type CageContextAction,
+  type CageId,
+  type CreateCageProfileInput,
+  type CreatePtySessionInput,
+  type DraftProxyProbeInput,
+  type OnboardingCompleteInput,
+  type OnboardingCompleteResult,
+  type OnboardingOfflineImportInput,
+  type OnboardingPickedOfflineSource,
+  type OnboardingStartDownloadInput,
+  type ThemeMode,
+  type UpdateCageProfileInput,
+  type ViewportBounds,
+  type WorkbenchLayoutState,
+  type WorkbenchStateSnapshot,
+  type WorkspaceFsCreateInput,
+  type WorkspaceFsDeleteInput,
+  type WorkspaceFsListDirInput,
+  type WorkspaceFsReadFileInput,
+  type WorkspaceFsRenameInput,
+  type WorkspaceFsRevealInput,
+  type WorkspaceFsWriteFileInput,
+  type WorkspaceMountInput,
+  type WorkspaceTreeContextAction,
+  type WorkspaceTreeContextMenuInput
 } from '../shared/types';
+import { REGION_PRESETS } from '../shared/regionPresets';
 import { CageBrowserManager } from './cageBrowserManager';
 import {
   CageProfileStore,
@@ -33,6 +43,7 @@ import {
   EngineHostClient,
   HEADLESS_IDLE_BALLOON_TARGET_MB
 } from './engineHostClient';
+import { EngineOnboardingService } from './engineOnboardingService';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
@@ -47,6 +58,7 @@ import {
 } from './verifyStep31';
 import { runStep32Verification } from './verifyStep32';
 import { runStep33Verification } from './verifyStep33';
+import { runStep41Verification } from './verifyStep41';
 
 interface CliOptions {
   liveMode: boolean;
@@ -60,10 +72,15 @@ interface CliOptions {
   verifyStep31: boolean;
   verifyStep32: boolean;
   verifyStep33: boolean;
+  verifyStep41: boolean;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
   repoRoot: string;
+  explicitEngineDir?: string;
+  explicitEngineHostBin?: string;
+  simulateFreshInstall: boolean;
+  forceOnboarding: boolean;
   customUserDataDir?: string;
   ephemeralUserDataDir?: string;
   isolatedKeychainPath?: string;
@@ -83,9 +100,14 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep31 = false;
   let verifyStep32 = false;
   let verifyStep33 = false;
+  let verifyStep41 = false;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
+  let explicitEngineDir: string | undefined;
+  let explicitEngineHostBin: string | undefined;
+  let simulateFreshInstall = false;
+  let forceOnboarding = false;
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
   let repoRoot = path.resolve(__dirname, '../../..');
@@ -114,6 +136,20 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep32 = true;
     } else if (arg === '--verify-step-3.3' || arg === '--verify-step-3.3-electron') {
       verifyStep33 = true;
+    } else if (arg === '--verify-step-4.1' || arg === '--verify-step-4.1-electron') {
+      verifyStep41 = true;
+    } else if (arg === '--simulate-fresh-install') {
+      simulateFreshInstall = true;
+    } else if (arg === '--force-onboarding') {
+      forceOnboarding = true;
+    } else if (arg === '--engine-dir' && i + 1 < argv.length) {
+      explicitEngineDir = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--engine-dir=')) {
+      explicitEngineDir = path.resolve(arg.slice('--engine-dir='.length));
+    } else if (arg === '--engine-host-bin' && i + 1 < argv.length) {
+      explicitEngineHostBin = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--engine-host-bin=')) {
+      explicitEngineHostBin = path.resolve(arg.slice('--engine-host-bin='.length));
     } else if (arg === '--verify-phase' && i + 1 < argv.length) {
       const p = argv[++i];
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
@@ -161,7 +197,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep25 ||
     verifyStep31 ||
     verifyStep32 ||
-    verifyStep33;
+    verifyStep33 ||
+    verifyStep41;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -204,10 +241,15 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep31,
     verifyStep32,
     verifyStep33,
+    verifyStep41,
     verifyPhase,
     verifyExpectedLayout,
     verifyOutput,
     repoRoot,
+    explicitEngineDir,
+    explicitEngineHostBin,
+    simulateFreshInstall,
+    forceOnboarding,
     customUserDataDir,
     ephemeralUserDataDir,
     isolatedKeychainPath,
@@ -228,7 +270,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep25 ||
   cliOptions.verifyStep31 ||
   cliOptions.verifyStep32 ||
-  cliOptions.verifyStep33;
+  cliOptions.verifyStep33 ||
+  cliOptions.verifyStep41;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -292,13 +335,113 @@ let engineClient: EngineHostClient | null = null;
 let keychainStore: KeychainSecretStore | null = null;
 let profileStore: CageProfileStore | null = null;
 let browserManager: CageBrowserManager | null = null;
+let onboardingService: EngineOnboardingService | null = null;
+let engineRuntimeBootPromise: Promise<void> | null = null;
+let pendingViewportBounds: ViewportBounds | null = null;
+let pendingThemeMode: ThemeMode = 'dark';
+let pendingLayoutState: WorkbenchLayoutState = { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
 let shuttingDown = false;
+
+function resolveEngineHostBinaryPath(repoRoot: string): string {
+  if (cliOptions.explicitEngineHostBin && fs.existsSync(cliOptions.explicitEngineHostBin)) {
+    return cliOptions.explicitEngineHostBin;
+  }
+  const envBin = process.env.GULUGULU_ENGINE_HOST_BIN?.trim();
+  if (envBin && fs.existsSync(envBin)) {
+    return path.resolve(envBin);
+  }
+  if (app.isPackaged && process.resourcesPath) {
+    const packagedCandidates = [
+      path.join(process.resourcesPath, 'bin', 'gulugulu-engine-host'),
+      path.join(process.resourcesPath, 'gulugulu-engine-host'),
+      path.join(path.dirname(process.execPath), 'gulugulu-engine-host')
+    ];
+    for (const candidate of packagedCandidates) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  const releaseCandidate = path.join(repoRoot, '.build', 'release', 'gulugulu-engine-host');
+  if (fs.existsSync(releaseCandidate)) {
+    return releaseCandidate;
+  }
+  const flatBuildCandidate = path.join(repoRoot, '.build', 'gulugulu-engine-host');
+  if (fs.existsSync(flatBuildCandidate)) {
+    return flatBuildCandidate;
+  }
+  return releaseCandidate;
+}
+
+function buildPreEngineWorkbenchSnapshot(): WorkbenchStateSnapshot {
+  const chromeVersion = process.versions.chrome;
+  return {
+    liveMode: cliOptions.liveMode,
+    daemonPid: null,
+    socketPath: '',
+    ptySocketPath: '',
+    activeCageId: '',
+    cageOrder: [],
+    lastSwitchLatencyMs: null,
+    chromeVersion,
+    spoofedUserAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`,
+    bookmarks: PRESET_BOOKMARKS,
+    regionPresets: [...REGION_PRESETS],
+    findInPage: {
+      visible: false,
+      query: '',
+      activeMatchOrdinal: 0,
+      matches: 0
+    },
+    layout: { ...pendingLayoutState },
+    webViewMounted: false,
+    engineRuntime: {
+      daemonPid: null,
+      vmState: 'not-installed',
+      vmRunning: false,
+      coldBootSeconds: null,
+      activeGatewayCount: 0
+    },
+    memoryFootprint: null,
+    ...(onboardingService ? { onboarding: onboardingService.getStateSnapshot() } : {}),
+    cages: {}
+  };
+}
+
+function getCurrentWorkbenchSnapshot(): WorkbenchStateSnapshot {
+  if (browserManager) {
+    return browserManager.getSnapshot();
+  }
+  return buildPreEngineWorkbenchSnapshot();
+}
+
+function requireBrowserManager(): CageBrowserManager {
+  if (!browserManager) {
+    throw new Error('引擎尚未部署启动，请先在首次引导向导中完成引擎安装');
+  }
+  return browserManager;
+}
+
+function requireEngineClient(): EngineHostClient {
+  if (!engineClient) {
+    throw new Error('gulugulu-engine-host 守护进程尚未启动');
+  }
+  return engineClient;
+}
 
 async function shutdownAllAndExit(exitCode = 0): Promise<void> {
   if (shuttingDown) {
     return;
   }
   shuttingDown = true;
+
+  try {
+    if (onboardingService) {
+      await onboardingService.pauseDownload().catch(() => {});
+    }
+  } catch {
+    // Ignore onboarding pause errors on exit
+  }
 
   try {
     browserManager?.dispose();
@@ -596,16 +739,196 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           }
         }
       ]
+    },
+    {
+      label: 'Help',
+      submenu: [
+        {
+          label: '🛡️ Google 账号防改区三原则 & 引擎状态…',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.focus();
+              win.webContents.send('onboarding:open-guide');
+            }
+          }
+        }
+      ]
     }
   ];
 
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function registerIpcHandlers(manager: CageBrowserManager): void {
-  ipcMain.handle('workbench:get-state', () => manager.getSnapshot());
+function buildOnboardingMacMenu(win: BrowserWindow): void {
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: app.name || 'Gulugulu Cage',
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        {
+          label: 'Quit Gulugulu Cage',
+          accelerator: 'CmdOrCtrl+Q',
+          click: () => {
+            void shutdownAllAndExit(0);
+          }
+        }
+      ]
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' }
+      ]
+    },
+    {
+      label: 'Developer',
+      submenu: [
+        {
+          label: 'Inspect Workbench Shell',
+          accelerator: 'Shift+Alt+CmdOrCtrl+I',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.toggleDevTools();
+            }
+          }
+        }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+async function ensureEngineRuntimeStarted(
+  engineDir: string,
+  options?: { onboardingOverlayActive?: boolean }
+): Promise<CageBrowserManager> {
+  if (browserManager && engineClient) {
+    return browserManager;
+  }
+  if (engineRuntimeBootPromise) {
+    await engineRuntimeBootPromise;
+    return requireBrowserManager();
+  }
+
+  engineRuntimeBootPromise = (async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new Error('主窗口尚未就绪，无法初始化引擎服务');
+    }
+    if (!profileStore) {
+      throw new Error('CageProfileStore 尚未初始化');
+    }
+
+    const engineHostBinary = resolveEngineHostBinaryPath(cliOptions.repoRoot);
+    const client = new EngineHostClient({
+      binaryPath: engineHostBinary,
+      engineDir,
+      liveMode: cliOptions.liveMode
+    });
+    await client.start();
+    engineClient = client;
+
+    const isVerifyMode = isAnyVerifyCliMode;
+    const manager = new CageBrowserManager({
+      mainWindow,
+      engineClient: client,
+      profileStore,
+      liveMode: cliOptions.liveMode,
+      verifyMode: isVerifyMode,
+      initialOnboardingOverlayOpen: Boolean(options?.onboardingOverlayActive),
+      getOnboardingSnapshot: () => onboardingService!.getStateSnapshot(),
+      onStateChanged: (snapshot) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('workbench:state-changed', snapshot);
+        }
+      }
+    });
+    browserManager = manager;
+
+    if (pendingViewportBounds) {
+      manager.setViewportBounds(pendingViewportBounds);
+    }
+    manager.setThemeBackground(pendingThemeMode);
+    if (
+      JSON.stringify(pendingLayoutState) !== JSON.stringify(DEFAULT_WORKBENCH_LAYOUT_STATE)
+    ) {
+      manager.updateLayoutState(pendingLayoutState);
+    }
+
+    // Pre-register any persisted per-cage VirtioFS workspace mounts before or after VM boot
+    await manager.syncAllPersistedWorkspacesWithEngine().catch((err) => {
+      console.warn(
+        `[gulugulu-desktop] Initial workspace mount sync warning: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    });
+
+    // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs)
+    if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
+      const rootfsPath = path.join(engineDir, 'rootfs.ext4');
+      if (fs.existsSync(rootfsPath)) {
+        try {
+          const vmStatus = await client.startHeadlessVM({
+            ephemeral_rootfs: true,
+            balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+          });
+          manager.recordEngineBootStatus(vmStatus);
+        } catch (err) {
+          if (
+            cliOptions.verifyStep15 ||
+            cliOptions.verifyStep22Electron ||
+            cliOptions.verifyStep23Electron ||
+            cliOptions.verifyStep24 ||
+            cliOptions.verifyStep25 ||
+            cliOptions.verifyStep31 ||
+            cliOptions.verifyStep32 ||
+            cliOptions.verifyStep33 ||
+            cliOptions.verifyStep41
+          ) {
+            throw err;
+          }
+          console.warn(
+            `[gulugulu-desktop] Headless micro-VM optional boot skipped: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+    }
+
+    buildNativeMacMenu(manager, mainWindow);
+    manager.setOnLayoutChangedListener(() => {
+      if (browserManager && mainWindow && !mainWindow.isDestroyed()) {
+        buildNativeMacMenu(browserManager, mainWindow);
+      }
+    });
+    manager.emitSnapshotNow();
+  })();
+
+  try {
+    await engineRuntimeBootPromise;
+    return requireBrowserManager();
+  } finally {
+    engineRuntimeBootPromise = null;
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('workbench:get-state', () => getCurrentWorkbenchSnapshot());
 
   ipcMain.handle('workbench:switch-cage', async (_event, cageId: CageId) => {
+    const manager = requireBrowserManager();
     const elapsedMs = await manager.switchCageAndActivateIfIdle(cageId);
     return {
       state: manager.getSnapshot(),
@@ -616,6 +939,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:activate-cage',
     async (_event, payload: { cageId: CageId; targetUrl?: string }) => {
+      const manager = requireBrowserManager();
       const preflight = await manager.activateCage(payload.cageId, payload.targetUrl);
       return {
         preflight,
@@ -625,6 +949,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   );
 
   ipcMain.handle('workbench:retry-preflight', async (_event, payload: { cageId: CageId }) => {
+    const manager = requireBrowserManager();
     const preflight = await manager.activateCage(payload.cageId);
     return {
       preflight,
@@ -635,6 +960,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:create-tab',
     async (_event, payload: { url?: string; cageId?: CageId }) => {
+      const manager = requireBrowserManager();
       await manager.createTab(payload?.cageId ?? manager.getActiveCageId(), payload?.url, true);
       return manager.getSnapshot();
     }
@@ -643,6 +969,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:switch-tab',
     (_event, payload: { tabId: string; cageId?: CageId }) => {
+      const manager = requireBrowserManager();
       manager.switchTab(payload.tabId, payload.cageId ?? manager.getActiveCageId());
       return manager.getSnapshot();
     }
@@ -651,27 +978,32 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:close-tab',
     async (_event, payload: { tabId?: string; cageId?: CageId }) => {
+      const manager = requireBrowserManager();
       await manager.closeTab(payload?.tabId, payload?.cageId ?? manager.getActiveCageId());
       return manager.getSnapshot();
     }
   );
 
   ipcMain.handle('workbench:navigate', async (_event, url: string) => {
+    const manager = requireBrowserManager();
     await manager.navigateActiveTab(url);
     return manager.getSnapshot();
   });
 
   ipcMain.handle('workbench:go-back', () => {
+    const manager = requireBrowserManager();
     manager.goBack();
     return manager.getSnapshot();
   });
 
   ipcMain.handle('workbench:go-forward', () => {
+    const manager = requireBrowserManager();
     manager.goForward();
     return manager.getSnapshot();
   });
 
   ipcMain.handle('workbench:reload', () => {
+    const manager = requireBrowserManager();
     manager.reload(false);
     return manager.getSnapshot();
   });
@@ -679,39 +1011,47 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:set-kill-switch',
     async (_event, payload: { cageId: CageId; engaged: boolean }) => {
+      const manager = requireBrowserManager();
       await manager.setKillSwitch(payload.cageId, payload.engaged);
       return manager.getSnapshot();
     }
   );
 
   ipcMain.handle('workbench:set-viewport-bounds', (_event, bounds: ViewportBounds) => {
-    manager.setViewportBounds(bounds);
+    pendingViewportBounds = bounds;
+    if (browserManager) {
+      browserManager.setViewportBounds(bounds);
+    }
   });
 
   ipcMain.handle('workbench:set-modal-open', (_event, open: boolean) => {
-    manager.setModalOverlayOpen(Boolean(open));
+    if (browserManager) {
+      browserManager.setModalOverlayOpen(Boolean(open));
+    }
   });
 
   ipcMain.handle(
     'workbench:find-in-page',
     (_event, payload: { query: string; forward?: boolean; findNext?: boolean }) => {
-      manager.findInPage(payload.query, payload.forward ?? true, payload.findNext ?? false);
+      browserManager?.findInPage(payload.query, payload.forward ?? true, payload.findNext ?? false);
     }
   );
 
   ipcMain.handle('workbench:close-find-in-page', () => {
-    manager.closeFindInPage();
+    browserManager?.closeFindInPage();
   });
 
   // ===========================================================================
   // Step 1.5: Hibernation, Tab Drag Reorder, Memory Accounting & Context Menu
   // ===========================================================================
   ipcMain.handle('workbench:hibernate-cage', async (_event, payload: { cageId: CageId }) => {
+    const manager = requireBrowserManager();
     await manager.hibernateCage(payload.cageId);
     return manager.getSnapshot();
   });
 
   ipcMain.handle('workbench:wake-cage', async (_event, payload: { cageId: CageId }) => {
+    const manager = requireBrowserManager();
     await manager.wakeCage(payload.cageId);
     return manager.getSnapshot();
   });
@@ -719,6 +1059,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workbench:reorder-tabs',
     (_event, payload: { fromIndex: number; toIndex: number; cageId?: CageId }) => {
+      const manager = requireBrowserManager();
       manager.reorderTabs(
         payload.fromIndex,
         payload.toIndex,
@@ -729,6 +1070,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   );
 
   ipcMain.handle('workbench:refresh-latency', async (_event, payload?: { cageId?: CageId }) => {
+    const manager = requireBrowserManager();
     const latencyMs = await manager.refreshLatency(
       payload?.cageId ?? manager.getActiveCageId()
     );
@@ -739,16 +1081,27 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   });
 
   ipcMain.handle('workbench:get-memory-footprint', async () => {
+    const manager = requireBrowserManager();
     return manager.sampleMemoryFootprint();
   });
 
   ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemeMode) => {
-    manager.setThemeBackground(theme === 'light' ? 'light' : 'dark');
+    const normalized: ThemeMode = theme === 'light' ? 'light' : 'dark';
+    pendingThemeMode = normalized;
+    if (browserManager) {
+      browserManager.setThemeBackground(normalized);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(normalized === 'light' ? '#f6f7f9' : '#090b10');
+    }
   });
 
   ipcMain.handle(
     'workbench:show-cage-context-menu',
     async (_event, payload: { cageId: CageId }): Promise<CageContextAction | null> => {
+      if (!browserManager) {
+        return null;
+      }
+      const manager = browserManager;
       const cage = manager.findManagedCage(payload.cageId);
       const win = mainWindow;
       if (!cage || !win || win.isDestroyed()) {
@@ -835,25 +1188,29 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   // ===========================================================================
   // Step 1.4: CageProfile CRUD, Presets & Draft Proxy Preflight IPCs
   // ===========================================================================
-  ipcMain.handle('profiles:presets', () => manager.profileStore.getRegionPresets());
+  ipcMain.handle('profiles:presets', () => {
+    return profileStore ? profileStore.getRegionPresets() : [...REGION_PRESETS];
+  });
 
-  ipcMain.handle('profiles:list', () => manager.profileStore.listProfiles());
+  ipcMain.handle('profiles:list', () => {
+    return profileStore ? profileStore.listProfiles() : [];
+  });
 
   ipcMain.handle('profiles:create', async (_event, input: CreateCageProfileInput) => {
-    return manager.createCageProfile(input);
+    return requireBrowserManager().createCageProfile(input);
   });
 
   ipcMain.handle('profiles:update', async (_event, input: UpdateCageProfileInput) => {
-    return manager.updateCageProfile(input, { reactivateIfActive: true });
+    return requireBrowserManager().updateCageProfile(input, { reactivateIfActive: true });
   });
 
   ipcMain.handle('profiles:delete', async (_event, cageId: CageId) => {
-    const ok = await manager.deleteCageProfile(cageId);
+    const ok = await requireBrowserManager().deleteCageProfile(cageId);
     return { deletedId: cageId, ok };
   });
 
   ipcMain.handle('profiles:test-proxy', async (_event, input: DraftProxyProbeInput) => {
-    return manager.testDraftProxyPreflight(input);
+    return requireBrowserManager().testDraftProxyPreflight(input);
   });
 
   // ===========================================================================
@@ -886,14 +1243,17 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'profiles:add-workspace-mount',
     async (_event, payload: { cageId: CageId; mount: WorkspaceMountInput }) => {
-      return manager.addCageWorkspaceMount(payload.cageId, payload.mount);
+      return requireBrowserManager().addCageWorkspaceMount(payload.cageId, payload.mount);
     }
   );
 
   ipcMain.handle(
     'profiles:remove-workspace-mount',
     async (_event, payload: { cageId: CageId; mountNameOrId: string }) => {
-      return manager.removeCageWorkspaceMount(payload.cageId, payload.mountNameOrId);
+      return requireBrowserManager().removeCageWorkspaceMount(
+        payload.cageId,
+        payload.mountNameOrId
+      );
     }
   );
 
@@ -901,14 +1261,19 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   // Step 2.4: Multi-Session PTY Stream & Clipboard Bridge IPCs
   // ===========================================================================
   ipcMain.handle('pty:create', async (_event, input?: CreatePtySessionInput) => {
-    return manager.ptyManager.createSession(input ?? {});
+    return requireBrowserManager().ptyManager.createSession(input ?? {});
   });
 
   ipcMain.on(
     'pty:write',
     (_event, payload: { sessionId: string; data: string | Uint8Array }) => {
-      if (payload && typeof payload.sessionId === 'string' && payload.data !== undefined) {
-        manager.ptyManager.write(payload.sessionId, payload.data);
+      if (
+        browserManager &&
+        payload &&
+        typeof payload.sessionId === 'string' &&
+        payload.data !== undefined
+      ) {
+        browserManager.ptyManager.write(payload.sessionId, payload.data);
       }
     }
   );
@@ -916,26 +1281,30 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.on(
     'pty:resize',
     (_event, payload: { sessionId: string; cols: number; rows: number }) => {
-      if (payload && typeof payload.sessionId === 'string') {
-        manager.ptyManager.resize(payload.sessionId, payload.cols, payload.rows);
+      if (browserManager && payload && typeof payload.sessionId === 'string') {
+        browserManager.ptyManager.resize(payload.sessionId, payload.cols, payload.rows);
       }
     }
   );
 
   ipcMain.handle('pty:close', async (_event, payload: { sessionId: string }) => {
-    if (payload && typeof payload.sessionId === 'string') {
-      await manager.ptyManager.closeSessionAsync(payload.sessionId);
+    if (browserManager && payload && typeof payload.sessionId === 'string') {
+      await browserManager.ptyManager.closeSessionAsync(payload.sessionId);
     }
   });
 
   ipcMain.handle('pty:list', (_event, payload?: { cageId?: CageId }) => {
-    return manager.ptyManager.listSessions(payload?.cageId);
+    return browserManager ? browserManager.ptyManager.listSessions(payload?.cageId) : [];
   });
 
   ipcMain.handle(
     'workbench:focus-main-renderer',
     (_event, payload?: { terminalFocused?: boolean }) => {
-      manager.focusMainRenderer(payload?.terminalFocused ?? true);
+      if (browserManager) {
+        browserManager.focusMainRenderer(payload?.terminalFocused ?? true);
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.focus();
+      }
     }
   );
 
@@ -945,7 +1314,7 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       _event,
       payload?: { focused?: boolean; restoreWebViewFocusWhenUnfocused?: boolean }
     ) => {
-      manager.setTerminalFocused(
+      browserManager?.setTerminalFocused(
         Boolean(payload?.focused),
         Boolean(payload?.restoreWebViewFocusWhenUnfocused)
       );
@@ -969,13 +1338,17 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   // Step 3.1: Three-State Workspace Layout, Splitter Persistence & Throttling
   // ===========================================================================
   ipcMain.handle('workbench:get-layout-state', () => {
-    return manager.getLayoutState();
+    return browserManager ? browserManager.getLayoutState() : { ...pendingLayoutState };
   });
 
   ipcMain.handle(
     'workbench:update-layout-state',
     (_event, patch: Partial<WorkbenchLayoutState>) => {
-      return manager.updateLayoutState(patch ?? {});
+      pendingLayoutState = sanitizeWorkbenchLayoutState(patch ?? {}, pendingLayoutState);
+      if (browserManager) {
+        return browserManager.updateLayoutState(patch ?? {});
+      }
+      return { ...pendingLayoutState };
     }
   );
 
@@ -983,29 +1356,29 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   // Step 3.2: Per-Cage Authorized Workspace File Tree CRUD, Finder & Context Menu
   // ===========================================================================
   ipcMain.handle('workspace-fs:list-dir', (_event, input: WorkspaceFsListDirInput) => {
-    return manager.workspaceFileService.listDir(input);
+    return requireBrowserManager().workspaceFileService.listDir(input);
   });
 
   ipcMain.handle('workspace-fs:create-file', (_event, input: WorkspaceFsCreateInput) => {
-    return manager.workspaceFileService.createFile(input);
+    return requireBrowserManager().workspaceFileService.createFile(input);
   });
 
   ipcMain.handle('workspace-fs:create-dir', (_event, input: WorkspaceFsCreateInput) => {
-    return manager.workspaceFileService.createDir(input);
+    return requireBrowserManager().workspaceFileService.createDir(input);
   });
 
   ipcMain.handle('workspace-fs:rename', (_event, input: WorkspaceFsRenameInput) => {
-    return manager.workspaceFileService.renameEntry(input);
+    return requireBrowserManager().workspaceFileService.renameEntry(input);
   });
 
   ipcMain.handle('workspace-fs:delete', async (_event, input: WorkspaceFsDeleteInput) => {
-    return manager.workspaceFileService.deleteEntry(input);
+    return requireBrowserManager().workspaceFileService.deleteEntry(input);
   });
 
   ipcMain.handle(
     'workspace-fs:reveal-in-finder',
     (_event, input: WorkspaceFsRevealInput) => {
-      return manager.workspaceFileService.revealInFinder(input);
+      return requireBrowserManager().workspaceFileService.revealInFinder(input);
     }
   );
 
@@ -1013,14 +1386,14 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
   ipcMain.handle(
     'workspace-fs:read-file',
     (_event, input: WorkspaceFsReadFileInput) => {
-      return manager.workspaceFileService.readFile(input);
+      return requireBrowserManager().workspaceFileService.readFile(input);
     }
   );
 
   ipcMain.handle(
     'workspace-fs:write-file',
     (_event, input: WorkspaceFsWriteFileInput) => {
-      return manager.workspaceFileService.writeFile(input);
+      return requireBrowserManager().workspaceFileService.writeFile(input);
     }
   );
 
@@ -1030,6 +1403,10 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       _event,
       input: WorkspaceTreeContextMenuInput
     ): Promise<WorkspaceTreeContextAction | null> => {
+      if (!browserManager) {
+        return null;
+      }
+      const manager = browserManager;
       const win = mainWindow;
       if (!win || win.isDestroyed() || !input) {
         return null;
@@ -1176,6 +1553,239 @@ function registerIpcHandlers(manager: CageBrowserManager): void {
       });
     }
   );
+
+  // ===========================================================================
+  // Step 4.1: Zero-Threshold Onboarding Downloader, Offline Import & Guide IPCs
+  // ===========================================================================
+  ipcMain.handle('onboarding:get-state', () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.getStateSnapshot();
+  });
+
+  ipcMain.handle('onboarding:run-env-check', async () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.runEnvironmentCheck();
+  });
+
+  ipcMain.handle(
+    'onboarding:set-custom-manifest-url',
+    (_event, payload: { manifestUrl?: string }) => {
+      if (!onboardingService) {
+        throw new Error('Onboarding 服务尚未初始化');
+      }
+      return onboardingService.setCustomManifestUrl(payload?.manifestUrl ?? '');
+    }
+  );
+
+  ipcMain.handle(
+    'onboarding:start-download',
+    async (_event, input?: OnboardingStartDownloadInput) => {
+      if (!onboardingService) {
+        throw new Error('Onboarding 服务尚未初始化');
+      }
+      return onboardingService.startDownload(input);
+    }
+  );
+
+  ipcMain.handle('onboarding:pause-download', async () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.pauseDownload();
+  });
+
+  ipcMain.handle('onboarding:cancel-download', async () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.cancelDownload();
+  });
+
+  ipcMain.handle(
+    'onboarding:pick-offline-archive',
+    async (): Promise<OnboardingPickedOfflineSource | null> => {
+      const win = mainWindow;
+      const archiveOpts: Electron.OpenDialogOptions = {
+        title: '选择离线引擎安装包 (gulugulu-engine-arm64.tar.zst)',
+        buttonLabel: '选择离线包',
+        properties: ['openFile', 'dontAddToRecent'],
+        filters: [
+          { name: 'Gulugulu 引擎离线安装包 (.tar.zst)', extensions: ['zst', 'tar'] },
+          { name: '所有文件', extensions: ['*'] }
+        ]
+      };
+      const pickedArchive =
+        win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, archiveOpts)
+          : await dialog.showOpenDialog(archiveOpts);
+      if (pickedArchive.canceled || pickedArchive.filePaths.length === 0) {
+        return null;
+      }
+      const archivePath = path.resolve(pickedArchive.filePaths[0]);
+      const siblingManifest = path.join(path.dirname(archivePath), 'manifest.json');
+      if (fs.existsSync(siblingManifest) && fs.lstatSync(siblingManifest).isFile()) {
+        return {
+          kind: 'archive',
+          archivePath,
+          manifestPath: siblingManifest
+        };
+      }
+
+      const manifestOpts: Electron.OpenDialogOptions = {
+        title: '选择配套的 manifest.json 校验清单文件',
+        buttonLabel: '选择 manifest.json',
+        defaultPath: path.dirname(archivePath),
+        properties: ['openFile', 'dontAddToRecent'],
+        filters: [{ name: '引擎校验清单 (manifest.json)', extensions: ['json'] }]
+      };
+      const pickedManifest =
+        win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, manifestOpts)
+          : await dialog.showOpenDialog(manifestOpts);
+      if (pickedManifest.canceled || pickedManifest.filePaths.length === 0) {
+        return null;
+      }
+      return {
+        kind: 'archive',
+        archivePath,
+        manifestPath: path.resolve(pickedManifest.filePaths[0])
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'onboarding:pick-offline-directory',
+    async (): Promise<OnboardingPickedOfflineSource | null> => {
+      const win = mainWindow;
+      const dirOpts: Electron.OpenDialogOptions = {
+        title: '选择包含 manifest.json 与引擎文件的本地目录',
+        buttonLabel: '导入此引擎目录',
+        properties: ['openDirectory', 'dontAddToRecent']
+      };
+      const pickedDir =
+        win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, dirOpts)
+          : await dialog.showOpenDialog(dirOpts);
+      if (pickedDir.canceled || pickedDir.filePaths.length === 0) {
+        return null;
+      }
+      const directoryPath = path.resolve(pickedDir.filePaths[0]);
+      const manifestPath = path.join(directoryPath, 'manifest.json');
+      if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
+        throw new Error(
+          `所选目录未包含 manifest.json 校验清单文件：${directoryPath}`
+        );
+      }
+      return {
+        kind: 'directory',
+        directoryPath,
+        manifestPath
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'onboarding:import-offline',
+    async (_event, input: OnboardingOfflineImportInput) => {
+      if (!onboardingService) {
+        throw new Error('Onboarding 服务尚未初始化');
+      }
+      return onboardingService.importOfflineEngine(input);
+    }
+  );
+
+  ipcMain.handle('onboarding:verify-installed-engine', async () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.reverifyActiveEngine();
+  });
+
+  ipcMain.handle(
+    'onboarding:complete',
+    async (_event, input: OnboardingCompleteInput): Promise<OnboardingCompleteResult> => {
+      if (!onboardingService || !profileStore) {
+        throw new Error('Onboarding 服务尚未初始化');
+      }
+      if (!onboardingService.isEngineInstalled()) {
+        throw new Error('请先完成引擎下载或离线导入，再创建锁区笼子');
+      }
+
+      const activeEngineDir = onboardingService.getActiveEngineDir();
+      if (!activeEngineDir) {
+        throw new Error('未找到有效的已安装引擎目录');
+      }
+
+      const manager = await ensureEngineRuntimeStarted(activeEngineDir, {
+        onboardingOverlayActive: true
+      });
+
+      if (input.mode === 'create-cage') {
+        if (!input.profile) {
+          throw new Error('缺少首个锁区笼子的配置参数');
+        }
+        const preflight = await manager.testDraftProxyPreflight({
+          expectedCountry: input.profile.countryCode,
+          proxy: input.profile.proxy
+        });
+        if (preflight.blocked || !preflight.ok) {
+          return {
+            ok: false,
+            activeCageId: '',
+            preflight,
+            onboarding: onboardingService.getStateSnapshot(),
+            state: manager.getSnapshot()
+          };
+        }
+
+        const created = await manager.createCageProfile(input.profile);
+        const onboardingSnap = onboardingService.markOnboardingCompleted();
+        manager.setOnboardingOverlayOpen(false);
+        manager.switchCage(created.id);
+        const activatedPreflight = await manager.activateCage(created.id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          buildNativeMacMenu(manager, mainWindow);
+        }
+        return {
+          ok: true,
+          activeCageId: created.id,
+          preflight: activatedPreflight,
+          onboarding: onboardingSnap,
+          state: manager.getSnapshot()
+        };
+      }
+
+      if (input.mode === 'demo-cages') {
+        await profileStore.seedDefaultDemoProfiles({ liveMode: cliOptions.liveMode });
+        manager.syncNewProfilesFromStore();
+      }
+
+      const onboardingSnap = onboardingService.markOnboardingCompleted();
+      manager.setOnboardingOverlayOpen(false);
+      if (manager.getCageOrder().length > 0) {
+        await manager.initializeAllCages();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        buildNativeMacMenu(manager, mainWindow);
+      }
+      const activeId = manager.getActiveCageId();
+      const activePreflight = activeId
+        ? manager.findManagedCage(activeId)?.lastPreflight ?? null
+        : null;
+
+      return {
+        ok: true,
+        activeCageId: activeId,
+        preflight: activePreflight,
+        onboarding: onboardingSnap,
+        state: manager.getSnapshot()
+      };
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -1188,6 +1798,34 @@ async function bootstrap(): Promise<void> {
   }
 
   const resolvedUserDataDir = app.getPath('userData');
+  const engineHostBinary = resolveEngineHostBinaryPath(cliOptions.repoRoot);
+
+  onboardingService = new EngineOnboardingService({
+    userDataDir: resolvedUserDataDir,
+    repoRoot: cliOptions.repoRoot,
+    engineHostBinaryPath: engineHostBinary,
+    explicitEngineDir: cliOptions.explicitEngineDir,
+    simulateFreshInstall: cliOptions.simulateFreshInstall,
+    forceOnboarding: cliOptions.forceOnboarding,
+    onProgress: (progress) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('onboarding:progress', progress);
+      }
+    },
+    onStateChanged: () => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('workbench:state-changed', getCurrentWorkbenchSnapshot());
+      }
+    },
+    onEngineReadyToBoot: async ({ engineDir }) => {
+      await ensureEngineRuntimeStarted(engineDir, {
+        onboardingOverlayActive: onboardingService?.isOnboardingActive() ?? true
+      });
+    }
+  });
+
+  const engineResolution = await onboardingService.initializeAndResolveEngine();
+
   keychainStore = new KeychainSecretStore({
     serviceName: cliOptions.keychainServiceName,
     isolatedKeychainPath: cliOptions.isolatedKeychainPath
@@ -1196,22 +1834,10 @@ async function bootstrap(): Promise<void> {
     userDataDir: resolvedUserDataDir,
     keychainStore
   });
-  await profileStore.initialize({ liveMode: cliOptions.liveMode });
-
-  const engineHostBinary = path.join(
-    cliOptions.repoRoot,
-    '.build',
-    'release',
-    'gulugulu-engine-host'
-  );
-  const engineDir = path.join(cliOptions.repoRoot, '.build', 'engine');
-
-  engineClient = new EngineHostClient({
-    binaryPath: engineHostBinary,
-    engineDir,
-    liveMode: cliOptions.liveMode
+  await profileStore.initialize({
+    liveMode: cliOptions.liveMode,
+    skipDefaultSeed: engineResolution.onboardingRequired
   });
-  await engineClient.start();
 
   const isVerifyMode = isAnyVerifyCliMode;
   const preloadPath = path.join(__dirname, '..', 'preload', 'index.cjs');
@@ -1246,75 +1872,24 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  browserManager = new CageBrowserManager({
-    mainWindow,
-    engineClient,
-    profileStore,
-    liveMode: cliOptions.liveMode,
-    verifyMode: isVerifyMode,
-    onStateChanged: (snapshot) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('workbench:state-changed', snapshot);
-      }
-    }
-  });
-
-  // Pre-register any persisted per-cage VirtioFS workspace mounts before or after VM boot
-  await browserManager.syncAllPersistedWorkspacesWithEngine().catch((err) => {
-    console.warn(
-      `[gulugulu-desktop] Initial workspace mount sync warning: ${
-        err instanceof Error ? err.message : String(err)
-      }`
-    );
-  });
-
-  // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs) in normal
-  // desktop sessions and Step 1.5 full-stack verification when engine artifacts are deployed.
-  if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
-    const rootfsPath = path.join(engineDir, 'rootfs.ext4');
-    if (fs.existsSync(rootfsPath)) {
-      try {
-        const vmStatus = await engineClient.startHeadlessVM({
-          ephemeral_rootfs: true,
-          balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
-        });
-        browserManager.recordEngineBootStatus(vmStatus);
-      } catch (err) {
-        if (
-          cliOptions.verifyStep15 ||
-          cliOptions.verifyStep22Electron ||
-          cliOptions.verifyStep23Electron ||
-          cliOptions.verifyStep24 ||
-          cliOptions.verifyStep25 ||
-          cliOptions.verifyStep31 ||
-          cliOptions.verifyStep32 ||
-          cliOptions.verifyStep33
-        ) {
-          throw err;
-        }
-        console.warn(
-          `[gulugulu-desktop] Headless micro-VM optional boot skipped: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-    }
-  }
-
-  registerIpcHandlers(browserManager);
-  buildNativeMacMenu(browserManager, mainWindow);
-  browserManager.setOnLayoutChangedListener(() => {
-    if (browserManager && mainWindow && !mainWindow.isDestroyed()) {
-      buildNativeMacMenu(browserManager, mainWindow);
-    }
-  });
-
   mainWindow.on('closed', () => {
     mainWindow = null;
     if (!isVerifyMode) {
       void shutdownAllAndExit(0);
     }
   });
+
+  registerIpcHandlers();
+  buildOnboardingMacMenu(mainWindow);
+
+  // Only start gulugulu-engine-host on boot if a verified engine directory already exists!
+  // In fresh beginner first-launch mode (or --simulate-fresh-install with clean userData),
+  // neither gulugulu-engine-host nor any WebContentsView starts until Onboarding installs <userData>/engine/.
+  if (engineResolution.installed && engineResolution.engineDir) {
+    await ensureEngineRuntimeStarted(engineResolution.engineDir, {
+      onboardingOverlayActive: engineResolution.onboardingRequired
+    });
+  }
 
   const step33ExternalRequests: string[] = [];
   const step33ConsoleErrors: string[] = [];
@@ -1353,8 +1928,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep14Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       profileStore,
       keychainStore,
       userDataDir: resolvedUserDataDir,
@@ -1383,8 +1958,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep15Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       profileStore,
       outputPath: cliOptions.verifyOutput
     });
@@ -1411,8 +1986,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep22ElectronVerification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       outputPath: cliOptions.verifyOutput
     });
 
@@ -1438,8 +2013,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep23ElectronVerification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       profileStore,
       outputPath: cliOptions.verifyOutput
     });
@@ -1466,8 +2041,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep24ElectronVerification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       outputPath: cliOptions.verifyOutput
     });
 
@@ -1493,8 +2068,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep25Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       outputPath: cliOptions.verifyOutput
     });
 
@@ -1520,8 +2095,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep31Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       repoRoot: cliOptions.repoRoot,
       userDataDir: resolvedUserDataDir,
       isolatedKeychainPath: cliOptions.isolatedKeychainPath,
@@ -1552,8 +2127,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep32Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
       outputPath: cliOptions.verifyOutput
     });
 
@@ -1579,8 +2154,8 @@ async function bootstrap(): Promise<void> {
     );
     const report = await runStep33Verification({
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      engineClient: engineClient!,
+      manager: requireBrowserManager(),
       preCapturedExternalRequests: step33ExternalRequests,
       preCapturedConsoleErrors: step33ConsoleErrors,
       outputPath: cliOptions.verifyOutput
@@ -1601,32 +2176,68 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
-  const initialUrl = cliOptions.verifyStep13
-    ? cliOptions.liveMode
-      ? 'https://policies.google.com/terms'
-      : 'http://whoami.cage.test/inspect'
-    : undefined;
-  await browserManager.initializeAllCages(initialUrl);
-
-  if (cliOptions.verifyStep13) {
-    const report = await runStep13Verification({
+  if (cliOptions.verifyStep41) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep41Verification({
+      phase: cliOptions.verifyPhase,
       mainWindow,
-      engineClient,
-      manager: browserManager,
+      onboardingService,
+      getEngineClient: () => engineClient,
+      getBrowserManager: () => browserManager,
+      profileStore,
+      keychainStore,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
       outputPath: cliOptions.verifyOutput
     });
 
     if (report.ok) {
-      console.log(
-        `[verify-step-1.3] PASS (mode=${report.mode}, arch=${report.arch}, Chrome/${report.chromeVersion}, switch P99=${report.switchLatencyMs.p99.toFixed(3)}ms)`
-      );
+      console.log(`[verify-step-4.1] PASS (phase=${report.phase})`);
       await shutdownAllAndExit(0);
     } else {
-      console.error('[verify-step-1.3] FAIL:');
+      console.error(`[verify-step-4.1] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
       await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (!engineResolution.onboardingRequired && browserManager) {
+    const initialUrl = cliOptions.verifyStep13
+      ? cliOptions.liveMode
+        ? 'https://policies.google.com/terms'
+        : 'http://whoami.cage.test/inspect'
+      : undefined;
+    await browserManager.initializeAllCages(initialUrl);
+
+    if (cliOptions.verifyStep13 && engineClient) {
+      const report = await runStep13Verification({
+        mainWindow,
+        engineClient,
+        manager: browserManager,
+        outputPath: cliOptions.verifyOutput
+      });
+
+      if (report.ok) {
+        console.log(
+          `[verify-step-1.3] PASS (mode=${report.mode}, arch=${report.arch}, Chrome/${report.chromeVersion}, switch P99=${report.switchLatencyMs.p99.toFixed(3)}ms)`
+        );
+        await shutdownAllAndExit(0);
+      } else {
+        console.error('[verify-step-1.3] FAIL:');
+        for (const err of report.errors) {
+          console.error(`  - ${err}`);
+        }
+        await shutdownAllAndExit(1);
+      }
     }
   }
 }

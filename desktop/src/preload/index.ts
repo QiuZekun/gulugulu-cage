@@ -7,6 +7,15 @@ import type {
   DraftProxyProbeInput,
   GuluguluWorkbenchAPI,
   LayoutActionKind,
+  OnboardingCompleteInput,
+  OnboardingCompleteResult,
+  OnboardingEnvironmentCheck,
+  OnboardingOfflineImportInput,
+  OnboardingPickedOfflineSource,
+  OnboardingProgressPayload,
+  OnboardingStartDownloadInput,
+  OnboardingStateSnapshot,
+  OnboardingVerifyEngineResult,
   PtyDataEvent,
   PtyExitEvent,
   PtySessionSnapshot,
@@ -272,7 +281,51 @@ const api: GuluguluWorkbenchAPI = {
   workspaceReadFile: (input: WorkspaceFsReadFileInput): Promise<WorkspaceFsReadFileResult> =>
     ipcRenderer.invoke('workspace-fs:read-file', input),
   workspaceWriteFile: (input: WorkspaceFsWriteFileInput): Promise<WorkspaceFsWriteFileResult> =>
-    ipcRenderer.invoke('workspace-fs:write-file', input)
+    ipcRenderer.invoke('workspace-fs:write-file', input),
+
+  // Step 4.1: Zero-threshold Onboarding Engine Downloader, Zero-Dep Extractor & Anti-Drift Guide IPCs
+  onboardingGetState: (): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:get-state'),
+  onboardingRunEnvCheck: (): Promise<OnboardingEnvironmentCheck> =>
+    ipcRenderer.invoke('onboarding:run-env-check'),
+  onboardingSetCustomManifestUrl: (manifestUrl: string): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:set-custom-manifest-url', { manifestUrl }),
+  onboardingStartDownload: (
+    input?: OnboardingStartDownloadInput
+  ): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:start-download', input ?? {}),
+  onboardingPauseDownload: (): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:pause-download'),
+  onboardingCancelDownload: (): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:cancel-download'),
+  onboardingPickOfflineArchive: (): Promise<OnboardingPickedOfflineSource | null> =>
+    ipcRenderer.invoke('onboarding:pick-offline-archive'),
+  onboardingPickOfflineDirectory: (): Promise<OnboardingPickedOfflineSource | null> =>
+    ipcRenderer.invoke('onboarding:pick-offline-directory'),
+  onboardingImportOffline: (
+    input: OnboardingOfflineImportInput
+  ): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:import-offline', input),
+  onboardingVerifyInstalledEngine: (): Promise<OnboardingVerifyEngineResult> =>
+    ipcRenderer.invoke('onboarding:verify-installed-engine'),
+  onboardingComplete: (input: OnboardingCompleteInput): Promise<OnboardingCompleteResult> =>
+    ipcRenderer.invoke('onboarding:complete', input),
+  onOnboardingProgress: (callback: (progress: OnboardingProgressPayload) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: OnboardingProgressPayload) => {
+      callback(payload);
+    };
+    ipcRenderer.on('onboarding:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('onboarding:progress', handler);
+    };
+  },
+  onOnboardingOpenGuide: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on('onboarding:open-guide', handler);
+    return () => {
+      ipcRenderer.removeListener('onboarding:open-guide', handler);
+    };
+  }
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

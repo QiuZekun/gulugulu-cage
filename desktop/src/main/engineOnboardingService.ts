@@ -1,0 +1,2619 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { Transform, type TransformCallback } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import type {
+  EngineArtifactManifestEntry,
+  EngineManifestSummary,
+  EngineResolutionSource,
+  OnboardingEnvironmentCheck,
+  OnboardingHardwareCheckItem,
+  OnboardingOfflineImportInput,
+  OnboardingPhase,
+  OnboardingProgressPayload,
+  OnboardingStartDownloadInput,
+  OnboardingStateSnapshot,
+  OnboardingVerifyEngineResult
+} from '../shared/types';
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_ENGINE_MANIFEST_URL =
+  'https://github.com/QiuZekun/gulugulu-cage/releases/latest/download/manifest.json';
+
+export const RECOMMENDED_FREE_DISK_BYTES = 3 * 1024 * 1024 * 1024; // 3.0 GiB
+const STREAM_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB streaming buffer (zero OOM on 2.0 GiB rootfs)
+const MAX_HTTP_REDIRECTS = 10;
+const HTTP_CONNECT_IDLE_TIMEOUT_MS = 30000;
+const PROGRESS_THROTTLE_MS = 75;
+const TAR_BLOCK_SIZE = 512;
+
+const SAFE_BASENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+interface PersistedOnboardingDiskState {
+  schemaVersion: 1;
+  onboardingCompleted: boolean;
+  completedAt: string | null;
+  customManifestUrl?: string;
+  engineSource?: EngineResolutionSource;
+  installedImageVersion?: string | null;
+}
+
+interface StagingPartMetadata {
+  url: string;
+  manifestUrl: string;
+  expectedSha256: string;
+  totalBytes: number;
+  etag: string | null;
+  updatedAt: string;
+}
+
+export interface EngineResolutionResult {
+  installed: boolean;
+  engineDir: string | null;
+  source: EngineResolutionSource;
+  manifest: EngineManifestSummary | null;
+  onboardingRequired: boolean;
+}
+
+export interface EngineOnboardingServiceOptions {
+  userDataDir: string;
+  repoRoot: string;
+  engineHostBinaryPath: string;
+  explicitEngineDir?: string;
+  simulateFreshInstall?: boolean;
+  forceOnboarding?: boolean;
+  onProgress?: (progress: OnboardingProgressPayload) => void;
+  onStateChanged?: (snapshot: OnboardingStateSnapshot) => void;
+  onEngineReadyToBoot?: (params: {
+    engineDir: string;
+    manifest: EngineManifestSummary;
+    source: EngineResolutionSource;
+  }) => Promise<void>;
+}
+
+function isSafeArtifactBasename(name: string): boolean {
+  return (
+    Boolean(name) &&
+    SAFE_BASENAME_REGEX.test(name) &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    name !== '.' &&
+    name !== '..'
+  );
+}
+
+function parseArtifactEntry(raw: unknown, label: string): EngineArtifactManifestEntry {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error(`引擎清单缺少 ${label} 字段`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const filename = String(obj.filename ?? '').trim();
+  if (!isSafeArtifactBasename(filename)) {
+    throw new Error(`引擎清单 ${label}.filename 非法: '${filename}'`);
+  }
+  const sizeBytes = Number(obj.sizeBytes);
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0) {
+    throw new Error(`引擎清单 ${label}.sizeBytes 非法: '${String(obj.sizeBytes)}'`);
+  }
+  const sha256 = String(obj.sha256 ?? '')
+    .trim()
+    .toLowerCase();
+  if (!SHA256_HEX_REGEX.test(sha256)) {
+    throw new Error(`引擎清单 ${label}.sha256 不是有效的 64 位十六进制摘要`);
+  }
+  const compression =
+    typeof obj.compression === 'string' && obj.compression.trim()
+      ? obj.compression.trim()
+      : undefined;
+  const downloadUrl =
+    typeof obj.downloadUrl === 'string' && obj.downloadUrl.trim()
+      ? obj.downloadUrl.trim()
+      : undefined;
+
+  return {
+    filename,
+    sizeBytes,
+    sha256,
+    ...(compression ? { compression } : {}),
+    ...(downloadUrl ? { downloadUrl } : {})
+  };
+}
+
+export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
+  const parsed =
+    typeof rawInput === 'string' ? (JSON.parse(rawInput) as unknown) : rawInput;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('manifest.json 格式无效（非 JSON 对象）');
+  }
+  const rec = parsed as Record<string, unknown>;
+  const schemaVersion = Number(rec.schemaVersion ?? 1);
+  if (schemaVersion !== 1 && schemaVersion !== 2) {
+    throw new Error(`不支持的引擎清单版本 schemaVersion=${String(rec.schemaVersion)}`);
+  }
+  if (rec.headless === false) {
+    throw new Error('引擎清单不是无头微内核镜像 (headless=false)');
+  }
+  const architecture = String(rec.architecture ?? 'arm64').trim();
+  if (architecture !== 'arm64') {
+    throw new Error(`引擎镜像架构不匹配：需要 arm64，实际为 ${architecture}`);
+  }
+
+  const archive = parseArtifactEntry(rec.archive, 'archive');
+  const artifactsObj = rec.artifacts as Record<string, unknown> | undefined;
+  if (!artifactsObj || typeof artifactsObj !== 'object') {
+    throw new Error('manifest.json 缺少 artifacts 字段');
+  }
+
+  const vmlinuz = parseArtifactEntry(artifactsObj.vmlinuz, 'artifacts.vmlinuz');
+  const initrd = parseArtifactEntry(
+    artifactsObj.initrd ?? artifactsObj['initrd.img'],
+    'artifacts.initrd'
+  );
+  const rootfs = parseArtifactEntry(
+    artifactsObj.rootfs ?? artifactsObj['rootfs.ext4'],
+    'artifacts.rootfs'
+  );
+
+  const rawComponents = rec.components;
+  const components: Record<string, string> = {};
+  if (rawComponents && typeof rawComponents === 'object') {
+    for (const [k, v] of Object.entries(rawComponents as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        components[k] = v.trim();
+      }
+    }
+  }
+
+  return {
+    schemaVersion,
+    name: String(rec.name ?? 'gulugulu-engine').trim() || 'gulugulu-engine',
+    imageVersion: String(rec.imageVersion ?? '0.2.0').trim() || '0.2.0',
+    headless: true,
+    architecture,
+    kernelVersion: String(rec.kernelVersion ?? 'linux-arm64-16k').trim(),
+    ...(typeof rec.builtAtUTC === 'string' ? { builtAtUTC: rec.builtAtUTC } : {}),
+    archive,
+    artifacts: {
+      vmlinuz,
+      initrd,
+      rootfs
+    },
+    components
+  };
+}
+
+export async function computeStreamingSha256(
+  filePath: string,
+  options?: {
+    onChunkBytes?: (chunkLen: number, cumulativeBytes: number) => void;
+    shouldAbort?: () => boolean;
+  }
+): Promise<{ sizeBytes: number; sha256: string }> {
+  const hash = crypto.createHash('sha256');
+  let sizeBytes = 0;
+  const rs = fs.createReadStream(filePath, { highWaterMark: STREAM_CHUNK_SIZE });
+  try {
+    for await (const rawChunk of rs) {
+      if (options?.shouldAbort?.()) {
+        rs.destroy();
+        throw new Error('ABORTED');
+      }
+      const chunk = rawChunk as Buffer;
+      sizeBytes += chunk.length;
+      hash.update(chunk);
+      options?.onChunkBytes?.(chunk.length, sizeBytes);
+    }
+  } finally {
+    rs.destroy();
+  }
+  return {
+    sizeBytes,
+    sha256: hash.digest('hex').toLowerCase()
+  };
+}
+
+/**
+ * Verifies an installed engine directory (`manifest.json` + `vmlinuz` + `initrd.img` + `rootfs.ext4`)
+ * using fast `lstat` pre-checks followed by full streaming SHA-256 verification.
+ */
+export async function verifyEngineDirectoryIntegrity(
+  engineDir: string,
+  options?: {
+    onProgressBytes?: (verifiedBytes: number, totalBytes: number, currentFile: string) => void;
+  }
+): Promise<{
+  ok: boolean;
+  manifest: EngineManifestSummary | null;
+  error: string | null;
+}> {
+  try {
+    if (!engineDir || !fs.existsSync(engineDir)) {
+      return { ok: false, manifest: null, error: `目录不存在: ${engineDir}` };
+    }
+    const dirStat = fs.lstatSync(engineDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      return { ok: false, manifest: null, error: `引擎路径不是有效目录: ${engineDir}` };
+    }
+
+    const manifestPath = path.join(engineDir, 'manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+      return { ok: false, manifest: null, error: `缺少 manifest.json (${manifestPath})` };
+    }
+    const manifestStat = fs.lstatSync(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size > 1024 * 1024) {
+      return { ok: false, manifest: null, error: 'manifest.json 不是合法普通文件' };
+    }
+
+    const manifest = parseEngineManifest(fs.readFileSync(manifestPath, 'utf8'));
+    const requiredEntries = [
+      manifest.artifacts.vmlinuz,
+      manifest.artifacts.initrd,
+      manifest.artifacts.rootfs
+    ];
+
+    // Fast 0.1ms lstat size & regular-file precheck before streaming SHA-256
+    let totalExpectedBytes = 0;
+    for (const item of requiredEntries) {
+      const targetPath = path.join(engineDir, item.filename);
+      if (!fs.existsSync(targetPath)) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `缺少核心引擎组件 ${item.filename}`
+        };
+      }
+      const st = fs.lstatSync(targetPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `引擎组件 ${item.filename} 非普通文件或存在软链接异常`
+        };
+      }
+      if (st.size !== item.sizeBytes) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `引擎组件 ${item.filename} 字节数不匹配（期望 ${item.sizeBytes}，实际 ${st.size}）`
+        };
+      }
+      totalExpectedBytes += item.sizeBytes;
+    }
+
+    // Full streaming SHA-256 verification across all 3 bootable artifacts
+    let cumulativeVerified = 0;
+    for (const item of requiredEntries) {
+      const targetPath = path.join(engineDir, item.filename);
+      const baseBeforeFile = cumulativeVerified;
+      const actual = await computeStreamingSha256(targetPath, {
+        onChunkBytes: (_chunkLen, fileBytes) => {
+          options?.onProgressBytes?.(
+            baseBeforeFile + fileBytes,
+            totalExpectedBytes,
+            item.filename
+          );
+        }
+      });
+      cumulativeVerified = baseBeforeFile + actual.sizeBytes;
+      if (actual.sizeBytes !== item.sizeBytes) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `引擎组件 ${item.filename} 读取字节数不匹配（期望 ${item.sizeBytes}，实际 ${actual.sizeBytes}）`
+        };
+      }
+      if (actual.sha256 !== item.sha256.toLowerCase()) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `引擎组件 ${item.filename} SHA-256 校验失败（期望 ${item.sha256.slice(0, 12)}…，实际 ${actual.sha256.slice(0, 12)}…）`
+        };
+      }
+    }
+
+    return { ok: true, manifest, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      manifest: null,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
+function isAllZeroBlock(block: Buffer): boolean {
+  for (let i = 0; i < block.length; i++) {
+    if (block[i] !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readNullTerminatedTarField(buf: Buffer): string {
+  const nulIdx = buf.indexOf(0);
+  const slice = nulIdx === -1 ? buf : buf.subarray(0, nulIdx);
+  return slice.toString('utf8');
+}
+
+function verifyTarHeaderChecksum(block: Buffer): boolean {
+  const chksumField = readNullTerminatedTarField(block.subarray(148, 156)).trim();
+  if (!chksumField || !/^[0-7]+$/.test(chksumField)) {
+    return false;
+  }
+  const expected = parseInt(chksumField, 8);
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    const byte = i >= 148 && i < 156 ? 0x20 : block[i];
+    unsignedSum += byte;
+    signedSum += byte > 127 ? byte - 256 : byte;
+  }
+  return expected === unsignedSum || expected === signedSum;
+}
+
+function parseTarOctalOrBase256Size(field: Buffer): number {
+  if ((field[0] & 0x80) !== 0) {
+    // Base-256 big-endian binary extension
+    let val = BigInt(field[0] & 0x7f);
+    for (let i = 1; i < field.length; i++) {
+      val = (val << 8n) | BigInt(field[i]);
+    }
+    const asNum = Number(val);
+    if (!Number.isSafeInteger(asNum) || asNum < 0) {
+      throw new Error('TAR_SECURITY_VIOLATION: 归档条目体积超出安全整数范围');
+    }
+    return asNum;
+  }
+  const text = readNullTerminatedTarField(field).trim();
+  if (!text) {
+    return 0;
+  }
+  if (!/^[0-7]+$/.test(text)) {
+    throw new Error(`TAR_SECURITY_VIOLATION: 非法 tar 八进制长度字段 '${text}'`);
+  }
+  const parsed = parseInt(text, 8);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error('TAR_SECURITY_VIOLATION: 非法 tar 条目长度');
+  }
+  return parsed;
+}
+
+function parsePaxRecords(payload: Buffer): Array<{ key: string; value: string }> {
+  const records: Array<{ key: string; value: string }> = [];
+  let byteOffset = 0;
+  while (byteOffset < payload.length) {
+    if (payload[byteOffset] === 0) {
+      break;
+    }
+    const spaceIdx = payload.indexOf(0x20, byteOffset);
+    if (spaceIdx === -1) {
+      throw new Error('TAR_SECURITY_VIOLATION: PAX 扩展头格式损坏（缺少空格分隔）');
+    }
+    const lenStr = payload.subarray(byteOffset, spaceIdx).toString('ascii');
+    const byteLen = Number(lenStr);
+    if (
+      !Number.isInteger(byteLen) ||
+      byteLen <= 0 ||
+      byteOffset + byteLen > payload.length
+    ) {
+      throw new Error(`TAR_SECURITY_VIOLATION: PAX 扩展头记录长度非法 '${lenStr}'`);
+    }
+    const recBuf = payload.subarray(byteOffset, byteOffset + byteLen);
+    if (recBuf[recBuf.length - 1] !== 0x0a) {
+      throw new Error('TAR_SECURITY_VIOLATION: PAX 扩展头格式损坏（未以换行结尾）');
+    }
+    const bodyStr = recBuf
+      .subarray(spaceIdx - byteOffset + 1, recBuf.length - 1)
+      .toString('utf8');
+    const eq = bodyStr.indexOf('=');
+    if (eq === -1) {
+      throw new Error('TAR_SECURITY_VIOLATION: PAX 扩展头格式损坏（缺少等号）');
+    }
+    records.push({
+      key: bodyStr.slice(0, eq),
+      value: bodyStr.slice(eq + 1)
+    });
+    byteOffset += byteLen;
+  }
+  return records;
+}
+
+function validateSafeTarEntryPath(
+  rawPath: string,
+  isDirectory: boolean,
+  allowedFilenames: ReadonlySet<string>
+): string {
+  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
+    throw new Error(`TAR_SECURITY_VIOLATION: 拦截非法 tar 路径 '${rawPath}'`);
+  }
+  if (rawPath.startsWith('/') || rawPath.startsWith('~')) {
+    throw new Error(`TAR_SECURITY_VIOLATION: 拦截绝对路径穿越 '${rawPath}'`);
+  }
+  const segments = rawPath.split('/');
+  for (const seg of segments) {
+    if (seg === '..') {
+      throw new Error(`TAR_SECURITY_VIOLATION: 拦截目录穿越 (tar-slip) '${rawPath}'`);
+    }
+  }
+  const stripped = rawPath.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  if (isDirectory) {
+    if (stripped === '' || stripped === '.') {
+      return '.';
+    }
+    throw new Error(`TAR_SECURITY_VIOLATION: 引擎归档不允许包含子目录 '${rawPath}'`);
+  }
+  if (!stripped || stripped.includes('/') || !allowedFilenames.has(stripped)) {
+    throw new Error(
+      `TAR_SECURITY_VIOLATION: 引擎归档包含未声明的文件 '${rawPath}'`
+    );
+  }
+  return stripped;
+}
+
+/**
+ * Inline 512-byte ustar / PAX / GNU tar header firewall Transform stream.
+ * Inspects every tar header block BEFORE forwarding a single byte of that header to `/usr/bin/tar`,
+ * blocking tar-slip (`..`), absolute paths (`/…`), symlinks, hardlinks, PAX `linkpath`, and device nodes,
+ * while passing validated file payload chunks through at zero-copy stream speed.
+ */
+export class TarHeaderSecurityTransform extends Transform {
+  private readonly allowedFilenames: ReadonlySet<string>;
+  private mode: 'header' | 'meta' | 'data' = 'header';
+  private headerBuf = Buffer.alloc(TAR_BLOCK_SIZE);
+  private headerFilled = 0;
+
+  private savedMetaHeaderBlock: Buffer | null = null;
+  private metaTypeflag = 0;
+  private metaActualBytes = 0;
+  private metaPaddedBytes = 0;
+  private metaBuf: Buffer | null = null;
+  private metaFilled = 0;
+
+  private remainingDataBytes = 0;
+  private pendingPaxPath: string | null = null;
+  private pendingGnuLongName: string | null = null;
+  public readonly validatedFiles = new Set<string>();
+
+  constructor(allowedFilenames: Iterable<string>) {
+    super();
+    this.allowedFilenames = new Set(allowedFilenames);
+  }
+
+  public override _transform(
+    chunk: Buffer,
+    _encoding: BufferEncoding,
+    callback: TransformCallback
+  ): void {
+    try {
+      let offset = 0;
+      while (offset < chunk.length) {
+        if (this.mode === 'data') {
+          const toForward = Math.min(chunk.length - offset, this.remainingDataBytes);
+          this.push(chunk.subarray(offset, offset + toForward));
+          offset += toForward;
+          this.remainingDataBytes -= toForward;
+          if (this.remainingDataBytes === 0) {
+            this.mode = 'header';
+          }
+          continue;
+        }
+
+        if (this.mode === 'meta') {
+          const target = this.metaBuf!;
+          const needed = this.metaPaddedBytes - this.metaFilled;
+          const toCopy = Math.min(chunk.length - offset, needed);
+          chunk.copy(target, this.metaFilled, offset, offset + toCopy);
+          this.metaFilled += toCopy;
+          offset += toCopy;
+
+          if (this.metaFilled === this.metaPaddedBytes) {
+            const payload = target.subarray(0, this.metaActualBytes);
+            if (this.metaTypeflag === 0x4c /* 'L' GNU longname */) {
+              this.pendingGnuLongName = readNullTerminatedTarField(payload);
+            } else {
+              const paxRecords = parsePaxRecords(payload);
+              for (const rec of paxRecords) {
+                if (rec.key === 'linkpath' && rec.value.length > 0) {
+                  throw new Error(
+                    `TAR_SECURITY_VIOLATION: 拦截 PAX linkpath 链接 '${rec.value}'`
+                  );
+                }
+                if (rec.key === 'path' && this.metaTypeflag === 0x78 /* local 'x' */) {
+                  this.pendingPaxPath = rec.value;
+                }
+              }
+            }
+            this.push(this.savedMetaHeaderBlock!);
+            this.push(target);
+            this.savedMetaHeaderBlock = null;
+            this.metaBuf = null;
+            this.metaFilled = 0;
+            this.mode = 'header';
+          }
+          continue;
+        }
+
+        // this.mode === 'header'
+        const needed = TAR_BLOCK_SIZE - this.headerFilled;
+        const toCopy = Math.min(chunk.length - offset, needed);
+        chunk.copy(this.headerBuf, this.headerFilled, offset, offset + toCopy);
+        this.headerFilled += toCopy;
+        offset += toCopy;
+
+        if (this.headerFilled === TAR_BLOCK_SIZE) {
+          this.headerFilled = 0;
+          this.inspectHeaderBlock(this.headerBuf);
+        }
+      }
+      callback();
+    } catch (err) {
+      callback(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private inspectHeaderBlock(block: Buffer): void {
+    if (isAllZeroBlock(block)) {
+      this.push(Buffer.from(block));
+      return;
+    }
+
+    if (!verifyTarHeaderChecksum(block)) {
+      throw new Error('TAR_SECURITY_VIOLATION: tar 归档头校验和无效（归档已损坏或格式非法）');
+    }
+
+    const entrySize = parseTarOctalOrBase256Size(block.subarray(124, 136));
+    const paddedSize = Math.ceil(entrySize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+    const typeflag = block[156];
+    const linkname = readNullTerminatedTarField(block.subarray(157, 257)).trim();
+    if (linkname.length > 0) {
+      throw new Error(`TAR_SECURITY_VIOLATION: 拦截 tar 软硬链接目标 '${linkname}'`);
+    }
+
+    // PAX extended headers ('x' / 'g') or GNU LongLink/LongName ('L')
+    if (typeflag === 0x78 || typeflag === 0x67 || typeflag === 0x4c) {
+      if (entrySize > 1024 * 1024) {
+        throw new Error('TAR_SECURITY_VIOLATION: tar 扩展元数据头超出 1MB 限制');
+      }
+      if (paddedSize === 0) {
+        this.push(Buffer.from(block));
+        return;
+      }
+      this.savedMetaHeaderBlock = Buffer.from(block);
+      this.metaTypeflag = typeflag;
+      this.metaActualBytes = entrySize;
+      this.metaPaddedBytes = paddedSize;
+      this.metaBuf = Buffer.alloc(paddedSize);
+      this.metaFilled = 0;
+      this.mode = 'meta';
+      return;
+    }
+
+    const isRegularFile = typeflag === 0 || typeflag === 0x30 || typeflag === 0x37;
+    const isDirectory = typeflag === 0x35;
+    if (!isRegularFile && !isDirectory) {
+      const charDesc =
+        typeflag >= 0x20 && typeflag <= 0x7e
+          ? `'${String.fromCharCode(typeflag)}'`
+          : `0x${typeflag.toString(16)}`;
+      throw new Error(
+        `TAR_SECURITY_VIOLATION: 拦截高危 tar 条目类型 (${charDesc}，严禁软链接/硬链接/设备节点)`
+      );
+    }
+
+    const namePart = readNullTerminatedTarField(block.subarray(0, 100));
+    const prefixPart = readNullTerminatedTarField(block.subarray(345, 500));
+    const ustarPath = prefixPart ? `${prefixPart}/${namePart}` : namePart;
+    const effectiveRawPath = this.pendingPaxPath ?? this.pendingGnuLongName ?? ustarPath;
+    this.pendingPaxPath = null;
+    this.pendingGnuLongName = null;
+
+    const normalizedName = validateSafeTarEntryPath(
+      effectiveRawPath,
+      isDirectory,
+      this.allowedFilenames
+    );
+    if (isRegularFile) {
+      this.validatedFiles.add(normalizedName);
+    }
+
+    this.push(Buffer.from(block));
+    if (paddedSize > 0) {
+      this.remainingDataBytes = paddedSize;
+      this.mode = 'data';
+    }
+  }
+
+  public override _flush(callback: TransformCallback): void {
+    if (this.mode !== 'header' || this.headerFilled !== 0) {
+      callback(new Error('TAR_TRUNCATED: 引擎归档流被截断，未完整结束'));
+      return;
+    }
+    callback();
+  }
+}
+
+/**
+ * Zero-Homebrew / Zero-external-zstd streaming `.tar.zst` extractor:
+ * Streams compressed file -> Electron Node.js native `zlib.createZstdDecompress()`
+ * -> `TarHeaderSecurityTransform` (tar-slip & symlink firewall)
+ * -> `/usr/bin/tar --no-same-owner --no-same-permissions -xf - -C <destDir>` under `PATH=/usr/bin:/bin`.
+ */
+export async function extractEngineTarZstZeroDep(params: {
+  archivePath: string;
+  destDir: string;
+  allowedFilenames: Iterable<string>;
+  onCompressedProgress?: (compressedBytesRead: number, totalCompressedBytes: number) => void;
+  shouldAbort?: () => boolean;
+}): Promise<void> {
+  if (typeof zlib.createZstdDecompress !== 'function') {
+    throw new Error(
+      '当前内置 Node.js 运行时缺少原生 zlib.createZstdDecompress 支持'
+    );
+  }
+  const systemTarBin = '/usr/bin/tar';
+  if (!fs.existsSync(systemTarBin)) {
+    throw new Error('未找到 macOS 系统自带解包工具 /usr/bin/tar');
+  }
+
+  const totalCompressedBytes = fs.statSync(params.archivePath).size;
+  fs.mkdirSync(params.destDir, { recursive: true, mode: 0o700 });
+
+  // Strictly strip Homebrew /usr/local/bin & /opt/homebrew/bin so extraction is 100% proven zero-dep!
+  const tarProc: ChildProcess = spawn(
+    systemTarBin,
+    ['--no-same-owner', '--no-same-permissions', '-xf', '-', '-C', params.destDir],
+    {
+      env: {
+        PATH: '/usr/bin:/bin',
+        LC_ALL: 'C'
+      },
+      stdio: ['pipe', 'ignore', 'pipe']
+    }
+  );
+
+  let tarStderr = '';
+  tarProc.stderr?.setEncoding('utf8');
+  tarProc.stderr?.on('data', (chunk: string) => {
+    if (tarStderr.length < 4096) {
+      tarStderr += chunk;
+    }
+  });
+
+  // Prevent unhandled EPIPE on tarProc.stdin if tar exits early on invalid input
+  tarProc.stdin?.on('error', () => {});
+
+  const tarExitPromise = new Promise<void>((resolve, reject) => {
+    tarProc.once('error', (err) => {
+      reject(new Error(`启动系统解包器失败: ${err.message}`));
+    });
+    tarProc.once('close', (code, signal) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `系统解包器退出异常 (code=${String(code)}, signal=${String(signal)}): ${tarStderr.trim()}`
+          )
+        );
+      }
+    });
+  });
+
+  let compressedRead = 0;
+  const progressCounter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      if (params.shouldAbort?.()) {
+        cb(new Error('ABORTED'));
+        return;
+      }
+      compressedRead += chunk.length;
+      params.onCompressedProgress?.(compressedRead, totalCompressedBytes);
+      cb(null, chunk);
+    }
+  });
+
+  const zstdStream = zlib.createZstdDecompress();
+  const tarGuard = new TarHeaderSecurityTransform(params.allowedFilenames);
+
+  try {
+    await Promise.all([
+      pipeline(
+        fs.createReadStream(params.archivePath, { highWaterMark: STREAM_CHUNK_SIZE }),
+        progressCounter,
+        zstdStream,
+        tarGuard,
+        tarProc.stdin!
+      ),
+      tarExitPromise
+    ]);
+  } catch (err) {
+    if (tarProc.exitCode === null && !tarProc.killed) {
+      try {
+        tarProc.kill('SIGKILL');
+      } catch {
+        // Ignore kill race
+      }
+    }
+    await tarExitPromise.catch(() => {});
+    throw err;
+  }
+
+  // Defense-in-depth post-extraction directory audit: verify zero symlinks or subdirectories landed
+  const entries = fs.readdirSync(params.destDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(params.destDir, entry.name);
+    const lst = fs.lstatSync(full);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(
+        `TAR_SECURITY_VIOLATION: 解压目录发现非常规文件或软链接 '${entry.name}'`
+      );
+    }
+  }
+}
+
+function normalizeManifestEndpointUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return DEFAULT_ENGINE_MANIFEST_URL;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`无效的下载源 URL 格式: '${trimmed}'`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`仅支持 https:// 或 http:// 下载源协议（当前: ${parsed.protocol}）`);
+  }
+  if (parsed.pathname.endsWith('/')) {
+    parsed.pathname = `${parsed.pathname}manifest.json`;
+  }
+  return parsed.toString();
+}
+
+function resolveArchiveUrlFromManifest(
+  manifest: EngineManifestSummary,
+  effectiveManifestUrl: string
+): string {
+  if (manifest.archive.downloadUrl) {
+    return new URL(manifest.archive.downloadUrl, effectiveManifestUrl).toString();
+  }
+  return new URL(manifest.archive.filename, effectiveManifestUrl).toString();
+}
+
+function openHttpStreamWithRedirects(
+  targetUrl: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+  redirectDepth = 0
+): Promise<{
+  res: http.IncomingMessage;
+  finalUrl: string;
+}> {
+  if (redirectDepth > MAX_HTTP_REDIRECTS) {
+    return Promise.reject(new Error('下载源重定向次数过多（超过 10 次）'));
+  }
+
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('ABORTED'));
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      reject(new Error(`无效的请求地址: ${targetUrl}`));
+      return;
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+
+    const req = client.get(
+      parsed,
+      {
+        headers: {
+          'User-Agent': 'GuluguluCage-Onboarding/1.0 (macOS; arm64)',
+          Accept: '*/*',
+          ...headers
+        },
+        timeout: HTTP_CONNECT_IDLE_TIMEOUT_MS
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (
+          (status === 301 ||
+            status === 302 ||
+            status === 303 ||
+            status === 307 ||
+            status === 308) &&
+          res.headers.location
+        ) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          openHttpStreamWithRedirects(nextUrl, headers, signal, redirectDepth + 1).then(
+            resolve,
+            reject
+          );
+          return;
+        }
+
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({ res, finalUrl: parsed.toString() });
+      }
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('ABORTED'));
+      if (!settled) {
+        settled = true;
+        reject(new Error('ABORTED'));
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    req.on('timeout', () => {
+      req.destroy(new Error('连接下载服务器超时（30s），请检查网络或切换镜像源'));
+    });
+
+    req.on('error', (err) => {
+      signal.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+async function fetchJsonWithRedirects(
+  targetUrl: string,
+  signal: AbortSignal
+): Promise<{ bodyText: string; finalUrl: string }> {
+  const { res, finalUrl } = await openHttpStreamWithRedirects(
+    targetUrl,
+    { Accept: 'application/json, */*' },
+    signal
+  );
+
+  const status = res.statusCode ?? 0;
+  if (status < 200 || status >= 300) {
+    res.resume();
+    throw new Error(`拉取引擎清单失败（HTTP ${status}）：${targetUrl}`);
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const onAbort = () => {
+      res.destroy(new Error('ABORTED'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    res.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > 2 * 1024 * 1024) {
+        res.destroy(new Error('引擎清单体积异常超出 2MB 限制'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    res.on('error', (err) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    res.on('end', () => {
+      signal.removeEventListener('abort', onAbort);
+      if (!res.complete) {
+        reject(new Error('拉取引擎清单时连接意外中断'));
+        return;
+      }
+      resolve({
+        bodyText: Buffer.concat(chunks).toString('utf8'),
+        finalUrl
+      });
+    });
+  });
+}
+
+function mapDarwinMajorToFriendlyMacos(darwinMajor: number): string {
+  if (darwinMajor >= 25) return 'macOS 26+';
+  if (darwinMajor === 24) return 'macOS 15 Sequoia';
+  if (darwinMajor === 23) return 'macOS 14 Sonoma';
+  if (darwinMajor === 22) return 'macOS 13 Ventura';
+  return `Darwin ${darwinMajor}`;
+}
+
+export class EngineOnboardingService {
+  private readonly options: EngineOnboardingServiceOptions;
+  public readonly userDataEngineDir: string;
+  public readonly stagingDir: string;
+  private readonly stateFilePath: string;
+
+  private onboardingRequired = false;
+  private onboardingActive = false;
+  private onboardingCompleted = false;
+  private completedAt: string | null = null;
+  private customManifestUrl = '';
+  private engineInstalled = false;
+  private engineSource: EngineResolutionSource = 'none';
+  private activeEngineDir: string | null = null;
+  private installedManifest: EngineManifestSummary | null = null;
+  private environmentCheck: OnboardingEnvironmentCheck | null = null;
+
+  private progress: OnboardingProgressPayload;
+  private lastProgressEmitMs = 0;
+  private activeAbortController: AbortController | null = null;
+  private pendingAbortReason: 'pause' | 'cancel' | null = null;
+  private activeTaskPromise: Promise<OnboardingStateSnapshot> | null = null;
+
+  constructor(options: EngineOnboardingServiceOptions) {
+    this.options = options;
+    this.userDataEngineDir = path.join(options.userDataDir, 'engine');
+    this.stagingDir = path.join(options.userDataDir, 'engine-staging');
+    this.stateFilePath = path.join(options.userDataDir, 'onboarding-state.json');
+
+    this.loadPersistedState();
+
+    const initialPartBytes = this.detectAnyExistingPartBytes();
+    this.progress = {
+      phase: initialPartBytes > 0 ? 'paused' : 'idle',
+      downloadedBytes: initialPartBytes,
+      totalBytes: 0,
+      percent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      resumedFromBytes: 0,
+      canResume: initialPartBytes > 0,
+      message:
+        initialPartBytes > 0
+          ? '检测到上次未完成的下载进度，点击「继续下载」即可断点续传'
+          : '准备就绪，一键自动部署内置 AI 隔离引擎',
+      error: null,
+      errorCode: null,
+      archiveFilename: null,
+      imageVersion: null,
+      manifestUrl: this.getEffectiveManifestUrl(),
+      archiveUrl: null,
+      httpStatusCode: null,
+      usedHttpRange206: false,
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  private loadPersistedState(): void {
+    try {
+      if (!fs.existsSync(this.stateFilePath)) {
+        return;
+      }
+      const raw = JSON.parse(
+        fs.readFileSync(this.stateFilePath, 'utf8')
+      ) as Partial<PersistedOnboardingDiskState>;
+      if (typeof raw.onboardingCompleted === 'boolean') {
+        this.onboardingCompleted = raw.onboardingCompleted;
+      }
+      if (typeof raw.completedAt === 'string') {
+        this.completedAt = raw.completedAt;
+      }
+      if (typeof raw.customManifestUrl === 'string') {
+        this.customManifestUrl = raw.customManifestUrl.trim();
+      }
+    } catch {
+      // Ignore corrupt onboarding-state.json and fall back to fresh state
+    }
+  }
+
+  private persistState(): void {
+    try {
+      fs.mkdirSync(this.options.userDataDir, { recursive: true, mode: 0o700 });
+      const payload: PersistedOnboardingDiskState = {
+        schemaVersion: 1,
+        onboardingCompleted: this.onboardingCompleted,
+        completedAt: this.completedAt,
+        ...(this.customManifestUrl ? { customManifestUrl: this.customManifestUrl } : {}),
+        engineSource: this.engineSource,
+        installedImageVersion: this.installedManifest?.imageVersion ?? null
+      };
+      const tmp = `${this.stateFilePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      fs.renameSync(tmp, this.stateFilePath);
+    } catch {
+      // Ignore transient disk write failures during shutdown
+    }
+  }
+
+  private detectAnyExistingPartBytes(): number {
+    try {
+      if (!fs.existsSync(this.stagingDir)) {
+        return 0;
+      }
+      for (const name of fs.readdirSync(this.stagingDir)) {
+        if (name.endsWith('.part')) {
+          const st = fs.lstatSync(path.join(this.stagingDir, name));
+          if (st.isFile() && st.size > 0) {
+            return st.size;
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    return 0;
+  }
+
+  public getDefaultManifestUrl(): string {
+    const envUrl = process.env.GULUGULU_ENGINE_MANIFEST_URL?.trim();
+    return envUrl ? normalizeManifestEndpointUrl(envUrl) : DEFAULT_ENGINE_MANIFEST_URL;
+  }
+
+  public getEffectiveManifestUrl(): string {
+    if (this.customManifestUrl.trim()) {
+      return normalizeManifestEndpointUrl(this.customManifestUrl);
+    }
+    return this.getDefaultManifestUrl();
+  }
+
+  public setCustomManifestUrl(rawUrl: string): OnboardingStateSnapshot {
+    const trimmed = (rawUrl ?? '').trim();
+    if (trimmed) {
+      // Validate syntax immediately so UI can show instant feedback
+      normalizeManifestEndpointUrl(trimmed);
+    }
+    this.customManifestUrl = trimmed;
+    this.persistState();
+    this.progress = {
+      ...this.progress,
+      manifestUrl: this.getEffectiveManifestUrl(),
+      updatedAt: new Date().toISOString()
+    };
+    return this.emitStateSnapshot();
+  }
+
+  /**
+   * Resolves the engine directory according to the strict 4-tier priority order:
+   * 1. Explicit `--engine-dir <dir>` passing `manifest.json` + 3 artifacts SHA-256 check
+   * 2. `<userData>/engine/` passing `manifest.json` + 3 artifacts SHA-256 check
+   * 3. If NOT `--simulate-fresh-install` / `--force-onboarding`, `<repoRoot>/.build/engine/` passing integrity check
+   * 4. Otherwise: enter zero-threshold Onboarding Wizard (`engineInstalled = false`, zero daemon/WebContentsView started)
+   */
+  public async initializeAndResolveEngine(): Promise<EngineResolutionResult> {
+    await this.runEnvironmentCheck();
+
+    // Priority 1: Explicit --engine-dir <dir>
+    if (this.options.explicitEngineDir) {
+      const check = await verifyEngineDirectoryIntegrity(this.options.explicitEngineDir);
+      if (check.ok && check.manifest) {
+        this.engineInstalled = true;
+        this.activeEngineDir = this.options.explicitEngineDir;
+        this.engineSource = 'explicit-cli';
+        this.installedManifest = check.manifest;
+        this.onboardingRequired = Boolean(this.options.forceOnboarding);
+        this.onboardingActive = this.onboardingRequired;
+        this.onboardingCompleted = !this.onboardingRequired;
+        this.setReadyProgress(check.manifest, '已加载指定引擎目录');
+        return {
+          installed: true,
+          engineDir: this.activeEngineDir,
+          source: this.engineSource,
+          manifest: check.manifest,
+          onboardingRequired: this.onboardingRequired
+        };
+      }
+    }
+
+    // Priority 2: Persistent <userData>/engine/
+    const userEngineCheck = await verifyEngineDirectoryIntegrity(this.userDataEngineDir);
+    if (userEngineCheck.ok && userEngineCheck.manifest) {
+      this.engineInstalled = true;
+      this.activeEngineDir = this.userDataEngineDir;
+      this.engineSource = 'userdata-engine';
+      this.installedManifest = userEngineCheck.manifest;
+
+      const hasPersistedFile = fs.existsSync(this.stateFilePath);
+      const mustShowOnboarding =
+        Boolean(this.options.forceOnboarding) ||
+        (hasPersistedFile && !this.onboardingCompleted);
+
+      if (!mustShowOnboarding && !this.onboardingCompleted) {
+        this.onboardingCompleted = true;
+        this.completedAt = this.completedAt ?? new Date().toISOString();
+        this.persistState();
+      }
+
+      this.onboardingRequired = mustShowOnboarding;
+      this.onboardingActive = mustShowOnboarding;
+      this.setReadyProgress(
+        userEngineCheck.manifest,
+        '内置 AI 隔离引擎已就绪（SHA-256 完整性校验通过）'
+      );
+      return {
+        installed: true,
+        engineDir: this.activeEngineDir,
+        source: this.engineSource,
+        manifest: userEngineCheck.manifest,
+        onboardingRequired: mustShowOnboarding
+      };
+    }
+
+    // Priority 3: Local developer repo <repoRoot>/.build/engine/ (skipped under --simulate-fresh-install / --force-onboarding)
+    if (!this.options.simulateFreshInstall && !this.options.forceOnboarding) {
+      const repoEngineDir = path.join(this.options.repoRoot, '.build', 'engine');
+      const repoCheck = await verifyEngineDirectoryIntegrity(repoEngineDir);
+      if (repoCheck.ok && repoCheck.manifest) {
+        this.engineInstalled = true;
+        this.activeEngineDir = repoEngineDir;
+        this.engineSource = 'dev-repo';
+        this.installedManifest = repoCheck.manifest;
+        this.onboardingRequired = false;
+        this.onboardingActive = false;
+        this.setReadyProgress(repoCheck.manifest, '开发者本地引擎缓存校验通过');
+        return {
+          installed: true,
+          engineDir: this.activeEngineDir,
+          source: this.engineSource,
+          manifest: repoCheck.manifest,
+          onboardingRequired: false
+        };
+      }
+    }
+
+    // Priority 4: Brand-new user / --simulate-fresh-install -> enter Onboarding Wizard!
+    this.engineInstalled = false;
+    this.activeEngineDir = null;
+    this.engineSource = 'none';
+    this.installedManifest = null;
+    this.onboardingRequired = true;
+    this.onboardingActive = true;
+    this.onboardingCompleted = false;
+    this.completedAt = null;
+    this.persistState();
+
+    return {
+      installed: false,
+      engineDir: null,
+      source: 'none',
+      manifest: null,
+      onboardingRequired: true
+    };
+  }
+
+  private setReadyProgress(manifest: EngineManifestSummary, message: string): void {
+    this.progress = {
+      ...this.progress,
+      phase: 'ready',
+      downloadedBytes: manifest.archive.sizeBytes,
+      totalBytes: manifest.archive.sizeBytes,
+      percent: 100,
+      speedBytesPerSec: 0,
+      etaSeconds: 0,
+      canResume: false,
+      message,
+      error: null,
+      errorCode: null,
+      archiveFilename: manifest.archive.filename,
+      imageVersion: manifest.imageVersion,
+      manifestUrl: this.getEffectiveManifestUrl(),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Executes beginner-friendly zero-jargon hardware & zero-dependency readiness checks:
+   * 1. Apple Silicon (`arm64`)
+   * 2. macOS 14.0 Sonoma+ (`Darwin >= 23`)
+   * 3. Built-in signed `gulugulu-engine-host` with `com.apple.security.virtualization` (zero Docker / Xcode / CLI needed)
+   * 4. Available disk space (`>= 3.0 GB` recommended)
+   */
+  public async runEnvironmentCheck(): Promise<OnboardingEnvironmentCheck> {
+    const arch = process.arch;
+    const isAppleSilicon = arch === 'arm64';
+    const rawCpuModel = os.cpus()[0]?.model?.trim() || 'Apple Silicon';
+    const cpuModel = rawCpuModel.replace(/\s+/g, ' ');
+
+    const darwinRelease = os.release();
+    const darwinMajor = Number(darwinRelease.split('.')[0]) || 0;
+    const isMacosSupported = process.platform === 'darwin' && darwinMajor >= 23;
+
+    let macosVersion = mapDarwinMajorToFriendlyMacos(darwinMajor);
+    if (fs.existsSync('/usr/bin/sw_vers')) {
+      try {
+        const { stdout } = await execFileAsync(
+          '/usr/bin/sw_vers',
+          ['-productVersion'],
+          {
+            env: { PATH: '/usr/bin:/bin' },
+            timeout: 3000
+          }
+        );
+        const ver = stdout.trim();
+        if (ver) {
+          macosVersion = `macOS ${ver}`;
+        }
+      } catch {
+        // Fallback to Darwin major mapping
+      }
+    }
+
+    const binPath = this.options.engineHostBinaryPath;
+    let engineHostExists = false;
+    let hasVirtualizationEntitlement = false;
+    if (binPath && fs.existsSync(binPath)) {
+      try {
+        fs.accessSync(binPath, fs.constants.X_OK);
+        engineHostExists = true;
+      } catch {
+        engineHostExists = false;
+      }
+    }
+
+    if (engineHostExists && fs.existsSync('/usr/bin/codesign')) {
+      try {
+        await execFileAsync('/usr/bin/codesign', ['--verify', '--strict', binPath], {
+          env: { PATH: '/usr/bin:/bin' },
+          timeout: 5000
+        });
+        const { stdout, stderr } = await execFileAsync(
+          '/usr/bin/codesign',
+          ['-d', '--entitlements', '-', '--xml', binPath],
+          {
+            env: { PATH: '/usr/bin:/bin' },
+            timeout: 5000
+          }
+        );
+        const xml = `${stdout}\n${stderr}`;
+        hasVirtualizationEntitlement = xml.includes(
+          'com.apple.security.virtualization'
+        );
+      } catch {
+        hasVirtualizationEntitlement = false;
+      }
+    }
+
+    let diskProbeDir = this.options.userDataDir;
+    while (diskProbeDir && !fs.existsSync(diskProbeDir)) {
+      const parent = path.dirname(diskProbeDir);
+      if (parent === diskProbeDir) {
+        diskProbeDir = '/';
+        break;
+      }
+      diskProbeDir = parent;
+    }
+
+    let availableDiskBytes = 0;
+    try {
+      const stfs = fs.statfsSync(diskProbeDir || '/');
+      availableDiskBytes = Number(stfs.bavail) * Number(stfs.bsize);
+    } catch {
+      availableDiskBytes = 0;
+    }
+    const availableDiskGB = Number(
+      (availableDiskBytes / (1024 * 1024 * 1024)).toFixed(1)
+    );
+    const recommendedDiskGB = Number(
+      (RECOMMENDED_FREE_DISK_BYTES / (1024 * 1024 * 1024)).toFixed(1)
+    );
+    const hasEnoughDiskSpace = availableDiskBytes >= RECOMMENDED_FREE_DISK_BYTES;
+
+    const items: OnboardingHardwareCheckItem[] = [
+      {
+        id: 'apple-silicon',
+        ok: isAppleSilicon,
+        title: 'Apple 芯片加速',
+        summary: isAppleSilicon
+          ? `已检测到 ${cpuModel}（原生支持 120fps 画面与超省内存隔离）`
+          : `当前芯片架构 (${arch}) 不受支持，仅支持 Apple Silicon (M1/M2/M3/M4+)`,
+        detail: `${cpuModel} · ${arch}`
+      },
+      {
+        id: 'macos-version',
+        ok: isMacosSupported,
+        title: 'macOS 系统版本',
+        summary: isMacosSupported
+          ? `${macosVersion}（满足 macOS 14.0 Sonoma 及以上系统要求）`
+          : `当前系统 (${macosVersion}) 版本过低，请升级至 macOS 14.0 Sonoma 或更高版本`,
+        detail: `${macosVersion} (Darwin ${darwinRelease})`
+      },
+      {
+        id: 'builtin-virtualization',
+        ok: engineHostExists && hasVirtualizationEntitlement,
+        title: '内置苹果原生虚拟化底座',
+        summary:
+          engineHostExists && hasVirtualizationEntitlement
+            ? '已内置苹果原生虚拟化引擎，无需安装 Docker、Xcode 或任何命令行工具'
+            : !engineHostExists
+              ? '未找到内置虚拟化组件 gulugulu-engine-host'
+              : '内置虚拟化组件缺少 Apple Virtualization 权限签名',
+        detail:
+          engineHostExists && hasVirtualizationEntitlement
+            ? 'Apple Virtualization.framework 原生签名就绪'
+            : binPath
+      },
+      {
+        id: 'disk-space',
+        ok: hasEnoughDiskSpace,
+        title: '磁盘可用空间',
+        summary: hasEnoughDiskSpace
+          ? `剩余可用 ${availableDiskGB.toFixed(1)} GB（引擎完整部署仅需约 2.3 GB，建议 ≥ ${recommendedDiskGB.toFixed(0)} GB）`
+          : `磁盘剩余空间仅 ${availableDiskGB.toFixed(1)} GB，建议至少预留 ${recommendedDiskGB.toFixed(0)} GB 可用空间`,
+        detail: `${availableDiskGB.toFixed(1)} GB 可用`
+      }
+    ];
+
+    const allPassed = items.every((item) => item.ok);
+    const result: OnboardingEnvironmentCheck = {
+      allPassed,
+      arch,
+      cpuModel,
+      isAppleSilicon,
+      darwinRelease,
+      darwinMajor,
+      macosVersion,
+      isMacosSupported,
+      engineHostBinaryPath: binPath,
+      engineHostExists,
+      hasVirtualizationEntitlement,
+      targetDiskPath: diskProbeDir,
+      availableDiskBytes,
+      availableDiskGB,
+      recommendedDiskBytes: RECOMMENDED_FREE_DISK_BYTES,
+      recommendedDiskGB,
+      hasEnoughDiskSpace,
+      items,
+      checkedAt: new Date().toISOString()
+    };
+    this.environmentCheck = result;
+    return result;
+  }
+
+  public isOnboardingActive(): boolean {
+    return this.onboardingActive;
+  }
+
+  public isEngineInstalled(): boolean {
+    return this.engineInstalled;
+  }
+
+  public getActiveEngineDir(): string | null {
+    return this.activeEngineDir;
+  }
+
+  public markOnboardingCompleted(): OnboardingStateSnapshot {
+    this.onboardingCompleted = true;
+    this.onboardingActive = false;
+    this.onboardingRequired = false;
+    this.completedAt = new Date().toISOString();
+    this.persistState();
+    return this.emitStateSnapshot();
+  }
+
+  public getStateSnapshot(): OnboardingStateSnapshot {
+    const env =
+      this.environmentCheck ??
+      ({
+        allPassed: false,
+        arch: process.arch,
+        cpuModel: 'Apple Silicon',
+        isAppleSilicon: process.arch === 'arm64',
+        darwinRelease: os.release(),
+        darwinMajor: Number(os.release().split('.')[0]) || 0,
+        macosVersion: 'macOS',
+        isMacosSupported: true,
+        engineHostBinaryPath: this.options.engineHostBinaryPath,
+        engineHostExists: false,
+        hasVirtualizationEntitlement: false,
+        targetDiskPath: this.options.userDataDir,
+        availableDiskBytes: 0,
+        availableDiskGB: 0,
+        recommendedDiskBytes: RECOMMENDED_FREE_DISK_BYTES,
+        recommendedDiskGB: 3,
+        hasEnoughDiskSpace: false,
+        items: [],
+        checkedAt: new Date().toISOString()
+      } satisfies OnboardingEnvironmentCheck);
+
+    let effectiveUrl = DEFAULT_ENGINE_MANIFEST_URL;
+    try {
+      effectiveUrl = this.getEffectiveManifestUrl();
+    } catch {
+      effectiveUrl = this.customManifestUrl || DEFAULT_ENGINE_MANIFEST_URL;
+    }
+
+    return {
+      onboardingRequired: this.onboardingRequired,
+      onboardingActive: this.onboardingActive,
+      onboardingCompleted: this.onboardingCompleted,
+      completedAt: this.completedAt,
+      simulateFreshInstall: Boolean(this.options.simulateFreshInstall),
+      engineInstalled: this.engineInstalled,
+      engineSource: this.engineSource,
+      activeEngineDir: this.activeEngineDir,
+      userDataEngineDir: this.userDataEngineDir,
+      stagingDir: this.stagingDir,
+      defaultManifestUrl: this.getDefaultManifestUrl(),
+      effectiveManifestUrl: effectiveUrl,
+      customManifestUrl: this.customManifestUrl,
+      installedManifest: this.installedManifest,
+      environmentCheck: env,
+      progress: { ...this.progress }
+    };
+  }
+
+  private emitProgress(
+    patch: Partial<OnboardingProgressPayload>,
+    forceEmit = false
+  ): void {
+    const nowMs = Date.now();
+    const phaseChanged = patch.phase !== undefined && patch.phase !== this.progress.phase;
+    this.progress = {
+      ...this.progress,
+      ...patch,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+
+    if (forceEmit || phaseChanged || nowMs - this.lastProgressEmitMs >= PROGRESS_THROTTLE_MS) {
+      this.lastProgressEmitMs = nowMs;
+      this.options.onProgress?.({ ...this.progress });
+      if (forceEmit || phaseChanged) {
+        this.options.onStateChanged?.(this.getStateSnapshot());
+      }
+    }
+  }
+
+  private emitStateSnapshot(): OnboardingStateSnapshot {
+    const snap = this.getStateSnapshot();
+    this.options.onStateChanged?.(snap);
+    return snap;
+  }
+
+  public async pauseDownload(): Promise<OnboardingStateSnapshot> {
+    if (this.activeAbortController && this.progress.phase === 'downloading') {
+      this.pendingAbortReason = 'pause';
+      this.activeAbortController.abort();
+      if (this.activeTaskPromise) {
+        await this.activeTaskPromise.catch(() => {});
+      }
+    }
+    return this.getStateSnapshot();
+  }
+
+  public async cancelDownload(): Promise<OnboardingStateSnapshot> {
+    if (this.activeAbortController) {
+      this.pendingAbortReason = 'cancel';
+      this.activeAbortController.abort();
+      if (this.activeTaskPromise) {
+        await this.activeTaskPromise.catch(() => {});
+      }
+    }
+    this.cleanupStagingDirectory();
+    this.emitProgress(
+      {
+        phase: 'idle',
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        resumedFromBytes: 0,
+        canResume: false,
+        usedHttpRange206: false,
+        httpStatusCode: null,
+        message: '已取消下载并清理暂存文件',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+    return this.getStateSnapshot();
+  }
+
+  private cleanupStagingDirectory(): void {
+    try {
+      if (fs.existsSync(this.stagingDir)) {
+        fs.rmSync(this.stagingDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore cleanup race
+    }
+  }
+
+  private cleanupPartFiles(partPath: string, partMetaPath: string): void {
+    try {
+      fs.rmSync(partPath, { force: true });
+    } catch {
+      // Ignore
+    }
+    try {
+      fs.rmSync(partMetaPath, { force: true });
+    } catch {
+      // Ignore
+    }
+  }
+
+  public async startDownload(
+    input?: OnboardingStartDownloadInput
+  ): Promise<OnboardingStateSnapshot> {
+    if (this.activeTaskPromise) {
+      return this.activeTaskPromise;
+    }
+
+    if (input?.manifestUrl !== undefined) {
+      this.setCustomManifestUrl(input.manifestUrl);
+    }
+
+    const task = this.runDownloadAndInstallPipeline();
+    this.activeTaskPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.activeTaskPromise === task) {
+        this.activeTaskPromise = null;
+      }
+    }
+  }
+
+  private async runDownloadAndInstallPipeline(): Promise<OnboardingStateSnapshot> {
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+    this.pendingAbortReason = null;
+
+    let partPath = '';
+    let partMetaPath = '';
+
+    try {
+      this.emitProgress(
+        {
+          phase: 'checking',
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          error: null,
+          errorCode: null,
+          message: '正在检查本机运行环境与可用磁盘空间…'
+        },
+        true
+      );
+
+      const env = await this.runEnvironmentCheck();
+      if (!env.allPassed) {
+        const failed = env.items.find((i) => !i.ok);
+        this.emitProgress(
+          {
+            phase: 'error',
+            errorCode: 'ENV_CHECK_FAILED',
+            error: failed?.summary || '系统环境自检未通过',
+            message: failed?.summary || '系统环境自检未通过'
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      const requestedManifestUrl = this.getEffectiveManifestUrl();
+      this.emitProgress(
+        {
+          phase: 'fetching-manifest',
+          manifestUrl: requestedManifestUrl,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          error: null,
+          errorCode: null,
+          message: '正在获取引擎版本与安全校验清单 (manifest.json)…'
+        },
+        true
+      );
+
+      const { bodyText, finalUrl: resolvedManifestUrl } = await fetchJsonWithRedirects(
+        requestedManifestUrl,
+        abortController.signal
+      );
+      const rawManifestObj = JSON.parse(bodyText) as Record<string, unknown>;
+      const manifest = parseEngineManifest(rawManifestObj);
+      const archiveUrl = resolveArchiveUrlFromManifest(manifest, resolvedManifestUrl);
+
+      fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
+      partPath = path.join(this.stagingDir, `${manifest.archive.filename}.part`);
+      partMetaPath = `${partPath}.json`;
+
+      await this.downloadArchiveWithRangeSupport({
+        manifest,
+        manifestUrl: resolvedManifestUrl,
+        archiveUrl,
+        partPath,
+        partMetaPath,
+        signal: abortController.signal
+      });
+
+      // Strictly stream-verify archive SHA-256 & byte size BEFORE any decompression!
+      this.emitProgress(
+        {
+          phase: 'verifying-archive',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume: false,
+          message: '下载完成，正在执行安装包 SHA-256 防篡改完整性校验…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      const archiveDigest = await computeStreamingSha256(partPath, {
+        shouldAbort: () => abortController.signal.aborted,
+        onChunkBytes: (_len, cumulative) => {
+          const pct = Math.min(
+            100,
+            Math.round((cumulative / Math.max(1, manifest.archive.sizeBytes)) * 100)
+          );
+          this.emitProgress({
+            phase: 'verifying-archive',
+            percent: pct,
+            message: `正在校验引擎安装包完整性 (${pct}%)…`
+          });
+        }
+      });
+
+      if (
+        archiveDigest.sizeBytes !== manifest.archive.sizeBytes ||
+        archiveDigest.sha256 !== manifest.archive.sha256.toLowerCase()
+      ) {
+        // Tampered / corrupted archive: IMMEDIATELY wipe damaged .part and block extraction!
+        this.cleanupPartFiles(partPath, partMetaPath);
+        const mismatchMsg = `安装包安全校验未通过（SHA-256 不匹配：期望 ${manifest.archive.sha256.slice(0, 12)}…，实际 ${archiveDigest.sha256.slice(0, 12)}…）。已自动清理损坏缓存，请点击重试。`;
+        this.emitProgress(
+          {
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            errorCode: 'ARCHIVE_SHA256_MISMATCH',
+            error: mismatchMsg,
+            message: mismatchMsg
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      // Extract & verify 3 bootable artifacts, atomically swap into <userData>/engine, and boot daemon!
+      await this.extractVerifyAndActivateEngine({
+        archivePath: partPath,
+        manifest,
+        rawManifestObj,
+        source: 'download',
+        signal: abortController.signal
+      });
+
+      return this.getStateSnapshot();
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const existingBytes =
+        partPath && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+
+      if (this.pendingAbortReason === 'pause') {
+        const total = this.progress.totalBytes;
+        const pct =
+          total > 0 ? Math.min(99, Math.round((existingBytes / total) * 100)) : 0;
+        this.emitProgress(
+          {
+            phase: 'paused',
+            downloadedBytes: existingBytes,
+            percent: pct,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            canResume: existingBytes > 0,
+            message: '下载已暂停，已保留当前进度，随时点击「继续下载」可断点续传',
+            error: null,
+            errorCode: null
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      if (this.pendingAbortReason === 'cancel') {
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.emitProgress(
+          {
+            phase: 'idle',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            message: '已取消下载并清理暂存文件',
+            error: null,
+            errorCode: null
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      const canResume = existingBytes > 0;
+      const total = this.progress.totalBytes;
+      const pct =
+        canResume && total > 0
+          ? Math.min(99, Math.round((existingBytes / total) * 100))
+          : 0;
+      const friendlyMsg = canResume
+        ? `网络连接中断（已安全保留 ${(existingBytes / (1024 * 1024)).toFixed(1)} MB 进度），点击「继续下载」即可断点续传`
+        : rawMsg;
+
+      this.emitProgress(
+        {
+          phase: 'error',
+          downloadedBytes: existingBytes,
+          percent: pct,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume,
+          errorCode: canResume ? 'NETWORK_INTERRUPTED' : 'DOWNLOAD_FAILED',
+          error: rawMsg,
+          message: friendlyMsg
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    } finally {
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
+      this.pendingAbortReason = null;
+    }
+  }
+
+  private readPartMetadata(partMetaPath: string): StagingPartMetadata | null {
+    try {
+      if (!fs.existsSync(partMetaPath)) {
+        return null;
+      }
+      const parsed = JSON.parse(
+        fs.readFileSync(partMetaPath, 'utf8')
+      ) as Partial<StagingPartMetadata>;
+      if (
+        typeof parsed.expectedSha256 === 'string' &&
+        typeof parsed.totalBytes === 'number' &&
+        typeof parsed.url === 'string'
+      ) {
+        return {
+          url: parsed.url,
+          manifestUrl: String(parsed.manifestUrl ?? ''),
+          expectedSha256: parsed.expectedSha256.toLowerCase(),
+          totalBytes: parsed.totalBytes,
+          etag: typeof parsed.etag === 'string' ? parsed.etag : null,
+          updatedAt: String(parsed.updatedAt ?? '')
+        };
+      }
+    } catch {
+      // Ignore corrupt .part.json
+    }
+    return null;
+  }
+
+  private writePartMetadata(partMetaPath: string, meta: StagingPartMetadata): void {
+    const tmp = `${partMetaPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600
+    });
+    fs.renameSync(tmp, partMetaPath);
+  }
+
+  private async downloadArchiveWithRangeSupport(params: {
+    manifest: EngineManifestSummary;
+    manifestUrl: string;
+    archiveUrl: string;
+    partPath: string;
+    partMetaPath: string;
+    signal: AbortSignal;
+    allowRetryWithoutRange?: boolean;
+  }): Promise<void> {
+    const { manifest, manifestUrl, archiveUrl, partPath, partMetaPath, signal } = params;
+    const allowRetryWithoutRange = params.allowRetryWithoutRange ?? true;
+    const expectedTotalBytes = manifest.archive.sizeBytes;
+    const expectedSha256 = manifest.archive.sha256.toLowerCase();
+
+    let existingBytes = 0;
+    const savedMeta = this.readPartMetadata(partMetaPath);
+    if (fs.existsSync(partPath)) {
+      const st = fs.lstatSync(partPath);
+      if (
+        st.isFile() &&
+        !st.isSymbolicLink() &&
+        savedMeta &&
+        savedMeta.expectedSha256 === expectedSha256 &&
+        savedMeta.totalBytes === expectedTotalBytes &&
+        st.size > 0 &&
+        st.size <= expectedTotalBytes
+      ) {
+        existingBytes = st.size;
+      } else {
+        this.cleanupPartFiles(partPath, partMetaPath);
+        existingBytes = 0;
+      }
+    } else if (savedMeta) {
+      this.cleanupPartFiles(partPath, partMetaPath);
+    }
+
+    if (existingBytes === expectedTotalBytes && existingBytes > 0) {
+      this.emitProgress(
+        {
+          phase: 'downloading',
+          downloadedBytes: expectedTotalBytes,
+          totalBytes: expectedTotalBytes,
+          percent: 100,
+          resumedFromBytes: existingBytes,
+          archiveFilename: manifest.archive.filename,
+          imageVersion: manifest.imageVersion,
+          archiveUrl,
+          message: '本地已存在完整下载缓存，即将校验完整性…'
+        },
+        true
+      );
+      return;
+    }
+
+    const reqHeaders: Record<string, string> = {};
+    if (existingBytes > 0) {
+      reqHeaders.Range = `bytes=${existingBytes}-`;
+    }
+
+    const { res } = await openHttpStreamWithRedirects(archiveUrl, reqHeaders, signal);
+    const status = res.statusCode ?? 0;
+
+    if (status === 416 && existingBytes > 0 && allowRetryWithoutRange) {
+      res.resume();
+      this.cleanupPartFiles(partPath, partMetaPath);
+      await this.downloadArchiveWithRangeSupport({
+        ...params,
+        allowRetryWithoutRange: false
+      });
+      return;
+    }
+
+    if (status !== 200 && status !== 206) {
+      res.resume();
+      throw new Error(`引擎包下载失败（HTTP ${status}）：${archiveUrl}`);
+    }
+
+    const responseEtag =
+      typeof res.headers.etag === 'string' && res.headers.etag.trim()
+        ? res.headers.etag.trim()
+        : null;
+
+    let appendMode = false;
+    let resumedFromBytes = 0;
+    let usedHttpRange206 = false;
+
+    if (status === 206 && existingBytes > 0) {
+      // Verify ETag didn't change on the same URL & Content-Range starts at existingBytes
+      const etagChanged =
+        Boolean(savedMeta?.etag && responseEtag) &&
+        savedMeta!.url === archiveUrl &&
+        savedMeta!.etag !== responseEtag;
+
+      let rangeStartValid = true;
+      const contentRange = res.headers['content-range'];
+      if (typeof contentRange === 'string') {
+        const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
+        if (!match || Number(match[1]) !== existingBytes) {
+          rangeStartValid = false;
+        }
+      }
+
+      if ((etagChanged || !rangeStartValid) && allowRetryWithoutRange) {
+        res.destroy();
+        this.cleanupPartFiles(partPath, partMetaPath);
+        await this.downloadArchiveWithRangeSupport({
+          ...params,
+          allowRetryWithoutRange: false
+        });
+        return;
+      }
+
+      appendMode = true;
+      resumedFromBytes = existingBytes;
+      usedHttpRange206 = true;
+    } else {
+      // Server returned 200 OK (fresh start or server doesn't support Range): safely overwrite from 0
+      appendMode = false;
+      resumedFromBytes = 0;
+      existingBytes = 0;
+      usedHttpRange206 = false;
+    }
+
+    this.writePartMetadata(partMetaPath, {
+      url: archiveUrl,
+      manifestUrl,
+      expectedSha256,
+      totalBytes: expectedTotalBytes,
+      etag: responseEtag ?? savedMeta?.etag ?? null,
+      updatedAt: new Date().toISOString()
+    });
+
+    let downloadedBytes = resumedFromBytes;
+    const initialPct = Math.min(
+      99,
+      Math.round((downloadedBytes / Math.max(1, expectedTotalBytes)) * 100)
+    );
+
+    this.emitProgress(
+      {
+        phase: 'downloading',
+        downloadedBytes,
+        totalBytes: expectedTotalBytes,
+        percent: initialPct,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        resumedFromBytes,
+        canResume: true,
+        archiveFilename: manifest.archive.filename,
+        imageVersion: manifest.imageVersion,
+        manifestUrl,
+        archiveUrl,
+        httpStatusCode: status,
+        usedHttpRange206,
+        message:
+          resumedFromBytes > 0
+            ? `已从 ${(resumedFromBytes / (1024 * 1024)).toFixed(1)} MB 处断点续传 (HTTP 206)…`
+            : '正在高速下载内置 AI 隔离引擎包…',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+
+    const ws = fs.createWriteStream(partPath, {
+      flags: appendMode ? 'a' : 'w',
+      mode: 0o600
+    });
+
+    const attemptStartMs = Date.now();
+    let lastSpeedSampleMs = attemptStartMs;
+    let lastSpeedSampleBytes = downloadedBytes;
+    let smoothedSpeed = 0;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const closeWriteStreamAndFinish = (err?: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        ws.end(() => {
+          if (err) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
+      };
+
+      const onAbort = () => {
+        res.destroy(new Error('ABORTED'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      res.on('data', (chunk: Buffer) => {
+        downloadedBytes += chunk.length;
+        if (downloadedBytes > expectedTotalBytes) {
+          res.destroy(
+            new Error(
+              `下载数据超出清单声明大小（期望 ${expectedTotalBytes} 字节，已收 ${downloadedBytes} 字节）`
+            )
+          );
+          return;
+        }
+
+        const ok = ws.write(chunk);
+        if (!ok) {
+          res.pause();
+          ws.once('drain', () => {
+            if (!res.destroyed) {
+              res.resume();
+            }
+          });
+        }
+
+        const now = Date.now();
+        const dtSec = (now - lastSpeedSampleMs) / 1000;
+        if (dtSec >= 0.25) {
+          const instantSpeed = (downloadedBytes - lastSpeedSampleBytes) / dtSec;
+          smoothedSpeed =
+            smoothedSpeed > 0
+              ? smoothedSpeed * 0.65 + instantSpeed * 0.35
+              : instantSpeed;
+          lastSpeedSampleMs = now;
+          lastSpeedSampleBytes = downloadedBytes;
+        } else if (smoothedSpeed === 0 && now > attemptStartMs) {
+          smoothedSpeed =
+            ((downloadedBytes - resumedFromBytes) * 1000) /
+            Math.max(1, now - attemptStartMs);
+        }
+
+        const remaining = Math.max(0, expectedTotalBytes - downloadedBytes);
+        const etaSeconds =
+          smoothedSpeed > 1024 ? Math.max(0, Math.ceil(remaining / smoothedSpeed)) : null;
+        const pct = Math.min(
+          100,
+          Math.round((downloadedBytes / Math.max(1, expectedTotalBytes)) * 100)
+        );
+
+        this.emitProgress({
+          phase: 'downloading',
+          downloadedBytes,
+          totalBytes: expectedTotalBytes,
+          percent: pct,
+          speedBytesPerSec: Math.round(smoothedSpeed),
+          etaSeconds,
+          resumedFromBytes,
+          httpStatusCode: status,
+          usedHttpRange206,
+          message:
+            resumedFromBytes > 0
+              ? `断点续传下载中 (${pct}%)…`
+              : `正在下载引擎组件包 (${pct}%)…`
+        });
+      });
+
+      res.on('aborted', () => {
+        closeWriteStreamAndFinish(new Error('下载数据流中途断开'));
+      });
+
+      res.on('error', (err) => {
+        closeWriteStreamAndFinish(err);
+      });
+
+      ws.on('error', (err) => {
+        res.destroy();
+        if (!settled) {
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      });
+
+      res.on('end', () => {
+        if (!res.complete || downloadedBytes !== expectedTotalBytes) {
+          closeWriteStreamAndFinish(
+            new Error(
+              `下载连接提前断开（已接收 ${downloadedBytes} / ${expectedTotalBytes} 字节）`
+            )
+          );
+          return;
+        }
+        closeWriteStreamAndFinish();
+      });
+
+      res.on('close', () => {
+        if (!settled) {
+          if (!res.complete || downloadedBytes !== expectedTotalBytes) {
+            closeWriteStreamAndFinish(
+              new Error(
+                `下载连接意外关闭（已接收 ${downloadedBytes} / ${expectedTotalBytes} 字节）`
+              )
+            );
+          } else {
+            closeWriteStreamAndFinish();
+          }
+        }
+      });
+    });
+  }
+
+  public async importOfflineEngine(
+    input: OnboardingOfflineImportInput
+  ): Promise<OnboardingStateSnapshot> {
+    if (this.activeTaskPromise) {
+      return this.activeTaskPromise;
+    }
+
+    const task = this.runOfflineImportPipeline(input);
+    this.activeTaskPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.activeTaskPromise === task) {
+        this.activeTaskPromise = null;
+      }
+    }
+  }
+
+  private async runOfflineImportPipeline(
+    input: OnboardingOfflineImportInput
+  ): Promise<OnboardingStateSnapshot> {
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+    this.pendingAbortReason = null;
+
+    try {
+      this.emitProgress(
+        {
+          phase: 'checking',
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          error: null,
+          errorCode: null,
+          message: '正在校验本地环境与离线引擎包…'
+        },
+        true
+      );
+
+      const env = await this.runEnvironmentCheck();
+      if (!env.allPassed) {
+        const failed = env.items.find((i) => !i.ok);
+        throw new Error(failed?.summary || '本机环境自检未通过');
+      }
+
+      // Case A: Directory offline import (either extracted engine dir OR folder containing manifest.json + .tar.zst)
+      if (input.directoryPath && !input.archivePath) {
+        const dirPath = path.resolve(input.directoryPath);
+        if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+          throw new Error(`所选离线目录不存在: ${dirPath}`);
+        }
+        const manifestPath = input.manifestPath
+          ? path.resolve(input.manifestPath)
+          : path.join(dirPath, 'manifest.json');
+        if (!fs.existsSync(manifestPath)) {
+          throw new Error(`在目录中未找到 manifest.json 清单文件: ${manifestPath}`);
+        }
+        const rawManifestObj = JSON.parse(
+          fs.readFileSync(manifestPath, 'utf8')
+        ) as Record<string, unknown>;
+        const manifest = parseEngineManifest(rawManifestObj);
+
+        const hasExtractedArtifacts =
+          fs.existsSync(path.join(dirPath, manifest.artifacts.vmlinuz.filename)) &&
+          fs.existsSync(path.join(dirPath, manifest.artifacts.initrd.filename)) &&
+          fs.existsSync(path.join(dirPath, manifest.artifacts.rootfs.filename));
+        const candidateArchive = path.join(dirPath, manifest.archive.filename);
+
+        if (!hasExtractedArtifacts && fs.existsSync(candidateArchive)) {
+          return await this.importArchiveWithManifest(
+            candidateArchive,
+            manifest,
+            rawManifestObj,
+            abortController.signal
+          );
+        }
+
+        return await this.importExtractedDirectoryWithManifest(
+          dirPath,
+          manifest,
+          rawManifestObj,
+          abortController.signal
+        );
+      }
+
+      // Case B: Archive (.tar.zst) + manifest.json offline import
+      if (!input.archivePath) {
+        throw new Error('请选择有效的离线引擎压缩包 (.tar.zst) 或引擎目录');
+      }
+      const archivePath = path.resolve(input.archivePath);
+      if (!fs.existsSync(archivePath) || !fs.lstatSync(archivePath).isFile()) {
+        throw new Error(`离线压缩包不存在或不是普通文件: ${archivePath}`);
+      }
+      const manifestPath = input.manifestPath
+        ? path.resolve(input.manifestPath)
+        : path.join(path.dirname(archivePath), 'manifest.json');
+      if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
+        throw new Error(
+          `未找到配套的 manifest.json 校验清单（请将 manifest.json 放在压缩包同目录或手动选择）`
+        );
+      }
+      const rawManifestObj = JSON.parse(
+        fs.readFileSync(manifestPath, 'utf8')
+      ) as Record<string, unknown>;
+      const manifest = parseEngineManifest(rawManifestObj);
+      return await this.importArchiveWithManifest(
+        archivePath,
+        manifest,
+        rawManifestObj,
+        abortController.signal
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.emitProgress(
+        {
+          phase: 'error',
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume: false,
+          errorCode: 'OFFLINE_IMPORT_FAILED',
+          error: msg,
+          message: msg
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    } finally {
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  private async importArchiveWithManifest(
+    archivePath: string,
+    manifest: EngineManifestSummary,
+    rawManifestObj: Record<string, unknown>,
+    signal: AbortSignal
+  ): Promise<OnboardingStateSnapshot> {
+    const st = fs.lstatSync(archivePath);
+    if (st.size !== manifest.archive.sizeBytes) {
+      throw new Error(
+        `ARCHIVE_SHA256_MISMATCH: 离线包大小与清单不符（期望 ${manifest.archive.sizeBytes} 字节，实际 ${st.size} 字节）`
+      );
+    }
+
+    this.emitProgress(
+      {
+        phase: 'verifying-archive',
+        downloadedBytes: manifest.archive.sizeBytes,
+        totalBytes: manifest.archive.sizeBytes,
+        percent: 0,
+        archiveFilename: manifest.archive.filename,
+        imageVersion: manifest.imageVersion,
+        message: '正在对本地离线引擎包执行 SHA-256 完整性校验…',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+
+    const digest = await computeStreamingSha256(archivePath, {
+      shouldAbort: () => signal.aborted,
+      onChunkBytes: (_len, cumulative) => {
+        const pct = Math.min(
+          100,
+          Math.round((cumulative / Math.max(1, manifest.archive.sizeBytes)) * 100)
+        );
+        this.emitProgress({
+          phase: 'verifying-archive',
+          percent: pct,
+          message: `正在校验离线包 SHA-256 (${pct}%)…`
+        });
+      }
+    });
+
+    if (
+      digest.sizeBytes !== manifest.archive.sizeBytes ||
+      digest.sha256 !== manifest.archive.sha256.toLowerCase()
+    ) {
+      throw new Error(
+        `ARCHIVE_SHA256_MISMATCH: 离线安装包 SHA-256 校验失败（期望 ${manifest.archive.sha256.slice(0, 12)}…，实际 ${digest.sha256.slice(0, 12)}…），已拦截导入`
+      );
+    }
+
+    await this.extractVerifyAndActivateEngine({
+      archivePath,
+      manifest,
+      rawManifestObj,
+      source: 'offline-archive',
+      signal
+    });
+    return this.getStateSnapshot();
+  }
+
+  private async importExtractedDirectoryWithManifest(
+    sourceDir: string,
+    manifest: EngineManifestSummary,
+    rawManifestObj: Record<string, unknown>,
+    signal: AbortSignal
+  ): Promise<OnboardingStateSnapshot> {
+    fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
+    const nonce = crypto.randomBytes(4).toString('hex');
+    const stagingExtractDir = path.join(this.stagingDir, `import-dir-${nonce}`);
+    fs.mkdirSync(stagingExtractDir, { recursive: true, mode: 0o700 });
+
+    try {
+      this.emitProgress(
+        {
+          phase: 'extracting',
+          percent: 20,
+          imageVersion: manifest.imageVersion,
+          message: '正在复制本地引擎目录组件至安全暂存区…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      const requiredEntries = [
+        manifest.artifacts.vmlinuz,
+        manifest.artifacts.initrd,
+        manifest.artifacts.rootfs
+      ];
+      for (const item of requiredEntries) {
+        if (signal.aborted) {
+          throw new Error('ABORTED');
+        }
+        const srcFile = path.join(sourceDir, item.filename);
+        if (!fs.existsSync(srcFile)) {
+          throw new Error(`所选目录缺少核心引擎文件: ${item.filename}`);
+        }
+        const srcStat = fs.lstatSync(srcFile);
+        if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
+          throw new Error(`所选目录中的 ${item.filename} 不是合法普通文件`);
+        }
+        const dstFile = path.join(stagingExtractDir, item.filename);
+        fs.copyFileSync(srcFile, dstFile);
+        fs.chmodSync(dstFile, 0o644);
+      }
+
+      await this.verifyStagedArtifactsSwapAndBoot({
+        stagingExtractDir,
+        manifest,
+        rawManifestObj,
+        source: 'offline-directory'
+      });
+      return this.getStateSnapshot();
+    } catch (err) {
+      try {
+        fs.rmSync(stagingExtractDir, { recursive: true, force: true });
+      } catch {
+        // Ignore
+      }
+      throw err;
+    }
+  }
+
+  private async extractVerifyAndActivateEngine(params: {
+    archivePath: string;
+    manifest: EngineManifestSummary;
+    rawManifestObj?: Record<string, unknown>;
+    source: EngineResolutionSource;
+    signal: AbortSignal;
+  }): Promise<void> {
+    const { archivePath, manifest, rawManifestObj, source, signal } = params;
+    fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
+    const nonce = crypto.randomBytes(4).toString('hex');
+    const stagingExtractDir = path.join(this.stagingDir, `extract-${nonce}`);
+
+    try {
+      this.emitProgress(
+        {
+          phase: 'extracting',
+          percent: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          message: '正在使用内置引擎流式解压系统镜像（零外部依赖）…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      const allowedFilenames = [
+        manifest.artifacts.vmlinuz.filename,
+        manifest.artifacts.initrd.filename,
+        manifest.artifacts.rootfs.filename,
+        'manifest.json'
+      ];
+
+      await extractEngineTarZstZeroDep({
+        archivePath,
+        destDir: stagingExtractDir,
+        allowedFilenames,
+        shouldAbort: () => signal.aborted,
+        onCompressedProgress: (readBytes, totalBytes) => {
+          const pct = Math.min(
+            100,
+            Math.round((readBytes / Math.max(1, totalBytes)) * 100)
+          );
+          this.emitProgress({
+            phase: 'extracting',
+            percent: pct,
+            message: `正在流式解压无头隔离引擎镜像 (${pct}%)…`
+          });
+        }
+      });
+
+      await this.verifyStagedArtifactsSwapAndBoot({
+        stagingExtractDir,
+        manifest,
+        rawManifestObj,
+        source
+      });
+    } catch (err) {
+      try {
+        if (fs.existsSync(stagingExtractDir)) {
+          fs.rmSync(stagingExtractDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore
+      }
+      throw err;
+    }
+  }
+
+  private async verifyStagedArtifactsSwapAndBoot(params: {
+    stagingExtractDir: string;
+    manifest: EngineManifestSummary;
+    rawManifestObj?: Record<string, unknown>;
+    source: EngineResolutionSource;
+  }): Promise<void> {
+    const { stagingExtractDir, manifest, rawManifestObj, source } = params;
+
+    this.emitProgress(
+      {
+        phase: 'verifying-artifacts',
+        percent: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        message: '正在逐一校验内核与根文件系统 SHA-256 签名…',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+
+    const stagedManifestPath = path.join(stagingExtractDir, 'manifest.json');
+    const manifestToPersist = rawManifestObj ?? manifest;
+    fs.writeFileSync(
+      stagedManifestPath,
+      JSON.stringify(manifestToPersist, null, 2) + '\n',
+      {
+        encoding: 'utf8',
+        mode: 0o644
+      }
+    );
+
+    const artifactVerify = await verifyEngineDirectoryIntegrity(stagingExtractDir, {
+      onProgressBytes: (verified, total, currentFile) => {
+        const pct = Math.min(100, Math.round((verified / Math.max(1, total)) * 100));
+        this.emitProgress({
+          phase: 'verifying-artifacts',
+          percent: pct,
+          message: `正在校验核心镜像组件 ${currentFile} (${pct}%)…`
+        });
+      }
+    });
+
+    if (!artifactVerify.ok) {
+      throw new Error(
+        `ARTIFACT_SHA256_MISMATCH: 解压后核心组件校验未通过：${artifactVerify.error ?? '未知错误'}`
+      );
+    }
+
+    for (const item of [
+      manifest.artifacts.vmlinuz.filename,
+      manifest.artifacts.initrd.filename,
+      manifest.artifacts.rootfs.filename,
+      'manifest.json'
+    ]) {
+      fs.chmodSync(path.join(stagingExtractDir, item), 0o644);
+    }
+    fs.chmodSync(stagingExtractDir, 0o755);
+
+    // Atomic directory swap into <userData>/engine/
+    fs.mkdirSync(path.dirname(this.userDataEngineDir), { recursive: true, mode: 0o700 });
+    const backupNonce = crypto.randomBytes(4).toString('hex');
+    const prevBackupDir = `${this.userDataEngineDir}.prev-${backupNonce}`;
+    let hadExistingEngineDir = false;
+
+    if (fs.existsSync(this.userDataEngineDir)) {
+      fs.renameSync(this.userDataEngineDir, prevBackupDir);
+      hadExistingEngineDir = true;
+    }
+
+    try {
+      fs.renameSync(stagingExtractDir, this.userDataEngineDir);
+    } catch (swapErr) {
+      if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
+        try {
+          fs.renameSync(prevBackupDir, this.userDataEngineDir);
+        } catch {
+          // Ignore rollback failure
+        }
+      }
+      throw swapErr;
+    }
+
+    if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
+      try {
+        fs.rmSync(prevBackupDir, { recursive: true, force: true });
+      } catch {
+        // Ignore old engine backup cleanup error
+      }
+    }
+
+    // Clean up <userData>/engine-staging/ completely so no temporary .part files waste SSD space
+    this.cleanupStagingDirectory();
+
+    this.engineInstalled = true;
+    this.activeEngineDir = this.userDataEngineDir;
+    this.engineSource = source;
+    this.installedManifest = manifest;
+    this.persistState();
+
+    this.emitProgress(
+      {
+        phase: 'starting-engine',
+        downloadedBytes: manifest.archive.sizeBytes,
+        totalBytes: manifest.archive.sizeBytes,
+        percent: 100,
+        speedBytesPerSec: 0,
+        etaSeconds: 0,
+        canResume: false,
+        imageVersion: manifest.imageVersion,
+        archiveFilename: manifest.archive.filename,
+        message: '引擎校验通过，正在启动内置无头虚拟化底座…',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+
+    if (this.options.onEngineReadyToBoot) {
+      await this.options.onEngineReadyToBoot({
+        engineDir: this.userDataEngineDir,
+        manifest,
+        source
+      });
+    }
+
+    this.emitProgress(
+      {
+        phase: 'ready',
+        downloadedBytes: manifest.archive.sizeBytes,
+        totalBytes: manifest.archive.sizeBytes,
+        percent: 100,
+        speedBytesPerSec: 0,
+        etaSeconds: 0,
+        canResume: false,
+        imageVersion: manifest.imageVersion,
+        archiveFilename: manifest.archive.filename,
+        message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
+        error: null,
+        errorCode: null
+      },
+      true
+    );
+  }
+
+  public async reverifyActiveEngine(): Promise<OnboardingVerifyEngineResult> {
+    const t0 = Date.now();
+    const targetDir = this.activeEngineDir ?? this.userDataEngineDir;
+    const res = await verifyEngineDirectoryIntegrity(targetDir);
+    const elapsedMs = Date.now() - t0;
+    if (res.ok && res.manifest) {
+      this.installedManifest = res.manifest;
+    }
+    return {
+      ok: res.ok,
+      engineDir: targetDir,
+      manifest: res.manifest,
+      elapsedMs,
+      error: res.error
+    };
+  }
+}

@@ -183,6 +183,161 @@ export interface EngineRuntimeStatus {
   activeGatewayCount: number;
 }
 
+export type OnboardingPhase =
+  | 'idle'
+  | 'checking'
+  | 'fetching-manifest'
+  | 'downloading'
+  | 'paused'
+  | 'verifying-archive'
+  | 'extracting'
+  | 'verifying-artifacts'
+  | 'starting-engine'
+  | 'ready'
+  | 'error';
+
+export type EngineResolutionSource =
+  | 'explicit-cli'
+  | 'userdata-engine'
+  | 'dev-repo'
+  | 'download'
+  | 'offline-archive'
+  | 'offline-directory'
+  | 'none';
+
+export interface OnboardingHardwareCheckItem {
+  id: 'apple-silicon' | 'macos-version' | 'builtin-virtualization' | 'disk-space';
+  ok: boolean;
+  title: string;
+  summary: string;
+  detail: string;
+}
+
+export interface OnboardingEnvironmentCheck {
+  allPassed: boolean;
+  arch: string;
+  cpuModel: string;
+  isAppleSilicon: boolean;
+  darwinRelease: string;
+  darwinMajor: number;
+  macosVersion: string;
+  isMacosSupported: boolean;
+  engineHostBinaryPath: string;
+  engineHostExists: boolean;
+  hasVirtualizationEntitlement: boolean;
+  targetDiskPath: string;
+  availableDiskBytes: number;
+  availableDiskGB: number;
+  recommendedDiskBytes: number;
+  recommendedDiskGB: number;
+  hasEnoughDiskSpace: boolean;
+  items: OnboardingHardwareCheckItem[];
+  checkedAt: string;
+}
+
+export interface EngineArtifactManifestEntry {
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  compression?: string;
+  downloadUrl?: string;
+}
+
+export interface EngineManifestSummary {
+  schemaVersion: number;
+  name: string;
+  imageVersion: string;
+  headless: boolean;
+  architecture: string;
+  kernelVersion: string;
+  builtAtUTC?: string;
+  archive: EngineArtifactManifestEntry;
+  artifacts: {
+    vmlinuz: EngineArtifactManifestEntry;
+    initrd: EngineArtifactManifestEntry;
+    rootfs: EngineArtifactManifestEntry;
+  };
+  components: Record<string, string>;
+}
+
+export interface OnboardingProgressPayload {
+  phase: OnboardingPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  resumedFromBytes: number;
+  canResume: boolean;
+  message: string;
+  error: string | null;
+  errorCode?: string | null;
+  archiveFilename?: string | null;
+  imageVersion?: string | null;
+  manifestUrl?: string | null;
+  archiveUrl?: string | null;
+  httpStatusCode?: number | null;
+  usedHttpRange206?: boolean;
+  updatedAt: string;
+}
+
+export interface OnboardingStateSnapshot {
+  onboardingRequired: boolean;
+  onboardingActive: boolean;
+  onboardingCompleted: boolean;
+  completedAt: string | null;
+  simulateFreshInstall: boolean;
+  engineInstalled: boolean;
+  engineSource: EngineResolutionSource;
+  activeEngineDir: string | null;
+  userDataEngineDir: string;
+  stagingDir: string;
+  defaultManifestUrl: string;
+  effectiveManifestUrl: string;
+  customManifestUrl: string;
+  installedManifest: EngineManifestSummary | null;
+  environmentCheck: OnboardingEnvironmentCheck;
+  progress: OnboardingProgressPayload;
+}
+
+export interface OnboardingStartDownloadInput {
+  manifestUrl?: string;
+}
+
+export interface OnboardingPickedOfflineSource {
+  kind: 'archive' | 'directory';
+  archivePath?: string;
+  manifestPath: string;
+  directoryPath?: string;
+}
+
+export interface OnboardingOfflineImportInput {
+  archivePath?: string;
+  manifestPath?: string;
+  directoryPath?: string;
+}
+
+export interface OnboardingVerifyEngineResult {
+  ok: boolean;
+  engineDir: string | null;
+  manifest: EngineManifestSummary | null;
+  elapsedMs: number;
+  error: string | null;
+}
+
+export interface OnboardingCompleteInput {
+  mode: 'create-cage' | 'demo-cages' | 'skip-to-workbench';
+  profile?: CreateCageProfileInput;
+}
+
+export interface OnboardingCompleteResult {
+  ok: boolean;
+  activeCageId: CageId;
+  preflight: PreflightResult | null;
+  onboarding: OnboardingStateSnapshot;
+  state: WorkbenchStateSnapshot;
+}
+
 export interface BookmarkPreset {
   id: string;
   label: string;
@@ -628,6 +783,7 @@ export interface WorkbenchStateSnapshot {
   webViewMounted: boolean;
   engineRuntime: EngineRuntimeStatus;
   memoryFootprint: HostMemoryFootprintSnapshot | null;
+  onboarding?: OnboardingStateSnapshot;
   cages: Record<CageId, CageStateSnapshot>;
 }
 
@@ -735,4 +891,23 @@ export interface GuluguluWorkbenchAPI {
   // Step 3.3: Safe host file read/write with binary/size guards & SHA-256 optimistic concurrency lock IPCs
   workspaceReadFile: (input: WorkspaceFsReadFileInput) => Promise<WorkspaceFsReadFileResult>;
   workspaceWriteFile: (input: WorkspaceFsWriteFileInput) => Promise<WorkspaceFsWriteFileResult>;
+
+  // Step 4.1: Zero-threshold Onboarding Engine Downloader, Zero-Dep Extractor & Anti-Drift Guide IPCs
+  onboardingGetState: () => Promise<OnboardingStateSnapshot>;
+  onboardingRunEnvCheck: () => Promise<OnboardingEnvironmentCheck>;
+  onboardingSetCustomManifestUrl: (manifestUrl: string) => Promise<OnboardingStateSnapshot>;
+  onboardingStartDownload: (
+    input?: OnboardingStartDownloadInput
+  ) => Promise<OnboardingStateSnapshot>;
+  onboardingPauseDownload: () => Promise<OnboardingStateSnapshot>;
+  onboardingCancelDownload: () => Promise<OnboardingStateSnapshot>;
+  onboardingPickOfflineArchive: () => Promise<OnboardingPickedOfflineSource | null>;
+  onboardingPickOfflineDirectory: () => Promise<OnboardingPickedOfflineSource | null>;
+  onboardingImportOffline: (
+    input: OnboardingOfflineImportInput
+  ) => Promise<OnboardingStateSnapshot>;
+  onboardingVerifyInstalledEngine: () => Promise<OnboardingVerifyEngineResult>;
+  onboardingComplete: (input: OnboardingCompleteInput) => Promise<OnboardingCompleteResult>;
+  onOnboardingProgress: (callback: (progress: OnboardingProgressPayload) => void) => () => void;
+  onOnboardingOpenGuide: (callback: () => void) => () => void;
 }

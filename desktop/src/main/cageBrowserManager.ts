@@ -28,6 +28,7 @@ import {
   type FindInPageState,
   type GateAuditRecord,
   type HostMemoryFootprintSnapshot,
+  type OnboardingStateSnapshot,
   type PreflightResult,
   type PreflightStatus,
   type TabSnapshot,
@@ -117,6 +118,8 @@ export interface CageBrowserManagerOptions {
   profileStore: CageProfileStore;
   liveMode: boolean;
   verifyMode?: boolean;
+  initialOnboardingOverlayOpen?: boolean;
+  getOnboardingSnapshot?: () => OnboardingStateSnapshot;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
   onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 }
@@ -141,6 +144,7 @@ export class CageBrowserManager {
   public readonly workspaceFileService: WorkspaceFileService;
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
+  private readonly getOnboardingSnapshot?: () => OnboardingStateSnapshot;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
   private onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 
@@ -161,6 +165,7 @@ export class CageBrowserManager {
   private activeCageId: CageId = '';
   private mountedView: WebContentsView | null = null;
   private modalOverlayOpen = false;
+  private onboardingOverlayOpen = false;
   private terminalFocused = false;
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
@@ -198,6 +203,8 @@ export class CageBrowserManager {
     this.profileStore = options.profileStore;
     this.liveMode = options.liveMode;
     this.verifyMode = Boolean(options.verifyMode);
+    this.onboardingOverlayOpen = Boolean(options.initialOnboardingOverlayOpen);
+    this.getOnboardingSnapshot = options.getOnboardingSnapshot;
     this.onStateChanged = options.onStateChanged;
     this.onLayoutChanged = options.onLayoutChanged;
 
@@ -252,6 +259,24 @@ export class CageBrowserManager {
     });
 
     this.startMemoryPolling();
+  }
+
+  public syncNewProfilesFromStore(): void {
+    for (const profile of this.profileStore.listProfiles()) {
+      if (!this.cages.has(profile.id)) {
+        this.cages.set(profile.id, this.createManagedCageEntry(profile));
+        this.cageOrder.push(profile.id);
+      }
+    }
+    if (!this.activeCageId && this.cageOrder.length > 0) {
+      this.activeCageId = this.cageOrder[0];
+      this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
+    }
+    this.emitState();
+  }
+
+  public emitSnapshotNow(): void {
+    this.emitState();
   }
 
   public setOnLayoutChangedListener(listener?: (layout: WorkbenchLayoutState) => void): void {
@@ -2026,6 +2051,15 @@ export class CageBrowserManager {
     this.mountActiveTabView();
   }
 
+  public setOnboardingOverlayOpen(open: boolean): void {
+    if (this.onboardingOverlayOpen === open) {
+      return;
+    }
+    this.onboardingOverlayOpen = open;
+    this.mountActiveTabView();
+    this.emitState();
+  }
+
   public setViewportBounds(bounds: ViewportBounds): void {
     const contentBounds = !this.mainWindow.isDestroyed()
       ? this.mainWindow.getContentBounds()
@@ -2124,6 +2158,7 @@ export class CageBrowserManager {
     }
     if (
       this.modalOverlayOpen ||
+      this.onboardingOverlayOpen ||
       !this.activeCageId ||
       this.layoutState.layoutMode === 'code'
     ) {
@@ -2302,6 +2337,9 @@ export class CageBrowserManager {
       webViewMounted: this.mountedView !== null,
       engineRuntime,
       memoryFootprint: this.memoryFootprint,
+      ...(this.getOnboardingSnapshot
+        ? { onboarding: this.getOnboardingSnapshot() }
+        : {}),
       cages: cagesRecord
     };
   }
