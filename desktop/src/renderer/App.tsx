@@ -31,12 +31,17 @@ import {
   type WorkbenchLayoutState,
   type WorkbenchStateSnapshot,
   type WorkspaceLayoutMode,
-  type WorkspaceMount
+  type WorkspaceMount,
+  type WorkspaceSelectedFile
 } from '../shared/types';
 import {
   TerminalSplitPanel,
   type TerminalSplitPanelHandle
 } from './TerminalSplitPanel';
+import {
+  formatFileSizeShort,
+  WorkspaceFileTreePanel
+} from './WorkspaceFileTreePanel';
 
 const STORAGE_KEY_THEME = 'gulugulu.theme';
 const STORAGE_KEY_SIDEBAR_COLLAPSED = 'gulugulu.sidebarCollapsed';
@@ -323,6 +328,9 @@ export function App(): React.JSX.Element {
   const [codeCenterHeight, setCodeCenterHeight] = useState<number>(780);
   const [activeDragKind, setActiveDragKind] = useState<ActiveSplitterDragKind>(null);
   const [mountingDirQuick, setMountingDirQuick] = useState<boolean>(false);
+  const [selectedFilesByCage, setSelectedFilesByCage] = useState<
+    Record<CageId, WorkspaceSelectedFile | null>
+  >({});
 
   const [modalForm, setModalForm] = useState<ProfileFormState | null>(null);
   const [modalSaving, setModalSaving] = useState<boolean>(false);
@@ -1201,6 +1209,50 @@ export function App(): React.JSX.Element {
       setMountingDirQuick(false);
     }
   }, [activeCage, mountingDirQuick]);
+
+  const handleSelectWorkspaceFile = useCallback(
+    (file: WorkspaceSelectedFile | null) => {
+      const targetCid = file?.cageId ?? activeCageIdRef.current;
+      if (!targetCid) {
+        return;
+      }
+      setSelectedFilesByCage((prev) => ({
+        ...prev,
+        [targetCid]: file
+      }));
+    },
+    []
+  );
+
+  const handleUnmountWorkspaceFromTree = useCallback(
+    async (cageId: CageId, mountId: string) => {
+      await window.gulugulu.removeWorkspaceMount(cageId, mountId);
+      setSelectedFilesByCage((prev) => {
+        const current = prev[cageId];
+        if (current && current.mountId === mountId) {
+          return { ...prev, [cageId]: null };
+        }
+        return prev;
+      });
+      const refreshed = await window.gulugulu.getInitialState();
+      setState(refreshed);
+    },
+    []
+  );
+
+  const activeSelectedFile: WorkspaceSelectedFile | null = useMemo(() => {
+    if (!activeCage) {
+      return null;
+    }
+    const candidate = selectedFilesByCage[activeCage.id] ?? null;
+    if (!candidate) {
+      return null;
+    }
+    const mountStillAuthorized = activeCage.profile.workspaceMounts.some(
+      (m) => m.id === candidate.mountId
+    );
+    return mountStillAuthorized ? candidate : null;
+  }, [activeCage, selectedFilesByCage]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -2122,116 +2174,20 @@ export function App(): React.JSX.Element {
             }
             data-testid="code-workspace-shell"
           >
-            {/* Column 1: Project File Tree Container Slot (Step 3.2 FSEvents Ready) */}
+            {/* Column 1: Real-Time FSEvents Project File Tree Panel (Step 3.2) */}
             {layout.fileTreeVisible && (
               <>
-                <aside
-                  className="filetree-slot-pane"
-                  style={{
-                    width: `${effectiveFileTreeWidth}px`,
-                    flex: `0 0 ${effectiveFileTreeWidth}px`
-                  }}
-                  data-testid="filetree-slot-pane"
-                >
-                  <div className="slot-pane-header" data-testid="filetree-pane-header">
-                    <div className="slot-pane-title-group">
-                      <span className="slot-pane-title">📁 项目文件树</span>
-                      {activeCage && (
-                        <span className="slot-count-chip mono-text">
-                          {activeCage.profile.workspaceMounts.length}
-                        </span>
-                      )}
-                    </div>
-                    <div className="slot-pane-actions">
-                      <button
-                        type="button"
-                        data-testid="collapse-filetree-btn"
-                        className="icon-ghost-btn small"
-                        onClick={() => void commitLayoutPatch({ fileTreeVisible: false })}
-                        title="收起项目文件树面板"
-                        aria-label="收起项目文件树面板"
-                      >
-                        ⇤
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="filetree-body" data-testid="filetree-mounts-list">
-                    {!activeCage ? (
-                      <div className="filetree-empty-card">
-                        请先在左侧选择或新建 Google 账号锁区笼子。
-                      </div>
-                    ) : activeCage.profile.workspaceMounts.length === 0 ? (
-                      <div className="filetree-empty-card" data-testid="filetree-empty-mounts">
-                        <div className="filetree-empty-title">尚未授权本地项目目录</div>
-                        <p className="filetree-empty-desc">
-                          每个笼子仅能访问显式挂载到 <code>/workspace/&lt;项目&gt;</code>{' '}
-                          的目录，跨笼与宿主机 <code>~</code> 物理隔离。
-                        </p>
-                      </div>
-                    ) : (
-                      activeCage.profile.workspaceMounts.map((ws) => (
-                        <div
-                          key={ws.id}
-                          className="filetree-mount-card"
-                          data-testid={`filetree-mount-item-${ws.name}`}
-                        >
-                          <div className="filetree-mount-top">
-                            <span className="filetree-folder-icon">▼ 📂</span>
-                            <span
-                              className="filetree-mount-name mono-text"
-                              title={`/workspace/${ws.name}`}
-                            >
-                              {ws.name}
-                            </span>
-                            <span className={`filetree-rw-tag ${ws.readOnly ? 'ro' : 'rw'}`}>
-                              {ws.readOnly ? 'RO' : 'RW'}
-                            </span>
-                          </div>
-                          <div className="filetree-mount-guest mono-text">
-                            笼内: /workspace/{ws.name}
-                          </div>
-                          <div
-                            className="filetree-mount-host mono-text"
-                            title={ws.hostPath}
-                          >
-                            {ws.hostPath}
-                          </div>
-                        </div>
-                      ))
-                    )}
-
-                    <div className="filetree-step-slot-note">
-                      <span>🌲 实时目录树插槽</span>
-                      <span>Step 3.2 接入主进程 FSEvents 监听自动刷新</span>
-                    </div>
-                  </div>
-
-                  <div className="filetree-footer">
-                    <button
-                      type="button"
-                      data-testid="filetree-add-mount-btn"
-                      className="filetree-mount-btn"
-                      disabled={!activeCage || mountingDirQuick}
-                      onClick={() => void handleQuickMountLocalDirectory()}
-                      title="选择本地项目文件夹并通过 VirtioFS 隔离挂载至当前笼子 /workspace/<名称>"
-                    >
-                      <span>＋</span>
-                      <span>{mountingDirQuick ? '授权挂载中…' : '挂载本地目录'}</span>
-                    </button>
-                    {activeCage && activeCage.profile.workspaceMounts.length > 0 && (
-                      <button
-                        type="button"
-                        data-testid="filetree-manage-mounts-btn"
-                        className="icon-ghost-btn small"
-                        onClick={() => openEditModal(activeCage.profile)}
-                        title="管理此笼子已挂载的本地目录与只读权限"
-                      >
-                        ⚙
-                      </button>
-                    )}
-                  </div>
-                </aside>
+                <WorkspaceFileTreePanel
+                  widthPx={effectiveFileTreeWidth}
+                  activeCage={activeCage}
+                  mountingDirQuick={mountingDirQuick}
+                  selectedFile={activeSelectedFile}
+                  onSelectFile={handleSelectWorkspaceFile}
+                  onCollapsePanel={() => void commitLayoutPatch({ fileTreeVisible: false })}
+                  onQuickMountDirectory={() => void handleQuickMountLocalDirectory()}
+                  onOpenManageMountsModal={openEditModal}
+                  onUnmountWorkspace={handleUnmountWorkspaceFromTree}
+                />
 
                 <div
                   role="separator"
@@ -2276,7 +2232,28 @@ export function App(): React.JSX.Element {
                           </button>
                         )}
                         <span className="slot-pane-title">📝 代码编辑器</span>
-                        <span className="editor-slot-badge mono-text">Monaco Editor Slot</span>
+                        {activeSelectedFile ? (
+                          <span
+                            className="editor-active-file-tab mono-text"
+                            data-testid="editor-selected-file-tab"
+                            title={activeSelectedFile.guestFullPath}
+                          >
+                            <span>{activeSelectedFile.name}</span>
+                            <button
+                              type="button"
+                              className="editor-tab-clear-btn"
+                              onClick={() => handleSelectWorkspaceFile(null)}
+                              title="关闭选中文件预览"
+                              aria-label="关闭选中文件"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ) : (
+                          <span className="editor-slot-badge mono-text">
+                            Monaco Editor Slot
+                          </span>
+                        )}
                       </div>
 
                       <div className="slot-pane-actions">
@@ -2294,22 +2271,95 @@ export function App(): React.JSX.Element {
                     </div>
 
                     <div className="editor-slot-body" data-testid="editor-slot-body">
-                      <div className="editor-placeholder-card">
-                        <div className="editor-placeholder-top">
-                          <span className="editor-placeholder-pill mono-text">
-                            Step 3.3 · Monaco Editor
-                          </span>
-                          {activeCage && activeCage.profile.workspaceMounts[0] && (
-                            <span className="editor-workspace-tag mono-text">
-                              📂 /workspace/{activeCage.profile.workspaceMounts[0].name}
+                      {activeSelectedFile ? (
+                        <div
+                          className="editor-placeholder-card selected-file"
+                          data-testid="editor-selected-file-card"
+                        >
+                          <div className="editor-placeholder-top">
+                            <span className="editor-placeholder-pill mono-text">
+                              Step 3.3 · Monaco Ready
                             </span>
-                          )}
+                            <span
+                              className="editor-workspace-tag mono-text"
+                              data-testid="editor-selected-guest-path"
+                            >
+                              {activeSelectedFile.guestFullPath}
+                            </span>
+                            <span
+                              className={`filetree-rw-tag ${
+                                activeSelectedFile.readOnly ? 'ro' : 'rw'
+                              }`}
+                            >
+                              {activeSelectedFile.readOnly ? 'RO' : 'RW'}
+                            </span>
+                          </div>
+
+                          <div className="editor-selected-summary">
+                            <div className="editor-selected-rel-row">
+                              <span className="editor-selected-label">相对路径:</span>
+                              <code
+                                className="mono-text"
+                                data-testid="editor-selected-relative-path"
+                              >
+                                {activeSelectedFile.relativePath}
+                              </code>
+                            </div>
+                            <div
+                              className="editor-selected-meta-row mono-text"
+                              data-testid="editor-selected-file-meta"
+                            >
+                              <span>
+                                大小: {formatFileSizeShort(activeSelectedFile.sizeBytes)}
+                              </span>
+                              <span>·</span>
+                              <span>
+                                修改时间:{' '}
+                                {new Date(activeSelectedFile.mtimeMs).toLocaleTimeString(
+                                  'en-GB',
+                                  { hour12: false }
+                                )}
+                              </span>
+                              <button
+                                type="button"
+                                data-testid="editor-selected-reveal-btn"
+                                className="editor-inline-reveal-btn"
+                                onClick={() =>
+                                  void window.gulugulu.workspaceRevealInFinder({
+                                    cageId: activeSelectedFile.cageId,
+                                    mountId: activeSelectedFile.mountId,
+                                    relativePath: activeSelectedFile.relativePath
+                                  })
+                                }
+                              >
+                                ↗ 在 Finder 中显示
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="editor-placeholder-desc">
+                            已就绪对接 Step 3.3 <code>Monaco Editor</code>（多标签编辑、{' '}
+                            <code>⌘S</code> 保存与笼内 <code>agy</code> 外部修改自动热重载）。
+                          </p>
                         </div>
-                        <p className="editor-placeholder-desc">
-                          内置多标签代码编辑器容器已就绪（将在 Step 3.3 接入 VS Code 同源{' '}
-                          <code>Monaco Editor</code> 与 <code>agy</code> 改码热重载）。当前可点击右上角「收起编辑器」让下方终端独占 100% 纵高。
-                        </p>
-                      </div>
+                      ) : (
+                        <div className="editor-placeholder-card">
+                          <div className="editor-placeholder-top">
+                            <span className="editor-placeholder-pill mono-text">
+                              Step 3.3 · Monaco Editor
+                            </span>
+                            {activeCage && activeCage.profile.workspaceMounts[0] && (
+                              <span className="editor-workspace-tag mono-text">
+                                📂 /workspace/{activeCage.profile.workspaceMounts[0].name}
+                              </span>
+                            )}
+                          </div>
+                          <p className="editor-placeholder-desc">
+                            从左侧项目文件树点击任意文件即可预览路径与元信息（将在 Step 3.3 直接在{' '}
+                            <code>Monaco Editor</code> 中打开并支持 <code>agy</code> 改码热重载）。
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </section>
 

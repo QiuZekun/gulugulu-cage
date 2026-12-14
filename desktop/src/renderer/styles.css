@@ -2769,3 +2769,430 @@ button:disabled {
 .splitter-drag-shield.row-cursor {
   cursor: row-resize;
 }
+
+/* =============================================================================
+   Step 3.2: Real-Time FSEvents Project File Tree Panel & Editor Selection Bridge
+   ============================================================================= */
+
+.filetree-alert-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--shield-danger-border);
+  background: var(--shield-danger-bg);
+  color: var(--shield-danger-text);
+  font-size: 11px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.filetree-alert-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.filetree-alert-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.filetree-delete-confirm-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--shield-warn-border);
+  background: var(--shield-warn-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.filetree-delete-confirm-text {
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.filetree-delete-confirm-text code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  color: var(--text-code);
+}
+
+.filetree-delete-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.filetree-confirm-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-active);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filetree-confirm-btn.danger {
+  border-color: var(--shield-danger-border);
+  background: var(--accent-red);
+  color: #ffffff;
+}
+
+.filetree-mount-section {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.filetree-mount-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 29px;
+  padding: 3px 5px 3px 6px;
+  background: var(--bg-surface-hover);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.filetree-mount-toggle-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.filetree-root-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.filetree-mount-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px;
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--accent-blue);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filetree-children-group {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0;
+}
+
+.filetree-loading-row,
+.filetree-empty-dir-hint {
+  padding: 6px 10px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.filetree-node-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.filetree-node-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding-right: 6px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background 0.08s ease, color 0.08s ease;
+}
+
+.filetree-node-row:hover,
+.filetree-node-row:focus-visible {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.filetree-node-row.selected {
+  background: rgba(79, 70, 229, 0.22);
+  color: var(--text-primary);
+}
+
+:root[data-theme='light'] .filetree-node-row.selected {
+  background: rgba(79, 70, 229, 0.14);
+}
+
+.filetree-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.filetree-node-icon {
+  font-size: 11.5px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.filetree-node-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.filetree-node-row.dir .filetree-node-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.filetree-symlink-tag {
+  font-size: 10px;
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.filetree-hover-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-left: 3px;
+}
+
+.filetree-node-row:hover .filetree-hover-actions,
+.filetree-node-row:focus-within .filetree-hover-actions,
+.filetree-node-row.selected .filetree-hover-actions {
+  display: inline-flex;
+}
+
+.filetree-mini-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  min-width: 19px;
+  padding: 0 3px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.filetree-mini-action-btn:hover:not(:disabled) {
+  background: var(--bg-surface-active);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.filetree-mini-action-btn.danger:hover:not(:disabled) {
+  background: var(--shield-danger-bg);
+  border-color: var(--shield-danger-border);
+  color: var(--shield-danger-text);
+}
+
+.filetree-mini-action-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.filetree-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding-right: 6px;
+  background: var(--bg-input);
+}
+
+.filetree-inline-input {
+  flex: 1;
+  min-width: 0;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--accent-primary);
+  background: var(--bg-window);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+}
+
+.filetree-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.filetree-inline-btn.ok {
+  border-color: var(--shield-ok-border);
+  background: var(--shield-ok-bg);
+  color: var(--shield-ok-text);
+}
+
+/* Editor Slot Selected File Bridge (Step 3.2 -> Step 3.3 Monaco Editor) */
+.editor-active-file-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  max-width: 240px;
+  padding: 0 5px 0 8px;
+  border-radius: 5px;
+  background: var(--bg-surface-active);
+  border: 1px solid var(--border-active);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.editor-active-file-tab > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-tab-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.editor-tab-clear-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.editor-placeholder-card.selected-file {
+  border-style: solid;
+  border-color: var(--border-active);
+}
+
+.editor-selected-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+}
+
+.editor-selected-rel-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.editor-selected-label {
+  color: var(--text-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.editor-selected-rel-row code {
+  color: var(--text-code);
+  font-size: 11.5px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.editor-selected-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.editor-inline-reveal-btn {
+  margin-left: auto;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.editor-inline-reveal-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--accent-primary);
+}

@@ -61,6 +61,7 @@ import {
   type EngineHostClient,
   type EnsureCagePtyReadyRpcResult
 } from './engineHostClient';
+import { WorkspaceFileService } from './workspaceFileService';
 
 interface ManagedTab {
   id: string;
@@ -137,6 +138,7 @@ export class CageBrowserManager {
   private readonly engineClient: EngineHostClient;
   public readonly profileStore: CageProfileStore;
   public readonly ptyManager: CagePtyManager;
+  public readonly workspaceFileService: WorkspaceFileService;
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
@@ -224,11 +226,25 @@ export class CageBrowserManager {
       }
     });
 
+    this.workspaceFileService = new WorkspaceFileService({
+      profileStore: this.profileStore,
+      interceptRevealInFinder: this.verifyMode,
+      onFsChanged: (evt) => {
+        if (
+          !this.mainWindow.isDestroyed() &&
+          !this.mainWindow.webContents.isDestroyed()
+        ) {
+          this.mainWindow.webContents.send('workspace-fs:changed', evt);
+        }
+      }
+    });
+
     for (const profile of this.profileStore.listProfiles()) {
       this.cages.set(profile.id, this.createManagedCageEntry(profile));
       this.cageOrder.push(profile.id);
     }
     this.activeCageId = this.cageOrder[0] ?? '';
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
 
     // Keep WebContentsView pixel-aligned on every native macOS NSWindow resize tick.
     this.mainWindow.on('resize', () => {
@@ -809,6 +825,7 @@ export class CageBrowserManager {
       this.activeCageId = created.id;
     }
     await this.reconcileCageWorkspaceMountsWithEngine(created.id, [], created.workspaceMounts);
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     this.emitState();
     return created;
   }
@@ -837,6 +854,7 @@ export class CageBrowserManager {
         prev.workspaceMounts,
         updated.workspaceMounts
       );
+      this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     }
 
     if (securityCriticalChanged) {
@@ -913,6 +931,7 @@ export class CageBrowserManager {
       }
     }
 
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     this.emitState();
     return deleted;
   }
@@ -948,6 +967,7 @@ export class CageBrowserManager {
         if (this.activeCageId !== cageId) {
           this.stopFindInActiveTab(false);
           this.activeCageId = cageId;
+          this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
         }
         this.updateLayoutState(
           { layoutMode: 'split' },
@@ -1290,6 +1310,7 @@ export class CageBrowserManager {
     if (this.activeCageId !== cageId) {
       this.stopFindInActiveTab(false);
       this.activeCageId = cageId;
+      this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     }
     this.mountActiveTabView();
     const elapsedMs = performance.now() - t0;
@@ -1497,6 +1518,7 @@ export class CageBrowserManager {
       throw err;
     }
     cage.profile = updated;
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     this.emitState();
     return updated;
   }
@@ -1519,6 +1541,7 @@ export class CageBrowserManager {
       workspaceMounts: remaining
     });
     cage.profile = updated;
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
     this.emitState();
     return updated;
   }
@@ -2344,6 +2367,7 @@ export class CageBrowserManager {
       clearInterval(this.memoryPollTimer);
       this.memoryPollTimer = null;
     }
+    this.workspaceFileService.dispose();
     this.ptyManager.dispose();
     this.unmountCurrentView();
     for (const cage of this.cages.values()) {

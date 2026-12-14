@@ -16,8 +16,19 @@ import type {
   ViewportBounds,
   WorkbenchLayoutState,
   WorkbenchStateSnapshot,
+  WorkspaceFsChangedEvent,
+  WorkspaceFsCreateInput,
+  WorkspaceFsDeleteInput,
+  WorkspaceFsDeleteResult,
+  WorkspaceFsEntry,
+  WorkspaceFsListDirInput,
+  WorkspaceFsRenameInput,
+  WorkspaceFsRevealInput,
+  WorkspaceFsRevealResult,
   WorkspaceLayoutMode,
-  WorkspaceMountInput
+  WorkspaceMountInput,
+  WorkspaceTreeContextAction,
+  WorkspaceTreeContextMenuInput
 } from '../shared/types';
 
 const api: GuluguluWorkbenchAPI = {
@@ -212,6 +223,33 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.on('workbench:layout-action', handler);
     return () => {
       ipcRenderer.removeListener('workbench:layout-action', handler);
+    };
+  },
+
+  // Step 3.2: Per-cage isolated Workspace File Tree CRUD, Finder integration & FSEvents real-time watch IPCs
+  workspaceListDir: (input: WorkspaceFsListDirInput): Promise<WorkspaceFsEntry[]> =>
+    ipcRenderer.invoke('workspace-fs:list-dir', input),
+  workspaceCreateFile: (input: WorkspaceFsCreateInput): Promise<WorkspaceFsEntry> =>
+    ipcRenderer.invoke('workspace-fs:create-file', input),
+  workspaceCreateDir: (input: WorkspaceFsCreateInput): Promise<WorkspaceFsEntry> =>
+    ipcRenderer.invoke('workspace-fs:create-dir', input),
+  workspaceRename: (input: WorkspaceFsRenameInput): Promise<WorkspaceFsEntry> =>
+    ipcRenderer.invoke('workspace-fs:rename', input),
+  workspaceDelete: (input: WorkspaceFsDeleteInput): Promise<WorkspaceFsDeleteResult> =>
+    ipcRenderer.invoke('workspace-fs:delete', input),
+  workspaceRevealInFinder: (input: WorkspaceFsRevealInput): Promise<WorkspaceFsRevealResult> =>
+    ipcRenderer.invoke('workspace-fs:reveal-in-finder', input),
+  showWorkspaceContextMenu: (
+    input: WorkspaceTreeContextMenuInput
+  ): Promise<WorkspaceTreeContextAction | null> =>
+    ipcRenderer.invoke('workspace-fs:context-menu', input),
+  onWorkspaceFsChanged: (callback: (event: WorkspaceFsChangedEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: WorkspaceFsChangedEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on('workspace-fs:changed', handler);
+    return () => {
+      ipcRenderer.removeListener('workspace-fs:changed', handler);
     };
   }
 };
