@@ -1241,11 +1241,11 @@ export async function runStep31Verification(params: {
       );
     }
 
-    // Collapse File Tree -> verify fileTreeWidth in DOM is 0 and xterm cols expand -> re-expand File Tree
+    // Collapse File Tree via unified topbar icon switch -> verify fileTreeWidth in DOM is 0 and xterm cols expand -> re-expand File Tree
     const colsBeforeTreeCollapse =
       (await getXtermDiag(inPtySession.sessionId))?.cols ?? 0;
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="collapse-filetree-btn"]')?.click(); true;`,
+      `document.querySelector('[data-testid="toggle-filetree-btn"]')?.click(); true;`,
       true
     );
     const sampleTreeCollapsed = await sampleWorkspaceGeometry(
@@ -1301,9 +1301,9 @@ export async function runStep31Verification(params: {
     samples.push(sampleEditorDragged);
     xtermRowsWithEditorOpen = sampleEditorDragged.xtermRows;
 
-    // Collapse editor -> terminal takes 100% height of code-center-column & xterm rows increase!
+    // Collapse editor via unified topbar icon switch -> terminal takes 100% height of code-center-column & xterm rows increase!
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="collapse-editor-btn"]')?.click(); true;`,
+      `document.querySelector('[data-testid="toggle-editor-btn"]')?.click(); true;`,
       true
     );
     const sampleEditorCollapsed = await sampleWorkspaceGeometry(
@@ -1320,9 +1320,9 @@ export async function runStep31Verification(params: {
       true
     )) as number;
 
-    // Re-expand editor via terminal inline expand button
+    // Re-expand editor via unified topbar icon switch
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="terminal-expand-editor-btn"]')?.click(); true;`,
+      `document.querySelector('[data-testid="toggle-editor-btn"]')?.click(); true;`,
       true
     );
     const sampleEditorReexpanded = await sampleWorkspaceGeometry(

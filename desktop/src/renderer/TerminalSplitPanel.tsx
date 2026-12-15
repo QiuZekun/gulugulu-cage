@@ -23,17 +23,17 @@ import type {
 } from '../shared/types';
 
 const XTERM_DARK_THEME: ITheme = {
-  background: '#080b11',
+  background: '#0a0c10',
   foreground: '#e6edf6',
-  cursor: '#818cf8',
-  cursorAccent: '#080b11',
-  selectionBackground: 'rgba(99, 102, 241, 0.34)',
-  black: '#1e2433',
+  cursor: '#3b82f6',
+  cursorAccent: '#0a0c10',
+  selectionBackground: 'rgba(59, 130, 246, 0.30)',
+  black: '#1c2230',
   red: '#f87171',
   green: '#34d399',
   yellow: '#fbbf24',
   blue: '#60a5fa',
-  magenta: '#c084fc',
+  magenta: '#a78bfa',
   cyan: '#22d3ee',
   white: '#e2e8f0',
   brightBlack: '#64748b',
@@ -41,17 +41,17 @@ const XTERM_DARK_THEME: ITheme = {
   brightGreen: '#6ee7b7',
   brightYellow: '#fde68a',
   brightBlue: '#93c5fd',
-  brightMagenta: '#d8b4fe',
+  brightMagenta: '#c4b5fd',
   brightCyan: '#67e8f9',
   brightWhite: '#f8fafc'
 };
 
 const XTERM_LIGHT_THEME: ITheme = {
-  background: '#f8fafc',
+  background: '#ffffff',
   foreground: '#0f172a',
-  cursor: '#4f46e5',
-  cursorAccent: '#f8fafc',
-  selectionBackground: 'rgba(79, 70, 229, 0.22)',
+  cursor: '#2563eb',
+  cursorAccent: '#ffffff',
+  selectionBackground: 'rgba(37, 99, 235, 0.18)',
   black: '#0f172a',
   red: '#dc2626',
   green: '#059669',
@@ -838,16 +838,25 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
 
     // Mount tab DOM slots, strictly toggle `.active` visibility FIRST, then fit + attach WebGL + refresh after layout measurement
     useEffect(() => {
+      let newlyMountedActiveSid = '';
       for (const list of Object.values(tabsByCage)) {
         for (const tab of list) {
+          const wasMounted = instancesRef.current.has(tab.sessionId);
           const isTargetActive = visible && tab.sessionId === activeSessionId;
           ensureXtermMounted(tab, isTargetActive);
+          if (!wasMounted && isTargetActive) {
+            newlyMountedActiveSid = tab.sessionId;
+          }
         }
       }
 
       for (const inst of instancesRef.current.values()) {
         const isCurrent = visible && inst.sessionId === activeSessionId;
         inst.hostEl.classList.toggle('active', isCurrent);
+      }
+
+      if (newlyMountedActiveSid) {
+        pullNativeFocusToTerminal(newlyMountedActiveSid);
       }
 
       if (!visible || !activeSessionId) {
@@ -883,6 +892,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       editorVisible,
       layoutMode,
       ensureXtermMounted,
+      pullNativeFocusToTerminal,
       releaseInactiveWebglContexts,
       syncVisibleInstanceLayoutAndPaint
     ]);
@@ -1076,41 +1086,79 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         data-testid="terminal-split-pane"
         data-active-cage-id={activeCageId}
         aria-hidden={!visible}
-        onPointerDownCapture={() => {
+        onPointerDownCapture={(e) => {
           if (visibleRef.current) {
-            void window.gulugulu.focusMainRenderer(true);
+            const targetEl = e.target as HTMLElement | null;
+            if (!targetEl?.closest('button, input, select, a')) {
+              pullNativeFocusToTerminal();
+            } else {
+              void window.gulugulu.focusMainRenderer(true);
+            }
           }
         }}
       >
-        {/* Terminal Header: Per-Cage Identity Lock + Action Buttons */}
+        {/* Unified 33px Zed-Style Terminal Bar: Multi-Tab Strip + Single Primary [✦ 启动 agy] + [+ bash] */}
         <div className="terminal-pane-header" data-testid="terminal-pane-header">
-          <div className="terminal-cage-badge" data-testid="terminal-cage-badge">
-            {activeCage ? (
-              <>
-                <span className="terminal-flag">{activeCage.profile.flag}</span>
-                <span className="terminal-cage-title">{activeCage.profile.name}</span>
-                <span className="terminal-ns-tag mono-text" title="5-Namespace + cgroup v2 + 同源代理隔离">
-                  {activeCage.profile.timezone}
+          <div className="terminal-tabstrip" data-testid="terminal-tabstrip">
+            <div className="terminal-tabs-scroll">
+              {activeCageTabs.length === 0 && !isSpawning && (
+                <span className="terminal-idle-label">终端</span>
+              )}
+              {activeCageTabs.map((tab, idx) => {
+                const isSelected = tab.sessionId === activeSessionId;
+                return (
+                  <div
+                    key={tab.sessionId}
+                    role="tab"
+                    aria-selected={isSelected}
+                    data-testid={`terminal-tab-${idx}`}
+                    data-session-id={tab.sessionId}
+                    data-cage-id={tab.cageId}
+                    className={`terminal-tab-pill ${isSelected ? 'active' : ''} ${
+                      tab.exited ? 'exited' : ''
+                    }`}
+                    onClick={() => {
+                      setActiveSessionByCage((prev) => ({
+                        ...prev,
+                        [tab.cageId]: tab.sessionId
+                      }));
+                      requestAnimationFrame(() => {
+                        pullNativeFocusToTerminal(tab.sessionId);
+                      });
+                    }}
+                    title={`${tab.title} · cwd=${tab.cwd} · pid=${tab.guestPid}`}
+                  >
+                    <span className={`terminal-tab-icon ${tab.preset === 'agy' ? 'agy' : ''}`}>
+                      {tab.preset === 'agy' ? '✦' : '❯_'}
+                    </span>
+                    <span className="terminal-tab-label">{tab.title}</span>
+                    {tab.exited && (
+                      <span className="terminal-exit-chip mono-text">rc={tab.exitCode ?? 0}</span>
+                    )}
+                    <button
+                      type="button"
+                      data-testid={`terminal-tab-close-${idx}`}
+                      className="tab-close-btn"
+                      aria-label="关闭终端标签页"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCloseTab(tab.cageId, tab.sessionId);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+              {isSpawning && (
+                <span className="terminal-spawning-chip" data-testid="terminal-spawning-indicator">
+                  ◌ 连接隔离终端…
                 </span>
-              </>
-            ) : (
-              <span className="terminal-cage-title">未选择笼子</span>
-            )}
+              )}
+            </div>
           </div>
 
           <div className="terminal-header-actions">
-            {editorVisible === false && onToggleEditor && (
-              <button
-                type="button"
-                data-testid="terminal-expand-editor-btn"
-                className="terminal-bash-btn"
-                onClick={onToggleEditor}
-                title="展开上方代码编辑器容器位"
-              >
-                📝 展开编辑器
-              </button>
-            )}
-
             <button
               type="button"
               data-testid="launch-agy-btn"
@@ -1121,7 +1169,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   void openTabForCage(activeCage.id, 'agy');
                 }
               }}
-              title="在当前笼子五重 Namespace 内一键新建并启动 Google Antigravity CLI (agy)"
+              title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity CLI (agy)"
             >
               <span>✦</span>
               <span>启动 agy</span>
@@ -1147,68 +1195,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
               data-testid="close-terminal-pane-btn"
               className="icon-ghost-btn small"
               onClick={onClosePanel}
-              title="收起终端分屏面板 (⌘J)"
-              aria-label="收起终端分屏面板"
+              title="切回网页全屏 (⌘J)"
+              aria-label="切回网页全屏"
             >
               ×
             </button>
-          </div>
-        </div>
-
-        {/* Per-Cage Isolated Multi-Tab Strip */}
-        <div className="terminal-tabstrip" data-testid="terminal-tabstrip">
-          <div className="terminal-tabs-scroll">
-            {activeCageTabs.map((tab, idx) => {
-              const isSelected = tab.sessionId === activeSessionId;
-              return (
-                <div
-                  key={tab.sessionId}
-                  role="tab"
-                  aria-selected={isSelected}
-                  data-testid={`terminal-tab-${idx}`}
-                  data-session-id={tab.sessionId}
-                  data-cage-id={tab.cageId}
-                  className={`terminal-tab-pill ${isSelected ? 'active' : ''} ${
-                    tab.exited ? 'exited' : ''
-                  }`}
-                  onClick={() => {
-                    setActiveSessionByCage((prev) => ({
-                      ...prev,
-                      [tab.cageId]: tab.sessionId
-                    }));
-                    requestAnimationFrame(() => {
-                      pullNativeFocusToTerminal(tab.sessionId);
-                    });
-                  }}
-                  title={`${tab.title} · cwd=${tab.cwd} · pid=${tab.guestPid}`}
-                >
-                  <span className={`terminal-tab-icon ${tab.preset === 'agy' ? 'agy' : ''}`}>
-                    {tab.preset === 'agy' ? '✦' : '❯_'}
-                  </span>
-                  <span className="terminal-tab-label">{tab.title}</span>
-                  {tab.exited && (
-                    <span className="terminal-exit-chip mono-text">rc={tab.exitCode ?? 0}</span>
-                  )}
-                  <button
-                    type="button"
-                    data-testid={`terminal-tab-close-${idx}`}
-                    className="tab-close-btn"
-                    aria-label="关闭终端标签页"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleCloseTab(tab.cageId, tab.sessionId);
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
-            {isSpawning && (
-              <span className="terminal-spawning-chip" data-testid="terminal-spawning-indicator">
-                ◌ 正在连接 5-NS 容器 PTY…
-              </span>
-            )}
           </div>
         </div>
 
@@ -1232,7 +1223,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         {/* Active Session Working Directory Breadcrumb */}
         {activeTabObj && (
           <div className="terminal-cwd-bar mono-text" data-testid="terminal-cwd-bar">
-            <span>📁 {activeTabObj.cwd}</span>
+            <span>{activeTabObj.cwd}</span>
             <span className="terminal-dim-info">
               {activeTabObj.cols}×{activeTabObj.rows} · PID {activeTabObj.guestPid}
             </span>

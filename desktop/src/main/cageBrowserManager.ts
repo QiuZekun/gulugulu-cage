@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  nativeTheme,
   session,
   WebContentsView,
   type Session
@@ -14,10 +15,14 @@ import {
   REGION_PRESETS
 } from '../shared/regionPresets';
 import {
+  DEFAULT_REAL_NEW_TAB_URL,
   DEFAULT_WORKBENCH_LAYOUT_STATE,
+  isThemePreference,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
+  sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type BookmarkPreset,
   type CageCheckHealthResult,
   type CageHealthSnapshot,
   type CageId,
@@ -41,8 +46,9 @@ import {
   type PreflightFailureCode,
   type PreflightResult,
   type PreflightStatus,
+  type ResolvedThemeMode,
   type TabSnapshot,
-  type ThemeMode,
+  type ThemePreference,
   type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchLayoutState,
@@ -181,8 +187,10 @@ export class CageBrowserManager {
   public readonly googleSignInSecChUaFullVersionList: string;
   private readonly preloadBaseDir: string;
   private readonly layoutStoreFilePath: string;
+  private readonly bookmarksStoreFilePath: string;
   private readonly unsubscribeOpenUrl: () => void;
   private readonly unsubscribePowerState: () => void;
+  private readonly onNativeThemeUpdated: () => void;
   public readonly healthMonitor: CageHealthMonitor;
 
   private readonly cages = new Map<CageId, ManagedCage>();
@@ -194,8 +202,10 @@ export class CageBrowserManager {
   private terminalFocused = false;
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
-  private themeMode: ThemeMode = 'dark';
+  private themePreference: ThemePreference = 'dark';
+  private themeMode: ResolvedThemeMode = 'dark';
   private layoutState: WorkbenchLayoutState;
+  private bookmarks: BookmarkPreset[];
 
   private powerCycleEpoch = 0;
   private lastResumeStartedAtMs = 0;
@@ -256,7 +266,15 @@ export class CageBrowserManager {
     this.googleSignInSecChUaFullVersionList = `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${this.chromeVersion}"`;
     this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
     this.layoutStoreFilePath = path.join(app.getPath('userData'), 'workbench-layout.json');
+    this.bookmarksStoreFilePath = path.join(app.getPath('userData'), 'bookmarks.json');
     this.layoutState = this.loadPersistedLayoutState();
+    this.bookmarks = this.loadPersistedBookmarks();
+    this.onNativeThemeUpdated = () => {
+      if (this.themePreference === 'system') {
+        this.applyResolvedThemeColors();
+      }
+    };
+    nativeTheme.on('updated', this.onNativeThemeUpdated);
     this.unsubscribeOpenUrl = this.engineClient.onCageOpenUrl((evt) => {
       void this.handleGuestOpenUrl(evt);
     });
@@ -403,6 +421,56 @@ export class CageBrowserManager {
     return { ...this.layoutState };
   }
 
+  private loadPersistedBookmarks(): BookmarkPreset[] {
+    try {
+      if (!fs.existsSync(this.bookmarksStoreFilePath)) {
+        return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+      }
+      const raw = fs.readFileSync(this.bookmarksStoreFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) {
+        return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+      }
+      return sanitizeBookmarksList(parsed);
+    } catch {
+      return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+    }
+  }
+
+  private persistBookmarksToDisk(list: BookmarkPreset[]): void {
+    try {
+      const dir = path.dirname(this.bookmarksStoreFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmpPath = `${this.bookmarksStoreFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(list, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      fs.renameSync(tmpPath, this.bookmarksStoreFilePath);
+    } catch {
+      // Ignore transient disk write errors during teardown
+    }
+  }
+
+  public getBookmarks(): BookmarkPreset[] {
+    return this.bookmarks.map((b) => ({ ...b }));
+  }
+
+  public saveBookmarks(rawBookmarks: BookmarkPreset[]): WorkbenchStateSnapshot {
+    const cleaned = sanitizeBookmarksList(rawBookmarks);
+    this.bookmarks = cleaned;
+    this.persistBookmarksToDisk(cleaned);
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public resetBookmarks(): WorkbenchStateSnapshot {
+    this.bookmarks = PRESET_BOOKMARKS.map((b) => ({ ...b }));
+    this.persistBookmarksToDisk(this.bookmarks);
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   private resolveTabBackgroundThrottling(): boolean {
     if (this.layoutState.layoutMode === 'code') {
       return Boolean(this.layoutState.suspendWebInCodeMode);
@@ -440,7 +508,9 @@ export class CageBrowserManager {
       next.fileTreeWidth !== prev.fileTreeWidth ||
       next.fileTreeVisible !== prev.fileTreeVisible ||
       next.editorSplitRatio !== prev.editorSplitRatio ||
-      next.editorVisible !== prev.editorVisible;
+      next.editorVisible !== prev.editorVisible ||
+      next.splitBrowserPosition !== prev.splitBrowserPosition ||
+      next.codeStackOrder !== prev.codeStackOrder;
 
     this.layoutState = next;
     if (anyChanged || !fs.existsSync(this.layoutStoreFilePath)) {
@@ -563,6 +633,17 @@ export class CageBrowserManager {
       return this.resolveRealStartUrl(cage.profile);
     }
     return DEFAULT_NURTURE_START_URL;
+  }
+
+  public getNewTabDefaultUrl(cageId?: CageId): string {
+    const cage = cageId ? this.cages.get(cageId) : this.cages.get(this.activeCageId);
+    if (this.isCageUsingMockProxy(cage)) {
+      if (cage?.profile.startUrl?.toLowerCase().includes('whoami.cage.test')) {
+        return cage.profile.startUrl;
+      }
+      return MOCK_INSPECT_URL;
+    }
+    return DEFAULT_REAL_NEW_TAB_URL;
   }
 
   private resolveInitialActivationUrl(cage: ManagedCage, explicitUrl?: string): string {
@@ -1301,7 +1382,7 @@ export class CageBrowserManager {
       );
     }
 
-    const targetUrl = this.normalizeInputUrl(rawUrl ?? this.getDefaultHomeUrl(cage.id));
+    const targetUrl = this.normalizeInputUrl(rawUrl ?? this.getNewTabDefaultUrl(cage.id));
     const tabId = `${cage.id}-tab-${this.nextTabSeq++}`;
 
     const initialBackgroundThrottling = this.resolveTabBackgroundThrottling();
@@ -1317,7 +1398,7 @@ export class CageBrowserManager {
       }
     });
 
-    view.setBackgroundColor(this.themeMode === 'light' ? '#f6f7f9' : '#090b10');
+    view.setBackgroundColor(this.themeMode === 'light' ? '#f7f8fa' : '#0a0c10');
     const wc = view.webContents;
     wc.setBackgroundThrottling(initialBackgroundThrottling);
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
@@ -2080,7 +2161,7 @@ export class CageBrowserManager {
     }
 
     if (cage.tabs.length === 1) {
-      const replacement = await this.createTab(cageId, this.getDefaultHomeUrl(cageId), true);
+      const replacement = await this.createTab(cageId, this.getNewTabDefaultUrl(cageId), true);
       const [removed] = cage.tabs.splice(idx, 1);
       cage.activeTabId = replacement.id;
       this.destroyTabView(removed);
@@ -2884,9 +2965,15 @@ export class CageBrowserManager {
     this.emitState();
   }
 
-  public setThemeBackground(theme: ThemeMode): void {
-    this.themeMode = theme;
-    const bgHex = theme === 'light' ? '#f6f7f9' : '#090b10';
+  private applyResolvedThemeColors(): void {
+    const resolved: ResolvedThemeMode =
+      this.themePreference === 'system'
+        ? nativeTheme.shouldUseDarkColors
+          ? 'dark'
+          : 'light'
+        : this.themePreference;
+    this.themeMode = resolved;
+    const bgHex = resolved === 'light' ? '#f7f8fa' : '#0a0c10';
     if (!this.mainWindow.isDestroyed()) {
       this.mainWindow.setBackgroundColor(bgHex);
     }
@@ -2897,6 +2984,15 @@ export class CageBrowserManager {
         }
       }
     }
+  }
+
+  public setThemeBackground(pref: ThemePreference): void {
+    const validPref: ThemePreference = isThemePreference(pref) ? pref : 'dark';
+    this.themePreference = validPref;
+    if (nativeTheme.themeSource !== validPref) {
+      nativeTheme.themeSource = validPref;
+    }
+    this.applyResolvedThemeColors();
   }
 
   public recordEngineBootStatus(status: {
@@ -2983,6 +3079,7 @@ export class CageBrowserManager {
     }
     this.modalOverlayOpen = open;
     this.mountActiveTabView();
+    this.emitState();
   }
 
   public setOnboardingOverlayOpen(open: boolean): void {
@@ -3037,7 +3134,11 @@ export class CageBrowserManager {
     const contentBounds = this.mainWindow.getContentBounds();
     const x = Math.min(contentBounds.width, Math.max(0, this.viewportBounds.x));
     const y = Math.min(contentBounds.height, Math.max(0, this.viewportBounds.y));
-    const width = Math.max(0, contentBounds.width - x - this.viewportRightInset);
+    const width =
+      this.layoutState.layoutMode === 'split' &&
+      this.layoutState.splitBrowserPosition === 'left'
+        ? Math.min(this.viewportBounds.width, Math.max(0, contentBounds.width - x))
+        : Math.max(0, contentBounds.width - x - this.viewportRightInset);
     const height = Math.max(0, contentBounds.height - y - this.viewportBottomInset);
     this.viewportBounds = { x, y, width, height };
     if (this.mountedView) {
@@ -3256,6 +3357,7 @@ export class CageBrowserManager {
 
     return {
       liveMode: this.liveMode,
+      verifyMode: this.verifyMode,
       daemonPid: this.engineClient.daemonPid,
       socketPath: this.engineClient.socketPath,
       ptySocketPath: this.engineClient.ptySocketPath,
@@ -3264,7 +3366,7 @@ export class CageBrowserManager {
       lastSwitchLatencyMs: this.lastSwitchLatencyMs,
       chromeVersion: this.chromeVersion,
       spoofedUserAgent: this.spoofedUserAgent,
-      bookmarks: PRESET_BOOKMARKS,
+      bookmarks: this.bookmarks.map((b) => ({ ...b })),
       regionPresets: [...REGION_PRESETS],
       findInPage: { ...this.findInPageState },
       layout: { ...this.layoutState },
@@ -3340,6 +3442,7 @@ export class CageBrowserManager {
 
   public dispose(): void {
     this.powerCycleEpoch += 1;
+    nativeTheme.removeListener('updated', this.onNativeThemeUpdated);
     this.healthMonitor.dispose();
     this.unsubscribeOpenUrl();
     this.unsubscribePowerState();

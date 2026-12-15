@@ -1,11 +1,23 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  powerMonitor
+} from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_WORKBENCH_LAYOUT_STATE,
+  isThemePreference,
   PRESET_BOOKMARKS,
+  sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type BookmarkPreset,
   type CageContextAction,
   type CageId,
   type CageReconnectInput,
@@ -18,7 +30,7 @@ import {
   type OnboardingOfflineImportInput,
   type OnboardingPickedOfflineSource,
   type OnboardingStartDownloadInput,
-  type ThemeMode,
+  type ThemePreference,
   type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchLayoutState,
@@ -62,6 +74,7 @@ import { runStep32Verification } from './verifyStep32';
 import { runStep33Verification } from './verifyStep33';
 import { runStep41Verification } from './verifyStep41';
 import { runStep42Verification } from './verifyStep42';
+import { runStep43Verification } from './verifyStep43';
 
 interface CliOptions {
   liveMode: boolean;
@@ -77,6 +90,8 @@ interface CliOptions {
   verifyStep33: boolean;
   verifyStep41: boolean;
   verifyStep42: boolean;
+  verifyStep43: boolean;
+  screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
@@ -107,6 +122,8 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep33 = false;
   let verifyStep41 = false;
   let verifyStep42 = false;
+  let verifyStep43 = false;
+  let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
@@ -147,6 +164,12 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep41 = true;
     } else if (arg === '--verify-step-4.2' || arg === '--verify-step-4.2-electron') {
       verifyStep42 = true;
+    } else if (arg === '--verify-step-4.3' || arg === '--verify-step-4.3-electron') {
+      verifyStep43 = true;
+    } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
+      screenshotDir = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--screenshot-dir=')) {
+      screenshotDir = path.resolve(arg.slice('--screenshot-dir='.length));
     } else if (arg === '--health-interval-ms' && i + 1 < argv.length) {
       const parsed = Number(argv[++i]);
       if (Number.isFinite(parsed) && parsed > 0) {
@@ -225,7 +248,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep32 ||
     verifyStep33 ||
     verifyStep41 ||
-    verifyStep42;
+    verifyStep42 ||
+    verifyStep43;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -270,6 +294,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep33,
     verifyStep41,
     verifyStep42,
+    verifyStep43,
+    screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
     verifyExpectedLayout,
@@ -301,7 +327,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep32 ||
   cliOptions.verifyStep33 ||
   cliOptions.verifyStep41 ||
-  cliOptions.verifyStep42;
+  cliOptions.verifyStep42 ||
+  cliOptions.verifyStep43;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -376,9 +403,44 @@ let browserManager: CageBrowserManager | null = null;
 let onboardingService: EngineOnboardingService | null = null;
 let engineRuntimeBootPromise: Promise<void> | null = null;
 let pendingViewportBounds: ViewportBounds | null = null;
-let pendingThemeMode: ThemeMode = 'dark';
+let pendingThemeMode: ThemePreference = 'dark';
 let pendingLayoutState: WorkbenchLayoutState = { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
+let pendingBookmarks: BookmarkPreset[] | null = null;
 let shuttingDown = false;
+
+function readFallbackBookmarksFromUserData(): BookmarkPreset[] {
+  if (pendingBookmarks) {
+    return pendingBookmarks.map((b) => ({ ...b }));
+  }
+  try {
+    const file = path.join(app.getPath('userData'), 'bookmarks.json');
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) {
+        return sanitizeBookmarksList(parsed);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+}
+
+function writeFallbackBookmarksToUserData(list: BookmarkPreset[]): BookmarkPreset[] {
+  const cleaned = sanitizeBookmarksList(list);
+  pendingBookmarks = cleaned;
+  try {
+    const file = path.join(app.getPath('userData'), 'bookmarks.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify(cleaned, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600
+    });
+  } catch {
+    // Ignore
+  }
+  return cleaned;
+}
 
 function resolveEngineHostBinaryPath(repoRoot: string): string {
   if (cliOptions.explicitEngineHostBin && fs.existsSync(cliOptions.explicitEngineHostBin)) {
@@ -423,7 +485,7 @@ function buildPreEngineWorkbenchSnapshot(): WorkbenchStateSnapshot {
     lastSwitchLatencyMs: null,
     chromeVersion,
     spoofedUserAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`,
-    bookmarks: PRESET_BOOKMARKS,
+    bookmarks: readFallbackBookmarksFromUserData(),
     regionPresets: [...REGION_PRESETS],
     findInPage: {
       visible: false,
@@ -903,6 +965,9 @@ async function ensureEngineRuntimeStarted(
     ) {
       manager.updateLayoutState(pendingLayoutState);
     }
+    if (pendingBookmarks) {
+      manager.saveBookmarks(pendingBookmarks);
+    }
 
     // Pre-register any persisted per-cage VirtioFS workspace mounts before or after VM boot
     await manager.syncAllPersistedWorkspacesWithEngine().catch((err) => {
@@ -934,7 +999,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep32 ||
             cliOptions.verifyStep33 ||
             cliOptions.verifyStep41 ||
-            cliOptions.verifyStep42
+            cliOptions.verifyStep42 ||
+            cliOptions.verifyStep43
           ) {
             throw err;
           }
@@ -1125,14 +1191,48 @@ function registerIpcHandlers(): void {
     return manager.sampleMemoryFootprint();
   });
 
-  ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemeMode) => {
-    const normalized: ThemeMode = theme === 'light' ? 'light' : 'dark';
+  ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemePreference) => {
+    const normalized: ThemePreference = isThemePreference(theme) ? theme : 'dark';
     pendingThemeMode = normalized;
+    if (nativeTheme.themeSource !== normalized) {
+      nativeTheme.themeSource = normalized;
+    }
     if (browserManager) {
       browserManager.setThemeBackground(normalized);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setBackgroundColor(normalized === 'light' ? '#f6f7f9' : '#090b10');
+      const useLight =
+        normalized === 'light' ||
+        (normalized === 'system' && !nativeTheme.shouldUseDarkColors);
+      mainWindow.setBackgroundColor(useLight ? '#f7f8fa' : '#0a0c10');
     }
+  });
+
+  ipcMain.handle(
+    'workbench:save-bookmarks',
+    (_event, payload: { bookmarks?: BookmarkPreset[] }): WorkbenchStateSnapshot => {
+      const incoming = Array.isArray(payload?.bookmarks) ? payload.bookmarks : [];
+      if (browserManager) {
+        return browserManager.saveBookmarks(incoming);
+      }
+      writeFallbackBookmarksToUserData(incoming);
+      const snap = buildPreEngineWorkbenchSnapshot();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('workbench:state-changed', snap);
+      }
+      return snap;
+    }
+  );
+
+  ipcMain.handle('workbench:reset-bookmarks', (): WorkbenchStateSnapshot => {
+    if (browserManager) {
+      return browserManager.resetBookmarks();
+    }
+    writeFallbackBookmarksToUserData(PRESET_BOOKMARKS);
+    const snap = buildPreEngineWorkbenchSnapshot();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('workbench:state-changed', snap);
+    }
+    return snap;
   });
 
   ipcMain.handle(
@@ -1926,10 +2026,10 @@ async function bootstrap(): Promise<void> {
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 900,
-    minWidth: 960,
-    minHeight: 640,
+    minWidth: 1080,
+    minHeight: 680,
     show: !isVerifyMode,
-    backgroundColor: '#090b10',
+    backgroundColor: '#0a0c10',
     title: 'Gulugulu Cage',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 15 },
@@ -2273,7 +2373,41 @@ async function bootstrap(): Promise<void> {
   }
 
   if (cliOptions.verifyStep41) {
+    if (cliOptions.verifyStep43) {
     if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      onboardingService,
+      repoRoot: cliOptions.repoRoot,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3] PASS (mode=${report.mode}, screenshots=${report.screenshots.length}, topbarMaxH=${Math.max(...report.topbarSamples.map((s) => s.topbarHeightPx))}px, fileTreeTest180Truncated=${report.fileTreeAudit.atMin180Px.isTruncated}, sixDimItems=${report.preflightVisualizerAudit.itemCount}, maxOnlineSwitch=${report.preflightVisualizerAudit.onlineSwitchMaxMs.toFixed(2)}ms, transitionAll=${report.cssHygiene.transitionAllCount})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-4.3] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (!engineResolution.onboardingRequired && browserManager) {
       await browserManager.initializeAllCages();
     }
     await mainWindow.webContents.executeJavaScript(
@@ -2329,6 +2463,40 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-4.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep43) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      onboardingService,
+      repoRoot: cliOptions.repoRoot,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3] PASS (mode=${report.mode}, screenshots=${report.screenshots.length}, topbarMaxH=${Math.max(...report.topbarSamples.map((s) => s.topbarHeightPx))}px, fileTreeTest180Truncated=${report.fileTreeAudit.atMin180Px.isTruncated}, sixDimItems=${report.preflightVisualizerAudit.itemCount}, maxOnlineSwitch=${report.preflightVisualizerAudit.onlineSwitchMaxMs.toFixed(2)}ms, transitionAll=${report.cssHygiene.transitionAllCount})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-4.3] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
