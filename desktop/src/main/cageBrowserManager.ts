@@ -510,7 +510,10 @@ export class CageBrowserManager {
       next.editorSplitRatio !== prev.editorSplitRatio ||
       next.editorVisible !== prev.editorVisible ||
       next.splitBrowserPosition !== prev.splitBrowserPosition ||
-      next.codeStackOrder !== prev.codeStackOrder;
+      next.codeStackOrder !== prev.codeStackOrder ||
+      next.codeModeOrientation !== prev.codeModeOrientation ||
+      next.codeModeOrder !== prev.codeModeOrder ||
+      next.codeModeHorizontalRatio !== prev.codeModeHorizontalRatio;
 
     this.layoutState = next;
     if (anyChanged || !fs.existsSync(this.layoutStoreFilePath)) {

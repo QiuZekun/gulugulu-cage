@@ -173,6 +173,7 @@ if not rep.get("ok"):
 
 css = rep["cssHygiene"]
 ft = rep["fileTreeAudit"]
+cml = rep["codeModeLayoutAudit"]
 pfv = rep["preflightVisualizerAudit"]
 pop = rep["popoverZeroOcclusionAudit"]
 dg = rep["dogfoodingPolishAudit"]
@@ -182,7 +183,7 @@ tb_samples = rep["topbarSamples"]
 
 assert css["transitionAllCount"] == 0
 assert css["hasPrefersReducedMotion"] is True
-assert len(shots) >= 20
+assert len(shots) >= 22
 assert all(
     s["topbarHeightPx"] <= 56
     and s["noHorizontalOverflow"] is True
@@ -202,11 +203,21 @@ assert dg["customBookmarksCrudAndPersistVerified"] is True
 assert dg["cageCardZeroHoverShiftVerified"] is True and dg["cageCardQuickActionCount"] == 2
 assert dg["globalSettingsPurifiedVerified"] is True
 assert dg["footerButtonsBaselineAlignedVerified"] is True and dg["fullWidthStatusbarAndReadonlyEngineVerified"] is True
+assert cml["webModeHidesLayoutPrefs"] is True
+assert cml["splitModeShowsSplitLayoutPrefsOnly"] is True
+assert cml["codeModeShowsCodeLayoutPrefsOnly"] is True
+assert cml["dynamicOrderLabelsVerified"] is True
+assert cml["horizontalEditorFirstVerified"] is True and cml["horizontalTerminalFirstVerified"] is True
+assert cml["horizontalDragEditorFirstUpdatedRatio"] is True and cml["horizontalDragTerminalFirstUpdatedRatio"] is True
+assert cml["persistedToDiskAndReloadRestored"] is True
 assert ft["atDefault200Px"]["renderedText"] == "Test" and ft["atDefault200Px"]["isTruncated"] is False
 assert ft["atMin180Px"]["renderedText"] == "Test" and ft["atMin180Px"]["isTruncated"] is False
 assert ft["atDefault200Px"]["hasGreenRwBadge"] is False and ft["atDefault200Px"]["rootActionsRestOpacity"] == "0"
 assert pfv["sixItemsRenderedOnCeremony"] is True and pfv["itemCount"] == 6
 assert pfv["webViewUnmountedDuringHold"] is True and pfv["webViewMountedAfterSkipOrFinish"] is True
+assert pfv["zeroFlashGreenOnRerunVerified"] is True and pfv["initialCheckingSampleCount"] >= 4
+assert pfv["passedHoldStayedApprox2000Ms"] is True and pfv["passedHoldDurationMs"] >= 1650
+assert pfv["skipButtonImmediateEnterVerified"] is True and pfv["skipButtonImmediateEnterMs"] < 450
 assert pfv["circuitBreakerHaltedRedOnMismatch"] is True
 assert pfv["onlineSwitchMaxMs"] < 50.0 and pfv["visualizerTriggeredDuringOnlineSwitch"] is False
 assert pop["shieldPopoverUnmountedWebView"] is True and pop["shieldPopoverRestoredWebView"] is True
@@ -227,12 +238,18 @@ print(
     f"footerDelta={dg['footerButtonsTopDeltaPx']}px | fullWidthStatusbar={dg['fullWidthStatusbarAndReadonlyEngineVerified']}"
 )
 print(
+    f"  Context & Code-Horiz     : webHide={cml['webModeHidesLayoutPrefs']} | splitOnly={cml['splitModeShowsSplitLayoutPrefsOnly']} | "
+    f"codeOnly={cml['codeModeShowsCodeLayoutPrefsOnly']} | horizEdLeft/TmLeft={cml['horizontalEditorFirstVerified']}/{cml['horizontalTerminalFirstVerified']} | "
+    f"dragPersist={cml['persistedToDiskAndReloadRestored']}(ratio={cml['persistedRatioAfterDrag']})"
+)
+print(
     f"  FileTree 'Test' Audit    : 208px(w={ft['atDefault200Px']['clientWidth']}px,sw={ft['atDefault200Px']['scrollWidth']}px,trunc=False) | "
     f"180px(w={ft['atMin180Px']['clientWidth']}px,sw={ft['atMin180Px']['scrollWidth']}px,trunc=False) | greenRW=False | hoverOpacity=0"
 )
 print(
-    f"  6D Security Visualizer   : items={pfv['itemCount']}/6 | heading='{pfv['passedHoldHeadingText']}' | "
-    f"circuitBreaker={pfv['circuitBreakerCode']} | 10xOnlineSwitchMax={pfv['onlineSwitchMaxMs']:.2f}ms<50ms (0 interrupt)"
+    f"  6D Security Visualizer   : items={pfv['itemCount']}/6 | 0FlashGreen={pfv['zeroFlashGreenOnRerunVerified']}(checkingSamples={pfv['initialCheckingSampleCount']}) | "
+    f"hold={pfv['passedHoldDurationMs']}ms({pfv['countdownLabelsObserved']}) | skipNow={pfv['skipButtonImmediateEnterMs']}ms | "
+    f"10xOnlineSwitchMax={pfv['onlineSwitchMaxMs']:.2f}ms<50ms"
 )
 print(
     f"  Popover & CSS Matrix     : shieldYield={pop['shieldPopoverUnmountedWebView']} | settingsPure={dg['globalSettingsPurifiedVerified']} | "

@@ -17,6 +17,7 @@ import {
   MAX_WORKSPACE_READ_FILE_BYTES,
   type CageId,
   type CageStateSnapshot,
+  type CodeModeOrientation,
   type ThemeMode,
   type WorkspaceFsChangedEvent,
   type WorkspaceFsEntryKind,
@@ -358,6 +359,9 @@ export interface MonacoEditorPanelProps {
   visible: boolean;
   codeWorkspaceVisible: boolean;
   heightPx: number;
+  widthPx?: number;
+  orientation?: CodeModeOrientation;
+  paneOrder?: 'editor-first' | 'terminal-first';
   fileTreeVisible: boolean;
   theme: ThemeMode;
   activeCage: CageStateSnapshot | null;
@@ -407,6 +411,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       visible,
       codeWorkspaceVisible,
       heightPx,
+      widthPx,
+      orientation = 'vertical',
+      paneOrder = 'editor-first',
       fileTreeVisible,
       theme,
       activeCage,
@@ -1414,20 +1421,41 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       codeWorkspaceVisible
     ]);
 
-    // Re-layout when editor slot visibility or height changes
+    // Re-layout when editor slot visibility, orientation, order, width, or height changes
     useEffect(() => {
       if (!visible || !codeWorkspaceVisible) {
         return;
       }
-      const raf = requestAnimationFrame(() => {
+      const layoutNow = () => {
         const ed = editorRef.current;
         const container = monacoContainerRef.current;
         if (ed && container && container.clientWidth > 10 && container.clientHeight > 10) {
           ed.layout({ width: container.clientWidth, height: container.clientHeight });
         }
+      };
+      layoutNow();
+      let raf2: number | null = null;
+      const raf1 = requestAnimationFrame(() => {
+        layoutNow();
+        raf2 = requestAnimationFrame(() => {
+          layoutNow();
+        });
       });
-      return () => cancelAnimationFrame(raf);
-    }, [visible, codeWorkspaceVisible, heightPx, fileTreeVisible]);
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2 !== null) {
+          cancelAnimationFrame(raf2);
+        }
+      };
+    }, [
+      visible,
+      codeWorkspaceVisible,
+      heightPx,
+      widthPx,
+      orientation,
+      paneOrder,
+      fileTreeVisible
+    ]);
 
     // Synchronize active editor tab selection back to WorkspaceFileTreePanel highlight
     useEffect(() => {
@@ -1952,10 +1980,17 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         className="editor-slot-pane monaco-editor-pane"
         style={
           visible
-            ? {
-                height: `${heightPx}px`,
-                flex: `0 0 ${heightPx}px`
-              }
+            ? orientation === 'horizontal' && typeof widthPx === 'number' && widthPx > 0
+              ? {
+                  width: `${widthPx}px`,
+                  height: '100%',
+                  flex: `0 0 ${widthPx}px`
+                }
+              : {
+                  width: '100%',
+                  height: `${heightPx}px`,
+                  flex: `0 0 ${heightPx}px`
+                }
             : { display: 'none' }
         }
         data-testid="editor-slot-pane"

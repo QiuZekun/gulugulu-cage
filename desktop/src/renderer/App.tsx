@@ -10,9 +10,11 @@ import {
 import {
   DEFAULT_WORKBENCH_LAYOUT_STATE,
   MAX_BROWSER_SPLIT_RATIO,
+  MAX_CODE_MODE_HORIZONTAL_RATIO,
   MAX_EDITOR_SPLIT_RATIO,
   MAX_FILE_TREE_WIDTH_PX,
   MIN_BROWSER_SPLIT_RATIO,
+  MIN_CODE_MODE_HORIZONTAL_RATIO,
   MIN_EDITOR_SPLIT_RATIO,
   MIN_FILE_TREE_WIDTH_PX,
   MOCK_INSPECT_URL,
@@ -93,7 +95,22 @@ const FILE_TREE_SPLITTER_PX = 4;
 const CODE_BROWSER_SPLITTER_PX = 5;
 const EDITOR_SPLITTER_PX = 5;
 
-type ActiveSplitterDragKind = 'filetree' | 'browser' | 'editor' | null;
+const CEREMONY_MIN_CHECKING_DWELL_MS = 220;
+const CEREMONY_REVEAL_STEP_MS = 90;
+const CEREMONY_PASSED_HOLD_MS = 2000;
+const CEREMONY_PASSED_HOLD_REDUCED_MOTION_MS = 1200;
+
+interface VisualizerCeremonyState {
+  cageId: CageId;
+  phase: 'checking' | 'revealing' | 'passed-hold';
+  revealedCount: number;
+  awaitingFreshBackendCheck: boolean;
+  revealScheduled: boolean;
+  startedAtMs: number;
+  holdRemainingSec: number | null;
+}
+
+type ActiveSplitterDragKind = 'filetree' | 'browser' | 'editor-row' | 'editor-col' | null;
 
 interface ProfileFormState {
   mode: 'create' | 'edit';
@@ -411,11 +428,8 @@ export function App(): React.JSX.Element {
   const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState<boolean>(false);
   const [settingsPopoverOpen, setSettingsPopoverOpen] = useState<boolean>(false);
-  const [visualizerCeremony, setVisualizerCeremony] = useState<{
-    cageId: CageId;
-    phase: 'checking' | 'revealing' | 'passed-hold';
-    revealedCount: number;
-  } | null>(null);
+  const [visualizerCeremony, setVisualizerCeremony] =
+    useState<VisualizerCeremonyState | null>(null);
   const [onboardingProgress, setOnboardingProgress] =
     useState<OnboardingProgressPayload | null>(null);
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
@@ -423,6 +437,7 @@ export function App(): React.JSX.Element {
   const [reloadOnReconnect, setReloadOnReconnect] = useState<boolean>(false);
 
   const onlineVisitedCagesRef = useRef<Set<CageId>>(new Set());
+  const awaitingFreshPreflightCagesRef = useRef<Set<CageId>>(new Set());
   const ceremonySeededRef = useRef<boolean>(false);
   const ceremonyTimersRef = useRef<number[]>([]);
 
@@ -514,9 +529,15 @@ export function App(): React.JSX.Element {
     []
   );
 
-  // Compute clamped pixel geometry for all 3 columns & vertical editor/terminal panes
+  // Compute clamped pixel geometry for all 3 columns & vertical/horizontal editor/terminal panes
   const isCodeWorkspaceVisible = layout.layoutMode !== 'web';
   const isBrowserColumnVisible = layout.layoutMode !== 'code';
+  const isCodeHorizontal =
+    layout.layoutMode === 'code' && layout.codeModeOrientation === 'horizontal';
+  const isTerminalFirst =
+    layout.layoutMode === 'code'
+      ? layout.codeModeOrder === 'terminal-first'
+      : layout.codeStackOrder === 'terminal-top';
 
   const effectiveFileTreeWidth = useMemo(() => {
     if (!layout.fileTreeVisible) {
@@ -602,12 +623,41 @@ export function App(): React.JSX.Element {
       splitStageWidth
     ]);
 
-  const { effectiveEditorHeight, effectiveTerminalHeight } = useMemo(() => {
+  const {
+    effectiveEditorWidth,
+    effectiveEditorHeight,
+    effectiveTerminalWidth,
+    effectiveTerminalHeight
+  } = useMemo(() => {
     const totalH = codeCenterHeight > 60 ? codeCenterHeight : splitStageHeight;
+    const totalW = effectiveMiddleColumnWidth;
     if (!layout.editorVisible) {
       return {
+        effectiveEditorWidth: 0,
         effectiveEditorHeight: 0,
+        effectiveTerminalWidth: totalW,
         effectiveTerminalHeight: Math.max(MIN_TERMINAL_PANE_HEIGHT, totalH)
+      };
+    }
+    if (isCodeHorizontal) {
+      const availW = Math.max(200, totalW - EDITOR_SPLITTER_PX);
+      const minPaneW = Math.min(160, Math.floor(availW * 0.22));
+      const minEditorW = Math.max(
+        minPaneW,
+        Math.min(Math.round(totalW * MIN_CODE_MODE_HORIZONTAL_RATIO), availW - minPaneW)
+      );
+      const maxEditorW = Math.max(
+        minEditorW,
+        Math.min(Math.round(totalW * MAX_CODE_MODE_HORIZONTAL_RATIO), availW - minPaneW)
+      );
+      const desiredEditorW = Math.round(totalW * layout.codeModeHorizontalRatio);
+      const editorW = Math.min(maxEditorW, Math.max(minEditorW, desiredEditorW));
+      const termW = Math.max(minPaneW, availW - editorW);
+      return {
+        effectiveEditorWidth: editorW,
+        effectiveEditorHeight: totalH,
+        effectiveTerminalWidth: termW,
+        effectiveTerminalHeight: totalH
       };
     }
     const maxEditorH = Math.max(
@@ -621,10 +671,20 @@ export function App(): React.JSX.Element {
       totalH - EDITOR_SPLITTER_PX - editorH
     );
     return {
+      effectiveEditorWidth: totalW,
       effectiveEditorHeight: editorH,
+      effectiveTerminalWidth: totalW,
       effectiveTerminalHeight: termH
     };
-  }, [layout.editorVisible, layout.editorSplitRatio, codeCenterHeight, splitStageHeight]);
+  }, [
+    isCodeHorizontal,
+    layout.editorVisible,
+    layout.editorSplitRatio,
+    layout.codeModeHorizontalRatio,
+    effectiveMiddleColumnWidth,
+    codeCenterHeight,
+    splitStageHeight
+  ]);
 
   // 1-second ticker for real-time target country IANA clock in bottom status bar
   useEffect(() => {
@@ -828,33 +888,134 @@ export function App(): React.JSX.Element {
   }, []);
 
   const startVisualizerCeremony = useCallback(
-    (cageId: CageId) => {
+    (cageId: CageId, options?: { awaitingFreshBackendCheck?: boolean }) => {
       if (!cageId || !shouldPlayVisualizerCeremony()) {
         return;
+      }
+      const awaiting = Boolean(options?.awaitingFreshBackendCheck);
+      if (awaiting) {
+        awaitingFreshPreflightCagesRef.current.add(cageId);
+      } else {
+        awaitingFreshPreflightCagesRef.current.delete(cageId);
       }
       clearCeremonyTimers();
       onlineVisitedCagesRef.current.delete(cageId);
       setVisualizerCeremony({
         cageId,
         phase: 'checking',
-        revealedCount: 0
+        revealedCount: 0,
+        awaitingFreshBackendCheck: awaiting,
+        revealScheduled: false,
+        startedAtMs: performance.now(),
+        holdRemainingSec: null
       });
-      const t1 = window.setTimeout(() => {
-        setVisualizerCeremony((prev) =>
-          prev && prev.cageId === cageId && prev.phase === 'checking'
-            ? { ...prev, revealedCount: Math.max(prev.revealedCount, 1) }
-            : prev
-        );
-      }, 85);
-      ceremonyTimersRef.current.push(t1);
     },
     [clearCeremonyTimers, shouldPlayVisualizerCeremony]
+  );
+
+  const releaseAwaitingBackendCheck = useCallback((cageId: CageId) => {
+    awaitingFreshPreflightCagesRef.current.delete(cageId);
+    setVisualizerCeremony((prev) =>
+      prev && prev.cageId === cageId && prev.awaitingFreshBackendCheck
+        ? { ...prev, awaitingFreshBackendCheck: false }
+        : prev
+    );
+  }, []);
+
+  const runSequentialRevealAndHold = useCallback(
+    (cid: CageId) => {
+      clearCeremonyTimers();
+      awaitingFreshPreflightCagesRef.current.delete(cid);
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (reducedMotion) {
+        const holdMs = CEREMONY_PASSED_HOLD_REDUCED_MOTION_MS;
+        setVisualizerCeremony({
+          cageId: cid,
+          phase: 'passed-hold',
+          revealedCount: 6,
+          awaitingFreshBackendCheck: false,
+          revealScheduled: true,
+          startedAtMs: performance.now(),
+          holdRemainingSec: Math.max(1, Math.ceil(holdMs / 1000))
+        });
+        if (holdMs > 1000) {
+          const tickTimer = window.setTimeout(() => {
+            setVisualizerCeremony((prev) =>
+              prev && prev.cageId === cid && prev.phase === 'passed-hold'
+                ? { ...prev, holdRemainingSec: 1 }
+                : prev
+            );
+          }, holdMs - 1000);
+          ceremonyTimersRef.current.push(tickTimer);
+        }
+        const holdTimer = window.setTimeout(() => {
+          onlineVisitedCagesRef.current.add(cid);
+          setVisualizerCeremony((prev) => (prev?.cageId === cid ? null : prev));
+        }, holdMs);
+        ceremonyTimersRef.current.push(holdTimer);
+        return;
+      }
+
+      const stepMs = CEREMONY_REVEAL_STEP_MS;
+      const holdMs = CEREMONY_PASSED_HOLD_MS;
+      const nowPerf = performance.now();
+
+      setVisualizerCeremony({
+        cageId: cid,
+        phase: 'revealing',
+        revealedCount: 1,
+        awaitingFreshBackendCheck: false,
+        revealScheduled: true,
+        startedAtMs: nowPerf,
+        holdRemainingSec: null
+      });
+
+      for (let step = 2; step <= 6; step++) {
+        const timer = window.setTimeout(() => {
+          setVisualizerCeremony((prev) =>
+            prev && prev.cageId === cid
+              ? {
+                  ...prev,
+                  phase: step === 6 ? 'passed-hold' : 'revealing',
+                  revealedCount: step,
+                  awaitingFreshBackendCheck: false,
+                  revealScheduled: true,
+                  holdRemainingSec: step === 6 ? 2 : null
+                }
+              : prev
+          );
+        }, (step - 1) * stepMs);
+        ceremonyTimersRef.current.push(timer);
+      }
+
+      const holdStartDelayMs = 5 * stepMs;
+      const countdownOneSecTimer = window.setTimeout(() => {
+        setVisualizerCeremony((prev) =>
+          prev && prev.cageId === cid && prev.phase === 'passed-hold'
+            ? { ...prev, holdRemainingSec: 1 }
+            : prev
+        );
+      }, holdStartDelayMs + 1000);
+      ceremonyTimersRef.current.push(countdownOneSecTimer);
+
+      const finishTimer = window.setTimeout(() => {
+        onlineVisitedCagesRef.current.add(cid);
+        setVisualizerCeremony((prev) => (prev?.cageId === cid ? null : prev));
+      }, holdStartDelayMs + holdMs);
+      ceremonyTimersRef.current.push(finishTimer);
+    },
+    [clearCeremonyTimers]
   );
 
   const skipVisualizerHold = useCallback(() => {
     clearCeremonyTimers();
     setVisualizerCeremony((prev) => {
       if (prev) {
+        awaitingFreshPreflightCagesRef.current.delete(prev.cageId);
         onlineVisitedCagesRef.current.add(prev.cageId);
       }
       return null;
@@ -880,6 +1041,29 @@ export function App(): React.JSX.Element {
             }
           }
         }
+        const bootActive = initial.activeCageId
+          ? initial.cages?.[initial.activeCageId]
+          : undefined;
+        if (
+          !skipBootCeremony &&
+          !initial.onboarding?.onboardingActive &&
+          bootActive &&
+          !bootActive.hibernated
+        ) {
+          if (bootActive.preflightStatus === 'checking') {
+            setVisualizerCeremony({
+              cageId: bootActive.id,
+              phase: 'checking',
+              revealedCount: 0,
+              awaitingFreshBackendCheck: false,
+              revealScheduled: false,
+              startedAtMs: performance.now(),
+              holdRemainingSec: null
+            });
+          } else if (bootActive.preflightStatus === 'passed') {
+            runSequentialRevealAndHold(bootActive.id);
+          }
+        }
       }
       setState(initial);
       if (initial.layout) {
@@ -898,6 +1082,12 @@ export function App(): React.JSX.Element {
 
     const unsubState = window.gulugulu.onStateChanged((next) => {
       activeCageIdRef.current = next.activeCageId || '';
+      for (const [cid, snap] of Object.entries(next.cages ?? {})) {
+        const h = snap.networkHealth?.state ?? 'healthy';
+        if (snap.preflightStatus === 'checking' || h === 'sleep_guard_revalidating') {
+          awaitingFreshPreflightCagesRef.current.delete(cid);
+        }
+      }
       setState(next);
     });
 
@@ -1003,6 +1193,7 @@ export function App(): React.JSX.Element {
   }, [
     commitLayoutPatch,
     openTerminalWithAction,
+    runSequentialRevealAndHold,
     syncViewportBoundsNow,
     triggerCmdJShortcut
   ]);
@@ -1077,11 +1268,48 @@ export function App(): React.JSX.Element {
     const cid = activeCage.id;
     const pfStatus = activeCage.preflightStatus;
     const health = activeCage.networkHealth?.state ?? 'healthy';
+    const isAwaitingFreshCheck =
+      awaitingFreshPreflightCagesRef.current.has(cid) ||
+      Boolean(
+        visualizerCeremony?.cageId === cid &&
+          visualizerCeremony.awaitingFreshBackendCheck
+      );
 
-    if (pfStatus === 'blocked' || activeCage.hibernated) {
-      if (activeCage.hibernated || pfStatus === 'blocked') {
-        onlineVisitedCagesRef.current.delete(cid);
+    if (pfStatus === 'checking' || health === 'sleep_guard_revalidating') {
+      awaitingFreshPreflightCagesRef.current.delete(cid);
+      onlineVisitedCagesRef.current.delete(cid);
+      if (!shouldPlayVisualizerCeremony()) {
+        return;
       }
+      if (
+        !visualizerCeremony ||
+        visualizerCeremony.cageId !== cid ||
+        visualizerCeremony.phase !== 'checking'
+      ) {
+        startVisualizerCeremony(cid, { awaitingFreshBackendCheck: false });
+      } else if (
+        visualizerCeremony.awaitingFreshBackendCheck ||
+        visualizerCeremony.revealScheduled
+      ) {
+        clearCeremonyTimers();
+        setVisualizerCeremony((prev) =>
+          prev && prev.cageId === cid
+            ? {
+                ...prev,
+                awaitingFreshBackendCheck: false,
+                revealScheduled: false
+              }
+            : prev
+        );
+      }
+      return;
+    }
+
+    if (pfStatus === 'blocked' || activeCage.hibernated || pfStatus === 'idle') {
+      if (isAwaitingFreshCheck) {
+        return;
+      }
+      onlineVisitedCagesRef.current.delete(cid);
       if (visualizerCeremony?.cageId === cid) {
         clearCeremonyTimers();
         setVisualizerCeremony(null);
@@ -1089,19 +1317,9 @@ export function App(): React.JSX.Element {
       return;
     }
 
-    if (pfStatus === 'checking' || health === 'sleep_guard_revalidating') {
-      onlineVisitedCagesRef.current.delete(cid);
-      if (
-        shouldPlayVisualizerCeremony() &&
-        (!visualizerCeremony || visualizerCeremony.cageId !== cid)
-      ) {
-        startVisualizerCeremony(cid);
-      }
-      return;
-    }
-
     if (pfStatus === 'passed' && health === 'healthy') {
       if (!shouldPlayVisualizerCeremony()) {
+        awaitingFreshPreflightCagesRef.current.delete(cid);
         onlineVisitedCagesRef.current.add(cid);
         if (visualizerCeremony) {
           clearCeremonyTimers();
@@ -1110,57 +1328,42 @@ export function App(): React.JSX.Element {
         return;
       }
 
-      const needsReveal =
-        (visualizerCeremony?.cageId === cid && visualizerCeremony.phase === 'checking') ||
-        (!onlineVisitedCagesRef.current.has(cid) && visualizerCeremony?.cageId !== cid);
+      // Strictly block stale `pfStatus === 'passed'` from triggering instant green flash
+      // before the fresh backend check has pushed `'checking'` or resolved its IPC promise!
+      if (isAwaitingFreshCheck) {
+        return;
+      }
 
-      if (needsReveal) {
-        clearCeremonyTimers();
+      if (visualizerCeremony?.cageId === cid && visualizerCeremony.phase === 'checking') {
+        if (visualizerCeremony.revealScheduled) {
+          return;
+        }
         const reducedMotion =
           typeof window !== 'undefined' &&
           typeof window.matchMedia === 'function' &&
           window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const elapsedMs = performance.now() - visualizerCeremony.startedAtMs;
+        const remainingDwellMs = reducedMotion
+          ? 0
+          : Math.max(0, Math.round(CEREMONY_MIN_CHECKING_DWELL_MS - elapsedMs));
 
-        if (reducedMotion) {
-          setVisualizerCeremony({
-            cageId: cid,
-            phase: 'passed-hold',
-            revealedCount: 6
-          });
-          const holdTimer = window.setTimeout(() => {
-            onlineVisitedCagesRef.current.add(cid);
-            setVisualizerCeremony((prev) => (prev?.cageId === cid ? null : prev));
-          }, 260);
-          ceremonyTimersRef.current.push(holdTimer);
-          return;
+        if (remainingDwellMs <= 0) {
+          runSequentialRevealAndHold(cid);
+        } else {
+          clearCeremonyTimers();
+          setVisualizerCeremony((prev) =>
+            prev && prev.cageId === cid ? { ...prev, revealScheduled: true } : prev
+          );
+          const dwellTimer = window.setTimeout(() => {
+            runSequentialRevealAndHold(cid);
+          }, remainingDwellMs);
+          ceremonyTimersRef.current.push(dwellTimer);
         }
+        return;
+      }
 
-        const stepMs = 55;
-        setVisualizerCeremony({
-          cageId: cid,
-          phase: 'revealing',
-          revealedCount: 1
-        });
-        for (let step = 2; step <= 6; step++) {
-          const timer = window.setTimeout(() => {
-            setVisualizerCeremony((prev) =>
-              prev && prev.cageId === cid
-                ? {
-                    cageId: cid,
-                    phase: step === 6 ? 'passed-hold' : 'revealing',
-                    revealedCount: step
-                  }
-                : prev
-            );
-          }, (step - 1) * stepMs);
-          ceremonyTimersRef.current.push(timer);
-        }
-
-        const finishTimer = window.setTimeout(() => {
-          onlineVisitedCagesRef.current.add(cid);
-          setVisualizerCeremony((prev) => (prev?.cageId === cid ? null : prev));
-        }, 5 * stepMs + 560);
-        ceremonyTimersRef.current.push(finishTimer);
+      if (!onlineVisitedCagesRef.current.has(cid) && visualizerCeremony?.cageId !== cid) {
+        runSequentialRevealAndHold(cid);
       }
     }
   }, [
@@ -1169,18 +1372,27 @@ export function App(): React.JSX.Element {
     activeCage?.hibernated,
     activeCage?.networkHealth?.state,
     clearCeremonyTimers,
+    runSequentialRevealAndHold,
     shouldPlayVisualizerCeremony,
     startVisualizerCeremony,
+    visualizerCeremony?.awaitingFreshBackendCheck,
     visualizerCeremony?.cageId,
-    visualizerCeremony?.phase
+    visualizerCeremony?.phase,
+    visualizerCeremony?.revealScheduled,
+    visualizerCeremony?.startedAtMs
   ]);
 
-  const isVisualizerHoldingWebView = Boolean(
+  const isCeremonyActiveForActiveCage = Boolean(
     activeCage &&
       visualizerCeremony &&
-      visualizerCeremony.cageId === activeCage.id &&
-      activeCage.preflightStatus === 'passed' &&
-      !activeCage.hibernated
+      visualizerCeremony.cageId === activeCage.id
+  );
+
+  const isVisualizerHoldingWebView = Boolean(
+    isCeremonyActiveForActiveCage &&
+      activeCage &&
+      (visualizerCeremony!.awaitingFreshBackendCheck ||
+        (activeCage.preflightStatus === 'passed' && !activeCage.hibernated))
   );
 
   const isModalOpen =
@@ -1232,9 +1444,12 @@ export function App(): React.JSX.Element {
     layout.editorVisible,
     layout.splitBrowserPosition,
     layout.codeStackOrder,
+    layout.codeModeOrientation,
+    layout.codeModeOrder,
     effectiveFileTreeWidth,
     effectiveBrowserWidth,
     effectiveCodeWorkspaceWidth,
+    effectiveEditorWidth,
     effectiveEditorHeight,
     Boolean(state),
     isOnboardingActive,
@@ -1342,7 +1557,7 @@ export function App(): React.JSX.Element {
       const shieldEl = document.createElement('div');
       shieldEl.dataset.testid = 'splitter-drag-shield';
       shieldEl.className = `splitter-drag-shield ${
-        kind === 'editor' ? 'row-cursor' : 'col-cursor'
+        kind === 'editor-row' ? 'row-cursor' : 'col-cursor'
       }`;
       document.body.appendChild(shieldEl);
 
@@ -1462,20 +1677,66 @@ export function App(): React.JSX.Element {
 
   const handleEditorResizerPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
+      const horizMode =
+        layoutStateRef.current.layoutMode === 'code' &&
+        layoutStateRef.current.codeModeOrientation === 'horizontal';
+
+      if (horizMode) {
+        const startX = e.clientX;
+        const startEditorWidth = effectiveEditorWidth;
+        const fallbackColW = effectiveMiddleColumnWidth;
+        startManagedSplitterDrag(e, 'editor-col', (ev) => {
+          const colEl = codeCenterColRef.current;
+          const colW = colEl && colEl.clientWidth > 120 ? colEl.clientWidth : fallbackColW;
+          const availW = Math.max(200, colW - EDITOR_SPLITTER_PX);
+          const minPaneW = Math.min(160, Math.floor(availW * 0.22));
+          const minEditorW = Math.max(
+            minPaneW,
+            Math.min(Math.round(colW * MIN_CODE_MODE_HORIZONTAL_RATIO), availW - minPaneW)
+          );
+          const maxEditorW = Math.max(
+            minEditorW,
+            Math.min(Math.round(colW * MAX_CODE_MODE_HORIZONTAL_RATIO), availW - minPaneW)
+          );
+          const signedDx =
+            layoutStateRef.current.codeModeOrder === 'terminal-first'
+              ? -(ev.clientX - startX)
+              : ev.clientX - startX;
+          const nextEditorW = Math.round(
+            Math.min(maxEditorW, Math.max(minEditorW, startEditorWidth + signedDx))
+          );
+          const nextRatio = Number(
+            Math.min(
+              MAX_CODE_MODE_HORIZONTAL_RATIO,
+              Math.max(MIN_CODE_MODE_HORIZONTAL_RATIO, nextEditorW / Math.max(1, colW))
+            ).toFixed(4)
+          );
+          const next = sanitizeWorkbenchLayoutState(
+            { codeModeHorizontalRatio: nextRatio },
+            layoutStateRef.current
+          );
+          layoutStateRef.current = next;
+          setLayout(next);
+          persistLocalLayoutState(next);
+        });
+        return;
+      }
+
       const startY = e.clientY;
       const startEditorHeight = effectiveEditorHeight;
       const fallbackColH = codeCenterHeight > 60 ? codeCenterHeight : splitStageHeight;
-      startManagedSplitterDrag(e, 'editor', (ev) => {
+      startManagedSplitterDrag(e, 'editor-row', (ev) => {
         const colEl = codeCenterColRef.current;
         const colH = colEl && colEl.clientHeight > 60 ? colEl.clientHeight : fallbackColH;
         const maxEditorH = Math.max(
           MIN_EDITOR_PANE_HEIGHT,
           colH - EDITOR_SPLITTER_PX - MIN_TERMINAL_PANE_HEIGHT
         );
-        const signedDy =
-          layoutStateRef.current.codeStackOrder === 'terminal-top'
-            ? -(ev.clientY - startY)
-            : ev.clientY - startY;
+        const terminalOnTop =
+          layoutStateRef.current.layoutMode === 'code'
+            ? layoutStateRef.current.codeModeOrder === 'terminal-first'
+            : layoutStateRef.current.codeStackOrder === 'terminal-top';
+        const signedDy = terminalOnTop ? -(ev.clientY - startY) : ev.clientY - startY;
         const nextEditorH = Math.round(
           Math.min(
             maxEditorH,
@@ -1497,7 +1758,14 @@ export function App(): React.JSX.Element {
         persistLocalLayoutState(next);
       });
     },
-    [effectiveEditorHeight, codeCenterHeight, splitStageHeight, startManagedSplitterDrag]
+    [
+      effectiveEditorWidth,
+      effectiveMiddleColumnWidth,
+      effectiveEditorHeight,
+      codeCenterHeight,
+      splitStageHeight,
+      startManagedSplitterDrag
+    ]
   );
 
   const handleOpenLinkInSameCage = useCallback(
@@ -1928,25 +2196,42 @@ export function App(): React.JSX.Element {
     setShieldPopoverOpen(false);
     setSettingsPopoverOpen(false);
     const targetSnap = stateRef.current?.cages[cageId];
-    if (targetSnap && targetSnap.preflightStatus === 'idle') {
-      startVisualizerCeremony(cageId);
+    const needsActivation = Boolean(
+      targetSnap && (targetSnap.preflightStatus === 'idle' || targetSnap.hibernated)
+    );
+    if (needsActivation) {
+      startVisualizerCeremony(cageId, { awaitingFreshBackendCheck: true });
     }
-    const res = await window.gulugulu.switchCage(cageId);
-    setState(res.state);
+    try {
+      const res = await window.gulugulu.switchCage(cageId);
+      if (needsActivation) {
+        releaseAwaitingBackendCheck(cageId);
+      }
+      setState(res.state);
+    } catch (err) {
+      if (needsActivation) {
+        releaseAwaitingBackendCheck(cageId);
+      }
+      throw err;
+    }
   };
 
   const handleRetryPreflight = useCallback(
     async (cageId: CageId) => {
       setRetryingCageId(cageId);
-      startVisualizerCeremony(cageId);
+      startVisualizerCeremony(cageId, { awaitingFreshBackendCheck: true });
       try {
         const res = await window.gulugulu.retryPreflight(cageId);
+        releaseAwaitingBackendCheck(cageId);
         setState(res.state);
+      } catch (err) {
+        releaseAwaitingBackendCheck(cageId);
+        throw err;
       } finally {
         setRetryingCageId(null);
       }
     },
-    [startVisualizerCeremony]
+    [releaseAwaitingBackendCheck, startVisualizerCeremony]
   );
 
   const handleHotReconnect = useCallback(
@@ -1968,16 +2253,22 @@ export function App(): React.JSX.Element {
   const handleHibernateToggle = useCallback(
     async (cage: CageStateSnapshot) => {
       if (cage.hibernated) {
-        startVisualizerCeremony(cage.id);
-        const next = await window.gulugulu.wakeCage(cage.id);
-        setState(next);
+        startVisualizerCeremony(cage.id, { awaitingFreshBackendCheck: true });
+        try {
+          const next = await window.gulugulu.wakeCage(cage.id);
+          releaseAwaitingBackendCheck(cage.id);
+          setState(next);
+        } catch (err) {
+          releaseAwaitingBackendCheck(cage.id);
+          throw err;
+        }
       } else if (cage.preflightStatus === 'passed') {
         onlineVisitedCagesRef.current.delete(cage.id);
         const next = await window.gulugulu.hibernateCage(cage.id);
         setState(next);
       }
     },
-    [startVisualizerCeremony]
+    [releaseAwaitingBackendCheck, startVisualizerCeremony]
   );
 
   const handleCageContextMenu = useCallback(
@@ -2467,7 +2758,9 @@ export function App(): React.JSX.Element {
                   }
                   title={
                     layout.editorVisible
-                      ? '收起代码编辑器面板（让下方终端占满纵高）'
+                      ? isCodeHorizontal
+                        ? '收起代码编辑器面板（让终端占满横向空间）'
+                        : '收起代码编辑器面板（让终端占满纵高）'
                       : '展开代码编辑器面板'
                   }
                   aria-label="切换代码编辑器面板"
@@ -2664,13 +2957,19 @@ export function App(): React.JSX.Element {
            =================================================================== */}
         <div
           ref={splitStageRef}
-          className={`workbench-split-stage mode-${layout.layoutMode} browser-${layout.splitBrowserPosition} stack-${layout.codeStackOrder} ${
+          className={`workbench-split-stage mode-${layout.layoutMode} browser-${
+            layout.splitBrowserPosition
+          } stack-${layout.codeStackOrder} ${
+            isCodeHorizontal ? 'code-orient-horizontal' : 'code-orient-vertical'
+          } ${isTerminalFirst ? 'pane-terminal-first' : 'pane-editor-first'} ${
             activeDragKind ? `dragging-splitter dragging-${activeDragKind}` : ''
           }`}
           data-testid="workbench-split-stage"
           data-layout-mode={layout.layoutMode}
           data-browser-position={layout.splitBrowserPosition}
           data-code-stack-order={layout.codeStackOrder}
+          data-code-mode-orientation={layout.codeModeOrientation}
+          data-code-mode-order={layout.codeModeOrder}
         >
           {/* Left + Center Code Workspace (Always mounted in React so xterm.js PTY state NEVER drops) */}
           <div
@@ -2718,7 +3017,7 @@ export function App(): React.JSX.Element {
               </>
             )}
 
-            {/* Column 2: Middle Code Column (Top: Built-in Monaco Editor + Vertical Resizer + Bottom: xterm.js) */}
+            {/* Column 2: Middle Code Column (Monaco Editor + Resizer + xterm.js, Vertical or Pure-Code Horizontal) */}
             <div
               ref={codeCenterColRef}
               className="code-center-column"
@@ -2729,6 +3028,9 @@ export function App(): React.JSX.Element {
                 visible={layout.editorVisible}
                 codeWorkspaceVisible={isCodeWorkspaceVisible}
                 heightPx={effectiveEditorHeight}
+                widthPx={effectiveEditorWidth}
+                orientation={isCodeHorizontal ? 'horizontal' : 'vertical'}
+                paneOrder={isTerminalFirst ? 'terminal-first' : 'editor-first'}
                 fileTreeVisible={layout.fileTreeVisible}
                 theme={theme}
                 activeCage={activeCage}
@@ -2741,11 +3043,18 @@ export function App(): React.JSX.Element {
               {layout.editorVisible && (
                 <div
                   role="separator"
-                  aria-orientation="horizontal"
-                  aria-label="拖拽调整代码编辑器与终端高度比例"
+                  aria-orientation={isCodeHorizontal ? 'vertical' : 'horizontal'}
+                  aria-label={
+                    isCodeHorizontal
+                      ? '拖拽调整代码编辑器与终端左右宽度比例'
+                      : '拖拽调整代码编辑器与终端高度比例'
+                  }
                   data-testid="editor-split-resizer"
-                  className={`pane-resizer horizontal ${
-                    activeDragKind === 'editor' ? 'dragging' : ''
+                  data-resizer-axis={isCodeHorizontal ? 'horizontal' : 'vertical'}
+                  className={`pane-resizer ${isCodeHorizontal ? 'code-col' : 'horizontal'} ${
+                    activeDragKind === 'editor-row' || activeDragKind === 'editor-col'
+                      ? 'dragging'
+                      : ''
                   }`}
                   onPointerDown={handleEditorResizerPointerDown}
                 />
@@ -2754,8 +3063,10 @@ export function App(): React.JSX.Element {
               <TerminalSplitPanel
                 ref={terminalPanelRef}
                 visible={isCodeWorkspaceVisible}
-                widthPx={effectiveMiddleColumnWidth}
+                widthPx={effectiveTerminalWidth}
                 heightPx={effectiveTerminalHeight}
+                codeOrientation={isCodeHorizontal ? 'horizontal' : 'vertical'}
+                paneOrder={isTerminalFirst ? 'terminal-first' : 'editor-first'}
                 editorVisible={layout.editorVisible}
                 onToggleEditor={() =>
                   void commitLayoutPatch({ editorVisible: !layout.editorVisible })
@@ -3064,40 +3375,43 @@ export function App(): React.JSX.Element {
                 </div>
               )}
 
-              {activeCage && activeCage.preflightStatus === 'idle' && (
-                <div className="guard-stage" data-testid="preflight-idle-panel">
-                  <div className="guard-card neutral">
-                    <h2>
-                      {activeCage.profile.flag} {activeCage.profile.name} 待启动锁区预检
-                    </h2>
-                    <p className="guard-desc">
-                      目标国家 <strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
-                      <code>{activeCage.profile.timezone}</code> · 代理{' '}
-                      <code>{activeCage.profile.redactedProxyUrl}</code>
-                    </p>
-                    <div className="guard-actions">
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => void handleRetryPreflight(activeCage.id)}
-                      >
-                        启动锁区预检并挂载浏览器
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => openEditModal(activeCage.profile)}
-                      >
-                        修改代理配置
-                      </button>
+              {activeCage &&
+                activeCage.preflightStatus === 'idle' &&
+                !isCeremonyActiveForActiveCage && (
+                  <div className="guard-stage" data-testid="preflight-idle-panel">
+                    <div className="guard-card neutral">
+                      <h2>
+                        {activeCage.profile.flag} {activeCage.profile.name} 待启动锁区预检
+                      </h2>
+                      <p className="guard-desc">
+                        目标国家 <strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
+                        <code>{activeCage.profile.timezone}</code> · 代理{' '}
+                        <code>{activeCage.profile.redactedProxyUrl}</code>
+                      </p>
+                      <div className="guard-actions">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() => void handleRetryPreflight(activeCage.id)}
+                        >
+                          启动锁区预检并挂载浏览器
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => openEditModal(activeCage.profile)}
+                        >
+                          修改代理配置
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
 
               {activeCage &&
                 activeCage.preflightStatus === 'passed' &&
-                activeCage.hibernated && (
+                activeCage.hibernated &&
+                !isCeremonyActiveForActiveCage && (
                   <div className="guard-stage" data-testid="cage-hibernated-panel">
                     <div className="guard-card neutral">
                       <h2>
@@ -3126,13 +3440,18 @@ export function App(): React.JSX.Element {
                 (activeCage.preflightStatus === 'checking' ||
                   activeCage.preflightStatus === 'blocked' ||
                   activeHealthState === 'sleep_guard_revalidating' ||
-                  isVisualizerHoldingWebView) && (
+                  isCeremonyActiveForActiveCage) && (
                   <PreflightSecurityVisualizer
                     cage={activeCage}
                     chromeVersion={state?.chromeVersion ?? '136'}
                     displayExitIp={displayExitIp}
                     phase={
-                      activeCage.preflightStatus === 'blocked'
+                      activeCage.preflightStatus === 'blocked' &&
+                      !(
+                        visualizerCeremony &&
+                        visualizerCeremony.cageId === activeCage.id &&
+                        visualizerCeremony.awaitingFreshBackendCheck
+                      )
                         ? 'blocked'
                         : visualizerCeremony && visualizerCeremony.cageId === activeCage.id
                           ? visualizerCeremony.phase
@@ -3141,9 +3460,12 @@ export function App(): React.JSX.Element {
                     revealedCount={
                       visualizerCeremony && visualizerCeremony.cageId === activeCage.id
                         ? visualizerCeremony.revealedCount
-                        : activeCage.preflightStatus === 'checking'
-                          ? 1
-                          : 6
+                        : 0
+                    }
+                    holdRemainingSec={
+                      visualizerCeremony && visualizerCeremony.cageId === activeCage.id
+                        ? visualizerCeremony.holdRemainingSec
+                        : null
                     }
                     retrying={retryingCageId === activeCage.id}
                     onSkipHold={skipVisualizerHold}

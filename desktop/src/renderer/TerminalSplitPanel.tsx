@@ -15,6 +15,7 @@ import React, {
 import type {
   CageId,
   CageStateSnapshot,
+  CodeModeOrientation,
   CreatePtySessionInput,
   PtySessionSnapshot,
   TerminalTabPreset,
@@ -122,6 +123,8 @@ export interface TerminalSplitPanelProps {
   visible: boolean;
   widthPx: number;
   heightPx?: number;
+  codeOrientation?: CodeModeOrientation;
+  paneOrder?: 'editor-first' | 'terminal-first';
   editorVisible?: boolean;
   onToggleEditor?: () => void;
   layoutMode?: WorkspaceLayoutMode;
@@ -165,6 +168,8 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       visible,
       widthPx,
       heightPx,
+      codeOrientation = 'vertical',
+      paneOrder = 'editor-first',
       editorVisible,
       onToggleEditor,
       layoutMode,
@@ -889,6 +894,8 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       activeSessionId,
       widthPx,
       heightPx,
+      codeOrientation,
+      paneOrder,
       editorVisible,
       layoutMode,
       ensureXtermMounted,
