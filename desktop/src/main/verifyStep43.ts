@@ -1,9 +1,15 @@
-import { BrowserWindow } from 'electron';
+import { app, BrowserWindow, nativeTheme } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import type { ThemeMode, WorkspaceLayoutMode } from '../shared/types';
+import {
+  DEFAULT_REAL_NEW_TAB_URL,
+  PRESET_BOOKMARKS,
+  type ThemeMode,
+  type WorkspaceLayoutMode
+} from '../shared/types';
+import { DEFAULT_NURTURE_START_URL } from '../shared/regionPresets';
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
 import type { EngineHostClient } from './engineHostClient';
@@ -30,6 +36,9 @@ export interface Step43TopbarAuditSample {
   docScrollWidth: number;
   windowInnerWidth: number;
   noHorizontalOverflow: boolean;
+  noThreeZoneOverlap: boolean;
+  topbarHasNoExitIpText: boolean;
+  statusbarMemoryNotTruncated: boolean;
 }
 
 export interface Step43FileTreeTruncationAudit {
@@ -40,6 +49,33 @@ export interface Step43FileTreeTruncationAudit {
   isTruncated: boolean;
   hasGreenRwBadge: boolean;
   rootActionsRestOpacity: string;
+}
+
+export interface Step43DogfoodingPolishAudit {
+  minWindowSizeVerified: boolean;
+  minWidth: number;
+  minHeight: number;
+  narrow1080NoOverlapAndNoMemTrunc: boolean;
+  topbarShieldHasZeroIpText: boolean;
+  threeStateThemeVerified: boolean;
+  duplicateCollapseExpandButtonsRemoved: boolean;
+  customSplitSwapVerified: boolean;
+  browserLeftWebViewDeltaPx: number;
+  browserLeftDragIncreasedBrowserWidth: boolean;
+  terminalTopDragIncreasedTerminalHeight: boolean;
+  customSplitPersistedToDisk: boolean;
+  newTabUrlSplitVerified: boolean;
+  defaultThreeBookmarksVerified: boolean;
+  customBookmarksCrudAndPersistVerified: boolean;
+  cageCardZeroHoverShiftVerified: boolean;
+  cageCardHoverWidthDeltaPx: number;
+  cageCardHoverHeightDeltaPx: number;
+  cageCardQuickActionCount: number;
+  globalSettingsPurifiedVerified: boolean;
+  footerButtonsBaselineAlignedVerified: boolean;
+  footerButtonsHeightDeltaPx: number;
+  footerButtonsTopDeltaPx: number;
+  fullWidthStatusbarAndReadonlyEngineVerified: boolean;
 }
 
 export interface Step43VerificationReport {
@@ -78,6 +114,7 @@ export interface Step43VerificationReport {
     settingsPopoverToggledTheme: boolean;
     settingsPopoverRestoredWebView: boolean;
   };
+  dogfoodingPolishAudit: Step43DogfoodingPolishAudit;
   onboardingVisualAudit: {
     step1RenderedCleanly: boolean;
     step2RenderedCleanly: boolean;
@@ -149,8 +186,6 @@ export async function runStep43Verification(params: {
   const screenshots: Step43ScreenshotEntry[] = [];
   const topbarSamples: Step43TopbarAuditSample[] = [];
 
-  // Show window inactive so macOS WindowServer & Metal compositor render full native frames
-  // (including child WebContentsView, Monaco canvas, and xterm.js) without stealing user focus.
   if (!mainWindow.isVisible()) {
     mainWindow.showInactive();
   }
@@ -214,11 +249,22 @@ export async function runStep43Verification(params: {
     viewportLabel: string,
     theme: ThemeMode,
     expectedMode: WorkspaceLayoutMode
-  ): Promise<void> => {
+  ): Promise<Step43TopbarAuditSample> => {
     const sample = (await mainWindow.webContents.executeJavaScript(
       `(() => {
         const tb = document.querySelector('[data-testid="workbench-topbar"]');
         const tbRect = tb ? tb.getBoundingClientRect() : { height: 0 };
+        const leftEl = tb ? tb.querySelector('.topbar-left') : null;
+        const centerEl = tb ? tb.querySelector('.topbar-center') : null;
+        const rightEl = tb ? tb.querySelector('.topbar-right') : null;
+        const lRect = leftEl ? leftEl.getBoundingClientRect() : { right: 0 };
+        const cRect = centerEl ? centerEl.getBoundingClientRect() : { left: 0, right: 0 };
+        const rRect = rightEl ? rightEl.getBoundingClientRect() : { left: 0 };
+        const hud = document.querySelector('[data-testid="region-lock-hud"]');
+        const hudText = hud ? (hud.textContent || '').trim() : '';
+        const memEl = document.querySelector('[data-testid="status-total-memory"]');
+        const memRect = memEl ? memEl.getBoundingClientRect() : { right: 0, width: 0 };
+        const memText = memEl ? (memEl.textContent || '').trim() : '';
         const legacyBar = document.querySelector('[data-testid="workspace-mode-bar"]');
         return {
           topbarHeightPx: Math.round(tbRect.height),
@@ -226,7 +272,18 @@ export async function runStep43Verification(params: {
           topbarClientWidth: tb ? tb.clientWidth : 0,
           hasLegacySecondModeBar: Boolean(legacyBar),
           docScrollWidth: document.documentElement.scrollWidth,
-          windowInnerWidth: window.innerWidth
+          windowInnerWidth: window.innerWidth,
+          noThreeZoneOverlap:
+            Boolean(leftEl && centerEl && rightEl) &&
+            lRect.right <= cRect.left + 1 &&
+            cRect.right <= rRect.left + 1,
+          topbarHasNoExitIpText:
+            !/\\d+\\.\\d+\\.(xx|\\d+)\\.(xx|\\d+)/i.test(hudText),
+          statusbarMemoryNotTruncated:
+            Boolean(memEl) &&
+            memEl.scrollWidth <= memEl.clientWidth + 1 &&
+            memRect.right <= window.innerWidth + 1 &&
+            memText.includes('/ 2.5 GB')
         };
       })()`,
       true
@@ -237,6 +294,9 @@ export async function runStep43Verification(params: {
       hasLegacySecondModeBar: boolean;
       docScrollWidth: number;
       windowInnerWidth: number;
+      noThreeZoneOverlap: boolean;
+      topbarHasNoExitIpText: boolean;
+      statusbarMemoryNotTruncated: boolean;
     };
 
     const noHorizontalOverflow =
@@ -265,11 +325,27 @@ export async function runStep43Verification(params: {
         `Horizontal overflow detected at ${viewportLabel}/${theme}/${expectedMode}: topbar(${sample.topbarScrollWidth}/${sample.topbarClientWidth}), doc(${sample.docScrollWidth}/${sample.windowInnerWidth})`
       );
     }
+    if (!sample.noThreeZoneOverlap) {
+      errors.push(`Topbar left/center/right overlap detected at ${viewportLabel}/${theme}/${expectedMode}`);
+    }
+    if (!sample.topbarHasNoExitIpText) {
+      errors.push(`Topbar shield still contains duplicate IP text at ${viewportLabel}/${theme}/${expectedMode}`);
+    }
+    if (!sample.statusbarMemoryNotTruncated) {
+      errors.push(`Bottom statusbar right memory truncated at ${viewportLabel}/${theme}/${expectedMode}`);
+    }
+    return record;
   };
 
   // ===========================================================================
-  // 1. CSS Hygiene Audit (0 `transition: all`, `@media (prefers-reduced-motion: reduce)`)
+  // 1. CSS Hygiene & Min-Window Size Audit
   // ===========================================================================
+  const [minWidth, minHeight] = mainWindow.getMinimumSize();
+  const minWindowSizeVerified = minWidth === 1080 && minHeight === 680;
+  if (!minWindowSizeVerified) {
+    errors.push(`Expected BrowserWindow minimum size 1080x680, got ${minWidth}x${minHeight}`);
+  }
+
   const rendererAssetsDir = path.join(repoRoot, 'desktop', 'dist', 'renderer', 'assets');
   const srcStylesPath = path.join(repoRoot, 'desktop', 'src', 'renderer', 'styles.css');
   const cssFilesScanned: string[] = [];
@@ -334,6 +410,7 @@ export async function runStep43Verification(params: {
   );
 
   let mismatchCageId = '';
+  let realProtoTestCageId = '';
 
   try {
     const activeCageId = manager.getActiveCageId();
@@ -350,7 +427,7 @@ export async function runStep43Verification(params: {
     await settleFrames(mainWindow, 140);
 
     // =========================================================================
-    // 2. `web` Fullscreen Mode Audit & Screenshots (1440x900 & 1280x800 x Dark & Light)
+    // 2. `web` Fullscreen Mode Audit & Screenshots (1440x900, 1280x800, 1080x680)
     // =========================================================================
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="layout-mode-web"]')?.click(); true;`,
@@ -370,7 +447,7 @@ export async function runStep43Verification(params: {
     }
 
     // =========================================================================
-    // 3. `split` Mode + File Tree `Test` Anti-Truncation + Monaco + xterm.js Audit
+    // 3. `split` Mode + File Tree `Test` + Narrow 1080x680 + Footer Baseline + Full-Width Statusbar
     // =========================================================================
     await setWindowViewportAndTheme(1440, 900, 'dark');
     await mainWindow.webContents.executeJavaScript(
@@ -379,7 +456,6 @@ export async function runStep43Verification(params: {
     );
     await settleFrames(mainWindow, 160);
 
-    // Expand `src` in `Test` mount and open `src/index.ts` in Monaco Editor + start 1 bash tab in xterm.js
     await waitForDom<boolean>(
       mainWindow,
       `Boolean(document.querySelector('[data-testid="filetree-mount-name-Test"]'))`,
@@ -413,7 +489,175 @@ export async function runStep43Verification(params: {
       (n) => n >= 5,
       15000
     );
-    await sleep(350);
+    await sleep(300);
+
+    // Verify duplicate collapse/expand buttons are removed while filetree click auto-expands hidden editor!
+    const duplicateButtonsDom = (await mainWindow.webContents.executeJavaScript(
+      `(() => ({
+        hasEditorCollapseBtn: Boolean(document.querySelector('[data-testid="collapse-editor-btn"]')),
+        hasTerminalExpandEditorBtn: Boolean(document.querySelector('[data-testid="terminal-expand-editor-btn"]')),
+        hasFileTreeCollapseBtn: Boolean(document.querySelector('[data-testid="collapse-filetree-btn"]')),
+        hasTopbarFileTreeBtn: Boolean(document.querySelector('[data-testid="toggle-filetree-btn"]')),
+        hasTopbarEditorBtn: Boolean(document.querySelector('[data-testid="toggle-editor-btn"]'))
+      }))()`,
+      true
+    )) as {
+      hasEditorCollapseBtn: boolean;
+      hasTerminalExpandEditorBtn: boolean;
+      hasFileTreeCollapseBtn: boolean;
+      hasTopbarFileTreeBtn: boolean;
+      hasTopbarEditorBtn: boolean;
+    };
+
+    // Hide editor via topbar toggle, click file in tree -> verify editor auto-expands!
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="toggle-editor-btn"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 80);
+    const hiddenAfterToggle = !manager.getLayoutState().editorVisible;
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="filetree-node"][data-mount-name="Test"][data-rel-path="README.md"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 120);
+    const autoExpandedOnFileClick = manager.getLayoutState().editorVisible;
+    // Switch back to src/index.ts for crisp code screenshot
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="filetree-node"][data-mount-name="Test"][data-rel-path="src/index.ts"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 100);
+
+    const duplicateCollapseExpandButtonsRemoved =
+      !duplicateButtonsDom.hasEditorCollapseBtn &&
+      !duplicateButtonsDom.hasTerminalExpandEditorBtn &&
+      !duplicateButtonsDom.hasFileTreeCollapseBtn &&
+      duplicateButtonsDom.hasTopbarFileTreeBtn &&
+      duplicateButtonsDom.hasTopbarEditorBtn &&
+      hiddenAfterToggle &&
+      autoExpandedOnFileClick;
+
+    if (!duplicateCollapseExpandButtonsRemoved) {
+      errors.push(
+        `Duplicate collapse/expand buttons audit failed: ${JSON.stringify({
+          ...duplicateButtonsDom,
+          hiddenAfterToggle,
+          autoExpandedOnFileClick
+        })}`
+      );
+    }
+
+    // Verify Footer Buttons Equal-Height & Baseline Alignment + Full-Width Statusbar + Non-Clickable Engine Display
+    const footerAndStatusDom = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const newCageBtn = document.querySelector('[data-testid="new-cage-btn"]');
+        const mountBtn = document.querySelector('[data-testid="filetree-add-mount-btn"]');
+        const extraMountGear = document.querySelector('[data-testid="filetree-manage-mounts-btn"]');
+        const legacySidebarEngineCard = document.querySelector('[data-testid="engine-status-card"]');
+        const statusbar = document.querySelector('[data-testid="workbench-statusbar"]');
+        const engineSpan = document.querySelector('[data-testid="status-engine-readonly"]');
+        const ncRect = newCageBtn ? newCageBtn.getBoundingClientRect() : { top: 0, height: 0, bottom: 0 };
+        const mtRect = mountBtn ? mountBtn.getBoundingClientRect() : { top: 99, height: 99, bottom: 99 };
+        const sbRect = statusbar ? statusbar.getBoundingClientRect() : { left: 99, width: 0 };
+        const engStyle = engineSpan ? window.getComputedStyle(engineSpan) : null;
+        return {
+          heightDeltaPx: Number(Math.abs(ncRect.height - mtRect.height).toFixed(2)),
+          topDeltaPx: Number(Math.abs(ncRect.top - mtRect.top).toFixed(2)),
+          bottomDeltaPx: Number(Math.abs(ncRect.bottom - mtRect.bottom).toFixed(2)),
+          hasExtraMountGear: Boolean(extraMountGear),
+          hasLegacySidebarEngineCard: Boolean(legacySidebarEngineCard),
+          statusbarLeftPx: Math.round(sbRect.left),
+          statusbarWidthPx: Math.round(sbRect.width),
+          windowInnerWidth: window.innerWidth,
+          engineTagName: engineSpan ? engineSpan.tagName : '',
+          enginePointerEvents: engStyle ? engStyle.pointerEvents : ''
+        };
+      })()`,
+      true
+    )) as {
+      heightDeltaPx: number;
+      topDeltaPx: number;
+      bottomDeltaPx: number;
+      hasExtraMountGear: boolean;
+      hasLegacySidebarEngineCard: boolean;
+      statusbarLeftPx: number;
+      statusbarWidthPx: number;
+      windowInnerWidth: number;
+      engineTagName: string;
+      enginePointerEvents: string;
+    };
+
+    const footerButtonsBaselineAlignedVerified =
+      footerAndStatusDom.heightDeltaPx <= 1 &&
+      footerAndStatusDom.topDeltaPx <= 1 &&
+      footerAndStatusDom.bottomDeltaPx <= 1 &&
+      !footerAndStatusDom.hasExtraMountGear &&
+      !footerAndStatusDom.hasLegacySidebarEngineCard;
+
+    const fullWidthStatusbarAndReadonlyEngineVerified =
+      footerAndStatusDom.statusbarLeftPx === 0 &&
+      Math.abs(footerAndStatusDom.statusbarWidthPx - footerAndStatusDom.windowInnerWidth) <= 1 &&
+      footerAndStatusDom.engineTagName === 'SPAN' &&
+      footerAndStatusDom.enginePointerEvents === 'none';
+
+    if (!footerButtonsBaselineAlignedVerified) {
+      errors.push(`Footer buttons alignment audit failed: ${JSON.stringify(footerAndStatusDom)}`);
+    }
+    if (!fullWidthStatusbarAndReadonlyEngineVerified) {
+      errors.push(`Full-width statusbar / readonly engine audit failed: ${JSON.stringify(footerAndStatusDom)}`);
+    }
+
+    // Verify Cage Card 0px Hover/Focus-Within Shift & Strictly 2 Quick Action Buttons
+    const cageCardHoverAudit = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const card = document.querySelector('[data-testid="cage-switch-${activeCageId}"]');
+        if (!card) return { found: false, widthDelta: 99, heightDelta: 99, btnCount: 0, hasTerminalBtn: true, hasPreflightBtn: true };
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+          document.activeElement.blur();
+        }
+        const restRect = card.getBoundingClientRect();
+        const editBtn = card.querySelector('[data-testid="cage-edit-${activeCageId}"]');
+        if (editBtn && typeof editBtn.focus === 'function') {
+          editBtn.focus();
+        }
+        const activeRect = card.getBoundingClientRect();
+        const btns = card.querySelectorAll('.cage-card-quick-actions button');
+        const hasTerminalBtn = Boolean(card.querySelector('[data-testid^="cage-terminal-"]'));
+        const hasPreflightBtn = Boolean(card.querySelector('[data-testid^="cage-preflight-"]'));
+        if (editBtn && typeof editBtn.blur === 'function') {
+          editBtn.blur();
+        }
+        return {
+          found: true,
+          widthDelta: Number(Math.abs(activeRect.width - restRect.width).toFixed(3)),
+          heightDelta: Number(Math.abs(activeRect.height - restRect.height).toFixed(3)),
+          btnCount: btns.length,
+          hasTerminalBtn,
+          hasPreflightBtn
+        };
+      })()`,
+      true
+    )) as {
+      found: boolean;
+      widthDelta: number;
+      heightDelta: number;
+      btnCount: number;
+      hasTerminalBtn: boolean;
+      hasPreflightBtn: boolean;
+    };
+
+    const cageCardZeroHoverShiftVerified =
+      cageCardHoverAudit.found &&
+      cageCardHoverAudit.widthDelta === 0 &&
+      cageCardHoverAudit.heightDelta === 0 &&
+      cageCardHoverAudit.btnCount === 2 &&
+      !cageCardHoverAudit.hasTerminalBtn &&
+      !cageCardHoverAudit.hasPreflightBtn;
+
+    if (!cageCardZeroHoverShiftVerified) {
+      errors.push(`Cage card hover shift / 2-button audit failed: ${JSON.stringify(cageCardHoverAudit)}`);
+    }
 
     const inspectFileTreeTestName = async (
       targetWidth: number
@@ -450,14 +694,10 @@ export async function runStep43Verification(params: {
     const atDefault200Px = await inspectFileTreeTestName(208);
 
     if (atDefault200Px.renderedText !== 'Test' || atDefault200Px.isTruncated) {
-      errors.push(
-        `File tree 'Test' name truncated at ~200px: ${JSON.stringify(atDefault200Px)}`
-      );
+      errors.push(`File tree 'Test' name truncated at ~200px: ${JSON.stringify(atDefault200Px)}`);
     }
     if (atMin180Px.renderedText !== 'Test' || atMin180Px.isTruncated) {
-      errors.push(
-        `File tree 'Test' name truncated at 180px minimum width: ${JSON.stringify(atMin180Px)}`
-      );
+      errors.push(`File tree 'Test' name truncated at 180px minimum width: ${JSON.stringify(atMin180Px)}`);
     }
     if (atDefault200Px.hasGreenRwBadge || atDefault200Px.rootActionsRestOpacity !== '0') {
       errors.push(
@@ -467,12 +707,12 @@ export async function runStep43Verification(params: {
 
     for (const [w, h] of [
       [1440, 900],
-      [1280, 800]
+      [1280, 800],
+      [1080, 680]
     ] as const) {
       for (const theme of ['dark', 'light'] as const) {
         await setWindowViewportAndTheme(w, h, theme);
         await sampleTopbarAndOverflow(`${w}x${h}`, theme, 'split');
-        // Verify 0px WebContentsView alignment in split mode
         const mounted = manager.getMountedView();
         const nativeBounds = mounted ? mounted.getBounds() : null;
         const domVp = (await mainWindow.webContents.executeJavaScript(
@@ -503,9 +743,201 @@ export async function runStep43Verification(params: {
     }
 
     // =========================================================================
-    // 4. Popover Zero-Occlusion Audit (`ShieldPosturePopover` + `WorkbenchSettingsPopover`) & `code` Mode
+    // 3B. Custom Split Swap (`splitBrowserPosition='left'` & `codeStackOrder='terminal-top'`)
+    //     + Non-Reversed Splitter Drag + Disk Persistence + Captures
     // =========================================================================
     await setWindowViewportAndTheme(1440, 900, 'dark');
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="settings-browser-pos-left"]')?.click();
+       document.querySelector('[data-testid="settings-code-order-terminal-top"]')?.click();
+       true;`,
+      true
+    );
+    await settleFrames(mainWindow, 140);
+
+    const swappedGeomBeforeDrag = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const bc = document.querySelector('[data-testid="browser-column"]')?.getBoundingClientRect();
+        const cs = document.querySelector('[data-testid="code-workspace-shell"]')?.getBoundingClientRect();
+        const tm = document.querySelector('[data-testid="terminal-split-pane"]')?.getBoundingClientRect();
+        const ed = document.querySelector('[data-testid="editor-slot-pane"]')?.getBoundingClientRect();
+        const vp = document.querySelector('[data-testid="browser-viewport"]')?.getBoundingClientRect();
+        return {
+          browserRight: bc ? Math.round(bc.right) : 9999,
+          browserWidth: bc ? Math.round(bc.width) : 0,
+          codeLeft: cs ? Math.round(cs.left) : 0,
+          termBottom: tm ? Math.round(tm.bottom) : 9999,
+          termHeight: tm ? Math.round(tm.height) : 0,
+          editorTop: ed ? Math.round(ed.top) : 0,
+          vp: vp ? { x: Math.round(vp.left), y: Math.round(vp.top), width: Math.round(vp.width), height: Math.round(vp.height) } : { x: 0, y: 0, width: 0, height: 0 }
+        };
+      })()`,
+      true
+    )) as {
+      browserRight: number;
+      browserWidth: number;
+      codeLeft: number;
+      termBottom: number;
+      termHeight: number;
+      editorTop: number;
+      vp: { x: number; y: number; width: number; height: number };
+    };
+
+    const leftMountedView = manager.getMountedView();
+    const leftNativeBounds = leftMountedView
+      ? leftMountedView.getBounds()
+      : { x: 999, y: 999, width: 0, height: 0 };
+    const browserLeftWebViewDeltaPx = Math.max(
+      Math.abs(leftNativeBounds.x - swappedGeomBeforeDrag.vp.x),
+      Math.abs(leftNativeBounds.y - swappedGeomBeforeDrag.vp.y),
+      Math.abs(leftNativeBounds.width - swappedGeomBeforeDrag.vp.width),
+      Math.abs(leftNativeBounds.height - swappedGeomBeforeDrag.vp.height)
+    );
+
+    await captureNamedShot('split-browser-left-term-top-1440x900-dark', 1440, 900, 'dark');
+    await setWindowViewportAndTheme(1280, 800, 'light');
+    await captureNamedShot('split-browser-left-term-top-1280x800-light', 1280, 800, 'light');
+    await setWindowViewportAndTheme(1440, 900, 'dark');
+
+    // Drag horizontal splitter +90px RIGHT while browser is on the LEFT -> browserWidth MUST increase!
+    const widthBeforeLeftDrag = (await mainWindow.webContents.executeJavaScript(
+      `Math.round(document.querySelector('[data-testid="browser-column"]')?.getBoundingClientRect().width || 0)`,
+      true
+    )) as number;
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const resizer = document.querySelector('[data-testid="terminal-split-resizer"]');
+        if (!resizer) return false;
+        const r = resizer.getBoundingClientRect();
+        const sx = Math.round(r.left + 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: sx, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: sx + 90, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: sx + 90, pointerId: 1 }));
+        return true;
+      })()`,
+      true
+    );
+    await settleFrames(mainWindow, 110);
+    const widthAfterLeftDrag = (await mainWindow.webContents.executeJavaScript(
+      `Math.round(document.querySelector('[data-testid="browser-column"]')?.getBoundingClientRect().width || 0)`,
+      true
+    )) as number;
+    const browserLeftDragIncreasedBrowserWidth = widthAfterLeftDrag >= widthBeforeLeftDrag + 50;
+
+    // Drag vertical splitter +70px DOWN while terminal is on TOP -> terminalHeight MUST increase!
+    const termHeightBeforeDrag = (await mainWindow.webContents.executeJavaScript(
+      `Math.round(document.querySelector('[data-testid="terminal-split-pane"]')?.getBoundingClientRect().height || 0)`,
+      true
+    )) as number;
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const resizer = document.querySelector('[data-testid="editor-split-resizer"]');
+        if (!resizer) return false;
+        const r = resizer.getBoundingClientRect();
+        const sy = Math.round(r.top + 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: sy, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientY: sy + 70, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientY: sy + 70, pointerId: 1 }));
+        return true;
+      })()`,
+      true
+    );
+    await settleFrames(mainWindow, 110);
+    const termHeightAfterDrag = (await mainWindow.webContents.executeJavaScript(
+      `Math.round(document.querySelector('[data-testid="terminal-split-pane"]')?.getBoundingClientRect().height || 0)`,
+      true
+    )) as number;
+    const terminalTopDragIncreasedTerminalHeight = termHeightAfterDrag >= termHeightBeforeDrag + 40;
+
+    // Verify persisted `workbench-layout.json` on disk
+    const layoutDiskPath = path.join(app.getPath('userData'), 'workbench-layout.json');
+    let customSplitPersistedToDisk = false;
+    if (fs.existsSync(layoutDiskPath)) {
+      const savedLayout = JSON.parse(fs.readFileSync(layoutDiskPath, 'utf8')) as {
+        splitBrowserPosition?: string;
+        codeStackOrder?: string;
+      };
+      customSplitPersistedToDisk =
+        savedLayout.splitBrowserPosition === 'left' &&
+        savedLayout.codeStackOrder === 'terminal-top';
+    }
+
+    const customSplitSwapVerified =
+      swappedGeomBeforeDrag.browserRight <= swappedGeomBeforeDrag.codeLeft &&
+      swappedGeomBeforeDrag.termBottom <= swappedGeomBeforeDrag.editorTop &&
+      browserLeftWebViewDeltaPx <= 2 &&
+      browserLeftDragIncreasedBrowserWidth &&
+      terminalTopDragIncreasedTerminalHeight &&
+      customSplitPersistedToDisk;
+
+    if (!customSplitSwapVerified) {
+      errors.push(
+        `Custom split swap audit failed: geom=${JSON.stringify(
+          swappedGeomBeforeDrag
+        )}, delta=${browserLeftWebViewDeltaPx}px, leftDrag=${widthBeforeLeftDrag}->${widthAfterLeftDrag}, termDrag=${termHeightBeforeDrag}->${termHeightAfterDrag}, diskPersisted=${customSplitPersistedToDisk}`
+      );
+    }
+
+    // Restore default right / editor-top split layout
+    manager.updateLayoutState(
+      {
+        browserSplitRatio: 0.42,
+        editorSplitRatio: 0.34,
+        splitBrowserPosition: 'right',
+        codeStackOrder: 'editor-top'
+      },
+      { notifyRendererMode: true }
+    );
+    await settleFrames(mainWindow, 120);
+
+    // =========================================================================
+    // 4. Popover Zero-Occlusion + Purified Global Settings + 3-State Theme + Bookmarks CRUD & New Tab URL Split
+    // =========================================================================
+    await setWindowViewportAndTheme(1440, 900, 'dark');
+
+    // Verify 3 default bookmarks (`Gemini`, `查账号归属地`, `IP 纯净度检测`, zero `AI Studio`)
+    const initialBookmarkUrls = (await mainWindow.webContents.executeJavaScript(
+      `Array.from(document.querySelectorAll('[data-testid="preset-bookmarks-bar"] button[data-bookmark-url]')).map((el) => el.getAttribute('data-bookmark-url') || '')`,
+      true
+    )) as string[];
+    const defaultThreeBookmarksVerified =
+      PRESET_BOOKMARKS.length === 3 &&
+      initialBookmarkUrls.length === 3 &&
+      initialBookmarkUrls[0] === 'https://gemini.google.com/app' &&
+      initialBookmarkUrls[1] === 'https://policies.google.com/terms' &&
+      initialBookmarkUrls[2] === 'https://ip.net.coffee/claude/' &&
+      !initialBookmarkUrls.some((u) => u.includes('aistudio'));
+    if (!defaultThreeBookmarksVerified) {
+      errors.push(`Default 3 bookmarks check failed: got ${JSON.stringify(initialBookmarkUrls)}`);
+    }
+
+    // Verify Initial Tab (`gemini.google.com/app`) vs `+` New Tab (`https://www.google.com/`) URL Split
+    const createdRealProto = await manager.createCageProfile({
+      name: '真实代理分流验证笼',
+      countryCode: 'US',
+      proxy: {
+        protocol: 'socks5',
+        host: '127.0.0.1',
+        port: 1080
+      }
+    });
+    realProtoTestCageId = createdRealProto.id;
+    const realFirstHomeUrl = manager.getDefaultHomeUrl(realProtoTestCageId);
+    const realPlusNewTabUrl = manager.getNewTabDefaultUrl(realProtoTestCageId);
+    const mockPlusNewTabUrl = manager.getNewTabDefaultUrl(activeCageId);
+    await manager.deleteCageProfile(realProtoTestCageId);
+    realProtoTestCageId = '';
+
+    const newTabUrlSplitVerified =
+      realFirstHomeUrl === DEFAULT_NURTURE_START_URL &&
+      realPlusNewTabUrl === DEFAULT_REAL_NEW_TAB_URL &&
+      mockPlusNewTabUrl.includes('whoami.cage.test');
+    if (!newTabUrlSplitVerified) {
+      errors.push(
+        `Initial vs New Tab URL split failed: realFirst=${realFirstHomeUrl}, realNewTab=${realPlusNewTabUrl}, mockNewTab=${mockPlusNewTabUrl}`
+      );
+    }
+
     // Open 6D Shield Posture Popover in `split` mode -> WebContentsView MUST yield!
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="region-lock-hud"]')?.click(); true;`,
@@ -516,7 +948,6 @@ export async function runStep43Verification(params: {
       manager.getMountedView() === null && mainWindow.contentView.children.length === 0;
     await captureNamedShot('popover-shield-1440x900-dark', 1440, 900, 'dark');
 
-    // Close Shield Popover -> WebContentsView MUST immediately restore!
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="shield-popover-backdrop"]')?.click(); true;`,
       true
@@ -525,7 +956,7 @@ export async function runStep43Verification(params: {
     const shieldPopoverRestoredWebView =
       manager.getMountedView() !== null && mainWindow.contentView.children.length === 1;
 
-    // Also test Settings Popover zero-occlusion while in `split` mode first
+    // Open Purified Global Settings Popover in `split` mode -> WebContentsView MUST yield!
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="workbench-settings-btn"]')?.click(); true;`,
       true
@@ -534,7 +965,41 @@ export async function runStep43Verification(params: {
     const settingsPopoverUnmountedWebView =
       manager.getMountedView() === null && mainWindow.contentView.children.length === 0;
 
-    // Toggle suspendWebInCodeMode OFF and back ON inside Settings Popover
+    // Verify Purified Global Settings Boundary (zero single-cage / terminal buttons inside settings popover)
+    const settingsPurityDom = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const pop = document.querySelector('[data-testid="workbench-settings-popover"]');
+        return {
+          hasTerminalBtnInsideSettings: Boolean(pop?.querySelector('[data-testid="toggle-terminal-btn"]')),
+          hasEditCageBtnInsideSettings: Boolean(pop?.querySelector('[data-testid="edit-active-cage-btn"]')),
+          hasSystemThemeBtn: Boolean(pop?.querySelector('[data-testid="settings-theme-system"]')),
+          hasSplitLayoutSection: Boolean(pop?.querySelector('[data-testid="settings-split-layout-section"]')),
+          hasBookmarksSection: Boolean(pop?.querySelector('[data-testid="settings-bookmarks-section"]')),
+          hasEngineSection: Boolean(pop?.querySelector('[data-testid="settings-engine-section"]'))
+        };
+      })()`,
+      true
+    )) as {
+      hasTerminalBtnInsideSettings: boolean;
+      hasEditCageBtnInsideSettings: boolean;
+      hasSystemThemeBtn: boolean;
+      hasSplitLayoutSection: boolean;
+      hasBookmarksSection: boolean;
+      hasEngineSection: boolean;
+    };
+
+    const globalSettingsPurifiedVerified =
+      !settingsPurityDom.hasTerminalBtnInsideSettings &&
+      !settingsPurityDom.hasEditCageBtnInsideSettings &&
+      settingsPurityDom.hasSystemThemeBtn &&
+      settingsPurityDom.hasSplitLayoutSection &&
+      settingsPurityDom.hasBookmarksSection &&
+      settingsPurityDom.hasEngineSection;
+    if (!globalSettingsPurifiedVerified) {
+      errors.push(`Global settings purity check failed: ${JSON.stringify(settingsPurityDom)}`);
+    }
+
+    // Toggle suspendWebInCodeMode OFF and back ON
     const suspendBefore = manager.getLayoutState().suspendWebInCodeMode;
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="toggle-suspend-web-btn"]')?.click(); true;`,
@@ -551,26 +1016,158 @@ export async function runStep43Verification(params: {
     const settingsPopoverToggledSuspendWeb =
       suspendMid === !suspendBefore && suspendAfter === suspendBefore;
 
-    // Toggle theme inside Settings Popover
+    // Verify 3-State Theme (`system` | `light` | `dark`) + storage persistence
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="settings-theme-light"]')?.click(); true;`,
       true
     );
     await settleFrames(mainWindow, 70);
-    const domThemeLight = await mainWindow.webContents.executeJavaScript(
-      `document.documentElement.dataset.theme`,
+    const themeSnapLight = (await mainWindow.webContents.executeJavaScript(
+      `({ resolved: document.documentElement.dataset.theme, pref: document.documentElement.dataset.themePreference, saved: localStorage.getItem('gulugulu.theme') })`,
+      true
+    )) as { resolved: string; pref: string; saved: string };
+
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="settings-theme-system"]')?.click(); true;`,
       true
     );
+    await settleFrames(mainWindow, 90);
+    const themeSnapSystem = (await mainWindow.webContents.executeJavaScript(
+      `({ resolved: document.documentElement.dataset.theme, pref: document.documentElement.dataset.themePreference, saved: localStorage.getItem('gulugulu.theme') })`,
+      true
+    )) as { resolved: string; pref: string; saved: string };
+    const nativeSourceWasSystem = nativeTheme.themeSource === 'system';
+
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="settings-theme-dark"]')?.click(); true;`,
       true
     );
     await settleFrames(mainWindow, 70);
-    const domThemeDark = await mainWindow.webContents.executeJavaScript(
-      `document.documentElement.dataset.theme`,
+    const themeSnapDark = (await mainWindow.webContents.executeJavaScript(
+      `({ resolved: document.documentElement.dataset.theme, pref: document.documentElement.dataset.themePreference, saved: localStorage.getItem('gulugulu.theme') })`,
+      true
+    )) as { resolved: string; pref: string; saved: string };
+
+    const settingsPopoverToggledTheme =
+      themeSnapLight.resolved === 'light' && themeSnapDark.resolved === 'dark';
+    const threeStateThemeVerified =
+      settingsPopoverToggledTheme &&
+      themeSnapLight.pref === 'light' &&
+      themeSnapLight.saved === 'light' &&
+      themeSnapSystem.pref === 'system' &&
+      themeSnapSystem.saved === 'system' &&
+      nativeSourceWasSystem &&
+      (themeSnapSystem.resolved === 'dark' || themeSnapSystem.resolved === 'light') &&
+      themeSnapDark.pref === 'dark' &&
+      themeSnapDark.saved === 'dark';
+    if (!threeStateThemeVerified) {
+      errors.push(
+        `3-state theme check failed: light=${JSON.stringify(themeSnapLight)}, system=${JSON.stringify(
+          themeSnapSystem
+        )} (nativeSystem=${nativeSourceWasSystem}), dark=${JSON.stringify(themeSnapDark)}`
+      );
+    }
+
+    // Verify Custom Bookmarks Add -> Edit -> Delete -> Reset & Disk Persistence
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="bookmarks-add-open-btn"]')?.click();
+        return true;
+      })()`,
       true
     );
-    const settingsPopoverToggledTheme = domThemeLight === 'light' && domThemeDark === 'dark';
+    await settleFrames(mainWindow, 60);
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const setInput = (sel, val) => {
+          const el = document.querySelector(sel);
+          if (!el) return;
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          setter?.call(el, val);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setInput('[data-testid="bookmark-add-label-input"]', 'Google Cloud');
+        setInput('[data-testid="bookmark-add-url-input"]', 'https://console.cloud.google.com');
+        document.querySelector('[data-testid="bookmark-add-save-btn"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+    await settleFrames(mainWindow, 100);
+
+    const bookmarksAfterAdd = manager.getBookmarks();
+    const addedCustom = bookmarksAfterAdd.find((b) => b.url === 'https://console.cloud.google.com');
+    const bookmarksDiskPath = path.join(app.getPath('userData'), 'bookmarks.json');
+    const persistedAddOnDisk =
+      fs.existsSync(bookmarksDiskPath) &&
+      fs.readFileSync(bookmarksDiskPath, 'utf8').includes('console.cloud.google.com');
+
+    // Edit the custom bookmark via UI
+    if (addedCustom) {
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="settings-bookmark-edit-${addedCustom.id}"]')?.click(); true;`,
+        true
+      );
+      await settleFrames(mainWindow, 60);
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const setInput = (sel, val) => {
+            const el = document.querySelector(sel);
+            if (!el) return;
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            setter?.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          setInput('[data-testid="bookmark-edit-label-input"]', 'GCP Console');
+          setInput('[data-testid="bookmark-edit-url-input"]', 'https://console.cloud.google.com/welcome');
+          document.querySelector('[data-testid="bookmark-edit-save-btn"]')?.click();
+          return true;
+        })()`,
+        true
+      );
+      await settleFrames(mainWindow, 90);
+    }
+
+    const domUrlsAfterEdit = (await mainWindow.webContents.executeJavaScript(
+      `Array.from(document.querySelectorAll('[data-testid="preset-bookmarks-bar"] button[data-bookmark-url]')).map((el) => el.getAttribute('data-bookmark-url') || '')`,
+      true
+    )) as string[];
+    const editedPresentInDom =
+      domUrlsAfterEdit.length === 4 &&
+      domUrlsAfterEdit.includes('https://console.cloud.google.com/welcome');
+
+    // Delete the custom bookmark, then Reset defaults
+    if (addedCustom) {
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="settings-bookmark-delete-${addedCustom.id}"]')?.click(); true;`,
+        true
+      );
+      await settleFrames(mainWindow, 80);
+    }
+    const countAfterDelete = manager.getBookmarks().length;
+
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="bookmarks-reset-btn"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 80);
+    const resetBookmarksMatch =
+      manager.getBookmarks().length === 3 &&
+      manager.getBookmarks()[2]?.url === 'https://ip.net.coffee/claude/';
+
+    const customBookmarksCrudAndPersistVerified =
+      Boolean(addedCustom) &&
+      persistedAddOnDisk &&
+      editedPresentInDom &&
+      countAfterDelete === 3 &&
+      resetBookmarksMatch;
+    if (!customBookmarksCrudAndPersistVerified) {
+      errors.push(
+        `Custom bookmarks CRUD / persistence check failed: added=${Boolean(
+          addedCustom
+        )}, disk=${persistedAddOnDisk}, editedDom=${editedPresentInDom}, afterDel=${countAfterDelete}, reset=${resetBookmarksMatch}`
+      );
+    }
 
     // Close Settings Popover in `split` mode -> WebContentsView restores!
     await mainWindow.webContents.executeJavaScript(
@@ -594,7 +1191,7 @@ export async function runStep43Verification(params: {
       );
     }
 
-    // Switch to `code` mode + open Settings Popover and capture at 1440x900 & 1280x800 (Dark & Light)
+    // Switch to `code` mode + open Purified Global Settings Popover and capture at 1440x900 & 1080x680 (Dark & Light)
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="layout-mode-code"]')?.click(); true;`,
       true
@@ -608,7 +1205,7 @@ export async function runStep43Verification(params: {
 
     for (const [w, h] of [
       [1440, 900],
-      [1280, 800]
+      [1080, 680]
     ] as const) {
       for (const theme of ['dark', 'light'] as const) {
         await setWindowViewportAndTheme(w, h, theme);
@@ -617,7 +1214,6 @@ export async function runStep43Verification(params: {
       }
     }
 
-    // Close Settings Popover and return to `web` mode for Pre-flight Visualizer & Switch Speed Audit
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="settings-popover-backdrop"]')?.click();
        document.querySelector('[data-testid="layout-mode-web"]')?.click();
@@ -634,7 +1230,6 @@ export async function runStep43Verification(params: {
       true
     );
 
-    // Trigger Re-preflight from Shield Popover -> observe 6D Visualizer Ceremony & Passed Hold!
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="region-lock-hud"]')?.click(); true;`,
       true
@@ -670,7 +1265,6 @@ export async function runStep43Verification(params: {
     const webViewUnmountedDuringHold = manager.getMountedView() === null;
     await captureNamedShot('visualizer-passed-1440x900-dark', 1440, 900, 'dark');
 
-    // Wait for natural fade-out completion -> WebContentsView mounts automatically!
     await waitForDom<boolean>(
       mainWindow,
       `!document.querySelector('[data-testid="preflight-visualizer"]')`,
@@ -680,10 +1274,15 @@ export async function runStep43Verification(params: {
     await settleFrames(mainWindow, 80);
     const webViewMountedAfterSkipOrFinish = manager.getMountedView() !== null;
 
-    // Also capture Visualizer Passed Hold in Daylight Light theme at 1280x800
+    // Capture Visualizer Passed Hold in Daylight Light theme at 1280x800 via Shield Popover rerun
     await setWindowViewportAndTheme(1280, 800, 'light');
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="cage-preflight-${activeCageId}"]')?.click(); true;`,
+      `document.querySelector('[data-testid="region-lock-hud"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 50);
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="shield-rerun-preflight-btn"]')?.click(); true;`,
       true
     );
     await waitForDom<boolean>(
@@ -704,7 +1303,6 @@ export async function runStep43Verification(params: {
     let visualizerTriggeredDuringOnlineSwitch = false;
     if (secondCageId !== activeCageId) {
       await manager.activateCage(secondCageId);
-      // Visit secondCageId once so both are online & visited
       manager.switchCage(secondCageId);
       await settleFrames(mainWindow, 60);
       await mainWindow.webContents.executeJavaScript(
@@ -744,7 +1342,6 @@ export async function runStep43Verification(params: {
       );
     }
 
-    // Create a Country-Mismatch cage (India expected vs US mock proxy) to verify & screenshot Red Circuit-Breaker state!
     if (!manager.liveMode) {
       const createdMismatch = await manager.createCageProfile({
         name: '印度异常节点测试',
@@ -813,7 +1410,7 @@ export async function runStep43Verification(params: {
     );
 
     // =========================================================================
-    // 6. Onboarding Wizard Visual & Layout Audit (Dark & Light at 1440x900 & 1280x800)
+    // 6. Onboarding Wizard Visual & Layout Audit (Dark & Light)
     // =========================================================================
     let step1RenderedCleanly = false;
     let step2RenderedCleanly = false;
@@ -840,7 +1437,6 @@ export async function runStep43Verification(params: {
       try {
         manager.setOnboardingOverlayOpen(true);
 
-        // Onboarding Step 1 (Engine Deployment Stage)
         simulatedEngineInstalled = false;
         manager.emitSnapshotNow();
         await waitForDom<boolean>(
@@ -870,7 +1466,6 @@ export async function runStep43Verification(params: {
           noOverflowAt1280x800 = false;
         }
 
-        // Onboarding Step 2 (3 Principles + Create First Cage Stage)
         simulatedEngineInstalled = true;
         manager.emitSnapshotNow();
         await waitForDom<boolean>(
@@ -913,6 +1508,14 @@ export async function runStep43Verification(params: {
       );
     }
 
+    const narrow1080Samples = topbarSamples.filter((s) => s.viewport === '1080x680');
+    const narrow1080NoOverlapAndNoMemTrunc =
+      narrow1080Samples.length >= 4 &&
+      narrow1080Samples.every(
+        (s) => s.noThreeZoneOverlap && s.statusbarMemoryNotTruncated && s.noHorizontalOverflow
+      );
+    const topbarShieldHasZeroIpText = topbarSamples.every((s) => s.topbarHasNoExitIpText);
+
     const report: Step43VerificationReport = {
       ok: errors.length === 0,
       mode: manager.liveMode ? 'live' : 'mock',
@@ -949,6 +1552,32 @@ export async function runStep43Verification(params: {
         settingsPopoverToggledTheme,
         settingsPopoverRestoredWebView
       },
+      dogfoodingPolishAudit: {
+        minWindowSizeVerified,
+        minWidth,
+        minHeight,
+        narrow1080NoOverlapAndNoMemTrunc,
+        topbarShieldHasZeroIpText,
+        threeStateThemeVerified,
+        duplicateCollapseExpandButtonsRemoved,
+        customSplitSwapVerified,
+        browserLeftWebViewDeltaPx,
+        browserLeftDragIncreasedBrowserWidth,
+        terminalTopDragIncreasedTerminalHeight,
+        customSplitPersistedToDisk,
+        newTabUrlSplitVerified,
+        defaultThreeBookmarksVerified,
+        customBookmarksCrudAndPersistVerified,
+        cageCardZeroHoverShiftVerified,
+        cageCardHoverWidthDeltaPx: cageCardHoverAudit.widthDelta,
+        cageCardHoverHeightDeltaPx: cageCardHoverAudit.heightDelta,
+        cageCardQuickActionCount: cageCardHoverAudit.btnCount,
+        globalSettingsPurifiedVerified,
+        footerButtonsBaselineAlignedVerified,
+        footerButtonsHeightDeltaPx: footerAndStatusDom.heightDeltaPx,
+        footerButtonsTopDeltaPx: footerAndStatusDom.topDeltaPx,
+        fullWidthStatusbarAndReadonlyEngineVerified
+      },
       onboardingVisualAudit: {
         step1RenderedCleanly,
         step2RenderedCleanly,
@@ -966,6 +1595,9 @@ export async function runStep43Verification(params: {
   } finally {
     if (mismatchCageId) {
       await manager.deleteCageProfile(mismatchCageId).catch(() => {});
+    }
+    if (realProtoTestCageId) {
+      await manager.deleteCageProfile(realProtoTestCageId).catch(() => {});
     }
     try {
       fs.rmSync(tempWsRoot, { recursive: true, force: true });

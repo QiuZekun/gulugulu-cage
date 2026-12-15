@@ -16,9 +16,7 @@ import {
   IconFilePlus,
   IconFolder,
   IconFolderPlus,
-  IconRefresh,
-  IconSettings,
-  IconSidebarLeft
+  IconRefresh
 } from './Icons';
 
 export interface WorkspaceFileTreePanelProps {
@@ -1199,16 +1197,6 @@ export function WorkspaceFileTreePanel(
           >
             ＋
           </button>
-          <button
-            type="button"
-            data-testid="collapse-filetree-btn"
-            className="icon-ghost-btn small"
-            onClick={onCollapsePanel}
-            title="收起项目文件树面板"
-            aria-label="收起项目文件树面板"
-          >
-            <IconSidebarLeft size={13.5} />
-          </button>
         </div>
       </div>
 
@@ -1386,7 +1374,7 @@ export function WorkspaceFileTreePanel(
         )}
       </div>
 
-      <div className="filetree-footer">
+      <div className="filetree-footer" data-testid="filetree-footer">
         <button
           type="button"
           data-testid="filetree-add-mount-btn"
@@ -1398,17 +1386,6 @@ export function WorkspaceFileTreePanel(
           <span>＋</span>
           <span>{mountingDirQuick ? '授权挂载中…' : '挂载本地目录'}</span>
         </button>
-        {activeCage && activeCage.profile.workspaceMounts.length > 0 && (
-          <button
-            type="button"
-            data-testid="filetree-manage-mounts-btn"
-            className="icon-ghost-btn small"
-            onClick={() => onOpenManageMountsModal(activeCage.profile)}
-            title="管理此笼子已挂载的本地目录与只读权限"
-          >
-            <IconSettings size={13} />
-          </button>
-        )}
       </div>
     </aside>
   );

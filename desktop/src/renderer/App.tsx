@@ -16,7 +16,9 @@ import {
   MIN_EDITOR_SPLIT_RATIO,
   MIN_FILE_TREE_WIDTH_PX,
   MOCK_INSPECT_URL,
+  PRESET_BOOKMARKS,
   sanitizeWorkbenchLayoutState,
+  type BookmarkPreset,
   type CageContextAction,
   type CageId,
   type CageProfileDTO,
@@ -28,6 +30,7 @@ import {
   type ProxyProtocol,
   type TerminalTabPreset,
   type ThemeMode,
+  type ThemePreference,
   type ViewportBounds,
   type WorkbenchLayoutState,
   type WorkbenchStateSnapshot,
@@ -57,12 +60,13 @@ import {
   IconGlobe,
   IconKillSwitch,
   IconLock,
-  IconRefresh,
+  IconMoon,
   IconSettings,
   IconShield,
   IconShieldAlert,
   IconSidebarLeft,
-  IconSplitWorkspace
+  IconSplitWorkspace,
+  IconSun
 } from './Icons';
 import {
   PreflightSecurityVisualizer,
@@ -216,16 +220,27 @@ function resolveCageStatusVisual(cage: CageStateSnapshot): {
   return { dotClass: 'idle', badgeIcon: '⚪', shortLabel: '未启动' };
 }
 
-function readInitialTheme(): ThemeMode {
+function readInitialThemePreference(): ThemePreference {
   try {
     const saved = localStorage.getItem(STORAGE_KEY_THEME);
-    if (saved === 'light' || saved === 'dark') {
+    if (saved === 'system' || saved === 'light' || saved === 'dark') {
       return saved;
     }
   } catch {
     // Ignore storage errors
   }
   return 'dark';
+}
+
+function readSystemPrefersDark(): boolean {
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+  } catch {
+    // Ignore
+  }
+  return true;
 }
 
 function readInitialBoolean(key: string, fallback: boolean): boolean {
@@ -349,7 +364,16 @@ function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
 
 export function App(): React.JSX.Element {
   const [state, setState] = useState<WorkbenchStateSnapshot | null>(null);
-  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(
+    readInitialThemePreference
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(readSystemPrefersDark);
+  const theme: ThemeMode =
+    themePreference === 'system'
+      ? systemPrefersDark
+        ? 'dark'
+        : 'light'
+      : themePreference;
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readInitialBoolean(STORAGE_KEY_SIDEBAR_COLLAPSED, false)
   );
@@ -421,16 +445,33 @@ export function App(): React.JSX.Element {
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync theme attribute to root HTML & native Electron window/view backgrounds
+  // Track macOS system appearance changes in real time for 3-state 'system' | 'light' | 'dark' theme
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemPrefersDark(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => {
+      setSystemPrefersDark(e.matches);
+    };
+    mql.addEventListener('change', onChange);
+    return () => {
+      mql.removeEventListener('change', onChange);
+    };
+  }, []);
+
+  // Sync resolved theme + preference to root HTML & native Electron window/view backgrounds
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.themePreference = themePreference;
     try {
-      localStorage.setItem(STORAGE_KEY_THEME, theme);
+      localStorage.setItem(STORAGE_KEY_THEME, themePreference);
     } catch {
       // Ignore
     }
-    void window.gulugulu.setThemeBackground(theme).catch(() => {});
-  }, [theme]);
+    void window.gulugulu.setThemeBackground(themePreference).catch(() => {});
+  }, [theme, themePreference]);
 
   useEffect(() => {
     try {
@@ -1189,6 +1230,8 @@ export function App(): React.JSX.Element {
     layout.layoutMode,
     layout.fileTreeVisible,
     layout.editorVisible,
+    layout.splitBrowserPosition,
+    layout.codeStackOrder,
     effectiveFileTreeWidth,
     effectiveBrowserWidth,
     effectiveCodeWorkspaceWidth,
@@ -1388,8 +1431,12 @@ export function App(): React.JSX.Element {
           minCodeW,
           stageW - CODE_BROWSER_SPLITTER_PX - minBrowserW
         );
+        const signedDx =
+          layoutStateRef.current.splitBrowserPosition === 'left'
+            ? -(ev.clientX - startX)
+            : ev.clientX - startX;
         const nextCodeW = Math.round(
-          Math.min(maxCodeW, Math.max(minCodeW, startCodeWidth + (ev.clientX - startX)))
+          Math.min(maxCodeW, Math.max(minCodeW, startCodeWidth + signedDx))
         );
         const nextBrowserW = Math.max(
           minBrowserW,
@@ -1425,10 +1472,14 @@ export function App(): React.JSX.Element {
           MIN_EDITOR_PANE_HEIGHT,
           colH - EDITOR_SPLITTER_PX - MIN_TERMINAL_PANE_HEIGHT
         );
+        const signedDy =
+          layoutStateRef.current.codeStackOrder === 'terminal-top'
+            ? -(ev.clientY - startY)
+            : ev.clientY - startY;
         const nextEditorH = Math.round(
           Math.min(
             maxEditorH,
-            Math.max(MIN_EDITOR_PANE_HEIGHT, startEditorHeight + (ev.clientY - startY))
+            Math.max(MIN_EDITOR_PANE_HEIGHT, startEditorHeight + signedDy)
           )
         );
         const nextRatio = Number(
@@ -2076,7 +2127,9 @@ export function App(): React.JSX.Element {
         progress={onboardingProgress ?? state.onboarding.progress}
         liveMode={state.liveMode}
         theme={theme}
-        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        onToggleTheme={() =>
+          setThemePreference(theme === 'dark' ? 'light' : 'dark')
+        }
         onCompleted={(nextState) => {
           setOnboardingProgress(null);
           setState(nextState);
@@ -2086,7 +2139,8 @@ export function App(): React.JSX.Element {
   }
 
   return (
-    <div className={`workbench-layout ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+    <div className="workbench-shell" data-testid="workbench-shell">
+      <div className={`workbench-layout ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
       {/* =====================================================================
           1. Left Multi-Account Cages Sidebar (Arc / Linear Minimalist Rail)
          ===================================================================== */}
@@ -2161,53 +2215,32 @@ export function App(): React.JSX.Element {
                     >
                       <button
                         type="button"
-                        data-testid={`cage-terminal-${cid}`}
+                        data-testid={`cage-hibernate-${cid}`}
                         className="card-mini-btn"
-                        onClick={() => {
-                          void (async () => {
-                            if (state?.activeCageId !== cid) {
-                              const switched = await window.gulugulu.switchCage(cid);
-                              setState(switched.state);
-                            }
-                            openTerminalWithAction(cid, 'ensure-bash', 'bash');
-                          })();
-                        }}
-                        title="打开此笼隔离终端 / agy 分屏面板 (⌘J)"
+                        disabled={
+                          !(cage.preflightStatus === 'passed' || cage.hibernated)
+                        }
+                        onClick={() => void handleHibernateToggle(cage)}
+                        title={
+                          cage.hibernated
+                            ? '唤醒并恢复该笼浏览器视图'
+                            : cage.preflightStatus === 'passed'
+                              ? '休眠释放该笼浏览器视图（省内存，保留登录态）'
+                              : '笼子激活在线后可休眠省内存'
+                        }
+                        aria-label={cage.hibernated ? '唤醒笼子' : '休眠笼子'}
                       >
-                        <IconCodeTerminal size={12} />
-                      </button>
-                      {(cage.preflightStatus === 'passed' || cage.hibernated) && (
-                        <button
-                          type="button"
-                          data-testid={`cage-hibernate-${cid}`}
-                          className="card-mini-btn"
-                          onClick={() => void handleHibernateToggle(cage)}
-                          title={
-                            cage.hibernated
-                              ? '唤醒并恢复该笼浏览器视图'
-                              : '释放休眠该笼浏览器视图（省内存，保留登录态）'
-                          }
-                        >
-                          {cage.hibernated ? '⚡' : '☾'}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        data-testid={`cage-preflight-${cid}`}
-                        className="card-mini-btn"
-                        onClick={() => void handleRetryPreflight(cid)}
-                        title="重新执行锁区预检"
-                      >
-                        <IconRefresh size={11.5} />
+                        {cage.hibernated ? <IconSun size={12} /> : <IconMoon size={12} />}
                       </button>
                       <button
                         type="button"
                         data-testid={`cage-edit-${cid}`}
                         className="card-mini-btn"
                         onClick={() => openEditModal(cage.profile)}
-                        title="编辑代理与锁区配置"
+                        title="编辑此笼子代理节点、锁区与目录挂载配置"
+                        aria-label="笼子设置"
                       >
-                        <IconSettings size={11.5} />
+                        <IconSettings size={12} />
                       </button>
                     </div>
                   </div>
@@ -2223,7 +2256,7 @@ export function App(): React.JSX.Element {
             })}
           </div>
 
-          <div className="sidebar-footer">
+          <div className="sidebar-footer" data-testid="sidebar-footer">
             <button
               type="button"
               data-testid="new-cage-btn"
@@ -2234,33 +2267,6 @@ export function App(): React.JSX.Element {
               <span>＋</span>
               <span>新建谷歌笼子</span>
             </button>
-
-            <div
-              className="engine-quiet-bar"
-              data-testid="engine-status-card"
-              role="button"
-              tabIndex={0}
-              onClick={() => setGuideModalOpen(true)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setGuideModalOpen(true);
-                }
-              }}
-              title={`${memTooltip}\n点击查看「Google 账号防改区三原则」与引擎完整性校验`}
-            >
-              <span className="engine-quiet-left">
-                <span
-                  className={`cage-dot ${state?.engineRuntime?.vmRunning ? 'online' : 'checking'}`}
-                />
-                <span>
-                  {state?.engineRuntime?.vmRunning ? '无头底座' : '零泄漏网关'}
-                </span>
-              </span>
-              <span className="engine-quiet-val mono-text">
-                {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '就绪'}
-              </span>
-            </div>
           </div>
         </aside>
       )}
@@ -2367,21 +2373,11 @@ export function App(): React.JSX.Element {
                     <span>视图已休眠</span>
                   </>
                 ) : activeCage.preflightStatus === 'passed' ? (
-                  <>
-                    <span>
-                      {activeCage.profile.flag} {activeCage.profile.countryName} Locked
-                    </span>
-                    {rawExitIp && (
-                      <>
-                        <span className="hud-sep">·</span>
-                        <span className="mono-text hud-ip-inline" data-testid="hud-exit-ip-text">
-                          {displayExitIp}
-                        </span>
-                      </>
-                    )}
-                  </>
+                  <span className="hud-shield-label">
+                    {activeCage.profile.flag} {activeCage.profile.countryName} Locked
+                  </span>
                 ) : (
-                  <span>
+                  <span className="hud-shield-label">
                     {activeCage.profile.flag} {activeCage.profile.countryName} 待激活
                   </span>
                 )}
@@ -2507,11 +2503,20 @@ export function App(): React.JSX.Element {
                 setShieldPopoverOpen(false);
                 setSettingsPopoverOpen((prev) => !prev);
               }}
-              title="工作台设置（外观主题、纯代码省内存挂起、引擎状态与防改区三原则）"
-              aria-label="工作台设置"
+              title="全局工作台设置（外观主题、分屏布局、快捷书签与引擎详情）"
+              aria-label="全局工作台设置"
             >
               <IconSettings size={14.5} />
             </button>
+            <button
+              type="button"
+              data-testid="toggle-terminal-btn"
+              className="sr-only-compat"
+              disabled={!activeCage}
+              onClick={() => handleToggleTerminalPanel()}
+              tabIndex={-1}
+              aria-hidden="true"
+            />
           </div>
         </header>
 
@@ -2548,26 +2553,25 @@ export function App(): React.JSX.Element {
 
         <WorkbenchSettingsPopover
           open={settingsPopoverOpen}
-          theme={theme}
+          themePreference={themePreference}
           layout={layout}
           state={state}
-          activeCage={activeCage}
+          bookmarks={state?.bookmarks ?? PRESET_BOOKMARKS}
           engineBaseMB={engineBaseMB}
           memShortText={memShortText}
-          isCodeWorkspaceVisible={isCodeWorkspaceVisible}
           onClose={() => setSettingsPopoverOpen(false)}
-          onSetTheme={(next) => setTheme(next)}
-          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-          onToggleSuspendWeb={() =>
-            void commitLayoutPatch({
-              suspendWebInCodeMode: !layout.suspendWebInCodeMode
-            })
+          onSetThemePreference={(next) => setThemePreference(next)}
+          onToggleTheme={() =>
+            setThemePreference(theme === 'dark' ? 'light' : 'dark')
           }
-          onToggleTerminal={() => handleToggleTerminalPanel()}
-          onEditActiveCage={() => {
-            if (activeCage) {
-              openEditModal(activeCage.profile);
-            }
+          onUpdateLayout={(patch) => void commitLayoutPatch(patch)}
+          onSaveBookmarks={async (next: BookmarkPreset[]) => {
+            const updated = await window.gulugulu.saveBookmarks(next);
+            setState(updated);
+          }}
+          onResetBookmarks={async () => {
+            const updated = await window.gulugulu.resetBookmarks();
+            setState(updated);
           }}
           onOpenFullGuideModal={() => setGuideModalOpen(true)}
         />
@@ -2660,11 +2664,13 @@ export function App(): React.JSX.Element {
            =================================================================== */}
         <div
           ref={splitStageRef}
-          className={`workbench-split-stage mode-${layout.layoutMode} ${
+          className={`workbench-split-stage mode-${layout.layoutMode} browser-${layout.splitBrowserPosition} stack-${layout.codeStackOrder} ${
             activeDragKind ? `dragging-splitter dragging-${activeDragKind}` : ''
           }`}
           data-testid="workbench-split-stage"
           data-layout-mode={layout.layoutMode}
+          data-browser-position={layout.splitBrowserPosition}
+          data-code-stack-order={layout.codeStackOrder}
         >
           {/* Left + Center Code Workspace (Always mounted in React so xterm.js PTY state NEVER drops) */}
           <div
@@ -3165,165 +3171,195 @@ export function App(): React.JSX.Element {
             </main>
           </div>
         </div>
-
-        {/* ===================================================================
-            3. Bottom Real-Time Status Bar (28px Slim Telemetry Strip)
-           =================================================================== */}
-        <footer
-          className={`workbench-statusbar ${
-            activeHealthState === 'proxy_dropped' ||
-            activeHealthState === 'region_drift' ||
-            activeHealthState === 'sleep_guard_blocked'
-              ? 'alert-danger'
-              : activeHealthState === 'sleep_guard_revalidating'
-                ? 'alert-revalidating'
-                : ''
-          }`}
-          data-testid="workbench-statusbar"
-        >
-          <div className="statusbar-left">
-            <span className="status-segment" data-testid="status-proxy-connection">
-              {!activeCage ? (
-                <>
-                  <span className="cage-dot idle" />
-                  <span>无活跃笼子</span>
-                </>
-              ) : activeCage.preflightStatus === 'blocked' ? (
-                <>
-                  <span className="cage-dot blocked" />
-                  <span>熔断阻断 ({activeCage.lastPreflight?.code ?? 'BLOCKED'})</span>
-                </>
-              ) : activeHealthState === 'proxy_dropped' ? (
-                <>
-                  <span className="cage-dot blocked" />
-                  <span>
-                    代理掉线 · 已物理断流保护 (
-                    {activeCage.networkHealth.lastErrorCode ?? 'PROXY_UNREACHABLE'})
-                  </span>
-                </>
-              ) : activeHealthState === 'region_drift' ? (
-                <>
-                  <span className="cage-dot blocked" />
-                  <span>
-                    出口国漂移 · 已拦截 ({activeCage.lastPreflight?.actualCountry ?? 'MISMATCH'} ≠{' '}
-                    {activeCage.profile.countryCode})
-                  </span>
-                </>
-              ) : activeHealthState === 'sleep_guard_revalidating' ? (
-                <>
-                  <span className="cage-dot checking" />
-                  <span>唤醒复检中… (sleep_guard 锁定)</span>
-                </>
-              ) : activeHealthState === 'sleep_guard_blocked' ? (
-                <>
-                  <span className="cage-dot blocked" />
-                  <span>
-                    唤醒未恢复 · 已物理断流保护 (
-                    {activeCage.networkHealth.lastErrorCode ?? 'BLOCKED'})
-                  </span>
-                </>
-              ) : activeCage.preflightStatus === 'checking' ? (
-                <>
-                  <span className="cage-dot checking" />
-                  <span>出口预检探测中…</span>
-                </>
-              ) : activeCage.manualKillSwitchEngaged || activeCage.killSwitchEngaged ? (
-                <>
-                  <span className="cage-dot cut" />
-                  <span>Kill Switch 已物理断流</span>
-                </>
-              ) : activeCage.hibernated ? (
-                <>
-                  <span className="cage-dot hibernated" />
-                  <span>视图休眠省内存中 ({activeCage.profile.proxy.protocol.toUpperCase()})</span>
-                </>
-              ) : activeCage.preflightStatus === 'passed' ? (
-                <>
-                  <span className="cage-dot online" />
-                  <span>
-                    隧道在线 ({activeCage.profile.proxy.protocol.toUpperCase()} · 127.0.0.1:
-                    {activeCage.localProxyPort})
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="cage-dot idle" />
-                  <span>待启动预检</span>
-                </>
-              )}
-            </span>
-
-            <span className="status-divider" />
-
-            <button
-              type="button"
-              data-testid="status-exit-ip"
-              className="status-segment interactive"
-              onClick={() => setIpMasked((prev) => !prev)}
-              title="点击切换出口 IP 打码脱敏 / 完整显示"
-            >
-              <span>{activeCage?.profile.flag ?? '🌐'}</span>
-              <span className="mono-text">{displayExitIp}</span>
-              {activeCage?.lastPreflight?.actualCountry && (
-                <span className="status-muted">
-                  ·{' '}
-                  {[
-                    activeCage.lastPreflight.city,
-                    activeCage.lastPreflight.actualCountry,
-                    activeCage.lastPreflight.asn
-                  ]
-                    .filter(Boolean)
-                    .join(', ')}
-                </span>
-              )}
-            </button>
-
-            <span className="status-divider" />
-
-            <button
-              type="button"
-              data-testid="status-proxy-latency"
-              className="status-segment interactive"
-              disabled={!activeCage || refreshingLatency}
-              onClick={() => void handleRefreshLatency()}
-              title="代理实测 RTT 延迟（点击实时重测延迟）"
-            >
-              <span>⚡</span>
-              <span className="mono-text">
-                {refreshingLatency
-                  ? '测速中…'
-                  : activeCage?.lastPreflight?.latencyMs !== null &&
-                      activeCage?.lastPreflight?.latencyMs !== undefined
-                    ? `${Math.max(1, Math.round(activeCage.lastPreflight.latencyMs))} ms`
-                    : '— ms'}
-              </span>
-            </button>
-          </div>
-
-          <div className="statusbar-right">
-            <span
-              className="status-segment"
-              data-testid="status-target-clock"
-              title="按当前笼子锁定 IANA 时区实时跳动的目标国本地时钟"
-            >
-              <span>🕒</span>
-              <span className="mono-text">{targetClockText}</span>
-            </span>
-
-            <span className="status-divider" />
-
-            <span
-              className={`status-segment ${mem && !mem.withinBudget ? 'danger-text' : ''}`}
-              data-testid="status-total-memory"
-              title={memTooltip}
-            >
-              <span>内存</span>
-              <span className="mono-text">{memShortText}</span>
-              <span className="status-muted">/ 2.5 GB</span>
-            </span>
-          </div>
-        </footer>
       </div>
+      </div>
+
+      {/* ===================================================================
+          3. Full-Width Integrated Bottom Status Bar (100% Window Width, 26px)
+         =================================================================== */}
+      <footer
+        className={`workbench-statusbar ${
+          activeHealthState === 'proxy_dropped' ||
+          activeHealthState === 'region_drift' ||
+          activeHealthState === 'sleep_guard_blocked'
+            ? 'alert-danger'
+            : activeHealthState === 'sleep_guard_revalidating'
+              ? 'alert-revalidating'
+              : ''
+        }`}
+        data-testid="workbench-statusbar"
+      >
+        <div className="statusbar-left">
+          {/* Non-Clickable Read-Only Headless Engine Telemetry (Far Left) */}
+          <span
+            className="status-segment status-engine-readonly status-fixed"
+            data-testid="status-engine-readonly"
+          >
+            <span
+              className={`cage-dot ${state?.engineRuntime?.vmRunning ? 'online' : 'idle'}`}
+            />
+            <span>
+              {state?.engineRuntime?.vmRunning
+                ? `无头底座 ${engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '在线'}`
+                : '无头底座离线'}
+            </span>
+          </span>
+
+          <span className="status-divider" />
+
+          <span className="status-segment status-fixed" data-testid="status-proxy-connection">
+            {!activeCage ? (
+              <>
+                <span className="cage-dot idle" />
+                <span>无活跃笼子</span>
+              </>
+            ) : activeCage.preflightStatus === 'blocked' ? (
+              <>
+                <span className="cage-dot blocked" />
+                <span>熔断阻断 ({activeCage.lastPreflight?.code ?? 'BLOCKED'})</span>
+              </>
+            ) : activeHealthState === 'proxy_dropped' ? (
+              <>
+                <span className="cage-dot blocked" />
+                <span>
+                  代理掉线 · 已物理断流保护 (
+                  {activeCage.networkHealth.lastErrorCode ?? 'PROXY_UNREACHABLE'})
+                </span>
+              </>
+            ) : activeHealthState === 'region_drift' ? (
+              <>
+                <span className="cage-dot blocked" />
+                <span>
+                  出口国漂移 · 已拦截 ({activeCage.lastPreflight?.actualCountry ?? 'MISMATCH'} ≠{' '}
+                  {activeCage.profile.countryCode})
+                </span>
+              </>
+            ) : activeHealthState === 'sleep_guard_revalidating' ? (
+              <>
+                <span className="cage-dot checking" />
+                <span>唤醒复检中… (sleep_guard 锁定)</span>
+              </>
+            ) : activeHealthState === 'sleep_guard_blocked' ? (
+              <>
+                <span className="cage-dot blocked" />
+                <span>
+                  唤醒未恢复 · 已物理断流保护 (
+                  {activeCage.networkHealth.lastErrorCode ?? 'BLOCKED'})
+                </span>
+              </>
+            ) : activeCage.preflightStatus === 'checking' ? (
+              <>
+                <span className="cage-dot checking" />
+                <span>出口预检探测中…</span>
+              </>
+            ) : activeCage.manualKillSwitchEngaged || activeCage.killSwitchEngaged ? (
+              <>
+                <span className="cage-dot cut" />
+                <span>Kill Switch 已物理断流</span>
+              </>
+            ) : activeCage.hibernated ? (
+              <>
+                <span className="cage-dot hibernated" />
+                <span>视图休眠省内存中 ({activeCage.profile.proxy.protocol.toUpperCase()})</span>
+              </>
+            ) : activeCage.preflightStatus === 'passed' ? (
+              <>
+                <span className="cage-dot online" />
+                <span>
+                  隧道在线 ({activeCage.profile.proxy.protocol.toUpperCase()} · 127.0.0.1:
+                  {activeCage.localProxyPort})
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="cage-dot idle" />
+                <span>待启动预检</span>
+              </>
+            )}
+          </span>
+
+          <span className="status-divider" />
+
+          <button
+            type="button"
+            data-testid="status-exit-ip"
+            className="status-segment interactive status-fixed"
+            onClick={() => setIpMasked((prev) => !prev)}
+            title="点击切换出口 IP 打码脱敏 / 完整显示"
+          >
+            <span>{activeCage?.profile.flag ?? '🌐'}</span>
+            <span className="mono-text">{displayExitIp}</span>
+          </button>
+
+          {activeCage?.lastPreflight?.actualCountry && (
+            <span
+              className="status-geo-ellipsis"
+              title={[
+                activeCage.lastPreflight.city,
+                activeCage.lastPreflight.actualCountry,
+                activeCage.lastPreflight.asn
+              ]
+                .filter(Boolean)
+                .join(', ')}
+            >
+              ·{' '}
+              {[
+                activeCage.lastPreflight.city,
+                activeCage.lastPreflight.actualCountry,
+                activeCage.lastPreflight.asn
+              ]
+                .filter(Boolean)
+                .join(', ')}
+            </span>
+          )}
+
+          <span className="status-divider" />
+
+          <button
+            type="button"
+            data-testid="status-proxy-latency"
+            className="status-segment interactive status-fixed"
+            disabled={!activeCage || refreshingLatency}
+            onClick={() => void handleRefreshLatency()}
+            title="代理实测 RTT 延迟（点击实时重测延迟）"
+          >
+            <span>⚡</span>
+            <span className="mono-text">
+              {refreshingLatency
+                ? '测速中…'
+                : activeCage?.lastPreflight?.latencyMs !== null &&
+                    activeCage?.lastPreflight?.latencyMs !== undefined
+                  ? `${Math.max(1, Math.round(activeCage.lastPreflight.latencyMs))} ms`
+                  : '— ms'}
+            </span>
+          </button>
+        </div>
+
+        <div className="statusbar-right" data-testid="statusbar-right">
+          <span
+            className="status-segment status-fixed"
+            data-testid="status-target-clock"
+            title="按当前笼子锁定 IANA 时区实时跳动的目标国本地时钟"
+          >
+            <span>🕒</span>
+            <span className="mono-text">{targetClockText}</span>
+          </span>
+
+          <span className="status-divider" />
+
+          <span
+            className={`status-segment status-fixed ${
+              mem && !mem.withinBudget ? 'danger-text' : ''
+            }`}
+            data-testid="status-total-memory"
+            title={memTooltip}
+          >
+            <span>内存</span>
+            <span className="mono-text">{memShortText}</span>
+            <span className="status-muted">/ 2.5 GB</span>
+          </span>
+        </div>
+      </footer>
 
       {/* =====================================================================
           New / Edit CageProfile Modal (Hides WebContentsView while open)

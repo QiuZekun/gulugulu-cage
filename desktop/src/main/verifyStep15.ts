@@ -869,7 +869,7 @@ export async function runStep15Verification(params: {
   }
   const allFourTimezoneClocksAccurate = Object.values(clocksByCage).every((c) => c.valid);
 
-  // Verify 4 preset nurture bookmarks in DOM
+  // Verify 3 default preset nurture bookmarks in DOM
   manager.switchCage('cage-in-v01');
   await settleRendererAndViewport(mainWindow, 80);
   const domBookmarkUrls = (await mainWindow.webContents.executeJavaScript(
@@ -878,7 +878,7 @@ export async function runStep15Verification(params: {
   )) as string[];
   const expectedBookmarkUrls = PRESET_BOOKMARKS.map((b) => b.url);
   const bookmarksComplete =
-    domBookmarkUrls.length === 4 &&
+    domBookmarkUrls.length === expectedBookmarkUrls.length &&
     expectedBookmarkUrls.every((u, idx) => domBookmarkUrls[idx] === u);
   if (!bookmarksComplete) {
     errors.push(

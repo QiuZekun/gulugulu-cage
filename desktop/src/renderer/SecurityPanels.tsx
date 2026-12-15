@@ -1,19 +1,22 @@
 import React, { useState } from 'react';
 import { countryCodeToFlag } from '../shared/regionPresets';
 import type {
+  BookmarkPreset,
   CageStateSnapshot,
   OnboardingVerifyEngineResult,
-  ThemeMode,
+  ThemePreference,
   WorkbenchLayoutState,
   WorkbenchStateSnapshot
 } from '../shared/types';
 import {
   IconCheck,
   IconCross,
+  IconEdit,
   IconKillSwitch,
   IconRefresh,
   IconShield,
-  IconShieldAlert
+  IconShieldAlert,
+  IconTrash
 } from './Icons';
 
 export type SixDimItemStatus = 'pending' | 'checking' | 'passed' | 'failed';
@@ -437,7 +440,7 @@ export function ShieldPosturePopover({
             onClick={onToggleIpMask}
             title="切换出口 IP 打码脱敏或显示完整地址"
           >
-            <span>{displayExitIp}</span>
+            <span data-testid="hud-exit-ip-text">{displayExitIp}</span>
             <span className="popover-chip-tag">{ipMasked ? '打码' : '完整'}</span>
           </button>
         </div>
@@ -509,41 +512,58 @@ export function ShieldPosturePopover({
 
 export interface WorkbenchSettingsPopoverProps {
   open: boolean;
-  theme: ThemeMode;
+  themePreference: ThemePreference;
   layout: WorkbenchLayoutState;
   state: WorkbenchStateSnapshot | null;
-  activeCage: CageStateSnapshot | null;
+  bookmarks: BookmarkPreset[];
   engineBaseMB: number | null;
   memShortText: string;
-  isCodeWorkspaceVisible: boolean;
   onClose: () => void;
-  onSetTheme: (next: ThemeMode) => void;
+  onSetThemePreference: (next: ThemePreference) => void;
   onToggleTheme: () => void;
-  onToggleSuspendWeb: () => void;
-  onToggleTerminal: () => void;
-  onEditActiveCage: () => void;
+  onUpdateLayout: (patch: Partial<WorkbenchLayoutState>) => void;
+  onSaveBookmarks: (next: BookmarkPreset[]) => Promise<void>;
+  onResetBookmarks: () => Promise<void>;
   onOpenFullGuideModal: () => void;
+}
+
+function normalizeBookmarkUrlInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
 }
 
 export function WorkbenchSettingsPopover({
   open,
-  theme,
+  themePreference,
   layout,
   state,
-  activeCage,
+  bookmarks,
   engineBaseMB,
   memShortText,
-  isCodeWorkspaceVisible,
   onClose,
-  onSetTheme,
+  onSetThemePreference,
   onToggleTheme,
-  onToggleSuspendWeb,
-  onToggleTerminal,
-  onEditActiveCage,
+  onUpdateLayout,
+  onSaveBookmarks,
+  onResetBookmarks,
   onOpenFullGuideModal
 }: WorkbenchSettingsPopoverProps): React.JSX.Element {
   const [verifyingEngine, setVerifyingEngine] = useState(false);
   const [verifyResult, setVerifyResult] = useState<OnboardingVerifyEngineResult | null>(null);
+
+  const [addingBookmark, setAddingBookmark] = useState(false);
+  const [newLabel, setNewLabel] = useState('');
+  const [newUrl, setNewUrl] = useState('');
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editLabel, setEditLabel] = useState('');
+  const [editUrl, setEditUrl] = useState('');
 
   const handleQuickVerifySha256 = async () => {
     setVerifyingEngine(true);
@@ -561,6 +581,54 @@ export function WorkbenchSettingsPopover({
       });
     } finally {
       setVerifyingEngine(false);
+    }
+  };
+
+  const handleCommitAddBookmark = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newLabel.trim();
+    const url = normalizeBookmarkUrlInput(newUrl);
+    if (!label || !url) {
+      return;
+    }
+    const created: BookmarkPreset = {
+      id: `custom-${Date.now().toString(36)}`,
+      label,
+      url,
+      icon: '🔖'
+    };
+    await onSaveBookmarks([...bookmarks, created]);
+    setNewLabel('');
+    setNewUrl('');
+    setAddingBookmark(false);
+  };
+
+  const handleStartEditBookmark = (bm: BookmarkPreset) => {
+    setAddingBookmark(false);
+    setEditingId(bm.id);
+    setEditLabel(bm.label);
+    setEditUrl(bm.url);
+  };
+
+  const handleCommitEditBookmark = async (e: React.FormEvent, bm: BookmarkPreset) => {
+    e.preventDefault();
+    const label = editLabel.trim();
+    const url = normalizeBookmarkUrlInput(editUrl);
+    if (!label || !url) {
+      return;
+    }
+    const next = bookmarks.map((item) =>
+      item.id === bm.id ? { ...item, label, url } : item
+    );
+    await onSaveBookmarks(next);
+    setEditingId(null);
+  };
+
+  const handleDeleteBookmark = async (targetId: string) => {
+    const next = bookmarks.filter((item) => item.id !== targetId);
+    await onSaveBookmarks(next);
+    if (editingId === targetId) {
+      setEditingId(null);
     }
   };
 
@@ -582,17 +650,17 @@ export function WorkbenchSettingsPopover({
       >
         <div className="popover-header">
           <div>
-            <h3 className="popover-heading">工作台设置</h3>
+            <h3 className="popover-heading">全局工作台设置</h3>
             <div className="popover-submeta">
-              <span>外观主题 · 后台节流省内存 · 引擎底座校验 · 防改区守则</span>
+              <span>外观主题 · 分屏布局 · 快捷书签 · 引擎底座维护</span>
             </div>
           </div>
           <button
             type="button"
             className="icon-ghost-btn"
             onClick={onClose}
-            title="关闭工作台设置"
-            aria-label="关闭工作台设置"
+            title="关闭全局设置"
+            aria-label="关闭全局设置"
           >
             ×
           </button>
@@ -608,33 +676,43 @@ export function WorkbenchSettingsPopover({
 
         <div className="popover-divider" />
 
-        {/* 1. Theme Segmented Selector */}
+        {/* 1. 3-State Theme Segmented Selector */}
         <div className="settings-section">
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">外观主题</span>
-              <span className="settings-hint">同步主窗口、Monaco 编辑器与 xterm.js 终端配色</span>
+              <span className="settings-hint">同步窗口、Monaco 编辑器与 xterm.js 终端配色</span>
             </div>
             <div className="theme-segmented" role="radiogroup" aria-label="外观主题">
               <button
                 type="button"
                 role="radio"
-                aria-checked={theme === 'dark'}
-                data-testid="settings-theme-dark"
-                className={`theme-seg-option ${theme === 'dark' ? 'active' : ''}`}
-                onClick={() => onSetTheme('dark')}
+                aria-checked={themePreference === 'system'}
+                data-testid="settings-theme-system"
+                className={`theme-seg-option ${themePreference === 'system' ? 'active' : ''}`}
+                onClick={() => onSetThemePreference('system')}
               >
-                Obsidian 深色
+                跟随系统
               </button>
               <button
                 type="button"
                 role="radio"
-                aria-checked={theme === 'light'}
+                aria-checked={themePreference === 'light'}
                 data-testid="settings-theme-light"
-                className={`theme-seg-option ${theme === 'light' ? 'active' : ''}`}
-                onClick={() => onSetTheme('light')}
+                className={`theme-seg-option ${themePreference === 'light' ? 'active' : ''}`}
+                onClick={() => onSetThemePreference('light')}
               >
-                Daylight 浅色
+                浅色
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={themePreference === 'dark'}
+                data-testid="settings-theme-dark"
+                className={`theme-seg-option ${themePreference === 'dark' ? 'active' : ''}`}
+                onClick={() => onSetThemePreference('dark')}
+              >
+                深色
               </button>
             </div>
           </div>
@@ -642,13 +720,13 @@ export function WorkbenchSettingsPopover({
 
         <div className="popover-divider" />
 
-        {/* 2. Pure-Code Memory Saver & Quick Controls */}
+        {/* 2. Pure-Code Mode Memory Saver */}
         <div className="settings-section">
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">纯代码模式省内存挂起</span>
               <span className="settings-hint">
-                切换至「纯代码」隐藏网页时自动启用后台渲染节流，切回 0 刷新秒回
+                切至「纯代码」隐藏网页时启用后台渲染节流，切回 0 刷新秒回
               </span>
             </div>
             <button
@@ -657,7 +735,9 @@ export function WorkbenchSettingsPopover({
               aria-checked={layout.suspendWebInCodeMode}
               data-testid="toggle-suspend-web-btn"
               className={`macos-switch ${layout.suspendWebInCodeMode ? 'on' : 'off'}`}
-              onClick={onToggleSuspendWeb}
+              onClick={() =>
+                onUpdateLayout({ suspendWebInCodeMode: !layout.suspendWebInCodeMode })
+              }
             >
               <span className="macos-switch-track">
                 <span className="macos-switch-thumb" />
@@ -667,49 +747,248 @@ export function WorkbenchSettingsPopover({
               </span>
             </button>
           </div>
+        </div>
 
-          <div className="settings-quick-links">
-            <button
-              type="button"
-              data-testid="toggle-terminal-btn"
-              className={`popover-action-btn ${isCodeWorkspaceVisible ? 'active' : ''}`}
-              disabled={!activeCage}
-              onClick={() => {
-                onClose();
-                onToggleTerminal();
-              }}
-            >
-              <span>隔离终端 / agy (⌘J)</span>
-              {activeCage && (activeCage.ptySessions?.length ?? 0) > 0 && (
-                <span className="mono-text">· {activeCage.ptySessions.length}</span>
-              )}
-            </button>
+        <div className="popover-divider" />
 
-            {activeCage && (
+        {/* 3. Split Workspace Layout Preferences */}
+        <div className="settings-section" data-testid="settings-split-layout-section">
+          <div className="settings-section-heading">分屏布局偏好</div>
+
+          <div className="settings-row compact">
+            <span className="settings-sublabel">浏览器视口位置</span>
+            <div className="theme-segmented" role="radiogroup" aria-label="浏览器视口位置">
               <button
                 type="button"
-                data-testid="edit-active-cage-btn"
-                className="popover-action-btn"
+                role="radio"
+                aria-checked={layout.splitBrowserPosition === 'right'}
+                data-testid="settings-browser-pos-right"
+                className={`theme-seg-option ${
+                  layout.splitBrowserPosition === 'right' ? 'active' : ''
+                }`}
+                onClick={() => onUpdateLayout({ splitBrowserPosition: 'right' })}
+              >
+                右侧
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={layout.splitBrowserPosition === 'left'}
+                data-testid="settings-browser-pos-left"
+                className={`theme-seg-option ${
+                  layout.splitBrowserPosition === 'left' ? 'active' : ''
+                }`}
+                onClick={() => onUpdateLayout({ splitBrowserPosition: 'left' })}
+              >
+                左侧
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-row compact">
+            <span className="settings-sublabel">代码区上下顺序</span>
+            <div className="theme-segmented" role="radiogroup" aria-label="代码区上下顺序">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={layout.codeStackOrder === 'editor-top'}
+                data-testid="settings-code-order-editor-top"
+                className={`theme-seg-option ${
+                  layout.codeStackOrder === 'editor-top' ? 'active' : ''
+                }`}
+                onClick={() => onUpdateLayout({ codeStackOrder: 'editor-top' })}
+              >
+                编辑器在上
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={layout.codeStackOrder === 'terminal-top'}
+                data-testid="settings-code-order-terminal-top"
+                className={`theme-seg-option ${
+                  layout.codeStackOrder === 'terminal-top' ? 'active' : ''
+                }`}
+                onClick={() => onUpdateLayout({ codeStackOrder: 'terminal-top' })}
+              >
+                终端在上
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="popover-divider" />
+
+        {/* 4. Quick Bookmarks Customization */}
+        <div className="settings-section" data-testid="settings-bookmarks-section">
+          <div className="settings-bookmarks-header">
+            <span className="settings-section-heading">快捷书签管理</span>
+            <div className="settings-bookmarks-header-btns">
+              <button
+                type="button"
+                data-testid="bookmarks-add-open-btn"
+                className="popover-chip-btn"
                 onClick={() => {
-                  onClose();
-                  onEditActiveCage();
+                  setEditingId(null);
+                  setAddingBookmark((prev) => !prev);
                 }}
               >
-                <span>编辑当前笼子配置</span>
+                + 新增书签
               </button>
+              <button
+                type="button"
+                data-testid="bookmarks-reset-btn"
+                className="popover-chip-btn"
+                onClick={() => {
+                  setAddingBookmark(false);
+                  setEditingId(null);
+                  void onResetBookmarks();
+                }}
+                title="恢复默认 3 项快捷书签"
+              >
+                恢复默认
+              </button>
+            </div>
+          </div>
+
+          {addingBookmark && (
+            <form
+              className="bookmark-inline-editor"
+              data-testid="bookmark-add-form"
+              onSubmit={(e) => void handleCommitAddBookmark(e)}
+            >
+              <input
+                type="text"
+                data-testid="bookmark-add-label-input"
+                className="bookmark-mini-input label-col"
+                placeholder="书签名称"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                required
+              />
+              <input
+                type="text"
+                data-testid="bookmark-add-url-input"
+                className="bookmark-mini-input url-col mono-text"
+                placeholder="https://example.com"
+                value={newUrl}
+                onChange={(e) => setNewUrl(e.target.value)}
+                required
+              />
+              <button
+                type="submit"
+                data-testid="bookmark-add-save-btn"
+                className="popover-chip-btn primary"
+              >
+                添加
+              </button>
+              <button
+                type="button"
+                data-testid="bookmark-add-cancel-btn"
+                className="popover-chip-btn"
+                onClick={() => setAddingBookmark(false)}
+              >
+                取消
+              </button>
+            </form>
+          )}
+
+          <div className="settings-bookmarks-list" data-testid="settings-bookmarks-list">
+            {bookmarks.length === 0 ? (
+              <div className="settings-bookmarks-empty">
+                暂无快捷书签，可点击上方「+ 新增书签」或「恢复默认」。
+              </div>
+            ) : (
+              bookmarks.map((bm) =>
+                editingId === bm.id ? (
+                  <form
+                    key={bm.id}
+                    className="bookmark-inline-editor"
+                    data-testid={`bookmark-edit-form-${bm.id}`}
+                    onSubmit={(e) => void handleCommitEditBookmark(e, bm)}
+                  >
+                    <input
+                      type="text"
+                      data-testid="bookmark-edit-label-input"
+                      className="bookmark-mini-input label-col"
+                      value={editLabel}
+                      onChange={(e) => setEditLabel(e.target.value)}
+                      required
+                    />
+                    <input
+                      type="text"
+                      data-testid="bookmark-edit-url-input"
+                      className="bookmark-mini-input url-col mono-text"
+                      value={editUrl}
+                      onChange={(e) => setEditUrl(e.target.value)}
+                      required
+                    />
+                    <button
+                      type="submit"
+                      data-testid="bookmark-edit-save-btn"
+                      className="popover-chip-btn primary"
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="bookmark-edit-cancel-btn"
+                      className="popover-chip-btn"
+                      onClick={() => setEditingId(null)}
+                    >
+                      取消
+                    </button>
+                  </form>
+                ) : (
+                  <div
+                    key={bm.id}
+                    className="settings-bookmark-row"
+                    data-testid={`settings-bookmark-item-${bm.id}`}
+                  >
+                    <div className="settings-bookmark-info">
+                      <span className="settings-bookmark-icon">{bm.icon}</span>
+                      <span className="settings-bookmark-label">{bm.label}</span>
+                      <span className="settings-bookmark-url mono-text" title={bm.url}>
+                        {bm.url}
+                      </span>
+                    </div>
+                    <div className="settings-bookmark-actions">
+                      <button
+                        type="button"
+                        data-testid={`settings-bookmark-edit-${bm.id}`}
+                        className="card-mini-btn"
+                        onClick={() => handleStartEditBookmark(bm)}
+                        title="编辑此快捷书签"
+                        aria-label={`编辑 ${bm.label}`}
+                      >
+                        <IconEdit size={11.5} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`settings-bookmark-delete-${bm.id}`}
+                        className="card-mini-btn danger"
+                        onClick={() => void handleDeleteBookmark(bm.id)}
+                        title="删除此快捷书签"
+                        aria-label={`删除 ${bm.label}`}
+                      >
+                        <IconTrash size={11.5} />
+                      </button>
+                    </div>
+                  </div>
+                )
+              )
             )}
           </div>
         </div>
 
         <div className="popover-divider" />
 
-        {/* 3. Headless Micro-VM Engine Status & SHA-256 Verification */}
+        {/* 5. Headless Micro-VM Engine Details, SHA-256 Verification & 3-Principles Entry */}
         <div className="settings-section" data-testid="settings-engine-section">
           <div className="settings-engine-header">
             <div className="settings-row-info">
               <span className="settings-label">
                 <span
-                  className={`cage-dot ${state?.engineRuntime?.vmRunning ? 'online' : 'checking'}`}
+                  className={`cage-dot ${state?.engineRuntime?.vmRunning ? 'online' : 'idle'}`}
                 />
                 <span>
                   {state?.engineRuntime?.vmRunning
@@ -743,7 +1022,7 @@ export function WorkbenchSettingsPopover({
                   onOpenFullGuideModal();
                 }}
               >
-                引擎详情
+                🛡️ 防改区三原则
               </button>
             </div>
           </div>
@@ -758,24 +1037,6 @@ export function WorkbenchSettingsPopover({
                 : `✕ 校验异常: ${verifyResult.error ?? '未知错误'}`}
             </div>
           )}
-        </div>
-
-        <div className="popover-divider" />
-
-        {/* 4. Compact Anti-Region-Drift 3 Principles Reminder */}
-        <div className="settings-principles" data-testid="settings-principles-card">
-          <div className="settings-principles-title">🛡️ Google 账号防改区三原则</div>
-          <ul className="settings-principles-list">
-            <li>
-              <strong>严禁跨端混登：</strong>勿在未隔离的手机 Gmail / YouTube App 或本地浏览器混登该号。
-            </li>
-            <li>
-              <strong>固定目标国节点：</strong>单笼长期绑定单一国家，依赖启动前熔断器与 Kill Switch 兜底。
-            </li>
-            <li>
-              <strong>优选静态住宅代理：</strong>避免廉价机房万人骑 IP，网页与 agy CLI 始终同源同出口。
-            </li>
-          </ul>
         </div>
       </section>
     </>

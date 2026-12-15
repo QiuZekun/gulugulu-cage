@@ -203,7 +203,7 @@ assert fc["p99Ms"] < 100.0, f"Switch P99 {fc['p99Ms']}ms >= 100ms"
 assert vg["allCasesAligned"], "Viewport geometry cases not all aligned"
 assert hs["defaultIpMaskedInHudAndStatus"] and hs["unmaskedToggleShowsFullIpInBoth"] and hs["remaskedToggleRestored"], "IP mask toggle failed"
 assert hs["allFourTimezoneClocksAccurate"], "IANA timezone clock rendering failed"
-assert hs["bookmarksComplete"] and hs["bookmarkCountInDom"] == 4, "4 preset bookmarks check failed"
+assert hs["bookmarksComplete"] and hs["bookmarkCountInDom"] == 3, "3 preset bookmarks check failed"
 assert hs["killSwitchEngagedHudAndStatusLinked"] and hs["killSwitchBlockedTargetCageTraffic"] and hs["killSwitchPreservedOtherThreeCages"] and hs["killSwitchDisengagedRecovered"], "Kill Switch linkage failed"
 assert mr["totalPhysFootprintMB"] <= 2560.0, f"4-cage memory {mr['totalPhysFootprintMB']}MB exceeded 2560MB (2.5GB)"
 
@@ -217,7 +217,7 @@ for c in vg["cases"]:
     nb = c["nativeViewBounds"]
     print(f"    - {c['caseName']:<28}: win={c['windowContentBounds']['width']}x{c['windowContentBounds']['height']} | sidebar={c['sidebarDomWidth']}px | top={c['topbarDomBottom']}px | statusH={c['statusbarDomHeight']}px | WebContentsView=({nb['x']}, {nb['y']}, {nb['width']}x{nb['height']}) | aligned={c['aligned']}")
 print(f"    - modalOverlayHideRestore     : modalHidView={vg['modalHidWebContentsView']} | modalCloseRestored={vg['modalCloseRestoredWebContentsView']}")
-print(f"  HUD & Status Bar Audit : IP Mask ('{hs['maskedSampleText']}' <-> '{hs['unmaskedSampleText']}')=OK | 4 Bookmarks=OK | Theme Dark/Light=OK")
+print(f"  HUD & Status Bar Audit : IP Mask ('{hs['maskedSampleText']}' <-> '{hs['unmaskedSampleText']}')=OK | 3 Bookmarks=OK | Theme Dark/Light=OK")
 print("  IANA Live Clocks       : " + " | ".join(f"{v['renderedText']}" for v in hs["clocksByCage"].values()))
 print(f"  Kill Switch Linkage    : HUD+Statusbar linked={hs['killSwitchEngagedHudAndStatusLinked']} | Target blocked={hs['killSwitchBlockedTargetCageTraffic']} | Other 3 cages healthy={hs['killSwitchPreservedOtherThreeCages']} | Recovered={hs['killSwitchDisengagedRecovered']}")
 print(f"  4-Cage Memory Redline  : TOTAL={mr['totalPhysFootprintMB']:.1f} MB ({mr['totalPhysFootprintGB']:.3f} GB <= 2.500 GB budget) [PASS]")

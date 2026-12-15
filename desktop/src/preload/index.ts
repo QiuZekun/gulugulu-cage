@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  BookmarkPreset,
   CageCheckHealthResult,
   CageContextAction,
   CageId,
@@ -24,7 +25,7 @@ import type {
   PtyExitEvent,
   PtySessionSnapshot,
   TerminalTabPreset,
-  ThemeMode,
+  ThemePreference,
   UpdateCageProfileInput,
   ViewportBounds,
   WorkbenchLayoutState,
@@ -82,8 +83,11 @@ const api: GuluguluWorkbenchAPI = {
   refreshLatency: (cageId?: CageId) =>
     ipcRenderer.invoke('workbench:refresh-latency', { cageId }),
   getMemoryFootprint: () => ipcRenderer.invoke('workbench:get-memory-footprint'),
-  setThemeBackground: (theme: ThemeMode) =>
+  setThemeBackground: (theme: ThemePreference) =>
     ipcRenderer.invoke('workbench:set-theme-background', theme),
+  saveBookmarks: (bookmarks: BookmarkPreset[]) =>
+    ipcRenderer.invoke('workbench:save-bookmarks', { bookmarks }),
+  resetBookmarks: () => ipcRenderer.invoke('workbench:reset-bookmarks'),
   showCageContextMenu: (cageId: CageId): Promise<CageContextAction | null> =>
     ipcRenderer.invoke('workbench:show-cage-context-menu', { cageId }),
 

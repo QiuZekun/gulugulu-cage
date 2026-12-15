@@ -23,7 +23,6 @@ import {
   type WorkspaceSelectedFile
 } from '../shared/types';
 import { formatFileSizeShort } from './WorkspaceFileTreePanel';
-import { IconSidebarLeft } from './Icons';
 
 const MONACO_DARK_THEME_NAME = 'gulugulu-obsidian-dark';
 const MONACO_LIGHT_THEME_NAME = 'gulugulu-daylight-light';
@@ -1972,18 +1971,6 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         {/* Top Multi-File Tab Bar + Collapse Button */}
         <div className="slot-pane-header monaco-tabbar-header" data-testid="editor-pane-header">
           <div className="monaco-header-left">
-            {!fileTreeVisible && (
-              <button
-                type="button"
-                data-testid="editor-expand-filetree-btn"
-                className="icon-ghost-btn small"
-                onClick={onExpandFileTree}
-                title="展开左侧项目文件树面板"
-              >
-                <IconSidebarLeft size={13.5} />
-              </button>
-            )}
-
             {activeCageTabs.length === 0 ? (
               <div className="slot-pane-title-group">
                 <span className="slot-pane-title">代码编辑器</span>
@@ -2082,19 +2069,6 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 })}
               </div>
             )}
-          </div>
-
-          <div className="slot-pane-actions">
-            <button
-              type="button"
-              data-testid="collapse-editor-btn"
-              className="editor-collapse-btn"
-              onClick={onCollapseEditor}
-              title="一键收起编辑器容器位（保留所有打开标签与未保存修改），让下方 xterm.js 终端独占 100% 纵高畅跑 agy"
-            >
-              <span>收起编辑器</span>
-              <span>▾</span>
-            </button>
           </div>
         </div>
 

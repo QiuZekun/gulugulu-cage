@@ -175,14 +175,33 @@ css = rep["cssHygiene"]
 ft = rep["fileTreeAudit"]
 pfv = rep["preflightVisualizerAudit"]
 pop = rep["popoverZeroOcclusionAudit"]
+dg = rep["dogfoodingPolishAudit"]
 ob = rep["onboardingVisualAudit"]
 shots = rep["screenshots"]
 tb_samples = rep["topbarSamples"]
 
 assert css["transitionAllCount"] == 0
 assert css["hasPrefersReducedMotion"] is True
-assert len(shots) >= 16
-assert all(s["topbarHeightPx"] <= 56 and s["noHorizontalOverflow"] is True and s["hasLegacySecondModeBar"] is False for s in tb_samples)
+assert len(shots) >= 20
+assert all(
+    s["topbarHeightPx"] <= 56
+    and s["noHorizontalOverflow"] is True
+    and s["hasLegacySecondModeBar"] is False
+    and s["noThreeZoneOverlap"] is True
+    and s["topbarHasNoExitIpText"] is True
+    and s["statusbarMemoryNotTruncated"] is True
+    for s in tb_samples
+)
+assert dg["minWindowSizeVerified"] is True and dg["minWidth"] == 1080 and dg["minHeight"] == 680
+assert dg["narrow1080NoOverlapAndNoMemTrunc"] is True and dg["topbarShieldHasZeroIpText"] is True
+assert dg["threeStateThemeVerified"] is True
+assert dg["duplicateCollapseExpandButtonsRemoved"] is True
+assert dg["customSplitSwapVerified"] is True and dg["browserLeftWebViewDeltaPx"] <= 2
+assert dg["newTabUrlSplitVerified"] is True and dg["defaultThreeBookmarksVerified"] is True
+assert dg["customBookmarksCrudAndPersistVerified"] is True
+assert dg["cageCardZeroHoverShiftVerified"] is True and dg["cageCardQuickActionCount"] == 2
+assert dg["globalSettingsPurifiedVerified"] is True
+assert dg["footerButtonsBaselineAlignedVerified"] is True and dg["fullWidthStatusbarAndReadonlyEngineVerified"] is True
 assert ft["atDefault200Px"]["renderedText"] == "Test" and ft["atDefault200Px"]["isTruncated"] is False
 assert ft["atMin180Px"]["renderedText"] == "Test" and ft["atMin180Px"]["isTruncated"] is False
 assert ft["atDefault200Px"]["hasGreenRwBadge"] is False and ft["atDefault200Px"]["rootActionsRestOpacity"] == "0"
@@ -198,8 +217,14 @@ assert ob["hasDecorativeHeroEyebrowBadge"] is False and ob["noOverflowAt1280x800
 
 print("----------------------------------------------------------------------")
 print(
-    f"  Single-Line Topbar Audit : samples={len(tb_samples)} (1440x900 & 1280x800 x Dark/Light) | "
-    f"height={max(s['topbarHeightPx'] for s in tb_samples)}px<=56px | overflow=0 | legacy2ndRow=False"
+    f"  Single-Line Topbar & 1080: samples={len(tb_samples)} (1440/1280/1080x680 x Dark/Light) | "
+    f"height={max(s['topbarHeightPx'] for s in tb_samples)}px<=56px | 3ZoneOverlap=0 | topbarIP=Absent | memTrunc=0"
+)
+print(
+    f"  Dogfooding 8 Polish Items: minWin={dg['minWidth']}x{dg['minHeight']} | 3StateTheme={dg['threeStateThemeVerified']} | "
+    f"swapLeft+TermTop={dg['customSplitSwapVerified']}(delta={dg['browserLeftWebViewDeltaPx']}px) | "
+    f"bookmarks3+CRUD={dg['customBookmarksCrudAndPersistVerified']} | cardHoverShift={dg['cageCardHoverHeightDeltaPx']}px(btns={dg['cageCardQuickActionCount']}) | "
+    f"footerDelta={dg['footerButtonsTopDeltaPx']}px | fullWidthStatusbar={dg['fullWidthStatusbarAndReadonlyEngineVerified']}"
 )
 print(
     f"  FileTree 'Test' Audit    : 208px(w={ft['atDefault200Px']['clientWidth']}px,sw={ft['atDefault200Px']['scrollWidth']}px,trunc=False) | "
@@ -210,12 +235,8 @@ print(
     f"circuitBreaker={pfv['circuitBreakerCode']} | 10xOnlineSwitchMax={pfv['onlineSwitchMaxMs']:.2f}ms<50ms (0 interrupt)"
 )
 print(
-    f"  Popover Zero-Occlusion   : shieldYield={pop['shieldPopoverUnmountedWebView']}->restore={pop['shieldPopoverRestoredWebView']} | "
-    f"settingsYield={pop['settingsPopoverUnmountedWebView']}->restore={pop['settingsPopoverRestoredWebView']} (suspend+theme=OK)"
-)
-print(
-    f"  CSS & Captures Matrix    : transition:all={css['transitionAllCount']} | prefers-reduced-motion={css['hasPrefersReducedMotion']} | "
-    f"capturedPNGs={len(shots)} (dir={screenshot_dir})"
+    f"  Popover & CSS Matrix     : shieldYield={pop['shieldPopoverUnmountedWebView']} | settingsPure={dg['globalSettingsPurifiedVerified']} | "
+    f"transition:all={css['transitionAllCount']} | prefers-reduced-motion={css['hasPrefersReducedMotion']} | PNGs={len(shots)} (dir={screenshot_dir})"
 )
 print("----------------------------------------------------------------------")
 PY

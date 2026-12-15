@@ -4,9 +4,17 @@ export type CageId = string;
 
 export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 
-export type ThemeMode = 'dark' | 'light';
+export type ResolvedThemeMode = 'dark' | 'light';
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+
+export type ThemeMode = ResolvedThemeMode;
 
 export type WorkspaceLayoutMode = 'web' | 'split' | 'code';
+
+export type SplitBrowserPosition = 'right' | 'left';
+
+export type CodeStackOrder = 'editor-top' | 'terminal-top';
 
 export type LayoutActionKind = 'toggle-file-tree' | 'toggle-editor' | 'toggle-suspend-web';
 
@@ -18,6 +26,8 @@ export interface WorkbenchLayoutState {
   editorSplitRatio: number;
   editorVisible: boolean;
   suspendWebInCodeMode: boolean;
+  splitBrowserPosition: SplitBrowserPosition;
+  codeStackOrder: CodeStackOrder;
 }
 
 export const MIN_FILE_TREE_WIDTH_PX = 180;
@@ -34,11 +44,17 @@ export const DEFAULT_WORKBENCH_LAYOUT_STATE: WorkbenchLayoutState = {
   fileTreeVisible: true,
   editorSplitRatio: 0.34,
   editorVisible: true,
-  suspendWebInCodeMode: true
+  suspendWebInCodeMode: true,
+  splitBrowserPosition: 'right',
+  codeStackOrder: 'editor-top'
 };
 
 export function isWorkspaceLayoutMode(value: unknown): value is WorkspaceLayoutMode {
   return value === 'web' || value === 'split' || value === 'code';
+}
+
+export function isThemePreference(value: unknown): value is ThemePreference {
+  return value === 'system' || value === 'light' || value === 'dark';
 }
 
 export function sanitizeWorkbenchLayoutState(
@@ -90,6 +106,16 @@ export function sanitizeWorkbenchLayoutState(
       ? raw.suspendWebInCodeMode
       : base.suspendWebInCodeMode;
 
+  const splitBrowserPosition: SplitBrowserPosition =
+    raw.splitBrowserPosition === 'left' || raw.splitBrowserPosition === 'right'
+      ? raw.splitBrowserPosition
+      : base.splitBrowserPosition;
+
+  const codeStackOrder: CodeStackOrder =
+    raw.codeStackOrder === 'terminal-top' || raw.codeStackOrder === 'editor-top'
+      ? raw.codeStackOrder
+      : base.codeStackOrder;
+
   return {
     layoutMode,
     browserSplitRatio,
@@ -97,7 +123,9 @@ export function sanitizeWorkbenchLayoutState(
     fileTreeVisible,
     editorSplitRatio,
     editorVisible,
-    suspendWebInCodeMode
+    suspendWebInCodeMode,
+    splitBrowserPosition,
+    codeStackOrder
   };
 }
 
@@ -345,6 +373,8 @@ export interface BookmarkPreset {
   icon: string;
 }
 
+export const DEFAULT_REAL_NEW_TAB_URL = 'https://www.google.com/';
+
 export const PRESET_BOOKMARKS: BookmarkPreset[] = [
   {
     id: 'gemini',
@@ -353,24 +383,50 @@ export const PRESET_BOOKMARKS: BookmarkPreset[] = [
     icon: '✦'
   },
   {
-    id: 'ai-studio',
-    label: 'AI Studio',
-    url: 'https://aistudio.google.com',
-    icon: '⚡'
-  },
-  {
     id: 'google-terms',
     label: '查账号归属地',
     url: 'https://policies.google.com/terms',
     icon: '🛡️'
   },
   {
-    id: 'browserleaks-ip',
-    label: 'IP/DNS 泄漏自检',
-    url: 'https://browserleaks.com/ip',
+    id: 'ip-purity',
+    label: 'IP 纯净度检测',
+    url: 'https://ip.net.coffee/claude/',
     icon: '🔍'
   }
 ];
+
+export function sanitizeBookmarksList(raw: unknown): BookmarkPreset[] {
+  if (!Array.isArray(raw)) {
+    return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+  }
+  const out: BookmarkPreset[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const rec = item as Partial<BookmarkPreset>;
+    const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 40) : '';
+    let url = typeof rec.url === 'string' ? rec.url.trim() : '';
+    if (!label || !url) {
+      continue;
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      url = `https://${url}`;
+    }
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 64)
+        : `bm-${i + 1}-${Date.now().toString(36)}`;
+    const icon =
+      typeof rec.icon === 'string' && rec.icon.trim()
+        ? rec.icon.trim().slice(0, 8)
+        : '🔖';
+    out.push({ id, label, url, icon });
+  }
+  return out;
+}
 
 export const MOCK_INSPECT_URL = 'http://whoami.cage.test/inspect';
 export const MOCK_JSON_URL = 'http://whoami.cage.test/json';
@@ -908,7 +964,9 @@ export interface GuluguluWorkbenchAPI {
     cageId?: CageId
   ) => Promise<{ latencyMs: number | null; state: WorkbenchStateSnapshot }>;
   getMemoryFootprint: () => Promise<HostMemoryFootprintSnapshot>;
-  setThemeBackground: (theme: ThemeMode) => Promise<void>;
+  setThemeBackground: (theme: ThemePreference) => Promise<void>;
+  saveBookmarks: (bookmarks: BookmarkPreset[]) => Promise<WorkbenchStateSnapshot>;
+  resetBookmarks: () => Promise<WorkbenchStateSnapshot>;
   showCageContextMenu: (cageId: CageId) => Promise<CageContextAction | null>;
 
   // CageProfile CRUD & Region Presets IPCs (Step 1.4)

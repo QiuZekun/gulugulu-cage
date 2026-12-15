@@ -1110,9 +1110,8 @@ export async function runStep13Verification(params: {
   // ---------------------------------------------------------------------------
   const expectedBookmarkUrls = [
     'https://gemini.google.com/app',
-    'https://aistudio.google.com',
     'https://policies.google.com/terms',
-    'https://browserleaks.com/ip'
+    'https://ip.net.coffee/claude/'
   ];
   const actualBookmarkUrls = PRESET_BOOKMARKS.map((b) => b.url);
   const bookmarksVerified =

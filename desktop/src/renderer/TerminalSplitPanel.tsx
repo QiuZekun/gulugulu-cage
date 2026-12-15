@@ -1159,18 +1159,6 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           </div>
 
           <div className="terminal-header-actions">
-            {editorVisible === false && onToggleEditor && (
-              <button
-                type="button"
-                data-testid="terminal-expand-editor-btn"
-                className="terminal-bash-btn"
-                onClick={onToggleEditor}
-                title="展开上方代码编辑器面板"
-              >
-                展开编辑器
-              </button>
-            )}
-
             <button
               type="button"
               data-testid="launch-agy-btn"

@@ -1,11 +1,23 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  powerMonitor
+} from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_WORKBENCH_LAYOUT_STATE,
+  isThemePreference,
   PRESET_BOOKMARKS,
+  sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type BookmarkPreset,
   type CageContextAction,
   type CageId,
   type CageReconnectInput,
@@ -18,7 +30,7 @@ import {
   type OnboardingOfflineImportInput,
   type OnboardingPickedOfflineSource,
   type OnboardingStartDownloadInput,
-  type ThemeMode,
+  type ThemePreference,
   type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchLayoutState,
@@ -391,9 +403,44 @@ let browserManager: CageBrowserManager | null = null;
 let onboardingService: EngineOnboardingService | null = null;
 let engineRuntimeBootPromise: Promise<void> | null = null;
 let pendingViewportBounds: ViewportBounds | null = null;
-let pendingThemeMode: ThemeMode = 'dark';
+let pendingThemeMode: ThemePreference = 'dark';
 let pendingLayoutState: WorkbenchLayoutState = { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
+let pendingBookmarks: BookmarkPreset[] | null = null;
 let shuttingDown = false;
+
+function readFallbackBookmarksFromUserData(): BookmarkPreset[] {
+  if (pendingBookmarks) {
+    return pendingBookmarks.map((b) => ({ ...b }));
+  }
+  try {
+    const file = path.join(app.getPath('userData'), 'bookmarks.json');
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) {
+        return sanitizeBookmarksList(parsed);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return PRESET_BOOKMARKS.map((b) => ({ ...b }));
+}
+
+function writeFallbackBookmarksToUserData(list: BookmarkPreset[]): BookmarkPreset[] {
+  const cleaned = sanitizeBookmarksList(list);
+  pendingBookmarks = cleaned;
+  try {
+    const file = path.join(app.getPath('userData'), 'bookmarks.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify(cleaned, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600
+    });
+  } catch {
+    // Ignore
+  }
+  return cleaned;
+}
 
 function resolveEngineHostBinaryPath(repoRoot: string): string {
   if (cliOptions.explicitEngineHostBin && fs.existsSync(cliOptions.explicitEngineHostBin)) {
@@ -438,7 +485,7 @@ function buildPreEngineWorkbenchSnapshot(): WorkbenchStateSnapshot {
     lastSwitchLatencyMs: null,
     chromeVersion,
     spoofedUserAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`,
-    bookmarks: PRESET_BOOKMARKS,
+    bookmarks: readFallbackBookmarksFromUserData(),
     regionPresets: [...REGION_PRESETS],
     findInPage: {
       visible: false,
@@ -918,6 +965,9 @@ async function ensureEngineRuntimeStarted(
     ) {
       manager.updateLayoutState(pendingLayoutState);
     }
+    if (pendingBookmarks) {
+      manager.saveBookmarks(pendingBookmarks);
+    }
 
     // Pre-register any persisted per-cage VirtioFS workspace mounts before or after VM boot
     await manager.syncAllPersistedWorkspacesWithEngine().catch((err) => {
@@ -1141,14 +1191,48 @@ function registerIpcHandlers(): void {
     return manager.sampleMemoryFootprint();
   });
 
-  ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemeMode) => {
-    const normalized: ThemeMode = theme === 'light' ? 'light' : 'dark';
+  ipcMain.handle('workbench:set-theme-background', (_event, theme: ThemePreference) => {
+    const normalized: ThemePreference = isThemePreference(theme) ? theme : 'dark';
     pendingThemeMode = normalized;
+    if (nativeTheme.themeSource !== normalized) {
+      nativeTheme.themeSource = normalized;
+    }
     if (browserManager) {
       browserManager.setThemeBackground(normalized);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setBackgroundColor(normalized === 'light' ? '#f7f8fa' : '#0a0c10');
+      const useLight =
+        normalized === 'light' ||
+        (normalized === 'system' && !nativeTheme.shouldUseDarkColors);
+      mainWindow.setBackgroundColor(useLight ? '#f7f8fa' : '#0a0c10');
     }
+  });
+
+  ipcMain.handle(
+    'workbench:save-bookmarks',
+    (_event, payload: { bookmarks?: BookmarkPreset[] }): WorkbenchStateSnapshot => {
+      const incoming = Array.isArray(payload?.bookmarks) ? payload.bookmarks : [];
+      if (browserManager) {
+        return browserManager.saveBookmarks(incoming);
+      }
+      writeFallbackBookmarksToUserData(incoming);
+      const snap = buildPreEngineWorkbenchSnapshot();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('workbench:state-changed', snap);
+      }
+      return snap;
+    }
+  );
+
+  ipcMain.handle('workbench:reset-bookmarks', (): WorkbenchStateSnapshot => {
+    if (browserManager) {
+      return browserManager.resetBookmarks();
+    }
+    writeFallbackBookmarksToUserData(PRESET_BOOKMARKS);
+    const snap = buildPreEngineWorkbenchSnapshot();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('workbench:state-changed', snap);
+    }
+    return snap;
   });
 
   ipcMain.handle(
@@ -1942,8 +2026,8 @@ async function bootstrap(): Promise<void> {
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 900,
-    minWidth: 960,
-    minHeight: 640,
+    minWidth: 1080,
+    minHeight: 680,
     show: !isVerifyMode,
     backgroundColor: '#0a0c10',
     title: 'Gulugulu Cage',
