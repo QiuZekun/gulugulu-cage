@@ -16,6 +16,7 @@ export interface PreflightProbeRpcParams {
   cage_id: string;
   expected_country: string;
   upstream_proxy?: string;
+  relay_proxy?: string;
   probe_url?: string;
   timeout_ms?: number;
   enforce_kill_switch?: boolean;
@@ -31,6 +32,7 @@ interface RawPreflightProbeRpcResponse {
   actual_country: string | null;
   exit_ip: string | null;
   city: string | null;
+  timezone?: string | null;
   asn: string | null;
   org: string | null;
   dns_pop: string | null;
@@ -80,6 +82,7 @@ export interface CageOAuthStatusResult {
 export interface BindGatewayParams {
   cage_id: string;
   upstream_proxy?: string;
+  relay_proxy?: string;
   mock_region?: 'IN' | 'US';
   netns?: string;
   remote_dns_host?: string;
@@ -104,6 +107,7 @@ export interface CageGatewayEndpointInfo {
   bridge_port: number;
   remote_dns_host: string;
   remote_dns_port: number;
+  relay_proxy?: string | null;
   upstream_proxy: string;
   kill_switch_engaged: boolean;
   manual_kill_switch_engaged?: boolean;
@@ -125,6 +129,7 @@ export interface ReconnectGatewayRpcParams {
   cage_id: string;
   expected_country: string;
   upstream_proxy: string;
+  relay_proxy?: string;
   timeout_ms?: number;
   probe_url?: string;
   keep_sleep_guard_on_unreachable?: boolean;
@@ -177,6 +182,7 @@ export interface StartCageContainerRpcParams {
   locale?: string;
   hostname?: string;
   upstream_proxy?: string;
+  relay_proxy?: string;
   mock_region?: string;
 }
 
@@ -274,6 +280,7 @@ export interface EnsureCagePtyReadyWorkspaceItem {
 export interface EnsureCagePtyReadyRpcParams {
   cage_id: string;
   upstream_proxy?: string;
+  relay_proxy?: string;
   mock_region?: string;
   timezone?: string;
   locale?: string;
@@ -841,6 +848,7 @@ export class EngineHostClient {
       actualCountry: raw.actual_country ?? null,
       exitIp: raw.exit_ip ?? null,
       city: raw.city ?? null,
+      timezone: raw.timezone ?? null,
       asn: raw.asn ?? null,
       org: raw.org ?? null,
       dnsPop: raw.dns_pop ?? null,
@@ -1019,10 +1027,14 @@ export class EngineHostClient {
     region: string;
     port?: number;
     ip?: string;
+    city?: string;
+    timezone?: string;
   }): Promise<{
     ok: boolean;
     id: string;
     region: string;
+    city?: string;
+    timezone?: string;
     host: string;
     port: number;
     proxy_url: string;
@@ -1032,7 +1044,9 @@ export class EngineHostClient {
       action: 'spawn',
       region: params.region,
       ...(params.port !== undefined ? { port: params.port } : {}),
-      ...(params.ip ? { ip: params.ip } : {})
+      ...(params.ip ? { ip: params.ip } : {}),
+      ...(params.city ? { city: params.city } : {}),
+      ...(params.timezone ? { timezone: params.timezone } : {})
     });
   }
 

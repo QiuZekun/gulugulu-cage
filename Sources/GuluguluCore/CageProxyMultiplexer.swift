@@ -136,6 +136,7 @@ public struct CageProxyBinding: Sendable, Codable, Equatable {
     public var preferredLocalPort: UInt16
     public var remoteDNSHost: String
     public var remoteDNSPort: UInt16
+    public var relay: UpstreamProxyEndpoint?
     public var upstream: UpstreamProxyEndpoint
 
     public init(
@@ -145,6 +146,7 @@ public struct CageProxyBinding: Sendable, Codable, Equatable {
         remoteDNSHost: String = "8.8.8.8",
         remoteDNSPort: UInt16 = 53,
         upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
         netns: String? = nil,
         tunIPv4: String? = nil,
         tunCIDR: String? = nil,
@@ -180,6 +182,7 @@ public struct CageProxyBinding: Sendable, Codable, Equatable {
         self.preferredLocalPort = preferredLocalPort
         self.remoteDNSHost = remoteDNSHost
         self.remoteDNSPort = remoteDNSPort
+        self.relay = relay
         self.upstream = upstream
     }
 }
@@ -221,6 +224,7 @@ public struct CageGatewayEndpointInfo: Sendable, Codable, Equatable {
     public let bridgePort: UInt16
     public let remoteDNSHost: String
     public let remoteDNSPort: UInt16
+    public let relayProxy: String?
     public let upstreamProxy: String
     public let killSwitchEngaged: Bool
     public let manualKillSwitchEngaged: Bool
@@ -242,6 +246,7 @@ public struct CageGatewayEndpointInfo: Sendable, Codable, Equatable {
         case bridgePort = "bridge_port"
         case remoteDNSHost = "remote_dns_host"
         case remoteDNSPort = "remote_dns_port"
+        case relayProxy = "relay_proxy"
         case upstreamProxy = "upstream_proxy"
         case killSwitchEngaged = "kill_switch_engaged"
         case manualKillSwitchEngaged = "manual_kill_switch_engaged"
@@ -291,6 +296,7 @@ public struct CageGatewayMetrics: Sendable, Codable, Equatable {
     public let localProxyPort: UInt16
     public let vsockPort: UInt32
     public let vsockAttached: Bool
+    public let relayProxy: String?
     public let upstreamProxy: String
     public let killSwitchEngaged: Bool
     public let manualKillSwitchEngaged: Bool
@@ -1073,17 +1079,23 @@ private enum CageProxyWire {
 
     static func buildUpstreamSocks5ConnectRequest(targetHost: String, targetPort: UInt16) -> [UInt8]? {
         var req: [UInt8] = [0x05, 0x01, 0x00]
+        let cleanHost: String
+        if targetHost.hasPrefix("[") && targetHost.hasSuffix("]") && targetHost.count >= 2 {
+            cleanHost = String(targetHost.dropFirst().dropLast())
+        } else {
+            cleanHost = targetHost
+        }
         var ipv4 = in_addr()
         var ipv6 = in6_addr()
-        if targetHost.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+        if cleanHost.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
             req.append(0x01)
             withUnsafeBytes(of: &ipv4) { req.append(contentsOf: $0) }
-        } else if targetHost.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+        } else if cleanHost.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
             req.append(0x04)
             withUnsafeBytes(of: &ipv6) { req.append(contentsOf: $0) }
         } else {
             // ATYP = 0x03 DOMAINNAME -> remote DNS resolution on upstream proxy, zero macOS local DNS leak
-            let hostBytes = Array(targetHost.utf8)
+            let hostBytes = Array(cleanHost.utf8)
             guard hostBytes.count <= 255 else {
                 return nil
             }
@@ -1770,6 +1782,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
         let udpPayload: [UInt8]
         let remoteDNSHost: String
         let remoteDNSPort: UInt16
+        let relay: UpstreamProxyEndpoint?
         let upstream: UpstreamProxyEndpoint
     }
 
@@ -1789,10 +1802,12 @@ private final class KqueueProxyShard: @unchecked Sendable {
         let udpPayload: [UInt8]
         let targetHost: String
         let targetPort: UInt16
+        let relay: UpstreamProxyEndpoint?
         let upstream: UpstreamProxyEndpoint
         let deadline: ContinuousClock.Instant
 
         var fd: Int32 = -1
+        var isOnRelayHop: Bool
         var phase: DNSSubPhase = .resolving
         var candidateAddrs: [ResolvedSockAddr] = []
         var inBuf = ByteQueue()
@@ -1804,6 +1819,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
             udpPayload: [UInt8],
             targetHost: String,
             targetPort: UInt16,
+            relay: UpstreamProxyEndpoint?,
             upstream: UpstreamProxyEndpoint,
             deadline: ContinuousClock.Instant
         ) {
@@ -1812,7 +1828,9 @@ private final class KqueueProxyShard: @unchecked Sendable {
             self.udpPayload = udpPayload
             self.targetHost = targetHost
             self.targetPort = targetPort
+            self.relay = relay
             self.upstream = upstream
+            self.isOnRelayHop = (relay != nil)
             self.deadline = deadline
         }
     }
@@ -1839,7 +1857,9 @@ private final class KqueueProxyShard: @unchecked Sendable {
         // Dial parameters
         var targetHost: String = ""
         var targetPort: UInt16 = 0
+        var relay: UpstreamProxyEndpoint?
         var upstream: UpstreamProxyEndpoint?
+        var isOnRelayHop: Bool = false
         var replyMode: ClientReplyMode = .socks5Connect
         var needsTunnelHandshake: Bool = true
         var candidateAddrs: [ResolvedSockAddr] = []
@@ -2535,6 +2555,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
                             session: session,
                             targetHost: dstHost,
                             targetPort: dstPort,
+                            relay: activeBinding.relay,
                             upstream: activeBinding.upstream,
                             replyMode: .socks5Connect,
                             needsTunnelHandshake: true,
@@ -2568,6 +2589,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
                                 session: session,
                                 targetHost: dstHost,
                                 targetPort: dstPort,
+                                relay: activeBinding.relay,
                                 upstream: activeBinding.upstream,
                                 replyMode: .socks5Connect,
                                 needsTunnelHandshake: true,
@@ -2641,19 +2663,21 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     }
 
                     if parsed.method.uppercased() == "CONNECT" {
-                        let activeUpstream = gateway.recordLocalHTTPConnect()
+                        let activeBinding = gateway.recordLocalHTTPConnect()
                         beginUpstreamDial(
                             session: session,
                             targetHost: parsed.targetHost,
                             targetPort: parsed.targetPort,
-                            upstream: activeUpstream,
+                            relay: activeBinding.relay,
+                            upstream: activeBinding.upstream,
                             replyMode: .httpConnect,
                             needsTunnelHandshake: true,
                             initialUpstreamPayload: parsed.leftoverBody
                         )
                         return
                     } else {
-                        let activeUpstream = gateway.recordLocalHTTPForward()
+                        let activeBinding = gateway.recordLocalHTTPForward()
+                        let activeUpstream = activeBinding.upstream
                         switch activeUpstream.scheme {
                         case .socks5:
                             var outbound = CageProxyWire.serializeForwardedHTTPHeader(
@@ -2666,6 +2690,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
                                 session: session,
                                 targetHost: parsed.targetHost,
                                 targetPort: parsed.targetPort,
+                                relay: activeBinding.relay,
                                 upstream: activeUpstream,
                                 replyMode: .noneHttpForward,
                                 needsTunnelHandshake: true,
@@ -2691,6 +2716,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
                                 session: session,
                                 targetHost: parsed.targetHost,
                                 targetPort: parsed.targetPort,
+                                relay: activeBinding.relay,
                                 upstream: activeUpstream,
                                 replyMode: .noneHttpForward,
                                 needsTunnelHandshake: false,
@@ -2893,12 +2919,13 @@ private final class KqueueProxyShard: @unchecked Sendable {
         }
     }
 
-    // MARK: - Non-Blocking Upstream Proxy Dial & Handshake (Zero Direct Fallback)
+    // MARK: - Non-Blocking Single & 2-Hop Chain Upstream Proxy Dial & Handshake (Zero Direct Fallback)
 
     private func beginUpstreamDial(
         session: SessionContext,
         targetHost: String,
         targetPort: UInt16,
+        relay: UpstreamProxyEndpoint?,
         upstream: UpstreamProxyEndpoint,
         replyMode: ClientReplyMode,
         needsTunnelHandshake: Bool,
@@ -2909,15 +2936,18 @@ private final class KqueueProxyShard: @unchecked Sendable {
 
         session.targetHost = targetHost
         session.targetPort = targetPort
+        session.relay = relay
         session.upstream = upstream
+        session.isOnRelayHop = (relay != nil)
         session.replyMode = replyMode
         session.needsTunnelHandshake = needsTunnelHandshake
         session.initialUpstreamPayload = initialUpstreamPayload
         session.deadline = ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
 
+        let firstHop = relay ?? upstream
         if let immediateAddrs = UpstreamProxyAddressResolver.shared.resolveImmediate(
-            host: upstream.host,
-            port: upstream.port
+            host: firstHop.host,
+            port: firstHop.port
         ) {
             session.candidateAddrs = immediateAddrs
             tryConnectNextUpstreamAddr(session: session)
@@ -2925,8 +2955,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
             session.phase = .resolvingUpstream
             let sid = session.handle.sessionID
             UpstreamProxyAddressResolver.shared.resolveAsync(
-                host: upstream.host,
-                port: upstream.port
+                host: firstHop.host,
+                port: firstHop.port
             ) { [weak self] resolved in
                 self?.enqueue(.upstreamDNSResolved(sessionID: sid, addresses: resolved))
             }
@@ -2992,8 +3022,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
             session.handle.closeUpstreamFD { unregisterFDFromShard($0) }
         }
 
-        if let up = session.upstream {
-            UpstreamProxyAddressResolver.shared.invalidate(host: up.host, port: up.port)
+        if let firstHop = session.relay ?? session.upstream {
+            UpstreamProxyAddressResolver.shared.invalidate(host: firstHop.host, port: firstHop.port)
         }
         failUpstreamDial(session: session)
     }
@@ -3079,8 +3109,43 @@ private final class KqueueProxyShard: @unchecked Sendable {
         }
     }
 
+    private func queueActiveHopInitialHandshake(session: SessionContext) {
+        guard let upstream = session.upstream else { return }
+        let activeProxy: UpstreamProxyEndpoint
+        let hopTargetHost: String
+        let hopTargetPort: UInt16
+
+        if session.isOnRelayHop, let relay = session.relay {
+            activeProxy = relay
+            hopTargetHost = upstream.host
+            hopTargetPort = upstream.port
+        } else {
+            activeProxy = upstream
+            hopTargetHost = session.targetHost
+            hopTargetPort = session.targetPort
+        }
+
+        switch activeProxy.scheme {
+        case .socks5:
+            let hasAuth = (activeProxy.username != nil && !(activeProxy.username?.isEmpty ?? true))
+            let greeting: [UInt8] = hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
+            session.phase = .upstreamSocks5Greeting
+            session.aToBBuf.append(greeting)
+
+        case .http:
+            let req = CageProxyWire.buildUpstreamHTTPConnectRequest(
+                targetHost: hopTargetHost,
+                targetPort: hopTargetPort,
+                username: activeProxy.username,
+                password: activeProxy.password
+            )
+            session.phase = .upstreamHTTPConnect
+            session.aToBBuf.append(req)
+        }
+    }
+
     private func onUpstreamTCPConnected(session: SessionContext, upstreamFD: Int32) {
-        guard let upstream = session.upstream,
+        guard session.upstream != nil,
               !(session.gateway?.isKillSwitchEngaged() ?? true),
               !session.handle.isSevered
         else {
@@ -3091,28 +3156,12 @@ private final class KqueueProxyShard: @unchecked Sendable {
         session.upstreamInBuf.clearAndRelease()
         session.aToBBuf.clearAndRelease()
 
-        if !session.needsTunnelHandshake {
+        if !session.isOnRelayHop && !session.needsTunnelHandshake {
             transitionToSplicing(session: session, earlyUpstreamBytes: [])
             return
         }
 
-        switch upstream.scheme {
-        case .socks5:
-            let hasAuth = (upstream.username != nil && !(upstream.username?.isEmpty ?? true))
-            let greeting: [UInt8] = hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
-            session.phase = .upstreamSocks5Greeting
-            session.aToBBuf.append(greeting)
-
-        case .http:
-            let req = CageProxyWire.buildUpstreamHTTPConnectRequest(
-                targetHost: session.targetHost,
-                targetPort: session.targetPort,
-                username: upstream.username,
-                password: upstream.password
-            )
-            session.phase = .upstreamHTTPConnect
-            session.aToBBuf.append(req)
-        }
+        queueActiveHopInitialHandshake(session: session)
 
         if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
             failUpstreamDial(session: session)
@@ -3145,12 +3194,25 @@ private final class KqueueProxyShard: @unchecked Sendable {
             }
         }
 
-        guard let upstream = session.upstream else {
+        guard let exitProxy = session.upstream else {
             closeSession(session)
             return
         }
 
         handshakeLoop: while true {
+            let activeProxy: UpstreamProxyEndpoint
+            let hopTargetHost: String
+            let hopTargetPort: UInt16
+            if session.isOnRelayHop, let relay = session.relay {
+                activeProxy = relay
+                hopTargetHost = exitProxy.host
+                hopTargetPort = exitProxy.port
+            } else {
+                activeProxy = exitProxy
+                hopTargetHost = session.targetHost
+                hopTargetPort = session.targetPort
+            }
+
             switch session.phase {
             case .upstreamSocks5Greeting:
                 guard session.upstreamInBuf.count >= 2 else {
@@ -3166,8 +3228,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 }
                 if chosen == 0x02 {
                     guard let authPkt = CageProxyWire.buildUpstreamSocks5AuthPacket(
-                        username: upstream.username,
-                        password: upstream.password
+                        username: activeProxy.username,
+                        password: activeProxy.password
                     ) else {
                         failUpstreamDial(session: session)
                         return
@@ -3182,8 +3244,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     continue handshakeLoop
                 } else if chosen == 0x00 {
                     guard let connectReq = CageProxyWire.buildUpstreamSocks5ConnectRequest(
-                        targetHost: session.targetHost,
-                        targetPort: session.targetPort
+                        targetHost: hopTargetHost,
+                        targetPort: hopTargetPort
                     ) else {
                         failUpstreamDial(session: session)
                         return
@@ -3210,8 +3272,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 session.upstreamInBuf.consume(2)
                 guard status == 0x00,
                       let connectReq = CageProxyWire.buildUpstreamSocks5ConnectRequest(
-                          targetHost: session.targetHost,
-                          targetPort: session.targetPort
+                          targetHost: hopTargetHost,
+                          targetPort: hopTargetPort
                       )
                 else {
                     failUpstreamDial(session: session)
@@ -3242,6 +3304,21 @@ private final class KqueueProxyShard: @unchecked Sendable {
                         failUpstreamDial(session: session)
                         return
                     }
+                    if session.isOnRelayHop {
+                        session.isOnRelayHop = false
+                        if !session.needsTunnelHandshake {
+                            let earlyBytes = session.upstreamInBuf.takeAllBytes()
+                            transitionToSplicing(session: session, earlyUpstreamBytes: earlyBytes)
+                            return
+                        }
+                        queueActiveHopInitialHandshake(session: session)
+                        if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+                            failUpstreamDial(session: session)
+                            return
+                        }
+                        setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+                        continue handshakeLoop
+                    }
                     let earlyBytes = session.upstreamInBuf.takeAllBytes()
                     transitionToSplicing(session: session, earlyUpstreamBytes: earlyBytes)
                     return
@@ -3258,6 +3335,23 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     else {
                         failUpstreamDial(session: session)
                         return
+                    }
+                    if session.isOnRelayHop {
+                        session.isOnRelayHop = false
+                        if !session.needsTunnelHandshake {
+                            transitionToSplicing(session: session, earlyUpstreamBytes: leftover)
+                            return
+                        }
+                        if !leftover.isEmpty {
+                            session.upstreamInBuf.append(leftover)
+                        }
+                        queueActiveHopInitialHandshake(session: session)
+                        if !flushWriteQueue(&session.aToBBuf, to: upstreamFD) {
+                            failUpstreamDial(session: session)
+                            return
+                        }
+                        setFDFilter(fd: upstreamFD, isRead: false, enabled: !session.aToBBuf.isEmpty)
+                        continue handshakeLoop
                     }
                     transitionToSplicing(session: session, earlyUpstreamBytes: leftover)
                     return
@@ -3636,6 +3730,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 udpPayload: udpPayload,
                 remoteDNSHost: dnsHost,
                 remoteDNSPort: dnsPort,
+                relay: activeBinding.relay,
                 upstream: activeBinding.upstream
             )
             if session.activeDNSQueries.count < Self.maxConcurrentDNSPerSession {
@@ -3656,14 +3751,16 @@ private final class KqueueProxyShard: @unchecked Sendable {
             udpPayload: job.udpPayload,
             targetHost: job.remoteDNSHost,
             targetPort: job.remoteDNSPort,
+            relay: job.relay,
             upstream: job.upstream,
             deadline: ContinuousClock.now.advanced(by: .seconds(Self.handshakeTimeoutSeconds))
         )
         session.activeDNSQueries[qid] = sub
 
+        let firstHop = job.relay ?? job.upstream
         if let immediate = UpstreamProxyAddressResolver.shared.resolveImmediate(
-            host: job.upstream.host,
-            port: job.upstream.port
+            host: firstHop.host,
+            port: firstHop.port
         ) {
             sub.candidateAddrs = immediate
             tryConnectNextDNSSubAddr(session: session, sub: sub)
@@ -3671,8 +3768,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
             sub.phase = .resolving
             let sid = session.handle.sessionID
             UpstreamProxyAddressResolver.shared.resolveAsync(
-                host: job.upstream.host,
-                port: job.upstream.port
+                host: firstHop.host,
+                port: firstHop.port
             ) { [weak self] resolved in
                 self?.enqueue(.subDNSUpstreamResolved(sessionID: sid, queryID: qid, addresses: resolved))
             }
@@ -3748,8 +3845,42 @@ private final class KqueueProxyShard: @unchecked Sendable {
             sub.fd = -1
         }
 
-        UpstreamProxyAddressResolver.shared.invalidate(host: sub.upstream.host, port: sub.upstream.port)
+        let firstHop = sub.relay ?? sub.upstream
+        UpstreamProxyAddressResolver.shared.invalidate(host: firstHop.host, port: firstHop.port)
         finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+    }
+
+    private func queueDNSSubActiveHopInitialHandshake(sub: DNSSubQuery) {
+        let activeProxy: UpstreamProxyEndpoint
+        let hopTargetHost: String
+        let hopTargetPort: UInt16
+
+        if sub.isOnRelayHop, let relay = sub.relay {
+            activeProxy = relay
+            hopTargetHost = sub.upstream.host
+            hopTargetPort = sub.upstream.port
+        } else {
+            activeProxy = sub.upstream
+            hopTargetHost = sub.targetHost
+            hopTargetPort = sub.targetPort
+        }
+
+        switch activeProxy.scheme {
+        case .socks5:
+            let hasAuth = (activeProxy.username != nil && !(activeProxy.username?.isEmpty ?? true))
+            sub.phase = .socks5Greeting
+            sub.outBuf.append(hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00])
+        case .http:
+            sub.phase = .httpConnect
+            sub.outBuf.append(
+                CageProxyWire.buildUpstreamHTTPConnectRequest(
+                    targetHost: hopTargetHost,
+                    targetPort: hopTargetPort,
+                    username: activeProxy.username,
+                    password: activeProxy.password
+                )
+            )
+        }
     }
 
     private func onDNSSubTCPConnected(session: SessionContext, sub: DNSSubQuery) {
@@ -3760,22 +3891,7 @@ private final class KqueueProxyShard: @unchecked Sendable {
         sub.inBuf.clearAndRelease()
         sub.outBuf.clearAndRelease()
 
-        switch sub.upstream.scheme {
-        case .socks5:
-            let hasAuth = (sub.upstream.username != nil && !(sub.upstream.username?.isEmpty ?? true))
-            sub.phase = .socks5Greeting
-            sub.outBuf.append(hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00])
-        case .http:
-            sub.phase = .httpConnect
-            sub.outBuf.append(
-                CageProxyWire.buildUpstreamHTTPConnectRequest(
-                    targetHost: sub.targetHost,
-                    targetPort: sub.targetPort,
-                    username: sub.upstream.username,
-                    password: sub.upstream.password
-                )
-            )
-        }
+        queueDNSSubActiveHopInitialHandshake(sub: sub)
 
         if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
             finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
@@ -3859,6 +3975,19 @@ private final class KqueueProxyShard: @unchecked Sendable {
         }
 
         subLoop: while true {
+            let activeProxy: UpstreamProxyEndpoint
+            let hopTargetHost: String
+            let hopTargetPort: UInt16
+            if sub.isOnRelayHop, let relay = sub.relay {
+                activeProxy = relay
+                hopTargetHost = sub.upstream.host
+                hopTargetPort = sub.upstream.port
+            } else {
+                activeProxy = sub.upstream
+                hopTargetHost = sub.targetHost
+                hopTargetPort = sub.targetPort
+            }
+
             switch sub.phase {
             case .socks5Greeting:
                 guard sub.inBuf.count >= 2 else {
@@ -3874,8 +4003,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 }
                 if chosen == 0x02 {
                     guard let authPkt = CageProxyWire.buildUpstreamSocks5AuthPacket(
-                        username: sub.upstream.username,
-                        password: sub.upstream.password
+                        username: activeProxy.username,
+                        password: activeProxy.password
                     ) else {
                         finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
                         return
@@ -3890,8 +4019,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     continue subLoop
                 } else if chosen == 0x00 {
                     guard let req = CageProxyWire.buildUpstreamSocks5ConnectRequest(
-                        targetHost: sub.targetHost,
-                        targetPort: sub.targetPort
+                        targetHost: hopTargetHost,
+                        targetPort: hopTargetPort
                     ) else {
                         finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
                         return
@@ -3918,8 +4047,8 @@ private final class KqueueProxyShard: @unchecked Sendable {
                 sub.inBuf.consume(2)
                 guard status == 0x00,
                       let req = CageProxyWire.buildUpstreamSocks5ConnectRequest(
-                          targetHost: sub.targetHost,
-                          targetPort: sub.targetPort
+                          targetHost: hopTargetHost,
+                          targetPort: hopTargetPort
                       )
                 else {
                     finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
@@ -3948,6 +4077,16 @@ private final class KqueueProxyShard: @unchecked Sendable {
                         finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
                         return
                     }
+                    if sub.isOnRelayHop {
+                        sub.isOnRelayHop = false
+                        queueDNSSubActiveHopInitialHandshake(sub: sub)
+                        if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                            return
+                        }
+                        setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+                        continue subLoop
+                    }
                     let early = sub.inBuf.takeAllBytes()
                     sendTCPDNSRequestOverSubTunnel(session: session, sub: sub, earlyBytes: early)
                     continue subLoop
@@ -3964,6 +4103,19 @@ private final class KqueueProxyShard: @unchecked Sendable {
                     else {
                         finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
                         return
+                    }
+                    if sub.isOnRelayHop {
+                        sub.isOnRelayHop = false
+                        if !leftover.isEmpty {
+                            sub.inBuf.append(leftover)
+                        }
+                        queueDNSSubActiveHopInitialHandshake(sub: sub)
+                        if !flushWriteQueue(&sub.outBuf, to: sub.fd) {
+                            finishDNSSubQuery(session: session, sub: sub, dnsReply: nil)
+                            return
+                        }
+                        setFDFilter(fd: sub.fd, isRead: false, enabled: !sub.outBuf.isEmpty)
+                        continue subLoop
                     }
                     sendTCPDNSRequestOverSubTunnel(session: session, sub: sub, earlyBytes: leftover)
                     continue subLoop
@@ -4397,6 +4549,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
 
     func updateBinding(
         upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
         remoteDNSHost: String? = nil,
         remoteDNSPort: UInt16? = nil,
         netns: String? = nil,
@@ -4404,8 +4557,9 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
     ) {
         var sessionsToSever: [SharedSessionHandle] = []
         lock.lock()
-        let changed = (binding.upstream != upstream)
+        let changed = (binding.upstream != upstream) || (binding.relay != relay)
         binding.upstream = upstream
+        binding.relay = relay
         if let remoteDNSHost, !remoteDNSHost.isEmpty {
             binding.remoteDNSHost = remoteDNSHost
         }
@@ -4427,21 +4581,27 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         Self.severHandles(sessionsToSever)
     }
 
-    /// Atomically updates upstream proxy endpoint after Pre-flight Region Guard passes, unconditionally
-    /// flushing per-cage reverse-DNS domain mappings and clearing ONLY protective system locks
+    /// Atomically updates upstream (and optional relay) proxy endpoint after Pre-flight Region Guard passes,
+    /// unconditionally flushing per-cage reverse-DNS domain mappings and clearing ONLY protective system locks
     /// (`proxy_dropped`, `region_drift`, `sleep_guard`) while strictly preserving any user `manual` lock
     /// and keeping identical `localBoundPort` + `vsockPort`.
     func hotReconnectUpstream(
         _ upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
         remoteDNSHost: String? = nil,
         remoteDNSPort: UInt16? = nil
     ) -> CageGatewayEndpointInfo {
         UpstreamProxyAddressResolver.shared.invalidate(host: upstream.host, port: upstream.port)
+        if let relay {
+            UpstreamProxyAddressResolver.shared.invalidate(host: relay.host, port: relay.port)
+        }
 
         var sessionsToSever: [SharedSessionHandle] = []
         lock.lock()
         let oldUpstream = binding.upstream
+        let oldRelay = binding.relay
         binding.upstream = upstream
+        binding.relay = relay
         if let remoteDNSHost, !remoteDNSHost.isEmpty {
             binding.remoteDNSHost = remoteDNSHost
         }
@@ -4456,6 +4616,9 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
 
         if oldUpstream != upstream {
             UpstreamProxyAddressResolver.shared.invalidate(host: oldUpstream.host, port: oldUpstream.port)
+        }
+        if let oldRelay, oldRelay != relay {
+            UpstreamProxyAddressResolver.shared.invalidate(host: oldRelay.host, port: oldRelay.port)
         }
         Self.severHandles(sessionsToSever)
         return endpointInfo()
@@ -4651,6 +4814,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             bridgePort: binding.bridgePort,
             remoteDNSHost: binding.remoteDNSHost,
             remoteDNSPort: binding.remoteDNSPort,
+            relayProxy: binding.relay?.redactedDescription,
             upstreamProxy: binding.upstream.redactedDescription,
             killSwitchEngaged: killSwitchEngaged,
             manualKillSwitchEngaged: killSwitchReasons.contains(.manual),
@@ -4678,6 +4842,7 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
             localProxyPort: localBoundPort,
             vsockPort: binding.vsockPort,
             vsockAttached: vsockAttachedFlag,
+            relayProxy: binding.relay?.redactedDescription,
             upstreamProxy: binding.upstream.redactedDescription,
             killSwitchEngaged: killSwitchEngaged,
             manualKillSwitchEngaged: killSwitchReasons.contains(.manual),
@@ -4810,20 +4975,20 @@ private final class CageUnifiedGateway: NSObject, VZVirtioSocketListenerDelegate
         return binding
     }
 
-    fileprivate func recordLocalHTTPConnect() -> UpstreamProxyEndpoint {
+    fileprivate func recordLocalHTTPConnect() -> CageProxyBinding {
         lock.lock()
         defer { lock.unlock() }
         localHttpConnectRequests += 1
         tcpConnectRequests += 1
-        return binding.upstream
+        return binding
     }
 
-    fileprivate func recordLocalHTTPForward() -> UpstreamProxyEndpoint {
+    fileprivate func recordLocalHTTPForward() -> CageProxyBinding {
         lock.lock()
         defer { lock.unlock() }
         localHttpForwardRequests += 1
         tcpConnectRequests += 1
-        return binding.upstream
+        return binding
     }
 
     fileprivate func recordVsockTCPConnectAndResolveDomain(
@@ -4948,6 +5113,7 @@ public final class CageProxyMultiplexer: ObservableObject {
     public func bindGateway(
         cageID: String,
         upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
         netns: String? = nil,
         remoteDNSHost: String = "8.8.8.8",
         remoteDNSPort: UInt16 = 53,
@@ -4968,6 +5134,7 @@ public final class CageProxyMultiplexer: ObservableObject {
             }
             existing.gateway.updateBinding(
                 upstream: upstream,
+                relay: relay,
                 remoteDNSHost: remoteDNSHost,
                 remoteDNSPort: remoteDNSPort,
                 netns: netns,
@@ -5011,6 +5178,7 @@ public final class CageProxyMultiplexer: ObservableObject {
             remoteDNSHost: remoteDNSHost,
             remoteDNSPort: remoteDNSPort,
             upstream: upstream,
+            relay: relay,
             netns: slot.netns,
             tunIPv4: slot.tunIPv4,
             tunCIDR: slot.tunCIDR,
@@ -5100,6 +5268,7 @@ public final class CageProxyMultiplexer: ObservableObject {
             _ = try bindGateway(
                 cageID: binding.cageID,
                 upstream: binding.upstream,
+                relay: binding.relay,
                 netns: binding.netns,
                 remoteDNSHost: binding.remoteDNSHost,
                 remoteDNSPort: binding.remoteDNSPort,
@@ -5161,12 +5330,14 @@ public final class CageProxyMultiplexer: ObservableObject {
     public func hotReconnectGateway(
         forCage cageID: String,
         upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
         remoteDNSHost: String? = nil,
         remoteDNSPort: UInt16? = nil
     ) throws -> CageGatewayEndpointInfo {
         if let entry = entries[cageID] {
             let info = entry.gateway.hotReconnectUpstream(
                 upstream,
+                relay: relay,
                 remoteDNSHost: remoteDNSHost,
                 remoteDNSPort: remoteDNSPort
             )
@@ -5176,6 +5347,7 @@ public final class CageProxyMultiplexer: ObservableObject {
         return try bindGateway(
             cageID: cageID,
             upstream: upstream,
+            relay: relay,
             remoteDNSHost: remoteDNSHost ?? "8.8.8.8",
             remoteDNSPort: remoteDNSPort ?? 53,
             killSwitchEngaged: false
@@ -5219,11 +5391,15 @@ public final class CageProxyMultiplexer: ObservableObject {
         entries[cageID]?.gateway.activeOAuthLoopbackCallbacks() ?? []
     }
 
-    public func updateUpstream(_ upstream: UpstreamProxyEndpoint, forCage cageID: String) throws {
+    public func updateUpstream(
+        _ upstream: UpstreamProxyEndpoint,
+        relay: UpstreamProxyEndpoint? = nil,
+        forCage cageID: String
+    ) throws {
         guard let entry = entries[cageID] else {
             throw CageProxyError.unknownCage(cageID)
         }
-        entry.gateway.updateBinding(upstream: upstream, severOnUpstreamChange: true)
+        entry.gateway.updateBinding(upstream: upstream, relay: relay, severOnUpstreamChange: true)
         objectWillChange.send()
     }
 

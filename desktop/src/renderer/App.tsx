@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildAcceptLanguage,
   countryCodeToFlag,
   DEFAULT_NURTURE_START_URL,
   getRegionPreset,
+  inferRegionDefaultsFromCountry,
   isSupportedMockRegion,
   REGION_PRESETS,
   type SupportedMockRegion
@@ -30,6 +32,8 @@ import {
   type PreflightResult,
   type ProxyConfigInput,
   type ProxyProtocol,
+  type ProxyRoutingMode,
+  type RelayProxyProtocol,
   type TerminalTabPreset,
   type ThemeMode,
   type ThemePreference,
@@ -116,11 +120,23 @@ interface ProfileFormState {
   mode: 'create' | 'edit';
   editId?: CageId;
   name: string;
+  nameTouched: boolean;
   countryCode: string;
+  customCountryMode: boolean;
+  customCountryName: string;
+  regionAutoMatched: boolean;
   timezone: string;
   locale: string;
   acceptLanguage: string;
   startUrl: string;
+  proxyMode: ProxyRoutingMode;
+  relayProtocol: RelayProxyProtocol;
+  relayHost: string;
+  relayPort: string;
+  relayUsername: string;
+  relayPassword: string;
+  hasSavedRelayKeychainPassword: boolean;
+  clearSavedRelayPassword: boolean;
   protocol: ProxyProtocol;
   mockRegion: SupportedMockRegion;
   host: string;
@@ -307,19 +323,53 @@ function toMockRegionForCountry(countryCode: string): SupportedMockRegion {
   return isSupportedMockRegion(lower) ? lower : 'in';
 }
 
-function buildCreateFormState(liveMode: boolean): ProfileFormState {
-  const inPreset = getRegionPreset('IN') ?? REGION_PRESETS[0];
+function suggestCageNameForRegion(
+  countryCode: string,
+  customCountryName?: string,
+  detectedCity?: string | null
+): string {
+  const inferred = inferRegionDefaultsFromCountry(countryCode);
+  const baseRegion =
+    customCountryName && customCountryName.trim()
+      ? customCountryName.trim()
+      : inferred.countryNameZh;
+  const cleanCity = (detectedCity ?? '').trim();
+  if (
+    cleanCity &&
+    cleanCity.toLowerCase() !== 'unknown' &&
+    cleanCity.toLowerCase() !== inferred.countryName.toLowerCase() &&
+    cleanCity !== baseRegion
+  ) {
+    return `${baseRegion}-${cleanCity}号`;
+  }
+  return `${baseRegion}主力号`;
+}
+
+function buildCreateFormState(_liveMode: boolean): ProfileFormState {
+  const defaultPreset = getRegionPreset('US') ?? REGION_PRESETS[0];
   return {
     mode: 'create',
-    name: `${inPreset.countryNameZh}主力号`,
-    countryCode: inPreset.countryCode,
-    timezone: inPreset.defaultTimezone,
-    locale: inPreset.locale,
-    acceptLanguage: inPreset.acceptLanguage,
-    startUrl: liveMode ? inPreset.defaultStartUrl : MOCK_INSPECT_URL,
-    protocol: liveMode ? 'socks5' : 'mock',
-    mockRegion: 'in',
-    host: '127.0.0.1',
+    name: '',
+    nameTouched: false,
+    countryCode: defaultPreset.countryCode,
+    customCountryMode: false,
+    customCountryName: '',
+    regionAutoMatched: false,
+    timezone: defaultPreset.defaultTimezone,
+    locale: defaultPreset.locale,
+    acceptLanguage: defaultPreset.acceptLanguage,
+    startUrl: DEFAULT_NURTURE_START_URL,
+    proxyMode: 'single',
+    relayProtocol: 'socks5',
+    relayHost: '127.0.0.1',
+    relayPort: '7890',
+    relayUsername: '',
+    relayPassword: '',
+    hasSavedRelayKeychainPassword: false,
+    clearSavedRelayPassword: false,
+    protocol: 'socks5',
+    mockRegion: 'us',
+    host: '',
     port: '1080',
     username: '',
     password: '',
@@ -332,16 +382,33 @@ function buildCreateFormState(liveMode: boolean): ProfileFormState {
 function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
   const isMock = profile.proxy.protocol === 'mock';
   const rawMock = profile.proxy.host.toLowerCase();
+  const isBuiltinPreset = Boolean(getRegionPreset(profile.countryCode));
+  const isChain = profile.proxy.mode === 'chain' && Boolean(profile.proxy.relay);
+  const relay = profile.proxy.relay;
   return {
     mode: 'edit',
     editId: profile.id,
     name: profile.name,
+    nameTouched: true,
     countryCode: profile.countryCode,
+    customCountryMode: !isBuiltinPreset,
+    customCountryName: !isBuiltinPreset ? profile.countryName : '',
+    regionAutoMatched: false,
     timezone: profile.timezone,
     locale: profile.locale,
     acceptLanguage: profile.acceptLanguage,
     startUrl: profile.startUrl,
-    protocol: profile.proxy.protocol,
+    proxyMode: isChain ? 'chain' : 'single',
+    relayProtocol: relay?.protocol ?? 'socks5',
+    relayHost: relay?.host ?? '127.0.0.1',
+    relayPort: relay ? String(relay.port) : '7890',
+    relayUsername: relay?.username ?? '',
+    relayPassword: '',
+    hasSavedRelayKeychainPassword: Boolean(
+      profile.hasRelayProxyPassword ?? relay?.hasPassword
+    ),
+    clearSavedRelayPassword: false,
+    protocol: isChain && isMock ? 'socks5' : profile.proxy.protocol,
     mockRegion: isSupportedMockRegion(rawMock)
       ? rawMock
       : toMockRegionForCountry(profile.countryCode),
@@ -356,17 +423,20 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
 }
 
 function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
-  if (form.protocol === 'mock') {
+  if (form.proxyMode === 'single' && form.protocol === 'mock') {
     return {
+      mode: 'single',
       protocol: 'mock',
       host: form.mockRegion,
       port: 0,
       clearPassword: true
     };
   }
+  const exitProtocol: ProxyProtocol = form.protocol === 'mock' ? 'socks5' : form.protocol;
   const parsedPort = Number(form.port.trim());
   const out: ProxyConfigInput = {
-    protocol: form.protocol,
+    mode: form.proxyMode,
+    protocol: exitProtocol,
     host: form.host.trim(),
     port: parsedPort,
     username: form.username.trim() || undefined
@@ -375,6 +445,21 @@ function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
     out.clearPassword = true;
   } else if (form.password.length > 0) {
     out.password = form.password;
+  }
+
+  if (form.proxyMode === 'chain') {
+    const parsedRelayPort = Number(form.relayPort.trim());
+    out.relay = {
+      protocol: form.relayProtocol,
+      host: form.relayHost.trim(),
+      port: parsedRelayPort,
+      username: form.relayUsername.trim() || undefined,
+      ...(form.clearSavedRelayPassword
+        ? { clearPassword: true }
+        : form.relayPassword.length > 0
+          ? { password: form.relayPassword }
+          : {})
+    };
   }
   return out;
 }
@@ -1972,19 +2057,15 @@ export function App(): React.JSX.Element {
     if (!preset) {
       return;
     }
-    setModalProbeResult(null);
     setModalForm((prev) => {
       if (!prev) {
         return prev;
       }
       const nextMockRegion = toMockRegionForCountry(countryCode);
       const shouldUpdateName =
-        prev.mode === 'create' &&
-        (prev.name.endsWith('主力号') ||
-          prev.name.endsWith('养号笼') ||
-          prev.name.trim() === '');
+        prev.mode === 'create' && !prev.nameTouched;
       const nextStartUrl =
-        prev.protocol !== 'mock'
+        prev.proxyMode === 'chain' || prev.protocol !== 'mock'
           ? prev.startUrl && !prev.startUrl.toLowerCase().includes('whoami.cage.test')
             ? prev.startUrl
             : preset.defaultStartUrl || DEFAULT_NURTURE_START_URL
@@ -1992,17 +2073,101 @@ export function App(): React.JSX.Element {
       return {
         ...prev,
         countryCode: preset.countryCode,
-        name: shouldUpdateName ? `${preset.countryNameZh}主力号` : prev.name,
+        customCountryMode: false,
+        customCountryName: '',
+        regionAutoMatched: false,
+        name:
+          shouldUpdateName && prev.name.trim()
+            ? `${preset.countryNameZh}主力号`
+            : prev.name,
         timezone: preset.defaultTimezone,
         locale: preset.locale,
         acceptLanguage: preset.acceptLanguage,
         startUrl: nextStartUrl,
-        mockRegion: nextMockRegion
+        mockRegion:
+          prev.proxyMode === 'single' && prev.protocol === 'mock'
+            ? nextMockRegion
+            : prev.mockRegion
       };
     });
   };
 
-  const handleTestDraftProxy = async () => {
+  const handleToggleCustomRegionMode = () => {
+    setModalForm((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      if (prev.customCountryMode) {
+        return prev;
+      }
+      const defaultCustomCode = getRegionPreset(prev.countryCode) ? 'CA' : prev.countryCode;
+      const inferred = inferRegionDefaultsFromCountry(defaultCustomCode);
+      return {
+        ...prev,
+        countryCode: inferred.countryCode,
+        customCountryMode: true,
+        customCountryName: inferred.countryNameZh,
+        regionAutoMatched: false,
+        timezone: inferred.timezone,
+        locale: inferred.locale,
+        acceptLanguage: inferred.acceptLanguage
+      };
+    });
+  };
+
+  const handleCustomCountryCodeChange = (rawInput: string) => {
+    const cleaned = rawInput.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2);
+    setModalForm((prev) => {
+      if (!prev) {
+        return prev;
+      }
+      if (cleaned.length !== 2) {
+        return {
+          ...prev,
+          countryCode: cleaned,
+          customCountryMode: true,
+          regionAutoMatched: false
+        };
+      }
+      const inferred = inferRegionDefaultsFromCountry(cleaned);
+      return {
+        ...prev,
+        countryCode: inferred.countryCode,
+        customCountryMode: true,
+        customCountryName: inferred.countryNameZh,
+        regionAutoMatched: false,
+        timezone: inferred.timezone,
+        locale: inferred.locale,
+        acceptLanguage: inferred.acceptLanguage
+      };
+    });
+  };
+
+  const handleSwitchModalProxyMode = (nextMode: ProxyRoutingMode) => {
+    setModalProbeResult(null);
+    setModalError(null);
+    setModalForm((prev) => {
+      if (!prev || prev.proxyMode === nextMode) {
+        return prev;
+      }
+      let nextProtocol = prev.protocol;
+      let nextStartUrl = prev.startUrl;
+      if (nextMode === 'chain' && nextProtocol === 'mock') {
+        nextProtocol = 'socks5';
+        if (nextStartUrl.toLowerCase().includes('whoami.cage.test')) {
+          nextStartUrl = DEFAULT_NURTURE_START_URL;
+        }
+      }
+      return {
+        ...prev,
+        proxyMode: nextMode,
+        protocol: nextProtocol,
+        startUrl: nextStartUrl
+      };
+    });
+  };
+
+  const handleAutoDetectProxyNode = async () => {
     if (!modalForm) {
       return;
     }
@@ -2013,10 +2178,36 @@ export function App(): React.JSX.Element {
       const proxyInput = buildProxyInputFromForm(modalForm);
       const res = await window.gulugulu.testProxyPreflight({
         cageId: modalForm.editId,
-        expectedCountry: modalForm.countryCode,
+        expectedCountry: 'AUTO',
         proxy: proxyInput
       });
       setModalProbeResult(res);
+      if (res.ok && !res.blocked && res.actualCountry) {
+        const inferred = inferRegionDefaultsFromCountry(res.actualCountry, res.timezone);
+        setModalForm((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          const suggestedName = suggestCageNameForRegion(
+            inferred.countryCode,
+            inferred.isBuiltinPreset ? undefined : inferred.countryNameZh,
+            res.city
+          );
+          const shouldFillName =
+            prev.mode === 'create' && (!prev.nameTouched || prev.name.trim().length === 0);
+          return {
+            ...prev,
+            name: shouldFillName ? suggestedName : prev.name,
+            countryCode: inferred.countryCode,
+            customCountryMode: !inferred.isBuiltinPreset,
+            customCountryName: inferred.isBuiltinPreset ? '' : inferred.countryNameZh,
+            regionAutoMatched: true,
+            timezone: inferred.timezone,
+            locale: inferred.locale,
+            acceptLanguage: inferred.acceptLanguage
+          };
+        });
+      }
     } catch (err) {
       setModalError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2100,6 +2291,21 @@ export function App(): React.JSX.Element {
     setModalError(null);
     setModalSaving(true);
     try {
+      const cleanCountryCode = modalForm.countryCode.trim().toUpperCase();
+      if (!/^[A-Z]{2}$/.test(cleanCountryCode)) {
+        throw new Error('请输入有效的 2 位大写 ISO 国家/地区代码（例如 US、IN、CA、DE）');
+      }
+      const resolvedName =
+        modalForm.name.trim() ||
+        suggestCageNameForRegion(
+          cleanCountryCode,
+          modalForm.customCountryMode ? modalForm.customCountryName : undefined,
+          modalProbeResult?.actualCountry === cleanCountryCode ? modalProbeResult?.city : null
+        );
+      const customCountryName =
+        modalForm.customCountryMode && modalForm.customCountryName.trim()
+          ? modalForm.customCountryName.trim()
+          : undefined;
       const proxyInput = buildProxyInputFromForm(modalForm);
       const workspaceMountsInput = modalForm.workspaceMounts.map((m) => ({
         id: m.id,
@@ -2109,8 +2315,9 @@ export function App(): React.JSX.Element {
       }));
       if (modalForm.mode === 'create') {
         const created = await window.gulugulu.createProfile({
-          name: modalForm.name,
-          countryCode: modalForm.countryCode,
+          name: resolvedName,
+          countryCode: cleanCountryCode,
+          ...(customCountryName ? { countryName: customCountryName } : {}),
           timezone: modalForm.timezone,
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
@@ -2125,21 +2332,39 @@ export function App(): React.JSX.Element {
         const targetId = modalForm.editId;
         const existingCage = state?.cages[targetId];
         const existingProfile = existingCage?.profile;
-        const proxyUnchanged =
+        const existingMode: ProxyRoutingMode =
+          existingProfile?.proxy.mode === 'chain' ? 'chain' : 'single';
+        const exitUnchanged =
           existingProfile !== undefined &&
+          modalForm.proxyMode === existingMode &&
           modalForm.protocol === existingProfile.proxy.protocol &&
-          (modalForm.protocol === 'mock'
+          (modalForm.proxyMode === 'single' && modalForm.protocol === 'mock'
             ? modalForm.mockRegion === existingProfile.proxy.host.toLowerCase()
             : modalForm.host.trim() === existingProfile.proxy.host &&
               Number(modalForm.port.trim()) === existingProfile.proxy.port &&
               (modalForm.username.trim() || undefined) === existingProfile.proxy.username &&
               modalForm.password.length === 0 &&
               !modalForm.clearSavedPassword);
+        const relayUnchanged =
+          modalForm.proxyMode === 'single'
+            ? existingMode === 'single'
+            : Boolean(
+                existingProfile?.proxy.relay &&
+                  modalForm.relayProtocol === existingProfile.proxy.relay.protocol &&
+                  modalForm.relayHost.trim() === existingProfile.proxy.relay.host &&
+                  Number(modalForm.relayPort.trim()) === existingProfile.proxy.relay.port &&
+                  (modalForm.relayUsername.trim() || undefined) ===
+                    existingProfile.proxy.relay.username &&
+                  modalForm.relayPassword.length === 0 &&
+                  !modalForm.clearSavedRelayPassword
+              );
+        const proxyUnchanged = exitUnchanged && relayUnchanged;
 
         await window.gulugulu.updateProfile({
           id: targetId,
-          name: modalForm.name,
-          countryCode: modalForm.countryCode,
+          name: resolvedName,
+          countryCode: cleanCountryCode,
+          countryName: customCountryName ?? '',
           timezone: modalForm.timezone,
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
@@ -2362,7 +2587,9 @@ export function App(): React.JSX.Element {
   };
 
   const presets = state?.regionPresets?.length ? state.regionPresets : REGION_PRESETS;
-  const activePresetMeta = modalForm ? getRegionPreset(modalForm.countryCode) : undefined;
+  const activeInferredMeta = modalForm
+    ? inferRegionDefaultsFromCountry(modalForm.countryCode, modalForm.timezone)
+    : undefined;
   const cageIds = state?.cageOrder ?? [];
   const isBrowserActive =
     activeCage?.preflightStatus === 'passed' && !activeCage.hibernated;
@@ -2539,7 +2766,9 @@ export function App(): React.JSX.Element {
                   <div className="cage-card-subline">
                     <span className="cage-status-text">{statusVis.shortLabel}</span>
                     <span className="cage-proto-quiet mono-text">
-                      {cage.profile.proxy.protocol.toUpperCase()}
+                      {cage.profile.proxy.mode === 'chain'
+                        ? `2跳·${cage.profile.proxy.protocol.toUpperCase()}`
+                        : cage.profile.proxy.protocol.toUpperCase()}
                     </span>
                   </div>
                 </div>
@@ -3684,16 +3913,16 @@ export function App(): React.JSX.Element {
       </footer>
 
       {/* =====================================================================
-          New / Edit CageProfile Modal (Hides WebContentsView while open)
+          New / Edit CageProfile Modal (Node-First + 2-Hop Chain Proxy Wizard)
          ===================================================================== */}
       {modalForm && (
         <div className="modal-overlay" data-testid="profile-modal">
-          <div className="modal-panel">
+          <div className="modal-panel wizard-modal-panel">
             <div className="modal-header">
               <h3>
                 {modalForm.mode === 'create'
                   ? '新建 Google 锁区养号笼子'
-                  : `编辑笼子配置 · ${modalForm.name}`}
+                  : `编辑笼子配置 · ${modalForm.name || modalForm.editId}`}
               </h3>
               <button
                 type="button"
@@ -3723,17 +3952,511 @@ export function App(): React.JSX.Element {
                 {modalShowPrinciples && <AntiDriftPrinciplesCard compact />}
               </div>
 
-              <div className="form-section">
-                <label className="form-label">
-                  1. 选择目标锁区国家/地区预设模板（自动匹配标准 IANA 时区与 Locale）
-                </label>
+              {/* Step 1: Basic Info */}
+              <div className="form-section" data-testid="modal-step-basic">
+                <div className="wizard-section-head">
+                  <label className="form-label">1. 基本信息</label>
+                  <span className="wizard-section-hint">名称可留空，检测节点后将自动建议</span>
+                </div>
+                <div className="form-row-2col">
+                  <div className="form-field">
+                    <label className="form-sublabel">账号笼子名称</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      data-testid="modal-name-input"
+                      value={modalForm.name}
+                      onChange={(e) =>
+                        setModalForm({
+                          ...modalForm,
+                          name: e.target.value,
+                          nameTouched: e.target.value.trim().length > 0
+                        })
+                      }
+                      placeholder="如：印度主力号 / 美国-达拉斯号（留空自动生成）"
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-sublabel">默认启动页</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      data-testid="modal-start-url-input"
+                      value={modalForm.startUrl}
+                      onChange={(e) => setModalForm({ ...modalForm, startUrl: e.target.value })}
+                      placeholder="https://gemini.google.com/app"
+                      required
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Step 2: Upstream Proxy (Single Node | 2-Hop Chain Proxy) */}
+              <div className="form-section proxy-box" data-testid="modal-step-proxy">
+                <div className="proxy-box-header">
+                  <div className="wizard-title-stack">
+                    <label className="form-label">2. 上游代理配置</label>
+                    <span className="wizard-section-hint">
+                      密码独立加密托管至 macOS Keychain，磁盘与日志零明文
+                    </span>
+                  </div>
+
+                  <div
+                    className="proxy-mode-segmented"
+                    role="tablist"
+                    aria-label="代理拓扑模式"
+                    data-testid="modal-proxy-mode-toggle"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={modalForm.proxyMode === 'single'}
+                      data-testid="modal-proxy-mode-single"
+                      className={`proxy-mode-seg-item ${
+                        modalForm.proxyMode === 'single' ? 'active' : ''
+                      }`}
+                      onClick={() => handleSwitchModalProxyMode('single')}
+                    >
+                      单节点
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={modalForm.proxyMode === 'chain'}
+                      data-testid="modal-proxy-mode-chain"
+                      className={`proxy-mode-seg-item ${
+                        modalForm.proxyMode === 'chain' ? 'active' : ''
+                      }`}
+                      onClick={() => handleSwitchModalProxyMode('chain')}
+                    >
+                      链式代理
+                    </button>
+                  </div>
+                </div>
+
+                {modalForm.proxyMode === 'chain' && (
+                  <>
+                    <div className="chain-hop-block" data-testid="modal-relay-hop">
+                      <div className="chain-hop-header">
+                        <span className="chain-hop-title">
+                          ① 中转代理（Relay，如本机 Clash / 加速中转节点）
+                        </span>
+                        <span className="chain-hop-meta mono-text">第 1 跳</span>
+                      </div>
+                      <div className="form-row-proxy">
+                        <div className="form-field proto-col">
+                          <label className="form-sublabel">协议</label>
+                          <select
+                            className="form-select"
+                            data-testid="modal-relay-protocol"
+                            value={modalForm.relayProtocol}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({
+                                ...modalForm,
+                                relayProtocol: e.target.value as RelayProxyProtocol
+                              });
+                            }}
+                          >
+                            <option value="socks5">SOCKS5</option>
+                            <option value="http">HTTP</option>
+                          </select>
+                        </div>
+                        <div className="form-field host-col">
+                          <label className="form-sublabel">中转主机 / IP</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            data-testid="modal-relay-host"
+                            value={modalForm.relayHost}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, relayHost: e.target.value });
+                            }}
+                            placeholder="127.0.0.1 或 relay.example.com"
+                            required
+                          />
+                        </div>
+                        <div className="form-field port-col">
+                          <label className="form-sublabel">端口</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={65535}
+                            className="form-input"
+                            data-testid="modal-relay-port"
+                            value={modalForm.relayPort}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, relayPort: e.target.value });
+                            }}
+                            placeholder="7890"
+                            required
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-row-2col">
+                        <div className="form-field">
+                          <label className="form-sublabel">中转用户名（可选）</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            data-testid="modal-relay-username"
+                            value={modalForm.relayUsername}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, relayUsername: e.target.value });
+                            }}
+                            placeholder="本机免密中转留空即可"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label className="form-sublabel">
+                            中转密码（🔐 独立 Keychain 托管）
+                          </label>
+                          <input
+                            type="password"
+                            className="form-input"
+                            data-testid="modal-relay-password"
+                            value={modalForm.relayPassword}
+                            disabled={modalForm.clearSavedRelayPassword}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, relayPassword: e.target.value });
+                            }}
+                            placeholder={
+                              modalForm.hasSavedRelayKeychainPassword
+                                ? '🔐 已托管于 Keychain（留空保持原密码）'
+                                : '免密留空，有密仅写 Keychain'
+                            }
+                          />
+                          {modalForm.hasSavedRelayKeychainPassword && (
+                            <label className="clear-pw-check">
+                              <input
+                                type="checkbox"
+                                checked={modalForm.clearSavedRelayPassword}
+                                onChange={(e) =>
+                                  setModalForm({
+                                    ...modalForm,
+                                    clearSavedRelayPassword: e.target.checked,
+                                    relayPassword: e.target.checked ? '' : modalForm.relayPassword
+                                  })
+                                }
+                              />
+                              <span>清除已保存的中转密码</span>
+                            </label>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="chain-hop-connector" aria-hidden="true">
+                      <span>↓ 经第 1 跳加密隧道拨号至最终出口</span>
+                    </div>
+                  </>
+                )}
+
+                <div
+                  className={modalForm.proxyMode === 'chain' ? 'chain-hop-block' : 'single-hop-block'}
+                  data-testid="modal-exit-hop"
+                >
+                  {modalForm.proxyMode === 'chain' && (
+                    <div className="chain-hop-header">
+                      <span className="chain-hop-title">
+                        ② 最终出口（住宅 / ISP 出口节点）
+                      </span>
+                      <span className="chain-hop-meta mono-text">第 2 跳 · 锁区落点</span>
+                    </div>
+                  )}
+
+                  <div className="form-row-proxy">
+                    <div className="form-field proto-col">
+                      <label className="form-sublabel">协议</label>
+                      <select
+                        className="form-select"
+                        data-testid="modal-exit-protocol"
+                        value={modalForm.protocol}
+                        onChange={(e) => {
+                          const nextProto = e.target.value as ProxyProtocol;
+                          setModalProbeResult(null);
+                          setModalForm((prev) => {
+                            if (!prev) {
+                              return prev;
+                            }
+                            const presetDefaultUrl =
+                              getRegionPreset(prev.countryCode)?.defaultStartUrl ||
+                              DEFAULT_NURTURE_START_URL;
+                            let nextStartUrl = prev.startUrl;
+                            if (
+                              nextProto !== 'mock' &&
+                              prev.startUrl.toLowerCase().includes('whoami.cage.test')
+                            ) {
+                              nextStartUrl = presetDefaultUrl;
+                            } else if (
+                              nextProto === 'mock' &&
+                              (!prev.startUrl || prev.startUrl === presetDefaultUrl)
+                            ) {
+                              nextStartUrl = MOCK_INSPECT_URL;
+                            }
+                            return {
+                              ...prev,
+                              protocol: nextProto,
+                              startUrl: nextStartUrl
+                            };
+                          });
+                        }}
+                      >
+                        <option value="socks5">SOCKS5</option>
+                        <option value="http">HTTP</option>
+                        {modalForm.proxyMode === 'single' && !state?.liveMode && (
+                          <option value="mock">离线演示 Mock</option>
+                        )}
+                      </select>
+                    </div>
+
+                    {modalForm.proxyMode === 'single' && modalForm.protocol === 'mock' ? (
+                      <div className="form-field host-col">
+                        <label className="form-sublabel">
+                          内置离线演示出口（支持自动探测国家与精确 IANA 时区）
+                        </label>
+                        <select
+                          className="form-select"
+                          data-testid="modal-mock-region"
+                          value={modalForm.mockRegion}
+                          onChange={(e) => {
+                            setModalProbeResult(null);
+                            setModalForm({
+                              ...modalForm,
+                              mockRegion: e.target.value as SupportedMockRegion
+                            });
+                          }}
+                        >
+                          {REGION_PRESETS.map((p) => {
+                            const code = p.countryCode.toLowerCase();
+                            return (
+                              <option key={code} value={code}>
+                                {p.flag} mock://{code} · {p.countryNameZh} ({p.expectedMockIp ?? 'Mock'})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="form-field host-col">
+                          <label className="form-sublabel">
+                            {modalForm.proxyMode === 'chain' ? '住宅出口主机 / IP' : '代理主机 / IP'}
+                          </label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            data-testid="modal-exit-host"
+                            value={modalForm.host}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, host: e.target.value });
+                            }}
+                            placeholder="如 isp.proxy.example.com 或出口 IP"
+                            required
+                          />
+                        </div>
+                        <div className="form-field port-col">
+                          <label className="form-sublabel">端口</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={65535}
+                            className="form-input"
+                            data-testid="modal-exit-port"
+                            value={modalForm.port}
+                            onChange={(e) => {
+                              setModalProbeResult(null);
+                              setModalForm({ ...modalForm, port: e.target.value });
+                            }}
+                            placeholder="1080"
+                            required
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {(modalForm.proxyMode === 'chain' || modalForm.protocol !== 'mock') && (
+                    <div className="form-row-2col">
+                      <div className="form-field">
+                        <label className="form-sublabel">出口用户名（可选）</label>
+                        <input
+                          type="text"
+                          className="form-input"
+                          data-testid="modal-exit-username"
+                          value={modalForm.username}
+                          onChange={(e) => {
+                            setModalProbeResult(null);
+                            setModalForm({ ...modalForm, username: e.target.value });
+                          }}
+                          placeholder="留空表示免密代理"
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label className="form-sublabel">
+                          出口密码（🔐 macOS Keychain 加密托管）
+                        </label>
+                        <input
+                          type="password"
+                          className="form-input"
+                          data-testid="modal-exit-password"
+                          value={modalForm.password}
+                          disabled={modalForm.clearSavedPassword}
+                          onChange={(e) => {
+                            setModalProbeResult(null);
+                            setModalForm({ ...modalForm, password: e.target.value });
+                          }}
+                          placeholder={
+                            modalForm.hasSavedKeychainPassword
+                              ? '🔐 已托管于 macOS Keychain（留空保持原密码）'
+                              : '输入出口密码（永不写入 profiles.json）'
+                          }
+                        />
+                        {modalForm.hasSavedKeychainPassword && (
+                          <label className="clear-pw-check">
+                            <input
+                              type="checkbox"
+                              checked={modalForm.clearSavedPassword}
+                              onChange={(e) =>
+                                setModalForm({
+                                  ...modalForm,
+                                  clearSavedPassword: e.target.checked,
+                                  password: e.target.checked ? '' : modalForm.password
+                                })
+                              }
+                            />
+                            <span>从 macOS Keychain 清除已保存密码</span>
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Real-time Route Topology Preview & Auto-Match Trigger */}
+                <div className="topology-action-bar">
+                  <div
+                    className="topology-preview mono-text"
+                    data-testid="modal-topology-preview"
+                  >
+                    {modalForm.proxyMode === 'chain' ? (
+                      <>
+                        <span className="topo-node">Cage</span>
+                        <span className="topo-arrow">→</span>
+                        <span className="topo-node">
+                          中转 [{modalForm.relayHost.trim() || 'relay'}:
+                          {modalForm.relayPort.trim() || 'port'}]
+                        </span>
+                        <span className="topo-arrow">→</span>
+                        <span className="topo-node topo-node-exit">
+                          住宅出口 [{modalForm.host.trim() || 'exit'}:
+                          {modalForm.port.trim() || 'port'}]
+                        </span>
+                        <span className="topo-arrow">→</span>
+                        <span className="topo-node">目标网站</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="topo-node">Cage</span>
+                        <span className="topo-arrow">→</span>
+                        <span className="topo-node topo-node-exit">
+                          [
+                          {modalForm.protocol === 'mock'
+                            ? `mock://${modalForm.mockRegion}`
+                            : `${modalForm.host.trim() || '出口主机'}:${
+                                modalForm.port.trim() || '端口'
+                              }`}
+                          ]
+                        </span>
+                        <span className="topo-arrow">→</span>
+                        <span className="topo-node">目标网站</span>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-auto-probe"
+                    data-testid="modal-auto-probe-btn"
+                    disabled={modalTesting || modalSaving}
+                    onClick={() => void handleAutoDetectProxyNode()}
+                  >
+                    {modalTesting
+                      ? '🔄 正在探测节点与时区…'
+                      : '⚡ 检测节点并自动匹配地区与时区'}
+                  </button>
+                </div>
+
+                {modalProbeResult && (
+                  <div
+                    className={`probe-banner ${modalProbeResult.ok ? 'ok' : 'blocked'}`}
+                    data-testid="modal-probe-result"
+                  >
+                    {modalProbeResult.ok ? (
+                      <>
+                        ✅ <strong>节点连通正常：</strong>出口 IP{' '}
+                        <code>{modalProbeResult.exitIp}</code> ·{' '}
+                        {countryCodeToFlag(modalProbeResult.actualCountry)}{' '}
+                        <code>{modalProbeResult.actualCountry}</code>
+                        {modalProbeResult.city ? ` (${modalProbeResult.city})` : ''} · 时区{' '}
+                        <code>
+                          {modalProbeResult.timezone ||
+                            inferRegionDefaultsFromCountry(modalProbeResult.actualCountry ?? 'US')
+                              .timezone}
+                        </code>{' '}
+                        · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
+                        {modalProbeResult.latencyMs?.toFixed(1)} ms
+                      </>
+                    ) : (
+                      <>
+                        🚨 <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
+                        {modalProbeResult.reason}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Step 3: Region Lock Environment (Auto-Matched + Presets + Custom Region) */}
+              <div className="form-section proxy-box" data-testid="modal-step-region">
+                <div className="proxy-box-header">
+                  <label className="form-label">3. 锁区环境（国家 / 时区 / 语言）</label>
+                  {activeInferredMeta && (
+                    <div className="region-lock-summary" data-testid="modal-region-summary">
+                      <span>{activeInferredMeta.flag}</span>
+                      <span className="region-lock-summary-text">
+                        {(modalForm.customCountryMode && modalForm.customCountryName.trim()) ||
+                          activeInferredMeta.countryNameZh}{' '}
+                        ({modalForm.countryCode || '??'}) · {modalForm.timezone} ·{' '}
+                        {modalForm.locale}
+                      </span>
+                      {modalForm.regionAutoMatched && (
+                        <span
+                          className="region-auto-matched-note"
+                          data-testid="modal-region-auto-matched-tag"
+                        >
+                          已按节点自动匹配
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="preset-grid">
                   {presets.map((p) => {
-                    const selected = modalForm.countryCode === p.countryCode;
+                    const selected =
+                      !modalForm.customCountryMode && modalForm.countryCode === p.countryCode;
                     return (
                       <button
                         key={p.countryCode}
                         type="button"
+                        data-testid={`modal-preset-${p.countryCode}`}
                         className={`preset-chip ${selected ? 'selected' : ''}`}
                         onClick={() => handleSelectPresetCountry(p.countryCode)}
                       >
@@ -3744,285 +4467,156 @@ export function App(): React.JSX.Element {
                       </button>
                     );
                   })}
-                </div>
-              </div>
-
-              <div className="form-row-2col">
-                <div className="form-field">
-                  <label className="form-label">账号笼子名称</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={modalForm.name}
-                    onChange={(e) => setModalForm({ ...modalForm, name: e.target.value })}
-                    placeholder="如：印度 Gemini Ultra 主力号"
-                    required
-                  />
-                </div>
-                <div className="form-field">
-                  <label className="form-label">默认启动页</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={modalForm.startUrl}
-                    onChange={(e) => setModalForm({ ...modalForm, startUrl: e.target.value })}
-                    placeholder="https://gemini.google.com/app"
-                    required
-                  />
-                </div>
-              </div>
-
-              <div className="form-row-2col">
-                <div className="form-field">
-                  <label className="form-label">
-                    标准 IANA 时区（支持微调，如美东 America/New_York）
-                  </label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={modalForm.timezone}
-                    onChange={(e) => setModalForm({ ...modalForm, timezone: e.target.value })}
-                    placeholder="Asia/Kolkata"
-                    required
-                  />
-                  {activePresetMeta && activePresetMeta.timezoneOptions.length > 1 && (
-                    <div className="tz-quick-picks">
-                      {activePresetMeta.timezoneOptions.map((tz) => (
-                        <button
-                          key={tz}
-                          type="button"
-                          className={`tz-chip ${modalForm.timezone === tz ? 'active' : ''}`}
-                          onClick={() => setModalForm({ ...modalForm, timezone: tz })}
-                        >
-                          {tz}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="form-field">
-                  <label className="form-label">语言 Locale / Accept-Language</label>
-                  <div className="locale-pair">
-                    <input
-                      type="text"
-                      className="form-input locale-short"
-                      value={modalForm.locale}
-                      onChange={(e) => setModalForm({ ...modalForm, locale: e.target.value })}
-                      placeholder="en-IN"
-                      required
-                    />
-                    <input
-                      type="text"
-                      className="form-input"
-                      value={modalForm.acceptLanguage}
-                      onChange={(e) =>
-                        setModalForm({ ...modalForm, acceptLanguage: e.target.value })
-                      }
-                      placeholder="en-IN,en;q=0.9"
-                      required
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="form-section proxy-box">
-                <div className="proxy-box-header">
-                  <label className="form-label">
-                    2. 独立上游代理绑定（密码严格托管至 macOS Keychain，磁盘 0 明文）
-                  </label>
                   <button
                     type="button"
-                    className="btn-probe"
-                    disabled={modalTesting}
-                    onClick={() => void handleTestDraftProxy()}
+                    data-testid="modal-custom-region-btn"
+                    className={`preset-chip custom-region-chip ${
+                      modalForm.customCountryMode ? 'selected' : ''
+                    }`}
+                    onClick={handleToggleCustomRegionMode}
                   >
-                    {modalTesting ? '🔄 测速验区中…' : '⚡ 一键测速 & 验区'}
+                    <span>+ 自定义地区</span>
                   </button>
                 </div>
 
-                <div className="form-row-proxy">
-                  <div className="form-field proto-col">
-                    <label className="form-sublabel">协议</label>
-                    <select
-                      className="form-select"
-                      value={modalForm.protocol}
-                      onChange={(e) => {
-                        const nextProto = e.target.value as ProxyProtocol;
-                        setModalProbeResult(null);
-                        setModalForm((prev) => {
-                          if (!prev) {
-                            return prev;
-                          }
-                          const presetDefaultUrl =
-                            getRegionPreset(prev.countryCode)?.defaultStartUrl ||
-                            DEFAULT_NURTURE_START_URL;
-                          let nextStartUrl = prev.startUrl;
-                          if (
-                            nextProto !== 'mock' &&
-                            prev.startUrl.toLowerCase().includes('whoami.cage.test')
-                          ) {
-                            nextStartUrl = presetDefaultUrl;
-                          } else if (
-                            nextProto === 'mock' &&
-                            (!prev.startUrl || prev.startUrl === presetDefaultUrl)
-                          ) {
-                            nextStartUrl = MOCK_INSPECT_URL;
-                          }
-                          return {
-                            ...prev,
-                            protocol: nextProto,
-                            startUrl: nextStartUrl
-                          };
-                        });
-                      }}
-                    >
-                      <option value="socks5">SOCKS5</option>
-                      <option value="http">HTTP</option>
-                      {!state?.liveMode && <option value="mock">内置离线 Mock</option>}
-                    </select>
-                  </div>
-
-                  {modalForm.protocol === 'mock' ? (
-                    <div className="form-field host-col">
-                      <label className="form-sublabel">
-                        内置离线 Mock 节点（支持多国并发自检，选异国可测试红灯熔断）
-                      </label>
-                      <select
-                        className="form-select"
-                        value={modalForm.mockRegion}
-                        onChange={(e) => {
-                          setModalProbeResult(null);
-                          setModalForm({
-                            ...modalForm,
-                            mockRegion: e.target.value as SupportedMockRegion
-                          });
-                        }}
-                      >
-                        {REGION_PRESETS.map((p) => {
-                          const code = p.countryCode.toLowerCase();
-                          return (
-                            <option key={code} value={code}>
-                              {p.flag} mock://{code} · {p.countryNameZh} ({p.expectedMockIp ?? 'Mock'})
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="form-field host-col">
-                        <label className="form-sublabel">代理主机 / IP</label>
-                        <input
-                          type="text"
-                          className="form-input"
-                          value={modalForm.host}
-                          onChange={(e) => {
-                            setModalProbeResult(null);
-                            setModalForm({ ...modalForm, host: e.target.value });
-                          }}
-                          placeholder="127.0.0.1 或 isp.proxy.example.com"
-                          required
-                        />
-                      </div>
-                      <div className="form-field port-col">
-                        <label className="form-sublabel">端口</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={65535}
-                          className="form-input"
-                          value={modalForm.port}
-                          onChange={(e) => {
-                            setModalProbeResult(null);
-                            setModalForm({ ...modalForm, port: e.target.value });
-                          }}
-                          placeholder="1080"
-                          required
-                        />
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                {modalForm.protocol !== 'mock' && (
-                  <div className="form-row-2col">
+                {modalForm.customCountryMode && (
+                  <div className="form-row-2col" data-testid="modal-custom-region-fields">
                     <div className="form-field">
-                      <label className="form-sublabel">代理用户名（可选）</label>
+                      <label className="form-sublabel">
+                        自定义 ISO-2 国家码（2 位大写字母，如 CA、AU、FR、HK）
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={2}
+                        className="form-input mono-text"
+                        data-testid="modal-custom-country-code"
+                        value={modalForm.countryCode}
+                        onChange={(e) => handleCustomCountryCodeChange(e.target.value)}
+                        placeholder="CA"
+                        required
+                      />
+                    </div>
+                    <div className="form-field">
+                      <label className="form-sublabel">地区显示名称（可选）</label>
                       <input
                         type="text"
                         className="form-input"
-                        value={modalForm.username}
+                        data-testid="modal-custom-country-name"
+                        value={modalForm.customCountryName}
                         onChange={(e) =>
-                          setModalForm({ ...modalForm, username: e.target.value })
+                          setModalForm({
+                            ...modalForm,
+                            customCountryName: e.target.value,
+                            regionAutoMatched: false
+                          })
                         }
-                        placeholder="留空表示免密代理"
+                        placeholder={activeInferredMeta?.countryNameZh ?? '加拿大 / Canada'}
                       />
                     </div>
-                    <div className="form-field">
-                      <label className="form-sublabel">代理密码（🔐 macOS Keychain 加密托管）</label>
-                      <input
-                        type="password"
-                        className="form-input"
-                        value={modalForm.password}
-                        disabled={modalForm.clearSavedPassword}
-                        onChange={(e) =>
-                          setModalForm({ ...modalForm, password: e.target.value })
-                        }
-                        placeholder={
-                          modalForm.hasSavedKeychainPassword
-                            ? '🔐 已托管于 macOS Keychain（留空保持原密码）'
-                            : '输入代理密码（永不写入 profiles.json）'
-                        }
-                      />
-                      {modalForm.hasSavedKeychainPassword && (
-                        <label className="clear-pw-check">
-                          <input
-                            type="checkbox"
-                            checked={modalForm.clearSavedPassword}
-                            onChange={(e) =>
+                  </div>
+                )}
+
+                {modalProbeResult?.ok &&
+                  modalProbeResult.actualCountry &&
+                  modalForm.countryCode.trim().toUpperCase() !== modalProbeResult.actualCountry && (
+                    <div
+                      className="probe-banner blocked"
+                      data-testid="modal-region-mismatch-hint"
+                    >
+                      ⚠️ 当前选定锁区国 <code>{modalForm.countryCode || '??'}</code> 与刚测得的节点出口国{' '}
+                      <code>{modalProbeResult.actualCountry}</code> 不一致，正式激活笼子时将触发红灯防改区熔断。
+                    </div>
+                  )}
+
+                <div className="form-row-2col">
+                  <div className="form-field">
+                    <label className="form-sublabel">
+                      标准 IANA 时区（支持按出口城市微调，如 America/Chicago）
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input mono-text"
+                      data-testid="modal-timezone-input"
+                      value={modalForm.timezone}
+                      onChange={(e) =>
+                        setModalForm({
+                          ...modalForm,
+                          timezone: e.target.value,
+                          regionAutoMatched: false
+                        })
+                      }
+                      placeholder="America/Los_Angeles"
+                      required
+                    />
+                    {activeInferredMeta && activeInferredMeta.timezoneOptions.length > 1 && (
+                      <div className="tz-quick-picks">
+                        {activeInferredMeta.timezoneOptions.map((tz) => (
+                          <button
+                            key={tz}
+                            type="button"
+                            className={`tz-chip ${modalForm.timezone === tz ? 'active' : ''}`}
+                            onClick={() =>
                               setModalForm({
                                 ...modalForm,
-                                clearSavedPassword: e.target.checked,
-                                password: e.target.checked ? '' : modalForm.password
+                                timezone: tz,
+                                regionAutoMatched: false
                               })
                             }
-                          />
-                          <span>从 macOS Keychain 清除已保存密码</span>
-                        </label>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {modalProbeResult && (
-                  <div
-                    className={`probe-banner ${modalProbeResult.ok ? 'ok' : 'blocked'}`}
-                    data-testid="modal-probe-result"
-                  >
-                    {modalProbeResult.ok ? (
-                      <>
-                        ✅ <strong>预检通过：</strong>出口国{' '}
-                        <code>{modalProbeResult.actualCountry}</code> 与目标国{' '}
-                        <code>{modalProbeResult.expectedCountry}</code> 一致 · IP{' '}
-                        <code>{modalProbeResult.exitIp}</code> ·{' '}
-                        {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
-                        {modalProbeResult.latencyMs?.toFixed(1)} ms
-                      </>
-                    ) : (
-                      <>
-                        🚨 <strong>预检将触发熔断（{modalProbeResult.code}）：</strong>
-                        {modalProbeResult.reason}
-                      </>
+                          >
+                            {tz}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
-                )}
+
+                  <div className="form-field">
+                    <label className="form-sublabel">语言 Locale / Accept-Language</label>
+                    <div className="locale-pair">
+                      <input
+                        type="text"
+                        className="form-input locale-short mono-text"
+                        data-testid="modal-locale-input"
+                        value={modalForm.locale}
+                        onChange={(e) => {
+                          const nextLocale = e.target.value;
+                          setModalForm({
+                            ...modalForm,
+                            locale: nextLocale,
+                            acceptLanguage: nextLocale.trim()
+                              ? buildAcceptLanguage(nextLocale)
+                              : modalForm.acceptLanguage,
+                            regionAutoMatched: false
+                          });
+                        }}
+                        placeholder="en-US"
+                        required
+                      />
+                      <input
+                        type="text"
+                        className="form-input mono-text"
+                        data-testid="modal-accept-language-input"
+                        value={modalForm.acceptLanguage}
+                        onChange={(e) =>
+                          setModalForm({
+                            ...modalForm,
+                            acceptLanguage: e.target.value,
+                            regionAutoMatched: false
+                          })
+                        }
+                        placeholder="en-US,en;q=0.9"
+                        required
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
 
+              {/* Step 4: VirtioFS Authorized Workspace Mounts */}
               <div className="form-section proxy-box" data-testid="modal-workspace-mounts-section">
                 <div className="proxy-box-header">
                   <label className="form-label">
-                    3. 授权本地项目目录挂载（VirtioFS 仅挂载至本笼 /workspace/&lt;名称&gt;，跨笼物理隔离）
+                    4. 授权本地项目目录挂载（VirtioFS 仅挂载至本笼 /workspace/&lt;名称&gt;，跨笼物理隔离）
                   </label>
                   <button
                     type="button"
