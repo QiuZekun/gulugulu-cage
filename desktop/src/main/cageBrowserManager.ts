@@ -2886,7 +2886,7 @@ export class CageBrowserManager {
 
   public setThemeBackground(theme: ThemeMode): void {
     this.themeMode = theme;
-    const bgHex = theme === 'light' ? '#f6f7f9' : '#090b10';
+    const bgHex = theme === 'light' ? '#f7f8fa' : '#0a0c10';
     if (!this.mainWindow.isDestroyed()) {
       this.mainWindow.setBackgroundColor(bgHex);
     }
@@ -2983,6 +2983,7 @@ export class CageBrowserManager {
     }
     this.modalOverlayOpen = open;
     this.mountActiveTabView();
+    this.emitState();
   }
 
   public setOnboardingOverlayOpen(open: boolean): void {
@@ -3256,6 +3257,7 @@ export class CageBrowserManager {
 
     return {
       liveMode: this.liveMode,
+      verifyMode: this.verifyMode,
       daemonPid: this.engineClient.daemonPid,
       socketPath: this.engineClient.socketPath,
       ptySocketPath: this.engineClient.ptySocketPath,

@@ -23,6 +23,7 @@ import {
   type WorkspaceSelectedFile
 } from '../shared/types';
 import { formatFileSizeShort } from './WorkspaceFileTreePanel';
+import { IconSidebarLeft } from './Icons';
 
 const MONACO_DARK_THEME_NAME = 'gulugulu-obsidian-dark';
 const MONACO_LIGHT_THEME_NAME = 'gulugulu-daylight-light';
@@ -103,18 +104,18 @@ function ensureMonacoEnvironmentBootstrapped(): void {
     inherit: true,
     rules: [],
     colors: {
-      'editor.background': '#090b10',
-      'editorGutter.background': '#090b10',
-      'editor.lineHighlightBackground': '#111622',
-      'editor.selectionBackground': '#6366f14d',
-      'editor.inactiveSelectionBackground': '#6366f126',
-      'editorLineNumber.foreground': '#526079',
-      'editorLineNumber.activeForeground': '#c7d2fe',
-      'editorCursor.foreground': '#818cf8',
-      'editorWidget.background': '#0e131d',
-      'editorWidget.border': '#293246',
-      'input.background': '#07090e',
-      'input.border': '#293246'
+      'editor.background': '#0a0c10',
+      'editorGutter.background': '#0a0c10',
+      'editor.lineHighlightBackground': '#12161f',
+      'editor.selectionBackground': '#3b82f63d',
+      'editor.inactiveSelectionBackground': '#3b82f61f',
+      'editorLineNumber.foreground': '#5a667d',
+      'editorLineNumber.activeForeground': '#cbd5e1',
+      'editorCursor.foreground': '#60a5fa',
+      'editorWidget.background': '#11151e',
+      'editorWidget.border': '#252d3d',
+      'input.background': '#080a0e',
+      'input.border': '#252d3d'
     }
   });
 
@@ -124,17 +125,17 @@ function ensureMonacoEnvironmentBootstrapped(): void {
     rules: [],
     colors: {
       'editor.background': '#ffffff',
-      'editorGutter.background': '#f8fafc',
-      'editor.lineHighlightBackground': '#f1f5f9',
-      'editor.selectionBackground': '#4f46e533',
-      'editor.inactiveSelectionBackground': '#4f46e51a',
-      'editorLineNumber.foreground': '#94a3b8',
-      'editorLineNumber.activeForeground': '#334155',
-      'editorCursor.foreground': '#4f46e5',
+      'editorGutter.background': '#ffffff',
+      'editor.lineHighlightBackground': '#f3f5f8',
+      'editor.selectionBackground': '#2563eb29',
+      'editor.inactiveSelectionBackground': '#2563eb14',
+      'editorLineNumber.foreground': '#8a97ab',
+      'editorLineNumber.activeForeground': '#1e293b',
+      'editorCursor.foreground': '#2563eb',
       'editorWidget.background': '#ffffff',
-      'editorWidget.border': '#cbd5e1',
-      'input.background': '#f8fafc',
-      'input.border': '#cbd5e1'
+      'editorWidget.border': '#d5dce6',
+      'input.background': '#f7f8fa',
+      'input.border': '#d5dce6'
     }
   });
 }
@@ -1979,14 +1980,13 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 onClick={onExpandFileTree}
                 title="展开左侧项目文件树面板"
               >
-                ⇥
+                <IconSidebarLeft size={13.5} />
               </button>
             )}
 
             {activeCageTabs.length === 0 ? (
               <div className="slot-pane-title-group">
-                <span className="slot-pane-title">📝 代码编辑器</span>
-                <span className="editor-slot-badge mono-text">Monaco Editor</span>
+                <span className="slot-pane-title">代码编辑器</span>
               </div>
             ) : (
               <div
@@ -2116,9 +2116,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               >
                 {activeTab.relativePath}
               </code>
-              <span className={`filetree-rw-tag ${activeTab.readOnly ? 'ro' : 'rw'}`}>
-                {activeTab.readOnly ? 'RO' : 'RW'}
-              </span>
+              {activeTab.readOnly && (
+                <span className="filetree-ro-quiet mono-text">只读</span>
+              )}
             </div>
 
             <div className="monaco-breadcrumb-right">
@@ -2312,21 +2312,15 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           {!activeTab && (
             <div className="monaco-overlay-stage" data-testid="monaco-empty-state">
-              <div className="editor-placeholder-card">
-                <div className="editor-placeholder-top">
-                  <span className="editor-placeholder-pill mono-text">
-                    Monaco Editor · 100% Local Offline
-                  </span>
-                  {activeCage && activeCage.profile.workspaceMounts[0] && (
-                    <span className="editor-workspace-tag mono-text">
-                      📂 /workspace/{activeCage.profile.workspaceMounts[0].name}
-                    </span>
-                  )}
+              <div className="editor-quiet-empty">
+                <div className="editor-quiet-title">
+                  {activeCage && activeCage.profile.workspaceMounts[0]
+                    ? `/workspace/${activeCage.profile.workspaceMounts[0].name}`
+                    : '代码编辑器就绪'}
                 </div>
-                <p className="editor-placeholder-desc">
-                  点击左侧项目文件树打开代码文件：支持多标签编辑、<code>⌘S</code> 保存、{' '}
-                  <code>⌘F</code> / <code>⌥⌘F</code> 搜索替换，以及笼内 <code>agy</code>{' '}
-                  改码自动热重载与未保存冲突保护。
+                <p className="editor-quiet-desc">
+                  从左侧文件树选择文件打开 · <code>⌘S</code> 保存 · <code>⌘F</code> 搜索 · 协同{' '}
+                  <code>agy</code> 自动热重载
                 </p>
               </div>
             </div>
@@ -2334,7 +2328,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           {activeTab && activeTab.contentKind === 'loading' && (
             <div className="monaco-overlay-stage" data-testid="monaco-loading-state">
-              <div className="editor-placeholder-card">
+              <div className="editor-quiet-empty">
                 <span className="mono-text">正在读取 {activeTab.guestFullPath}…</span>
               </div>
             </div>
@@ -2342,18 +2336,12 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           {activeTab && activeTab.contentKind === 'binary' && (
             <div className="monaco-overlay-stage" data-testid="monaco-binary-guard">
-              <div className="editor-placeholder-card">
-                <div className="editor-placeholder-top">
-                  <span className="editor-placeholder-pill mono-text">
-                    二进制文件保护 · 不可作为文本编辑
-                  </span>
-                  <span className="editor-workspace-tag mono-text">
-                    {formatFileSizeShort(activeTab.sizeBytes)}
-                  </span>
+              <div className="editor-quiet-empty">
+                <div className="editor-quiet-title">
+                  二进制文件保护 ({formatFileSizeShort(activeTab.sizeBytes)})
                 </div>
-                <p className="editor-placeholder-desc">
-                  检测到 <code>{activeTab.name}</code> 包含二进制字节（NUL{' '}
-                  <code>0x00</code>），已安全拦截避免 UTF-8 乱码损坏文件。
+                <p className="editor-quiet-desc">
+                  检测到 <code>{activeTab.name}</code> 含二进制字节（NUL <code>0x00</code>），已拦截文本编辑以防文件损坏。
                 </p>
               </div>
             </div>
@@ -2361,19 +2349,13 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           {activeTab && activeTab.contentKind === 'too-large' && (
             <div className="monaco-overlay-stage" data-testid="monaco-too-large-guard">
-              <div className="editor-placeholder-card">
-                <div className="editor-placeholder-top">
-                  <span className="editor-placeholder-pill mono-text">
-                    超大文件保护 · 超过 {formatFileSizeShort(MAX_WORKSPACE_READ_FILE_BYTES)}
-                  </span>
-                  <span className="editor-workspace-tag mono-text">
-                    {formatFileSizeShort(activeTab.sizeBytes)}
-                  </span>
+              <div className="editor-quiet-empty">
+                <div className="editor-quiet-title">
+                  超大文件保护 ({formatFileSizeShort(activeTab.sizeBytes)})
                 </div>
-                <p className="editor-placeholder-desc">
-                  <code>{activeTab.name}</code> 体积为{' '}
-                  <strong>{formatFileSizeShort(activeTab.sizeBytes)}</strong>，超过内置编辑器
-                  5 MB 安全上限，建议在下方隔离终端中使用流式工具查看。
+                <p className="editor-quiet-desc">
+                  <code>{activeTab.name}</code> 超过内置编辑器{' '}
+                  {formatFileSizeShort(MAX_WORKSPACE_READ_FILE_BYTES)} 上限，请在下方终端中用流式命令查看。
                 </p>
               </div>
             </div>
@@ -2381,13 +2363,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           {activeTab && activeTab.contentKind === 'error' && (
             <div className="monaco-overlay-stage" data-testid="monaco-error-state">
-              <div className="editor-placeholder-card">
-                <div className="editor-placeholder-top">
-                  <span className="editor-placeholder-pill mono-text">读取失败</span>
-                </div>
-                <p className="editor-placeholder-desc">
-                  无法打开 <code>{activeTab.guestFullPath}</code>：
-                  {activeTab.errorMessage ?? '未知错误'}
+              <div className="editor-quiet-empty">
+                <div className="editor-quiet-title">读取文件失败</div>
+                <p className="editor-quiet-desc">
+                  无法打开 <code>{activeTab.guestFullPath}</code>：{activeTab.errorMessage ?? '未知错误'}
                 </p>
               </div>
             </div>

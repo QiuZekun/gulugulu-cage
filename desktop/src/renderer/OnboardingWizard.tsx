@@ -101,17 +101,15 @@ export function AntiDriftPrinciplesCard({
 
       <div className="anti-drift-grid">
         <div className="anti-drift-item" data-testid="principle-no-mixed-login">
-          <div className="anti-drift-num">原则 1</div>
-          <div className="anti-drift-item-title">📵 严禁跨端混登</div>
+          <div className="anti-drift-item-title">1. 严禁跨端混登</div>
           <p className="anti-drift-item-desc">
             不要在开着定位或本地网络的手机 Gmail / YouTube App 或宿主机普通浏览器里混登同一个跨区
-            Google 号——手机 GPS 与周边 Wi-Fi 定位会直接暴露真实所在地。
+            Google 号：手机 GPS 与周边 Wi-Fi 定位会直接暴露真实所在地。
           </p>
         </div>
 
         <div className="anti-drift-item" data-testid="principle-fixed-country">
-          <div className="anti-drift-num">原则 2</div>
-          <div className="anti-drift-item-title">🔒 固定目标国家节点</div>
+          <div className="anti-drift-item-title">2. 固定目标国家节点</div>
           <p className="anti-drift-item-desc">
             每个笼子长期锁定单一目标国家，切勿频繁跨国切换代理。本软件已内置
             <strong>启动前国家一致性熔断器</strong>与<strong>物理级断流保护（Kill Switch）</strong>
@@ -120,8 +118,7 @@ export function AntiDriftPrinciplesCard({
         </div>
 
         <div className="anti-drift-item" data-testid="principle-static-isp">
-          <div className="anti-drift-num">原则 3</div>
-          <div className="anti-drift-item-title">🏠 优选静态住宅 / ISP 代理</div>
+          <div className="anti-drift-item-title">3. 优选静态住宅 / ISP 代理</div>
           <p className="anti-drift-item-desc">
             避免万人骑廉价机房 IP；本软件保证 Gemini 网页版与内置 <code>agy</code> CLI{' '}
             <strong>100% 共用同一出口</strong>，并已内置住宅代理域名透传优化。
@@ -546,7 +543,6 @@ export function OnboardingWizard({
         <div className="onboarding-brand">
           <span className="brand-glyph">◈</span>
           <span className="brand-wordmark">Gulugulu Cage</span>
-          <span className="onboarding-version-pill">首次开箱向导 · 零依赖极简版</span>
         </div>
 
         <div className="onboarding-stepper" data-testid="onboarding-stepper">
@@ -557,13 +553,14 @@ export function OnboardingWizard({
           <span className="step-arrow">→</span>
           <div className={`step-pill ${activeStep === 2 ? 'active' : ''}`}>
             <span className="step-num">2</span>
-            <span>防改区三原则 & 创建首个笼子</span>
+            <span>防改区三原则与首个笼子</span>
           </div>
         </div>
 
         <div className="onboarding-titlebar-actions">
           <button
             type="button"
+            data-testid="theme-toggle-btn"
             className="icon-ghost-btn"
             onClick={onToggleTheme}
             title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
@@ -578,17 +575,12 @@ export function OnboardingWizard({
         {activeStep === 1 ? (
           <div className="onboarding-container" data-testid="onboarding-engine-stage">
             <div className="onboarding-hero">
-              <div className="onboarding-hero-badge">
-                APPLE SILICON 原生双核架构 · 零命令行门槛
-              </div>
               <h1 className="onboarding-hero-title">
-                欢迎使用 Gulugulu Cage 锁区养号与 AI 开发工作台
+                开箱即用的跨区 Google 养号与 AI 开发工作台
               </h1>
               <p className="onboarding-hero-desc">
-                已内置苹果系统原生虚拟化引擎，<strong>无需安装 Docker、Xcode 或任何命令行工具</strong>
-                。首次启动只需一键下载约 <strong>230 MB</strong> 安全隔离环境包（内置{' '}
-                <code>agy</code> 编程助手、Node.js、Python 3 与 Git），即可同时保护你的跨区 Google
-                网页与终端永不漂移。
+                复用苹果系统原生虚拟化底座，<strong>无需安装 Docker、Xcode 或命令行工具</strong>。一键拉取约{' '}
+                <strong>230 MB</strong> 隔离环境包（内置 <code>agy</code>、Node.js、Python 3 与 Git），同步锁定网页与终端归属地。
               </p>
             </div>
 
@@ -1021,7 +1013,7 @@ export function OnboardingWizard({
                             const code = p.countryCode.toLowerCase();
                             return (
                               <option key={code} value={code}>
-                                {p.flag} mock://{code} — {p.countryNameZh}离线演示出口
+                                {p.flag} mock://{code} · {p.countryNameZh}离线演示出口
                               </option>
                             );
                           })}

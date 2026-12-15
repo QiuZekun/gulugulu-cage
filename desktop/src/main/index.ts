@@ -62,6 +62,7 @@ import { runStep32Verification } from './verifyStep32';
 import { runStep33Verification } from './verifyStep33';
 import { runStep41Verification } from './verifyStep41';
 import { runStep42Verification } from './verifyStep42';
+import { runStep43Verification } from './verifyStep43';
 
 interface CliOptions {
   liveMode: boolean;
@@ -77,6 +78,8 @@ interface CliOptions {
   verifyStep33: boolean;
   verifyStep41: boolean;
   verifyStep42: boolean;
+  verifyStep43: boolean;
+  screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
   verifyExpectedLayout?: string;
@@ -107,6 +110,8 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep33 = false;
   let verifyStep41 = false;
   let verifyStep42 = false;
+  let verifyStep43 = false;
+  let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
   let verifyExpectedLayout: string | undefined;
@@ -147,6 +152,12 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep41 = true;
     } else if (arg === '--verify-step-4.2' || arg === '--verify-step-4.2-electron') {
       verifyStep42 = true;
+    } else if (arg === '--verify-step-4.3' || arg === '--verify-step-4.3-electron') {
+      verifyStep43 = true;
+    } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
+      screenshotDir = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--screenshot-dir=')) {
+      screenshotDir = path.resolve(arg.slice('--screenshot-dir='.length));
     } else if (arg === '--health-interval-ms' && i + 1 < argv.length) {
       const parsed = Number(argv[++i]);
       if (Number.isFinite(parsed) && parsed > 0) {
@@ -225,7 +236,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep32 ||
     verifyStep33 ||
     verifyStep41 ||
-    verifyStep42;
+    verifyStep42 ||
+    verifyStep43;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -270,6 +282,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep33,
     verifyStep41,
     verifyStep42,
+    verifyStep43,
+    screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
     verifyExpectedLayout,
@@ -301,7 +315,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep32 ||
   cliOptions.verifyStep33 ||
   cliOptions.verifyStep41 ||
-  cliOptions.verifyStep42;
+  cliOptions.verifyStep42 ||
+  cliOptions.verifyStep43;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -934,7 +949,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep32 ||
             cliOptions.verifyStep33 ||
             cliOptions.verifyStep41 ||
-            cliOptions.verifyStep42
+            cliOptions.verifyStep42 ||
+            cliOptions.verifyStep43
           ) {
             throw err;
           }
@@ -1131,7 +1147,7 @@ function registerIpcHandlers(): void {
     if (browserManager) {
       browserManager.setThemeBackground(normalized);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setBackgroundColor(normalized === 'light' ? '#f6f7f9' : '#090b10');
+      mainWindow.setBackgroundColor(normalized === 'light' ? '#f7f8fa' : '#0a0c10');
     }
   });
 
@@ -1929,7 +1945,7 @@ async function bootstrap(): Promise<void> {
     minWidth: 960,
     minHeight: 640,
     show: !isVerifyMode,
-    backgroundColor: '#090b10',
+    backgroundColor: '#0a0c10',
     title: 'Gulugulu Cage',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 15 },
@@ -2273,7 +2289,41 @@ async function bootstrap(): Promise<void> {
   }
 
   if (cliOptions.verifyStep41) {
+    if (cliOptions.verifyStep43) {
     if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      onboardingService,
+      repoRoot: cliOptions.repoRoot,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3] PASS (mode=${report.mode}, screenshots=${report.screenshots.length}, topbarMaxH=${Math.max(...report.topbarSamples.map((s) => s.topbarHeightPx))}px, fileTreeTest180Truncated=${report.fileTreeAudit.atMin180Px.isTruncated}, sixDimItems=${report.preflightVisualizerAudit.itemCount}, maxOnlineSwitch=${report.preflightVisualizerAudit.onlineSwitchMaxMs.toFixed(2)}ms, transitionAll=${report.cssHygiene.transitionAllCount})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-4.3] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (!engineResolution.onboardingRequired && browserManager) {
       await browserManager.initializeAllCages();
     }
     await mainWindow.webContents.executeJavaScript(
@@ -2329,6 +2379,40 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-4.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep43) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      onboardingService,
+      repoRoot: cliOptions.repoRoot,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3] PASS (mode=${report.mode}, screenshots=${report.screenshots.length}, topbarMaxH=${Math.max(...report.topbarSamples.map((s) => s.topbarHeightPx))}px, fileTreeTest180Truncated=${report.fileTreeAudit.atMin180Px.isTruncated}, sixDimItems=${report.preflightVisualizerAudit.itemCount}, maxOnlineSwitch=${report.preflightVisualizerAudit.onlineSwitchMaxMs.toFixed(2)}ms, transitionAll=${report.cssHygiene.transitionAllCount})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-4.3] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

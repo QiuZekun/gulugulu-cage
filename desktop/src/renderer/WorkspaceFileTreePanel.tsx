@@ -10,6 +10,16 @@ import type {
   WorkspaceSelectedFile,
   WorkspaceTreeContextAction
 } from '../shared/types';
+import {
+  IconExternal,
+  IconFile,
+  IconFilePlus,
+  IconFolder,
+  IconFolderPlus,
+  IconRefresh,
+  IconSettings,
+  IconSidebarLeft
+} from './Icons';
 
 export interface WorkspaceFileTreePanelProps {
   widthPx: number;
@@ -70,42 +80,11 @@ function parentRelPathOf(relativePath: string): string {
   return idx === -1 ? '' : relativePath.slice(0, idx);
 }
 
-function resolveFileIcon(entry: WorkspaceFsEntry, isExpanded: boolean): string {
+function resolveEntryGlyph(entry: WorkspaceFsEntry, isExpanded: boolean): React.JSX.Element {
   if (entry.kind === 'directory') {
-    return isExpanded ? '📂' : '📁';
+    return <IconFolder size={13} open={isExpanded} />;
   }
-  const lower = entry.name.toLowerCase();
-  if (
-    lower.endsWith('.ts') ||
-    lower.endsWith('.tsx') ||
-    lower.endsWith('.js') ||
-    lower.endsWith('.jsx') ||
-    lower.endsWith('.mjs') ||
-    lower.endsWith('.cjs')
-  ) {
-    return '📘';
-  }
-  if (lower.endsWith('.py')) {
-    return '🐍';
-  }
-  if (lower.endsWith('.swift')) {
-    return '🧡';
-  }
-  if (
-    lower.endsWith('.json') ||
-    lower.endsWith('.yaml') ||
-    lower.endsWith('.yml') ||
-    lower.endsWith('.toml')
-  ) {
-    return '⚙️';
-  }
-  if (lower.endsWith('.md') || lower.endsWith('.txt')) {
-    return '📝';
-  }
-  if (lower.endsWith('.sh') || lower.endsWith('.zsh') || lower.endsWith('.bash')) {
-    return '🐚';
-  }
-  return '📄';
+  return <IconFile size={12.5} />;
 }
 
 export function formatFileSizeShort(bytes: number): string {
@@ -854,12 +833,16 @@ export function WorkspaceFileTreePanel(
     return (
       <form
         className="filetree-inline-form"
-        style={{ paddingLeft: `${8 + depth * 13}px` }}
+        style={{ paddingLeft: `${10 + depth * 14}px` }}
         data-testid="filetree-inline-create-form"
         onSubmit={(e) => void submitInlineCreate(e)}
       >
         <span className="filetree-node-icon">
-          {inlineCreate.kind === 'directory' ? '📁' : '📄'}
+          {inlineCreate.kind === 'directory' ? (
+            <IconFolder size={13} />
+          ) : (
+            <IconFile size={12.5} />
+          )}
         </span>
         <input
           ref={createInputRef}
@@ -927,13 +910,13 @@ export function WorkspaceFileTreePanel(
     if (children === undefined) {
       return (
         <div
-          className="filetree-children-group"
+          className={`filetree-children-group ${depth > 0 ? 'nested' : ''}`}
           data-testid={`filetree-children-${mount.name}-${dirRelPath || '__root__'}`}
         >
           {showInlineCreateHere && renderInlineCreateRow(depth)}
           <div
             className="filetree-loading-row"
-            style={{ paddingLeft: `${12 + depth * 13}px` }}
+            style={{ paddingLeft: `${14 + depth * 14}px` }}
           >
             加载中…
           </div>
@@ -944,7 +927,7 @@ export function WorkspaceFileTreePanel(
     if (children.length === 0 && !showInlineCreateHere) {
       return (
         <div
-          className="filetree-children-group"
+          className={`filetree-children-group ${depth > 0 ? 'nested' : ''}`}
           data-testid={`filetree-children-${mount.name}-${dirRelPath || '__root__'}`}
         >
           {dirRelPath === '' && (
@@ -952,7 +935,7 @@ export function WorkspaceFileTreePanel(
               className="filetree-empty-dir-hint"
               data-testid={`filetree-empty-dir-${mount.name}`}
             >
-              空目录（点击上方 + 新建或在终端用 agy 生成代码）
+              空目录（悬停上方标题新建或在终端运行 agy）
             </div>
           )}
         </div>
@@ -961,7 +944,7 @@ export function WorkspaceFileTreePanel(
 
     return (
       <div
-        className="filetree-children-group"
+        className={`filetree-children-group ${depth > 0 ? 'nested' : ''}`}
         role="group"
         data-testid={`filetree-children-${mount.name}-${dirRelPath || '__root__'}`}
       >
@@ -988,12 +971,12 @@ export function WorkspaceFileTreePanel(
               {isRenamingThis ? (
                 <form
                   className="filetree-inline-form"
-                  style={{ paddingLeft: `${8 + depth * 13}px` }}
+                  style={{ paddingLeft: `${10 + depth * 14}px` }}
                   data-testid="filetree-inline-rename-form"
                   onSubmit={(e) => void submitInlineRename(e)}
                 >
                   <span className="filetree-node-icon">
-                    {resolveFileIcon(entry, isExpanded)}
+                    {resolveEntryGlyph(entry, isExpanded)}
                   </span>
                   <input
                     ref={renameInputRef}
@@ -1053,7 +1036,7 @@ export function WorkspaceFileTreePanel(
                   className={`filetree-node-row ${isDir ? 'dir' : 'file'} ${
                     isSelected ? 'selected' : ''
                   }`}
-                  style={{ paddingLeft: `${8 + depth * 13}px` }}
+                  style={{ paddingLeft: `${10 + depth * 14}px` }}
                   onClick={() => {
                     if (isDir) {
                       handleToggleDirectory(cageId, mount.id, entry.relativePath);
@@ -1086,12 +1069,12 @@ export function WorkspaceFileTreePanel(
                     {isDir ? (isExpanded ? '▾' : '▸') : ''}
                   </span>
                   <span className="filetree-node-icon">
-                    {resolveFileIcon(entry, isExpanded)}
+                    {resolveEntryGlyph(entry, isExpanded)}
                   </span>
                   <span className="filetree-node-name mono-text">{entry.name}</span>
                   {entry.isSymlink && (
                     <span className="filetree-symlink-tag" title="符号链接 (已通过沙盒边界校验)">
-                      🔗
+                      ↗
                     </span>
                   )}
 
@@ -1110,7 +1093,7 @@ export function WorkspaceFileTreePanel(
                           }
                           title="在此文件夹新建文件"
                         >
-                          +📄
+                          <IconFilePlus size={11.5} />
                         </button>
                         <button
                           type="button"
@@ -1126,7 +1109,7 @@ export function WorkspaceFileTreePanel(
                           }
                           title="在此文件夹新建子文件夹"
                         >
-                          +📁
+                          <IconFolderPlus size={11.5} />
                         </button>
                       </>
                     )}
@@ -1150,7 +1133,7 @@ export function WorkspaceFileTreePanel(
                       }
                       title="在 Finder 中显示"
                     >
-                      ↗
+                      <IconExternal size={11} />
                     </button>
                     {!mount.readOnly && (
                       <button
@@ -1162,7 +1145,7 @@ export function WorkspaceFileTreePanel(
                         }
                         title="删除（移入废纸篓）"
                       >
-                        ⌫
+                        ×
                       </button>
                     )}
                   </div>
@@ -1197,9 +1180,9 @@ export function WorkspaceFileTreePanel(
     >
       <div className="slot-pane-header" data-testid="filetree-pane-header">
         <div className="slot-pane-title-group">
-          <span className="slot-pane-title">📁 项目文件树</span>
-          {activeCage && (
-            <span className="slot-count-chip mono-text">
+          <span className="slot-pane-title">项目文件树</span>
+          {activeCage && activeCage.profile.workspaceMounts.length > 0 && (
+            <span className="slot-count-quiet mono-text">
               {activeCage.profile.workspaceMounts.length}
             </span>
           )}
@@ -1224,7 +1207,7 @@ export function WorkspaceFileTreePanel(
             title="收起项目文件树面板"
             aria-label="收起项目文件树面板"
           >
-            ⇤
+            <IconSidebarLeft size={13.5} />
           </button>
         </div>
       </div>
@@ -1316,18 +1299,23 @@ export function WorkspaceFileTreePanel(
                     data-testid={`filetree-mount-toggle-${ws.name}`}
                     className="filetree-mount-toggle-btn"
                     onClick={() => handleToggleMountRoot(activeCage.id, ws.id)}
-                    title={`${ws.hostPath} → 笼内 /workspace/${ws.name}`}
+                    title={`${ws.name} · 笼内映射 /workspace/${ws.name}\n宿主机路径: ${ws.hostPath}`}
                   >
                     <span className="filetree-chevron">
                       {isRootExpanded ? '▾' : '▸'}
                     </span>
                     <span className="filetree-folder-icon">
-                      {isRootExpanded ? '📂' : '📁'}
+                      <IconFolder size={13.5} open={isRootExpanded} />
                     </span>
-                    <span className="filetree-mount-name mono-text">{ws.name}</span>
-                    <span className={`filetree-rw-tag ${ws.readOnly ? 'ro' : 'rw'}`}>
-                      {ws.readOnly ? 'RO' : 'RW'}
+                    <span
+                      className="filetree-mount-name"
+                      data-testid={`filetree-mount-name-${ws.name}`}
+                    >
+                      {ws.name}
                     </span>
+                    {ws.readOnly && (
+                      <span className="filetree-ro-quiet mono-text">只读</span>
+                    )}
                   </button>
 
                   <div className="filetree-root-actions">
@@ -1341,7 +1329,7 @@ export function WorkspaceFileTreePanel(
                       }
                       title="在项目根目录新建文件"
                     >
-                      +📄
+                      <IconFilePlus size={12} />
                     </button>
                     <button
                       type="button"
@@ -1353,7 +1341,7 @@ export function WorkspaceFileTreePanel(
                       }
                       title="在项目根目录新建文件夹"
                     >
-                      +📁
+                      <IconFolderPlus size={12} />
                     </button>
                     <button
                       type="button"
@@ -1362,7 +1350,7 @@ export function WorkspaceFileTreePanel(
                       onClick={() => void handleRefreshMount(activeCage.id, ws.id)}
                       title="刷新此项目文件树"
                     >
-                      ↻
+                      <IconRefresh size={11.5} />
                     </button>
                     <button
                       type="button"
@@ -1371,16 +1359,16 @@ export function WorkspaceFileTreePanel(
                       onClick={() => void handleRevealInFinder(activeCage.id, ws.id, '')}
                       title="在 Finder 中显示项目根目录"
                     >
-                      ↗
+                      <IconExternal size={11.5} />
                     </button>
                   </div>
                 </div>
 
                 <div
-                  className="filetree-mount-subbar mono-text"
+                  className="filetree-mount-subpath mono-text"
                   title={`宿主机路径: ${ws.hostPath}`}
                 >
-                  <span>/workspace/{ws.name}</span>
+                  /workspace/{ws.name}
                 </div>
 
                 {isRootExpanded &&
@@ -1418,7 +1406,7 @@ export function WorkspaceFileTreePanel(
             onClick={() => onOpenManageMountsModal(activeCage.profile)}
             title="管理此笼子已挂载的本地目录与只读权限"
           >
-            ⚙
+            <IconSettings size={13} />
           </button>
         )}
       </div>

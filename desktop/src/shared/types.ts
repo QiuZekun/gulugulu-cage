@@ -851,6 +851,7 @@ export interface FindInPageState {
 
 export interface WorkbenchStateSnapshot {
   liveMode: boolean;
+  verifyMode?: boolean;
   daemonPid: number | null;
   socketPath: string;
   ptySocketPath: string;
