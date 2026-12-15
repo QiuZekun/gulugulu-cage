@@ -190,6 +190,7 @@ export interface PreflightSecurityVisualizerProps {
   displayExitIp: string;
   phase: 'checking' | 'revealing' | 'passed-hold' | 'blocked';
   revealedCount: number;
+  holdRemainingSec?: number | null;
   retrying: boolean;
   onSkipHold: () => void;
   onEditProxy: () => void;
@@ -202,6 +203,7 @@ export function PreflightSecurityVisualizer({
   displayExitIp,
   phase,
   revealedCount,
+  holdRemainingSec = null,
   retrying,
   onSkipHold,
   onEditProxy,
@@ -231,6 +233,7 @@ export function PreflightSecurityVisualizer({
         className={`preflight-visualizer-card state-${phase}`}
         data-testid="preflight-visualizer"
         data-visualizer-state={phase}
+        data-revealed-count={revealedCount}
       >
         <div className="pfv-header">
           <div
@@ -262,10 +265,17 @@ export function PreflightSecurityVisualizer({
             <button
               type="button"
               data-testid="preflight-skip-btn"
+              data-countdown-sec={
+                typeof holdRemainingSec === 'number' && holdRemainingSec > 0
+                  ? holdRemainingSec
+                  : undefined
+              }
               className="pfv-skip-btn"
               onClick={onSkipHold}
             >
-              立即进入
+              {typeof holdRemainingSec === 'number' && holdRemainingSec > 0
+                ? `立即进入 (${holdRemainingSec}s)`
+                : '立即进入'}
             </button>
           )}
         </div>
@@ -396,7 +406,7 @@ export function ShieldPosturePopover({
     chromeVersion,
     displayExitIp,
     phase: isBlocked ? 'blocked' : isChecking ? 'checking' : 'passed',
-    revealedCount: isChecking ? 1 : 6
+    revealedCount: isChecking ? 0 : 6
   });
 
   return (
@@ -652,7 +662,7 @@ export function WorkbenchSettingsPopover({
           <div>
             <h3 className="popover-heading">全局工作台设置</h3>
             <div className="popover-submeta">
-              <span>外观主题 · 分屏布局 · 快捷书签 · 引擎底座维护</span>
+              <span>外观主题 · 布局偏好 · 快捷书签 · 引擎底座维护</span>
             </div>
           </div>
           <button
@@ -749,72 +759,146 @@ export function WorkbenchSettingsPopover({
           </div>
         </div>
 
-        <div className="popover-divider" />
+        {/* 3. Context-Aware Workspace Layout Preferences (`split` vs `code`; hidden in `web`) */}
+        {layout.layoutMode === 'split' && (
+          <>
+            <div className="popover-divider" />
 
-        {/* 3. Split Workspace Layout Preferences */}
-        <div className="settings-section" data-testid="settings-split-layout-section">
-          <div className="settings-section-heading">分屏布局偏好</div>
+            <div className="settings-section" data-testid="settings-split-layout-section">
+              <div className="settings-section-heading">分屏布局偏好</div>
 
-          <div className="settings-row compact">
-            <span className="settings-sublabel">浏览器视口位置</span>
-            <div className="theme-segmented" role="radiogroup" aria-label="浏览器视口位置">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={layout.splitBrowserPosition === 'right'}
-                data-testid="settings-browser-pos-right"
-                className={`theme-seg-option ${
-                  layout.splitBrowserPosition === 'right' ? 'active' : ''
-                }`}
-                onClick={() => onUpdateLayout({ splitBrowserPosition: 'right' })}
-              >
-                右侧
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={layout.splitBrowserPosition === 'left'}
-                data-testid="settings-browser-pos-left"
-                className={`theme-seg-option ${
-                  layout.splitBrowserPosition === 'left' ? 'active' : ''
-                }`}
-                onClick={() => onUpdateLayout({ splitBrowserPosition: 'left' })}
-              >
-                左侧
-              </button>
+              <div className="settings-row compact">
+                <span className="settings-sublabel">浏览器视口位置</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="浏览器视口位置">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.splitBrowserPosition === 'right'}
+                    data-testid="settings-browser-pos-right"
+                    className={`theme-seg-option ${
+                      layout.splitBrowserPosition === 'right' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ splitBrowserPosition: 'right' })}
+                  >
+                    右侧
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.splitBrowserPosition === 'left'}
+                    data-testid="settings-browser-pos-left"
+                    className={`theme-seg-option ${
+                      layout.splitBrowserPosition === 'left' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ splitBrowserPosition: 'left' })}
+                  >
+                    左侧
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-row compact">
+                <span className="settings-sublabel">代码区上下顺序</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="代码区上下顺序">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeStackOrder === 'editor-top'}
+                    data-testid="settings-code-order-editor-top"
+                    className={`theme-seg-option ${
+                      layout.codeStackOrder === 'editor-top' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeStackOrder: 'editor-top' })}
+                  >
+                    编辑器在上
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeStackOrder === 'terminal-top'}
+                    data-testid="settings-code-order-terminal-top"
+                    className={`theme-seg-option ${
+                      layout.codeStackOrder === 'terminal-top' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeStackOrder: 'terminal-top' })}
+                  >
+                    终端在上
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
+          </>
+        )}
 
-          <div className="settings-row compact">
-            <span className="settings-sublabel">代码区上下顺序</span>
-            <div className="theme-segmented" role="radiogroup" aria-label="代码区上下顺序">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={layout.codeStackOrder === 'editor-top'}
-                data-testid="settings-code-order-editor-top"
-                className={`theme-seg-option ${
-                  layout.codeStackOrder === 'editor-top' ? 'active' : ''
-                }`}
-                onClick={() => onUpdateLayout({ codeStackOrder: 'editor-top' })}
-              >
-                编辑器在上
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={layout.codeStackOrder === 'terminal-top'}
-                data-testid="settings-code-order-terminal-top"
-                className={`theme-seg-option ${
-                  layout.codeStackOrder === 'terminal-top' ? 'active' : ''
-                }`}
-                onClick={() => onUpdateLayout({ codeStackOrder: 'terminal-top' })}
-              >
-                终端在上
-              </button>
+        {layout.layoutMode === 'code' && (
+          <>
+            <div className="popover-divider" />
+
+            <div className="settings-section" data-testid="settings-code-layout-section">
+              <div className="settings-section-heading">纯代码布局偏好</div>
+
+              <div className="settings-row compact">
+                <span className="settings-sublabel">排布方向</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="排布方向">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeModeOrientation === 'vertical'}
+                    data-testid="settings-codemode-orient-vertical"
+                    className={`theme-seg-option ${
+                      layout.codeModeOrientation === 'vertical' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeModeOrientation: 'vertical' })}
+                  >
+                    上下分布
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeModeOrientation === 'horizontal'}
+                    data-testid="settings-codemode-orient-horizontal"
+                    className={`theme-seg-option ${
+                      layout.codeModeOrientation === 'horizontal' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeModeOrientation: 'horizontal' })}
+                  >
+                    左右分布
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-row compact">
+                <span className="settings-sublabel">面板顺序</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="面板顺序">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeModeOrder === 'editor-first'}
+                    data-testid="settings-codemode-order-editor-first"
+                    className={`theme-seg-option ${
+                      layout.codeModeOrder === 'editor-first' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeModeOrder: 'editor-first' })}
+                  >
+                    {layout.codeModeOrientation === 'horizontal' ? '编辑器在左' : '编辑器在上'}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={layout.codeModeOrder === 'terminal-first'}
+                    data-testid="settings-codemode-order-terminal-first"
+                    className={`theme-seg-option ${
+                      layout.codeModeOrder === 'terminal-first' ? 'active' : ''
+                    }`}
+                    onClick={() => onUpdateLayout({ codeModeOrder: 'terminal-first' })}
+                  >
+                    {layout.codeModeOrientation === 'horizontal' ? '终端在左' : '终端在上'}
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
+          </>
+        )}
 
         <div className="popover-divider" />
 

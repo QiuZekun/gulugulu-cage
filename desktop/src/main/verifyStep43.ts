@@ -78,6 +78,19 @@ export interface Step43DogfoodingPolishAudit {
   fullWidthStatusbarAndReadonlyEngineVerified: boolean;
 }
 
+export interface Step43CodeModeLayoutAudit {
+  webModeHidesLayoutPrefs: boolean;
+  splitModeShowsSplitLayoutPrefsOnly: boolean;
+  codeModeShowsCodeLayoutPrefsOnly: boolean;
+  dynamicOrderLabelsVerified: boolean;
+  horizontalEditorFirstVerified: boolean;
+  horizontalTerminalFirstVerified: boolean;
+  horizontalDragEditorFirstUpdatedRatio: boolean;
+  horizontalDragTerminalFirstUpdatedRatio: boolean;
+  persistedToDiskAndReloadRestored: boolean;
+  persistedRatioAfterDrag: number;
+}
+
 export interface Step43VerificationReport {
   ok: boolean;
   mode: 'mock' | 'live';
@@ -94,12 +107,20 @@ export interface Step43VerificationReport {
     atDefault200Px: Step43FileTreeTruncationAudit;
     atMin180Px: Step43FileTreeTruncationAudit;
   };
+  codeModeLayoutAudit: Step43CodeModeLayoutAudit;
   preflightVisualizerAudit: {
     sixItemsRenderedOnCeremony: boolean;
     itemCount: number;
     passedHoldHeadingText: string;
     webViewUnmountedDuringHold: boolean;
     webViewMountedAfterSkipOrFinish: boolean;
+    zeroFlashGreenOnRerunVerified: boolean;
+    initialCheckingSampleCount: number;
+    countdownLabelsObserved: string[];
+    passedHoldDurationMs: number;
+    passedHoldStayedApprox2000Ms: boolean;
+    skipButtonImmediateEnterMs: number;
+    skipButtonImmediateEnterVerified: boolean;
     circuitBreakerHaltedRedOnMismatch: boolean;
     circuitBreakerCode: string | null;
     onlineSwitchSamplesMs: number[];
@@ -434,6 +455,52 @@ export async function runStep43Verification(params: {
       true
     );
     await settleFrames(mainWindow, 120);
+
+    // Verify `web` mode settings popover hides both split and pure-code layout preference sections
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="workbench-settings-btn"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 80);
+    const webSettingsLayoutDom = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const pop = document.querySelector('[data-testid="workbench-settings-popover"]');
+        const children = pop ? Array.from(pop.children) : [];
+        let hasAdjacentDividers = false;
+        for (let i = 1; i < children.length; i++) {
+          if (
+            children[i - 1].classList.contains('popover-divider') &&
+            children[i].classList.contains('popover-divider')
+          ) {
+            hasAdjacentDividers = true;
+          }
+        }
+        return {
+          hasSplitSection: Boolean(pop?.querySelector('[data-testid="settings-split-layout-section"]')),
+          hasCodeSection: Boolean(pop?.querySelector('[data-testid="settings-code-layout-section"]')),
+          hasAdjacentDividers
+        };
+      })()`,
+      true
+    )) as {
+      hasSplitSection: boolean;
+      hasCodeSection: boolean;
+      hasAdjacentDividers: boolean;
+    };
+    const webModeHidesLayoutPrefs =
+      !webSettingsLayoutDom.hasSplitSection &&
+      !webSettingsLayoutDom.hasCodeSection &&
+      !webSettingsLayoutDom.hasAdjacentDividers;
+    if (!webModeHidesLayoutPrefs) {
+      errors.push(
+        `Web mode settings layout visibility check failed: ${JSON.stringify(webSettingsLayoutDom)}`
+      );
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="settings-popover-backdrop"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 90);
 
     for (const [w, h] of [
       [1440, 900],
@@ -974,6 +1041,7 @@ export async function runStep43Verification(params: {
           hasEditCageBtnInsideSettings: Boolean(pop?.querySelector('[data-testid="edit-active-cage-btn"]')),
           hasSystemThemeBtn: Boolean(pop?.querySelector('[data-testid="settings-theme-system"]')),
           hasSplitLayoutSection: Boolean(pop?.querySelector('[data-testid="settings-split-layout-section"]')),
+          hasCodeLayoutSection: Boolean(pop?.querySelector('[data-testid="settings-code-layout-section"]')),
           hasBookmarksSection: Boolean(pop?.querySelector('[data-testid="settings-bookmarks-section"]')),
           hasEngineSection: Boolean(pop?.querySelector('[data-testid="settings-engine-section"]'))
         };
@@ -984,15 +1052,24 @@ export async function runStep43Verification(params: {
       hasEditCageBtnInsideSettings: boolean;
       hasSystemThemeBtn: boolean;
       hasSplitLayoutSection: boolean;
+      hasCodeLayoutSection: boolean;
       hasBookmarksSection: boolean;
       hasEngineSection: boolean;
     };
+
+    const splitModeShowsSplitLayoutPrefsOnly =
+      settingsPurityDom.hasSplitLayoutSection && !settingsPurityDom.hasCodeLayoutSection;
+    if (!splitModeShowsSplitLayoutPrefsOnly) {
+      errors.push(
+        `Split mode settings layout visibility check failed: ${JSON.stringify(settingsPurityDom)}`
+      );
+    }
 
     const globalSettingsPurifiedVerified =
       !settingsPurityDom.hasTerminalBtnInsideSettings &&
       !settingsPurityDom.hasEditCageBtnInsideSettings &&
       settingsPurityDom.hasSystemThemeBtn &&
-      settingsPurityDom.hasSplitLayoutSection &&
+      splitModeShowsSplitLayoutPrefsOnly &&
       settingsPurityDom.hasBookmarksSection &&
       settingsPurityDom.hasEngineSection;
     if (!globalSettingsPurifiedVerified) {
@@ -1203,6 +1280,35 @@ export async function runStep43Verification(params: {
     );
     await settleFrames(mainWindow, 110);
 
+    const codeSettingsVertDom = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const pop = document.querySelector('[data-testid="workbench-settings-popover"]');
+        return {
+          hasSplitSection: Boolean(pop?.querySelector('[data-testid="settings-split-layout-section"]')),
+          hasCodeSection: Boolean(pop?.querySelector('[data-testid="settings-code-layout-section"]')),
+          heading: (pop?.querySelector('[data-testid="settings-code-layout-section"] .settings-section-heading')?.textContent || '').trim(),
+          edFirstLabel: (pop?.querySelector('[data-testid="settings-codemode-order-editor-first"]')?.textContent || '').trim(),
+          tmFirstLabel: (pop?.querySelector('[data-testid="settings-codemode-order-terminal-first"]')?.textContent || '').trim()
+        };
+      })()`,
+      true
+    )) as {
+      hasSplitSection: boolean;
+      hasCodeSection: boolean;
+      heading: string;
+      edFirstLabel: string;
+      tmFirstLabel: string;
+    };
+    const codeModeShowsCodeLayoutPrefsOnly =
+      !codeSettingsVertDom.hasSplitSection &&
+      codeSettingsVertDom.hasCodeSection &&
+      codeSettingsVertDom.heading === '纯代码布局偏好';
+    if (!codeModeShowsCodeLayoutPrefsOnly) {
+      errors.push(
+        `Code mode settings layout visibility check failed: ${JSON.stringify(codeSettingsVertDom)}`
+      );
+    }
+
     for (const [w, h] of [
       [1440, 900],
       [1080, 680]
@@ -1214,16 +1320,295 @@ export async function runStep43Verification(params: {
       }
     }
 
+    // =========================================================================
+    // 4B. Pure-Code Horizontal Split (`editor-first` & `terminal-first`),
+    //     Horizontal Splitter Drag, Real Captures & Cold-Reload Persistence
+    // =========================================================================
+    await setWindowViewportAndTheme(1440, 900, 'dark');
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="settings-popover-backdrop"]')?.click();
-       document.querySelector('[data-testid="layout-mode-web"]')?.click();
+      `document.querySelector('[data-testid="settings-codemode-orient-horizontal"]')?.click();
+       document.querySelector('[data-testid="settings-codemode-order-editor-first"]')?.click();
        true;`,
       true
+    );
+    await settleFrames(mainWindow, 120);
+
+    const codeSettingsHorizLabels = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const pop = document.querySelector('[data-testid="workbench-settings-popover"]');
+        return {
+          edFirstLabel: (pop?.querySelector('[data-testid="settings-codemode-order-editor-first"]')?.textContent || '').trim(),
+          tmFirstLabel: (pop?.querySelector('[data-testid="settings-codemode-order-terminal-first"]')?.textContent || '').trim()
+        };
+      })()`,
+      true
+    )) as { edFirstLabel: string; tmFirstLabel: string };
+
+    const dynamicOrderLabelsVerified =
+      codeSettingsVertDom.edFirstLabel === '编辑器在上' &&
+      codeSettingsVertDom.tmFirstLabel === '终端在上' &&
+      codeSettingsHorizLabels.edFirstLabel === '编辑器在左' &&
+      codeSettingsHorizLabels.tmFirstLabel === '终端在左';
+    if (!dynamicOrderLabelsVerified) {
+      errors.push(
+        `Pure-code dynamic order labels failed: vert=${JSON.stringify(
+          codeSettingsVertDom
+        )}, horiz=${JSON.stringify(codeSettingsHorizLabels)}`
+      );
+    }
+
+    // Close settings popover so full side-by-side Monaco + xterm.js workspace is unobstructed
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="settings-popover-backdrop"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 140);
+
+    const sampleCodeHorizGeom = async () =>
+      (await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const cc = document.querySelector('[data-testid="code-center-column"]')?.getBoundingClientRect();
+          const ed = document.querySelector('[data-testid="editor-slot-pane"]')?.getBoundingClientRect();
+          const rs = document.querySelector('[data-testid="editor-split-resizer"]')?.getBoundingClientRect();
+          const tm = document.querySelector('[data-testid="terminal-split-pane"]')?.getBoundingClientRect();
+          const stage = document.querySelector('[data-testid="workbench-split-stage"]');
+          const monacoLines = document.querySelectorAll('[data-testid="monaco-canvas-host"] .monaco-editor .view-lines .view-line').length;
+          return {
+            layoutMode: stage?.getAttribute('data-layout-mode') || '',
+            orient: stage?.getAttribute('data-code-mode-orientation') || '',
+            order: stage?.getAttribute('data-code-mode-order') || '',
+            centerWidth: cc ? Math.round(cc.width) : 0,
+            edLeft: ed ? Math.round(ed.left) : 0,
+            edRight: ed ? Math.round(ed.right) : 0,
+            edTop: ed ? Math.round(ed.top) : 0,
+            edWidth: ed ? Math.round(ed.width) : 0,
+            edHeight: ed ? Math.round(ed.height) : 0,
+            rsLeft: rs ? Math.round(rs.left) : 0,
+            rsRight: rs ? Math.round(rs.right) : 0,
+            rsWidth: rs ? Math.round(rs.width) : 0,
+            rsHeight: rs ? Math.round(rs.height) : 0,
+            tmLeft: tm ? Math.round(tm.left) : 0,
+            tmRight: tm ? Math.round(tm.right) : 0,
+            tmTop: tm ? Math.round(tm.top) : 0,
+            tmWidth: tm ? Math.round(tm.width) : 0,
+            tmHeight: tm ? Math.round(tm.height) : 0,
+            monacoLines
+          };
+        })()`,
+        true
+      )) as {
+        layoutMode: string;
+        orient: string;
+        order: string;
+        centerWidth: number;
+        edLeft: number;
+        edRight: number;
+        edTop: number;
+        edWidth: number;
+        edHeight: number;
+        rsLeft: number;
+        rsRight: number;
+        rsWidth: number;
+        rsHeight: number;
+        tmLeft: number;
+        tmRight: number;
+        tmTop: number;
+        tmWidth: number;
+        tmHeight: number;
+        monacoLines: number;
+      };
+
+    const horizEdFirstBeforeDrag = await sampleCodeHorizGeom();
+    const horizontalEditorFirstVerified =
+      horizEdFirstBeforeDrag.layoutMode === 'code' &&
+      horizEdFirstBeforeDrag.orient === 'horizontal' &&
+      horizEdFirstBeforeDrag.order === 'editor-first' &&
+      Math.abs(horizEdFirstBeforeDrag.edTop - horizEdFirstBeforeDrag.tmTop) <= 2 &&
+      Math.abs(horizEdFirstBeforeDrag.edHeight - horizEdFirstBeforeDrag.tmHeight) <= 2 &&
+      horizEdFirstBeforeDrag.edHeight >= 500 &&
+      horizEdFirstBeforeDrag.rsWidth === 5 &&
+      Math.abs(horizEdFirstBeforeDrag.rsHeight - horizEdFirstBeforeDrag.edHeight) <= 2 &&
+      horizEdFirstBeforeDrag.edRight <= horizEdFirstBeforeDrag.rsLeft + 2 &&
+      horizEdFirstBeforeDrag.rsRight <= horizEdFirstBeforeDrag.tmLeft + 2 &&
+      horizEdFirstBeforeDrag.monacoLines >= 5;
+    if (!horizontalEditorFirstVerified) {
+      errors.push(
+        `Pure-code horizontal editor-first geometry failed: ${JSON.stringify(horizEdFirstBeforeDrag)}`
+      );
+    }
+
+    await sampleTopbarAndOverflow('1440x900', 'dark', 'code');
+    await captureNamedShot('code-horizontal-editor-left-1440x900-dark', 1440, 900, 'dark');
+
+    // Drag vertical divider +90px RIGHT in `editor-first` -> editorWidth & codeModeHorizontalRatio MUST increase
+    const ratioBeforeEdDrag = manager.getLayoutState().codeModeHorizontalRatio;
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const resizer = document.querySelector('[data-testid="editor-split-resizer"]');
+        if (!resizer) return false;
+        const r = resizer.getBoundingClientRect();
+        const sx = Math.round(r.left + 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: sx, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: sx + 90, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: sx + 90, pointerId: 1 }));
+        return true;
+      })()`,
+      true
+    );
+    await settleFrames(mainWindow, 120);
+    const horizEdFirstAfterDrag = await sampleCodeHorizGeom();
+    const ratioAfterEdDrag = manager.getLayoutState().codeModeHorizontalRatio;
+    const horizontalDragEditorFirstUpdatedRatio =
+      horizEdFirstAfterDrag.edWidth >= horizEdFirstBeforeDrag.edWidth + 55 &&
+      ratioAfterEdDrag > ratioBeforeEdDrag + 0.04;
+    if (!horizontalDragEditorFirstUpdatedRatio) {
+      errors.push(
+        `Pure-code horizontal drag (editor-first) failed: width ${horizEdFirstBeforeDrag.edWidth}->${horizEdFirstAfterDrag.edWidth}, ratio ${ratioBeforeEdDrag}->${ratioAfterEdDrag}`
+      );
+    }
+
+    // Swap to `terminal-first` (`终端在左`) and verify side-by-side swap + natural non-inverted drag + Light capture
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="settings-codemode-order-terminal-first"]')?.click(); true;`,
+      true
+    );
+    await settleFrames(mainWindow, 130);
+    const horizTmFirstBeforeDrag = await sampleCodeHorizGeom();
+    const horizontalTerminalFirstVerified =
+      horizTmFirstBeforeDrag.orient === 'horizontal' &&
+      horizTmFirstBeforeDrag.order === 'terminal-first' &&
+      Math.abs(horizTmFirstBeforeDrag.edTop - horizTmFirstBeforeDrag.tmTop) <= 2 &&
+      Math.abs(horizTmFirstBeforeDrag.edHeight - horizTmFirstBeforeDrag.tmHeight) <= 2 &&
+      horizTmFirstBeforeDrag.tmRight <= horizTmFirstBeforeDrag.rsLeft + 2 &&
+      horizTmFirstBeforeDrag.rsRight <= horizTmFirstBeforeDrag.edLeft + 2;
+    if (!horizontalTerminalFirstVerified) {
+      errors.push(
+        `Pure-code horizontal terminal-first geometry failed: ${JSON.stringify(horizTmFirstBeforeDrag)}`
+      );
+    }
+
+    // Drag vertical divider +95px RIGHT while `terminal-first` -> left terminal width MUST increase!
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const resizer = document.querySelector('[data-testid="editor-split-resizer"]');
+        if (!resizer) return false;
+        const r = resizer.getBoundingClientRect();
+        const sx = Math.round(r.left + 2);
+        resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: sx, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: sx + 95, pointerId: 1 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: sx + 95, pointerId: 1 }));
+        return true;
+      })()`,
+      true
+    );
+    await settleFrames(mainWindow, 120);
+    const horizTmFirstAfterDrag = await sampleCodeHorizGeom();
+    const persistedRatioAfterDrag = manager.getLayoutState().codeModeHorizontalRatio;
+    const horizontalDragTerminalFirstUpdatedRatio =
+      horizTmFirstAfterDrag.tmWidth >= horizTmFirstBeforeDrag.tmWidth + 55 &&
+      persistedRatioAfterDrag < ratioAfterEdDrag - 0.04;
+    if (!horizontalDragTerminalFirstUpdatedRatio) {
+      errors.push(
+        `Pure-code horizontal drag (terminal-first) failed: termWidth ${horizTmFirstBeforeDrag.tmWidth}->${horizTmFirstAfterDrag.tmWidth}, ratio ${ratioAfterEdDrag}->${persistedRatioAfterDrag}`
+      );
+    }
+
+    await setWindowViewportAndTheme(1280, 800, 'light');
+    await sampleTopbarAndOverflow('1280x800', 'light', 'code');
+    await captureNamedShot('code-horizontal-term-left-1280x800-light', 1280, 800, 'light');
+    await setWindowViewportAndTheme(1440, 900, 'dark');
+
+    // Verify `workbench-layout.json` disk persistence AND full cold renderer reload persistence!
+    let diskPersistedCodeHoriz = false;
+    if (fs.existsSync(layoutDiskPath)) {
+      const savedCodeLayout = JSON.parse(fs.readFileSync(layoutDiskPath, 'utf8')) as {
+        layoutMode?: string;
+        codeModeOrientation?: string;
+        codeModeOrder?: string;
+        codeModeHorizontalRatio?: number;
+      };
+      diskPersistedCodeHoriz =
+        savedCodeLayout.layoutMode === 'code' &&
+        savedCodeLayout.codeModeOrientation === 'horizontal' &&
+        savedCodeLayout.codeModeOrder === 'terminal-first' &&
+        typeof savedCodeLayout.codeModeHorizontalRatio === 'number' &&
+        Math.abs(savedCodeLayout.codeModeHorizontalRatio - persistedRatioAfterDrag) < 0.0005;
+    }
+
+    const reloadDone = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for cold renderer reload')), 12000);
+      mainWindow.webContents.once('did-finish-load', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    mainWindow.webContents.reload();
+    await reloadDone;
+    await waitForDom<boolean>(
+      mainWindow,
+      `Boolean(document.querySelector('[data-testid="workbench-split-stage"]'))`,
+      Boolean,
+      10000
+    );
+    await settleFrames(mainWindow, 160);
+
+    const geomAfterColdReload = await sampleCodeHorizGeom();
+    const lsLayoutAfterReload = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        try {
+          return JSON.parse(localStorage.getItem('gulugulu.workbenchLayout.v1') || 'null');
+        } catch {
+          return null;
+        }
+      })()`,
+      true
+    )) as {
+      layoutMode?: string;
+      codeModeOrientation?: string;
+      codeModeOrder?: string;
+      codeModeHorizontalRatio?: number;
+    } | null;
+
+    const persistedToDiskAndReloadRestored =
+      diskPersistedCodeHoriz &&
+      geomAfterColdReload.layoutMode === 'code' &&
+      geomAfterColdReload.orient === 'horizontal' &&
+      geomAfterColdReload.order === 'terminal-first' &&
+      Math.abs(geomAfterColdReload.edTop - geomAfterColdReload.tmTop) <= 2 &&
+      geomAfterColdReload.tmRight <= geomAfterColdReload.rsLeft + 2 &&
+      geomAfterColdReload.rsRight <= geomAfterColdReload.edLeft + 2 &&
+      Math.abs(
+        geomAfterColdReload.edWidth / Math.max(1, geomAfterColdReload.centerWidth) -
+          persistedRatioAfterDrag
+      ) < 0.025 &&
+      lsLayoutAfterReload?.codeModeOrientation === 'horizontal' &&
+      lsLayoutAfterReload?.codeModeOrder === 'terminal-first' &&
+      Math.abs((lsLayoutAfterReload?.codeModeHorizontalRatio ?? 0) - persistedRatioAfterDrag) <
+        0.0005;
+
+    if (!persistedToDiskAndReloadRestored) {
+      errors.push(
+        `Pure-code horizontal persistence across disk & reload failed: disk=${diskPersistedCodeHoriz}, geomAfterReload=${JSON.stringify(
+          geomAfterColdReload
+        )}, ls=${JSON.stringify(lsLayoutAfterReload)}, expectedRatio=${persistedRatioAfterDrag}`
+      );
+    }
+
+    // Restore clean defaults and switch to `web` mode for Section 5
+    manager.updateLayoutState(
+      {
+        layoutMode: 'web',
+        codeModeOrientation: 'vertical',
+        codeModeOrder: 'editor-first',
+        codeModeHorizontalRatio: 0.55
+      },
+      { notifyRendererMode: true }
     );
     await setWindowViewportAndTheme(1440, 900, 'dark');
 
     // =========================================================================
-    // 5. 6D Pre-flight Security Visualizer Ceremony, Circuit-Breaker & < 50ms Online Switch
+    // 5. 6D Pre-flight Security Visualizer Ceremony (Zero Flash-Green + 2s Countdown + Skip),
+    //    Circuit-Breaker & < 50ms Online Switch
     // =========================================================================
     await mainWindow.webContents.executeJavaScript(
       `window.__guluForceVisualizerCeremony = true; true;`,
@@ -1235,8 +1620,53 @@ export async function runStep43Verification(params: {
       true
     );
     await settleFrames(mainWindow, 60);
+
+    // Install high-frequency (rAF + 20ms interval) frame sampler synchronously around rerun click
+    // to prove 0 flash-green (`passed-hold` or `revealedCount === 6`) on Frame 0 and during backend wait!
     await mainWindow.webContents.executeJavaScript(
-      `document.querySelector('[data-testid="shield-rerun-preflight-btn"]')?.click(); true;`,
+      `(() => {
+        const trace = [];
+        const t0 = performance.now();
+        let stopped = false;
+        const recordSample = () => {
+          if (stopped) return;
+          const card = document.querySelector('[data-testid="preflight-visualizer"]');
+          if (!card) return;
+          const visState = card.getAttribute('data-visualizer-state') || '';
+          const revealedCount = Number(card.getAttribute('data-revealed-count') ?? -1);
+          const passedItems = card.querySelectorAll('[data-testid^="preflight-item-"][data-item-status="passed"]').length;
+          const checkingItems = card.querySelectorAll('[data-testid^="preflight-item-"][data-item-status="checking"]').length;
+          const skipBtn = document.querySelector('[data-testid="preflight-skip-btn"]');
+          const skipText = skipBtn ? (skipBtn.textContent || '').trim() : '';
+          trace.push({
+            t: Math.round(performance.now() - t0),
+            visState,
+            revealedCount,
+            passedItems,
+            checkingItems,
+            skipText
+          });
+        };
+        const intervalId = window.setInterval(recordSample, 20);
+        const onRaf = () => {
+          if (stopped) return;
+          recordSample();
+          requestAnimationFrame(onRaf);
+        };
+        window.__guluStopPfTrace = () => {
+          stopped = true;
+          window.clearInterval(intervalId);
+          return trace;
+        };
+        window.setTimeout(() => {
+          stopped = true;
+          window.clearInterval(intervalId);
+        }, 8000);
+        document.querySelector('[data-testid="shield-rerun-preflight-btn"]')?.click();
+        recordSample();
+        requestAnimationFrame(onRaf);
+        return true;
+      })()`,
       true
     );
 
@@ -1245,22 +1675,26 @@ export async function runStep43Verification(params: {
       state: string;
       itemCount: number;
       heading: string;
+      skipText: string;
     }>(
       mainWindow,
       `(() => {
         const card = document.querySelector('[data-testid="preflight-visualizer"]');
         const items = document.querySelectorAll('[data-testid^="preflight-item-"]');
         const h = document.querySelector('[data-testid="preflight-visualizer-heading"]');
+        const skipBtn = document.querySelector('[data-testid="preflight-skip-btn"]');
         return {
           present: Boolean(card),
           state: card ? (card.getAttribute('data-visualizer-state') || '') : '',
           itemCount: items.length,
-          heading: h ? (h.textContent || '').trim() : ''
+          heading: h ? (h.textContent || '').trim() : '',
+          skipText: skipBtn ? (skipBtn.textContent || '').trim() : ''
         };
       })()`,
       (s) => s.present && s.state === 'passed-hold' && s.itemCount === 6,
       8000
     );
+    const holdEnteredAtPerf = performance.now();
 
     const webViewUnmountedDuringHold = manager.getMountedView() === null;
     await captureNamedShot('visualizer-passed-1440x900-dark', 1440, 900, 'dark');
@@ -1269,12 +1703,72 @@ export async function runStep43Verification(params: {
       mainWindow,
       `!document.querySelector('[data-testid="preflight-visualizer"]')`,
       Boolean,
-      5000
+      6500
     );
+    const passedHoldDurationMs = Math.round(performance.now() - holdEnteredAtPerf);
+    const pfTrace = (await mainWindow.webContents.executeJavaScript(
+      `typeof window.__guluStopPfTrace === 'function' ? window.__guluStopPfTrace() : []`,
+      true
+    )) as Array<{
+      t: number;
+      visState: string;
+      revealedCount: number;
+      passedItems: number;
+      checkingItems: number;
+      skipText: string;
+    }>;
+
     await settleFrames(mainWindow, 80);
     const webViewMountedAfterSkipOrFinish = manager.getMountedView() !== null;
 
-    // Capture Visualizer Passed Hold in Daylight Light theme at 1280x800 via Shield Popover rerun
+    const firstNonCheckingIdx = pfTrace.findIndex((s) => s.visState !== 'checking');
+    const initialCheckingSamples =
+      firstNonCheckingIdx === -1 ? pfTrace : pfTrace.slice(0, firstNonCheckingIdx);
+    const initialCheckingSampleCount = initialCheckingSamples.length;
+    const monotonicRevealed = pfTrace.every(
+      (s, idx) => idx === 0 || s.revealedCount >= pfTrace[idx - 1].revealedCount
+    );
+    const sawRevealingPhase = pfTrace.some(
+      (s) => s.visState === 'revealing' && s.revealedCount >= 1 && s.revealedCount < 6
+    );
+    const zeroFlashGreenOnRerunVerified =
+      pfTrace.length >= 20 &&
+      initialCheckingSampleCount >= 4 &&
+      initialCheckingSamples.every(
+        (s) =>
+          s.visState === 'checking' &&
+          s.revealedCount === 0 &&
+          s.passedItems === 0 &&
+          s.checkingItems === 1
+      ) &&
+      monotonicRevealed &&
+      sawRevealingPhase;
+
+    if (!zeroFlashGreenOnRerunVerified) {
+      errors.push(
+        `Preflight rerun flash-green timing audit failed: totalSamples=${pfTrace.length}, initialCheckingSamples=${initialCheckingSampleCount}, monotonic=${monotonicRevealed}, sawRevealing=${sawRevealingPhase}, first8=${JSON.stringify(
+          pfTrace.slice(0, 8)
+        )}`
+      );
+    }
+
+    const countdownLabelsObserved = Array.from(
+      new Set(pfTrace.map((s) => s.skipText).filter((txt) => txt.length > 0))
+    );
+    const passedHoldStayedApprox2000Ms =
+      passedHoldDurationMs >= 1650 &&
+      passedHoldDurationMs <= 2900 &&
+      countdownLabelsObserved.includes('立即进入 (2s)') &&
+      countdownLabelsObserved.includes('立即进入 (1s)');
+    if (!passedHoldStayedApprox2000Ms) {
+      errors.push(
+        `Preflight 2000ms hold / countdown audit failed: durationMs=${passedHoldDurationMs}, labels=${JSON.stringify(
+          countdownLabelsObserved
+        )}`
+      );
+    }
+
+    // Capture Visualizer Passed Hold in Daylight Light theme at 1280x800 & verify clicking `立即进入 (2s)` exits hold IMMEDIATELY!
     await setWindowViewportAndTheme(1280, 800, 'light');
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="region-lock-hud"]')?.click(); true;`,
@@ -1292,11 +1786,28 @@ export async function runStep43Verification(params: {
       8000
     );
     await captureNamedShot('visualizer-passed-1280x800-light', 1280, 800, 'light');
+    const skipClickT0 = performance.now();
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="preflight-skip-btn"]')?.click(); true;`,
       true
     );
-    await settleFrames(mainWindow, 90);
+    await waitForDom<boolean>(
+      mainWindow,
+      `!document.querySelector('[data-testid="preflight-visualizer"]')`,
+      Boolean,
+      1500
+    );
+    await settleFrames(mainWindow, 60);
+    const skipButtonImmediateEnterMs = Math.round(performance.now() - skipClickT0);
+    const skipButtonImmediateEnterVerified =
+      skipButtonImmediateEnterMs < 450 && manager.getMountedView() !== null;
+    if (!skipButtonImmediateEnterVerified) {
+      errors.push(
+        `Preflight skip button immediate enter failed: elapsedMs=${skipButtonImmediateEnterMs}, mounted=${
+          manager.getMountedView() !== null
+        }`
+      );
+    }
 
     // Measure 10 consecutive switches between already-online cages (MUST stay < 50ms & 0 visualizer interruption!)
     const onlineSwitchSamplesMs: number[] = [];
@@ -1532,12 +2043,31 @@ export async function runStep43Verification(params: {
         atDefault200Px,
         atMin180Px
       },
+      codeModeLayoutAudit: {
+        webModeHidesLayoutPrefs,
+        splitModeShowsSplitLayoutPrefsOnly,
+        codeModeShowsCodeLayoutPrefsOnly,
+        dynamicOrderLabelsVerified,
+        horizontalEditorFirstVerified,
+        horizontalTerminalFirstVerified,
+        horizontalDragEditorFirstUpdatedRatio,
+        horizontalDragTerminalFirstUpdatedRatio,
+        persistedToDiskAndReloadRestored,
+        persistedRatioAfterDrag
+      },
       preflightVisualizerAudit: {
         sixItemsRenderedOnCeremony: passedHoldSnap.itemCount === 6,
         itemCount: passedHoldSnap.itemCount,
         passedHoldHeadingText: passedHoldSnap.heading,
         webViewUnmountedDuringHold,
         webViewMountedAfterSkipOrFinish,
+        zeroFlashGreenOnRerunVerified,
+        initialCheckingSampleCount,
+        countdownLabelsObserved,
+        passedHoldDurationMs,
+        passedHoldStayedApprox2000Ms,
+        skipButtonImmediateEnterMs,
+        skipButtonImmediateEnterVerified,
         circuitBreakerHaltedRedOnMismatch,
         circuitBreakerCode,
         onlineSwitchSamplesMs,

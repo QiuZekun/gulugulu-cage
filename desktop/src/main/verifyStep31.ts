@@ -379,7 +379,12 @@ function layoutStatesEqual(a: WorkbenchLayoutState, b: WorkbenchLayoutState): bo
     a.fileTreeVisible === b.fileTreeVisible &&
     Math.abs(a.editorSplitRatio - b.editorSplitRatio) < 0.0005 &&
     a.editorVisible === b.editorVisible &&
-    a.suspendWebInCodeMode === b.suspendWebInCodeMode
+    a.suspendWebInCodeMode === b.suspendWebInCodeMode &&
+    a.splitBrowserPosition === b.splitBrowserPosition &&
+    a.codeStackOrder === b.codeStackOrder &&
+    a.codeModeOrientation === b.codeModeOrientation &&
+    a.codeModeOrder === b.codeModeOrder &&
+    Math.abs(a.codeModeHorizontalRatio - b.codeModeHorizontalRatio) < 0.0005
   );
 }
 

@@ -1448,10 +1448,12 @@ select {
   color: var(--text-secondary);
   font-size: var(--text-xs);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color 140ms var(--ease-mac), color 140ms var(--ease-mac);
+  transition: background-color 140ms var(--ease-mac), color 140ms var(--ease-mac),
+    border-color 140ms var(--ease-mac);
 }
 
 .pfv-skip-btn:hover {
@@ -2183,7 +2185,7 @@ select {
   cursor: col-resize;
 }
 
-.workbench-split-stage.dragging-editor {
+.workbench-split-stage.dragging-editor-row {
   cursor: row-resize;
 }
 
@@ -2218,29 +2220,39 @@ select {
   order: 3;
 }
 
-.code-center-column .monaco-editor-pane {
+.code-center-column > .monaco-editor-pane {
   order: 1;
 }
 
-.code-center-column .pane-resizer.horizontal {
+.code-center-column > .pane-resizer {
   order: 2;
 }
 
-.code-center-column .terminal-split-pane {
+.code-center-column > .terminal-split-pane {
   order: 3;
 }
 
-.workbench-split-stage.stack-terminal-top .code-center-column .terminal-split-pane {
+.workbench-split-stage.pane-terminal-first .code-center-column > .terminal-split-pane {
   order: 1;
   flex: 1 1 auto;
 }
 
-.workbench-split-stage.stack-terminal-top .code-center-column .pane-resizer.horizontal {
+.workbench-split-stage.pane-terminal-first .code-center-column > .pane-resizer {
   order: 2;
 }
 
-.workbench-split-stage.stack-terminal-top .code-center-column .monaco-editor-pane {
+.workbench-split-stage.pane-terminal-first .code-center-column > .monaco-editor-pane {
   order: 3;
+}
+
+.workbench-split-stage.code-orient-horizontal .code-center-column {
+  flex-direction: row;
+}
+
+.workbench-split-stage.code-orient-horizontal .code-center-column > .terminal-split-pane {
+  flex: 1 1 0%;
+  width: auto;
+  height: 100%;
 }
 
 .code-workspace-shell.hidden,
@@ -2293,6 +2305,20 @@ select {
   border-top: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border-subtle);
   cursor: row-resize;
+  touch-action: none;
+  z-index: 5;
+  transition: background-color 140ms var(--ease-mac);
+}
+
+.pane-resizer.code-col {
+  position: relative;
+  flex: 0 0 5px;
+  width: 5px;
+  height: 100%;
+  background: var(--surface-1);
+  border-left: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  cursor: col-resize;
   touch-action: none;
   z-index: 5;
   transition: background-color 140ms var(--ease-mac);

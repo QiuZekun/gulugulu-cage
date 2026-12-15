@@ -16,6 +16,10 @@ export type SplitBrowserPosition = 'right' | 'left';
 
 export type CodeStackOrder = 'editor-top' | 'terminal-top';
 
+export type CodeModeOrientation = 'vertical' | 'horizontal';
+
+export type CodeModeOrder = 'editor-first' | 'terminal-first';
+
 export type LayoutActionKind = 'toggle-file-tree' | 'toggle-editor' | 'toggle-suspend-web';
 
 export interface WorkbenchLayoutState {
@@ -28,6 +32,9 @@ export interface WorkbenchLayoutState {
   suspendWebInCodeMode: boolean;
   splitBrowserPosition: SplitBrowserPosition;
   codeStackOrder: CodeStackOrder;
+  codeModeOrientation: CodeModeOrientation;
+  codeModeOrder: CodeModeOrder;
+  codeModeHorizontalRatio: number;
 }
 
 export const MIN_FILE_TREE_WIDTH_PX = 180;
@@ -36,6 +43,8 @@ export const MIN_BROWSER_SPLIT_RATIO = 0.22;
 export const MAX_BROWSER_SPLIT_RATIO = 0.72;
 export const MIN_EDITOR_SPLIT_RATIO = 0.18;
 export const MAX_EDITOR_SPLIT_RATIO = 0.75;
+export const MIN_CODE_MODE_HORIZONTAL_RATIO = 0.25;
+export const MAX_CODE_MODE_HORIZONTAL_RATIO = 0.75;
 
 export const DEFAULT_WORKBENCH_LAYOUT_STATE: WorkbenchLayoutState = {
   layoutMode: 'web',
@@ -46,7 +55,10 @@ export const DEFAULT_WORKBENCH_LAYOUT_STATE: WorkbenchLayoutState = {
   editorVisible: true,
   suspendWebInCodeMode: true,
   splitBrowserPosition: 'right',
-  codeStackOrder: 'editor-top'
+  codeStackOrder: 'editor-top',
+  codeModeOrientation: 'vertical',
+  codeModeOrder: 'editor-first',
+  codeModeHorizontalRatio: 0.55
 };
 
 export function isWorkspaceLayoutMode(value: unknown): value is WorkspaceLayoutMode {
@@ -116,6 +128,26 @@ export function sanitizeWorkbenchLayoutState(
       ? raw.codeStackOrder
       : base.codeStackOrder;
 
+  const codeModeOrientation: CodeModeOrientation =
+    raw.codeModeOrientation === 'horizontal' || raw.codeModeOrientation === 'vertical'
+      ? raw.codeModeOrientation
+      : base.codeModeOrientation;
+
+  const codeModeOrder: CodeModeOrder =
+    raw.codeModeOrder === 'terminal-first' || raw.codeModeOrder === 'editor-first'
+      ? raw.codeModeOrder
+      : base.codeModeOrder;
+
+  const rawCodeHorizRatio = Number(raw.codeModeHorizontalRatio);
+  const codeModeHorizontalRatio = Number.isFinite(rawCodeHorizRatio)
+    ? Number(
+        Math.min(
+          MAX_CODE_MODE_HORIZONTAL_RATIO,
+          Math.max(MIN_CODE_MODE_HORIZONTAL_RATIO, rawCodeHorizRatio)
+        ).toFixed(4)
+      )
+    : base.codeModeHorizontalRatio;
+
   return {
     layoutMode,
     browserSplitRatio,
@@ -125,7 +157,10 @@ export function sanitizeWorkbenchLayoutState(
     editorVisible,
     suspendWebInCodeMode,
     splitBrowserPosition,
-    codeStackOrder
+    codeStackOrder,
+    codeModeOrientation,
+    codeModeOrder,
+    codeModeHorizontalRatio
   };
 }
 
