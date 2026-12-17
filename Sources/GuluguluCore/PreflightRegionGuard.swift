@@ -20,6 +20,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
     public let actualCountry: String?
     public let exitIP: String?
     public let city: String?
+    public let timezone: String?
     public let asn: String?
     public let org: String?
     public let dnsPop: String?
@@ -39,6 +40,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         actualCountry: String?,
         exitIP: String?,
         city: String?,
+        timezone: String? = nil,
         asn: String?,
         org: String?,
         dnsPop: String?,
@@ -57,6 +59,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         self.actualCountry = actualCountry
         self.exitIP = exitIP
         self.city = city
+        self.timezone = timezone
         self.asn = asn
         self.org = org
         self.dnsPop = dnsPop
@@ -77,6 +80,7 @@ public struct PreflightProbeResult: Sendable, Codable, Equatable {
         case actualCountry = "actual_country"
         case exitIP = "exit_ip"
         case city
+        case timezone
         case asn
         case org
         case dnsPop = "dns_pop"
@@ -111,6 +115,7 @@ public enum PreflightRegionGuard {
         let ip: String
         let country: String
         let city: String?
+        let timezone: String?
         let asn: String?
         let org: String?
         let dnsPop: String?
@@ -124,20 +129,51 @@ public enum PreflightRegionGuard {
         let pathAndQuery: String
     }
 
+    public static func formatRedactedChain(
+        rawRelayURL: String?,
+        rawExitURL: String
+    ) -> String {
+        let exitRedacted = redactRawURL(rawExitURL)
+        if let rawRelay = rawRelayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawRelay.isEmpty {
+            return "\(redactRawURL(rawRelay)) -> \(exitRedacted)"
+        }
+        return exitRedacted
+    }
+
+    public static func formatRedactedChain(
+        relay: UpstreamProxyEndpoint?,
+        exit: UpstreamProxyEndpoint
+    ) -> String {
+        if let relay {
+            return "\(relay.redactedDescription) -> \(exit.redactedDescription)"
+        }
+        return exit.redactedDescription
+    }
+
     public static func probe(
         cageID: String,
         expectedCountry: String,
         rawProxyURL: String,
+        rawRelayProxyURL: String? = nil,
+        allowAutoDetect: Bool = false,
         mockMode: Bool,
         explicitProbeURL: String? = nil,
         timeoutMs: Int = 7000
     ) -> PreflightProbeResult {
         let nowISO = ISO8601DateFormatter().string(from: Date())
         let cleanExpected = expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isAutoDetect = allowAutoDetect && (cleanExpected == "AUTO")
+        let fallbackRedacted = Self.formatRedactedChain(
+            rawRelayURL: rawRelayProxyURL,
+            rawExitURL: rawProxyURL
+        )
 
-        guard cleanExpected.count == 2,
-              cleanExpected.unicodeScalars.allSatisfy({ $0.isASCII && ($0.value >= 65 && $0.value <= 90) })
-        else {
+        let validExpectedCountry = isAutoDetect || (
+            cleanExpected.count == 2 &&
+            cleanExpected.unicodeScalars.allSatisfy({ $0.isASCII && ($0.value >= 65 && $0.value <= 90) })
+        )
+        guard validExpectedCountry else {
             return PreflightProbeResult(
                 cageID: cageID,
                 ok: false,
@@ -148,20 +184,28 @@ public enum PreflightRegionGuard {
                 actualCountry: nil,
                 exitIP: nil,
                 city: nil,
+                timezone: nil,
                 asn: nil,
                 org: nil,
                 dnsPop: nil,
                 latencyMs: nil,
                 probeSource: nil,
-                redactedProxy: Self.redactRawURL(rawProxyURL),
+                redactedProxy: fallbackRedacted,
                 reason: "Invalid target ISO-2 country code '\(expectedCountry)'",
                 checkedAt: nowISO
             )
         }
 
         let upstream: UpstreamProxyEndpoint
+        let relay: UpstreamProxyEndpoint?
         do {
             upstream = try UpstreamProxyEndpoint.parse(rawProxyURL)
+            if let rawRelay = rawRelayProxyURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawRelay.isEmpty {
+                relay = try UpstreamProxyEndpoint.parse(rawRelay)
+            } else {
+                relay = nil
+            }
         } catch {
             return PreflightProbeResult(
                 cageID: cageID,
@@ -173,16 +217,19 @@ public enum PreflightRegionGuard {
                 actualCountry: nil,
                 exitIP: nil,
                 city: nil,
+                timezone: nil,
                 asn: nil,
                 org: nil,
                 dnsPop: nil,
                 latencyMs: nil,
                 probeSource: nil,
-                redactedProxy: Self.redactRawURL(rawProxyURL),
+                redactedProxy: fallbackRedacted,
                 reason: error.localizedDescription,
                 checkedAt: nowISO
             )
         }
+
+        let redactedChain = Self.formatRedactedChain(relay: relay, exit: upstream)
 
         let candidateURLs: [String]
         if let explicitProbeURL, !explicitProbeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -215,12 +262,14 @@ public enum PreflightRegionGuard {
                 if target.isHTTPS {
                     bodyData = try fetchHTTPSViaProxyOnly(
                         target: target,
+                        relay: relay,
                         upstream: upstream,
                         timeoutMs: perSourceTimeoutMs
                     )
                 } else {
                     bodyData = try fetchHTTPViaProxyOnly(
                         target: target,
+                        relay: relay,
                         upstream: upstream,
                         timeoutMs: perSourceTimeoutMs
                     )
@@ -236,7 +285,7 @@ public enum PreflightRegionGuard {
                     continue
                 }
 
-                if geo.country != cleanExpected {
+                if !isAutoDetect && geo.country != cleanExpected {
                     return PreflightProbeResult(
                         cageID: cageID,
                         ok: false,
@@ -247,15 +296,24 @@ public enum PreflightRegionGuard {
                         actualCountry: geo.country,
                         exitIP: geo.ip,
                         city: geo.city,
+                        timezone: geo.timezone,
                         asn: geo.asn,
                         org: geo.org,
                         dnsPop: geo.dnsPop,
                         latencyMs: roundedLatency,
                         probeSource: target.rawURL,
-                        redactedProxy: upstream.redactedDescription,
+                        redactedProxy: redactedChain,
                         reason: "锁区国家不匹配：笼子要求目标国 [\(cleanExpected)]，但代理实测出口位于 [\(geo.country)]（IP: \(geo.ip)）",
                         checkedAt: ISO8601DateFormatter().string(from: Date())
                     )
+                }
+
+                let okReason: String
+                if isAutoDetect {
+                    let tzPart = geo.timezone.map { " · \($0)" } ?? ""
+                    okReason = "节点自动探测通过（\(geo.country)\(tzPart) · \(geo.ip) · \(String(format: "%.1f", roundedLatency))ms）"
+                } else {
+                    okReason = "Pre-flight 锁区一致性校验通过（\(geo.country) · \(geo.ip) · \(String(format: "%.1f", roundedLatency))ms）"
                 }
 
                 return PreflightProbeResult(
@@ -268,13 +326,14 @@ public enum PreflightRegionGuard {
                     actualCountry: geo.country,
                     exitIP: geo.ip,
                     city: geo.city,
+                    timezone: geo.timezone,
                     asn: geo.asn,
                     org: geo.org,
                     dnsPop: geo.dnsPop,
                     latencyMs: roundedLatency,
                     probeSource: target.rawURL,
-                    redactedProxy: upstream.redactedDescription,
-                    reason: "Pre-flight 锁区一致性校验通过（\(geo.country) · \(geo.ip) · \(String(format: "%.1f", roundedLatency))ms）",
+                    redactedProxy: redactedChain,
+                    reason: okReason,
                     checkedAt: ISO8601DateFormatter().string(from: Date())
                 )
             } catch UpstreamDialFailure.authFailed(let msg) {
@@ -288,12 +347,13 @@ public enum PreflightRegionGuard {
                     actualCountry: nil,
                     exitIP: nil,
                     city: nil,
+                    timezone: nil,
                     asn: nil,
                     org: nil,
                     dnsPop: nil,
                     latencyMs: nil,
                     probeSource: target.rawURL,
-                    redactedProxy: upstream.redactedDescription,
+                    redactedProxy: redactedChain,
                     reason: "代理认证失败（PROXY_AUTH_FAILED）：\(msg)",
                     checkedAt: ISO8601DateFormatter().string(from: Date())
                 )
@@ -308,12 +368,13 @@ public enum PreflightRegionGuard {
                     actualCountry: nil,
                     exitIP: nil,
                     city: nil,
+                    timezone: nil,
                     asn: nil,
                     org: nil,
                     dnsPop: nil,
                     latencyMs: nil,
                     probeSource: target.rawURL,
-                    redactedProxy: upstream.redactedDescription,
+                    redactedProxy: redactedChain,
                     reason: "代理不可达或连接超时（PROXY_UNREACHABLE）：\(msg)",
                     checkedAt: ISO8601DateFormatter().string(from: Date())
                 )
@@ -336,27 +397,115 @@ public enum PreflightRegionGuard {
             actualCountry: nil,
             exitIP: nil,
             city: nil,
+            timezone: nil,
             asn: nil,
             org: nil,
             dnsPop: nil,
             latencyMs: nil,
             probeSource: candidateURLs.last,
-            redactedProxy: upstream.redactedDescription,
+            redactedProxy: redactedChain,
             reason: "无法解析代理出口国家信息（PROBE_FAILED）：\(lastProbeErrorDescription)",
             checkedAt: ISO8601DateFormatter().string(from: Date())
         )
     }
 
-    // MARK: - Zero-Direct-Fallback Proxy Transports
+    // MARK: - Zero-Direct-Fallback Single & 2-Hop Chain Proxy Transports
+
+    /// Opens a TCP socket connected to `upstream` (either directly when `relay == nil`,
+    /// or tunneled via `relay` when `relay != nil` with zero direct fallback).
+    private static func dialExitEndpointSocket(
+        relay: UpstreamProxyEndpoint?,
+        upstream: UpstreamProxyEndpoint,
+        timeoutMs: Int
+    ) throws -> Int32 {
+        guard let relay else {
+            return try connectUpstreamTCP(
+                host: upstream.host,
+                port: upstream.port,
+                timeoutMs: timeoutMs
+            )
+        }
+
+        let fd = try connectUpstreamTCP(
+            host: relay.host,
+            port: relay.port,
+            timeoutMs: timeoutMs
+        )
+        do {
+            switch relay.scheme {
+            case .socks5:
+                try negotiateSocks5Tunnel(
+                    fd: fd,
+                    targetHost: upstream.host,
+                    targetPort: upstream.port,
+                    username: relay.username,
+                    password: relay.password
+                )
+            case .http:
+                try negotiateHTTPConnectTunnel(
+                    fd: fd,
+                    targetHost: upstream.host,
+                    targetPort: upstream.port,
+                    username: relay.username,
+                    password: relay.password
+                )
+            }
+            return fd
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+    }
+
+    /// Establishes a complete 1-hop or 2-hop TCP tunnel (`[Relay ->] Exit -> dstHost:dstPort`).
+    private static func dialTargetTunnelViaProxyChain(
+        relay: UpstreamProxyEndpoint?,
+        upstream: UpstreamProxyEndpoint,
+        targetHost: String,
+        targetPort: UInt16,
+        timeoutMs: Int
+    ) throws -> Int32 {
+        let fd = try dialExitEndpointSocket(
+            relay: relay,
+            upstream: upstream,
+            timeoutMs: timeoutMs
+        )
+        do {
+            switch upstream.scheme {
+            case .socks5:
+                try negotiateSocks5Tunnel(
+                    fd: fd,
+                    targetHost: targetHost,
+                    targetPort: targetPort,
+                    username: upstream.username,
+                    password: upstream.password
+                )
+            case .http:
+                try negotiateHTTPConnectTunnel(
+                    fd: fd,
+                    targetHost: targetHost,
+                    targetPort: targetPort,
+                    username: upstream.username,
+                    password: upstream.password
+                )
+            }
+            return fd
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+    }
 
     private static func fetchHTTPViaProxyOnly(
         target: ParsedTargetURL,
+        relay: UpstreamProxyEndpoint?,
         upstream: UpstreamProxyEndpoint,
         timeoutMs: Int
     ) throws -> Data {
-        let fd = try connectUpstreamTCP(
-            host: upstream.host,
-            port: upstream.port,
+        let redactedChain = formatRedactedChain(relay: relay, exit: upstream)
+        let fd = try dialExitEndpointSocket(
+            relay: relay,
+            upstream: upstream,
             timeoutMs: timeoutMs
         )
         defer { Darwin.close(fd) }
@@ -397,7 +546,7 @@ public enum PreflightRegionGuard {
         }
 
         guard writeAll(fd: fd, bytes: Array(requestText.utf8)) else {
-            throw UpstreamDialFailure.unreachable("Failed sending HTTP probe over \(upstream.redactedDescription)")
+            throw UpstreamDialFailure.unreachable("Failed sending HTTP probe over \(redactedChain)")
         }
 
         var rawResp = [UInt8]()
@@ -408,7 +557,7 @@ public enum PreflightRegionGuard {
             }
             if n < 0 {
                 if errno == EINTR { continue }
-                throw UpstreamDialFailure.unreachable("Read timeout/error from \(upstream.redactedDescription) (errno=\(errno))")
+                throw UpstreamDialFailure.unreachable("Read timeout/error from \(redactedChain) (errno=\(errno))")
             }
             if n == 0 {
                 break
@@ -421,7 +570,7 @@ public enum PreflightRegionGuard {
               let headerText = String(bytes: rawResp[0..<splitIdx], encoding: .isoLatin1),
               let statusLine = headerText.split(whereSeparator: \.isNewline).first
         else {
-            throw UpstreamDialFailure.unreachable("Empty or malformed HTTP response via \(upstream.redactedDescription)")
+            throw UpstreamDialFailure.unreachable("Empty or malformed HTTP response via \(redactedChain)")
         }
 
         let statusCode = parseHTTPStatusCode(String(statusLine))
@@ -444,43 +593,31 @@ public enum PreflightRegionGuard {
 
     private static func fetchHTTPSViaProxyOnly(
         target: ParsedTargetURL,
+        relay: UpstreamProxyEndpoint?,
         upstream: UpstreamProxyEndpoint,
         timeoutMs: Int
     ) throws -> Data {
-        // Step 1: Strictly verify upstream TCP reachability, credentials, and tunnel establishment first
+        // Step 1: Strictly verify upstream (and optional relay) TCP reachability, credentials, and tunnel establishment first
         // so PROXY_UNREACHABLE vs PROXY_AUTH_FAILED is classified deterministically with zero ambiguity.
         do {
-            let verifyFD = try connectUpstreamTCP(
-                host: upstream.host,
-                port: upstream.port,
+            let verifyFD = try dialTargetTunnelViaProxyChain(
+                relay: relay,
+                upstream: upstream,
+                targetHost: target.host,
+                targetPort: target.port,
                 timeoutMs: timeoutMs
             )
-            defer { Darwin.close(verifyFD) }
-
-            switch upstream.scheme {
-            case .socks5:
-                try negotiateSocks5Tunnel(
-                    fd: verifyFD,
-                    targetHost: target.host,
-                    targetPort: target.port,
-                    username: upstream.username,
-                    password: upstream.password
-                )
-            case .http:
-                try negotiateHTTPConnectTunnel(
-                    fd: verifyFD,
-                    targetHost: target.host,
-                    targetPort: target.port,
-                    username: upstream.username,
-                    password: upstream.password
-                )
-            }
+            Darwin.close(verifyFD)
         }
 
         // Step 2: Spin up a dedicated single-shot loopback HTTP CONNECT forwarder (`127.0.0.1:<ephemeral>`)
-        // backed exclusively by `upstream` (zero direct-connection paths, zero credentials exposed to curl).
-        let relay = try EphemeralLoopbackConnectRelay(upstream: upstream, timeoutMs: timeoutMs)
-        defer { relay.stop() }
+        // backed exclusively by `[relay ->] upstream` (zero direct-connection paths, zero credentials exposed to curl).
+        let localRelay = try EphemeralLoopbackConnectRelay(
+            relay: relay,
+            upstream: upstream,
+            timeoutMs: timeoutMs
+        )
+        defer { localRelay.stop() }
 
         let timeoutSec = max(2, min(5, (timeoutMs + 999) / 1000))
         let proc = Process()
@@ -495,7 +632,7 @@ public enum PreflightRegionGuard {
             "--connect-timeout", "\(timeoutSec)",
             "--max-time", "\(timeoutSec + 1)",
             "--noproxy", "",
-            "--proxy", "http://127.0.0.1:\(relay.boundPort)",
+            "--proxy", "http://127.0.0.1:\(localRelay.boundPort)",
             "--user-agent", "curl/8.7.1",
             "--header", "Accept: application/json, text/plain;q=0.9",
             target.rawURL
@@ -511,7 +648,7 @@ public enum PreflightRegionGuard {
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
 
-        if let relayError = relay.lastFailure {
+        if let relayError = localRelay.lastFailure {
             throw relayError
         }
 
@@ -528,6 +665,7 @@ public enum PreflightRegionGuard {
     // MARK: - Ephemeral Loopback HTTP CONNECT Relay for TLS GeoIP Probing
 
     private final class EphemeralLoopbackConnectRelay: @unchecked Sendable {
+        let relay: UpstreamProxyEndpoint?
         let upstream: UpstreamProxyEndpoint
         let timeoutMs: Int
         let boundPort: UInt16
@@ -543,7 +681,8 @@ public enum PreflightRegionGuard {
             return recordedFailure
         }
 
-        init(upstream: UpstreamProxyEndpoint, timeoutMs: Int) throws {
+        init(relay: UpstreamProxyEndpoint?, upstream: UpstreamProxyEndpoint, timeoutMs: Int) throws {
+            self.relay = relay
             self.upstream = upstream
             self.timeoutMs = timeoutMs
 
@@ -664,31 +803,14 @@ public enum PreflightRegionGuard {
             let dstPort = colonIdx.flatMap { UInt16(authority[authority.index(after: $0)...]) } ?? 443
 
             do {
-                let upstreamFD = try PreflightRegionGuard.connectUpstreamTCP(
-                    host: upstream.host,
-                    port: upstream.port,
+                let upstreamFD = try PreflightRegionGuard.dialTargetTunnelViaProxyChain(
+                    relay: relay,
+                    upstream: upstream,
+                    targetHost: dstHost,
+                    targetPort: dstPort,
                     timeoutMs: timeoutMs
                 )
                 defer { Darwin.close(upstreamFD) }
-
-                switch upstream.scheme {
-                case .socks5:
-                    try PreflightRegionGuard.negotiateSocks5Tunnel(
-                        fd: upstreamFD,
-                        targetHost: dstHost,
-                        targetPort: dstPort,
-                        username: upstream.username,
-                        password: upstream.password
-                    )
-                case .http:
-                    try PreflightRegionGuard.negotiateHTTPConnectTunnel(
-                        fd: upstreamFD,
-                        targetHost: dstHost,
-                        targetPort: dstPort,
-                        username: upstream.username,
-                        password: upstream.password
-                    )
-                }
 
                 guard PreflightRegionGuard.writeAll(
                     fd: clientFD,
@@ -852,12 +974,22 @@ public enum PreflightRegionGuard {
 
         // Always send ATYP=0x03 DOMAINNAME for domain targets so DNS resolves strictly on the remote proxy.
         var req: [UInt8] = [0x05, 0x01, 0x00]
+        let cleanHost: String
+        if targetHost.hasPrefix("[") && targetHost.hasSuffix("]") && targetHost.count >= 2 {
+            cleanHost = String(targetHost.dropFirst().dropLast())
+        } else {
+            cleanHost = targetHost
+        }
         var v4 = in_addr()
-        if targetHost.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+        var v6 = in6_addr()
+        if cleanHost.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
             req.append(0x01)
             withUnsafeBytes(of: &v4) { req.append(contentsOf: $0) }
+        } else if cleanHost.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            req.append(0x04)
+            withUnsafeBytes(of: &v6) { req.append(contentsOf: $0) }
         } else {
-            let hostBytes = Array(targetHost.utf8)
+            let hostBytes = Array(cleanHost.utf8)
             guard hostBytes.count <= 255 else {
                 throw UpstreamDialFailure.unreachable("Target domain too long")
             }
@@ -908,7 +1040,10 @@ public enum PreflightRegionGuard {
         username: String?,
         password: String?
     ) throws {
-        let authority = "\(targetHost):\(targetPort)"
+        let formattedHost = (targetHost.contains(":") && !targetHost.hasPrefix("["))
+            ? "[\(targetHost)]"
+            : targetHost
+        let authority = "\(formattedHost):\(targetPort)"
         var req =
             "CONNECT \(authority) HTTP/1.1\r\n" +
             "Host: \(authority)\r\n" +
@@ -995,6 +1130,28 @@ public enum PreflightRegionGuard {
             let city = (dict["city"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let dnsPop = (dict["dns_pop"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+            var timezoneString: String?
+            if let tzRaw = (dict["timezone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tzRaw.isEmpty {
+                timezoneString = tzRaw
+            } else if let tzDict = dict["timezone"] as? [String: Any],
+                      let tzID = ((tzDict["id"] as? String) ?? (tzDict["name"] as? String))?
+                          .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tzID.isEmpty {
+                timezoneString = tzID
+            } else if let tzAlt = (dict["time_zone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tzAlt.isEmpty {
+                timezoneString = tzAlt
+            } else if let tzAltDict = dict["time_zone"] as? [String: Any],
+                      let tzAltName = ((tzAltDict["name"] as? String) ?? (tzAltDict["id"] as? String))?
+                          .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tzAltName.isEmpty {
+                timezoneString = tzAltName
+            }
+            if let tzCheck = timezoneString, TimeZone(identifier: tzCheck) == nil {
+                timezoneString = nil
+            }
+
             let connDict = dict["connection"] as? [String: Any]
             var asnString: String?
             if let asnRaw = dict["asn"] as? String, !asnRaw.isEmpty {
@@ -1027,6 +1184,7 @@ public enum PreflightRegionGuard {
                 ip: ip,
                 country: country,
                 city: (city?.isEmpty == true) ? nil : city,
+                timezone: timezoneString,
                 asn: (asnString?.isEmpty == true) ? nil : asnString,
                 org: (orgString?.isEmpty == true) ? nil : orgString,
                 dnsPop: (dnsPop?.isEmpty == true) ? nil : dnsPop
@@ -1052,6 +1210,7 @@ public enum PreflightRegionGuard {
                     ip: ip,
                     country: loc,
                     city: colo,
+                    timezone: nil,
                     asn: nil,
                     org: colo.map { "Cloudflare Edge (\($0))" },
                     dnsPop: colo

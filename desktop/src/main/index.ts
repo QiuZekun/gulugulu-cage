@@ -75,6 +75,7 @@ import { runStep33Verification } from './verifyStep33';
 import { runStep41Verification } from './verifyStep41';
 import { runStep42Verification } from './verifyStep42';
 import { runStep43Verification } from './verifyStep43';
+import { runStep43ChainVerification } from './verifyStep43Chain';
 
 interface CliOptions {
   liveMode: boolean;
@@ -91,6 +92,7 @@ interface CliOptions {
   verifyStep41: boolean;
   verifyStep42: boolean;
   verifyStep43: boolean;
+  verifyStep43Chain: boolean;
   screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
@@ -123,6 +125,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep41 = false;
   let verifyStep42 = false;
   let verifyStep43 = false;
+  let verifyStep43Chain = false;
   let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
@@ -166,6 +169,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep42 = true;
     } else if (arg === '--verify-step-4.3' || arg === '--verify-step-4.3-electron') {
       verifyStep43 = true;
+    } else if (arg === '--verify-step-4.3-chain') {
+      verifyStep43Chain = true;
     } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
       screenshotDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--screenshot-dir=')) {
@@ -249,7 +254,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep33 ||
     verifyStep41 ||
     verifyStep42 ||
-    verifyStep43;
+    verifyStep43 ||
+    verifyStep43Chain;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -295,6 +301,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep41,
     verifyStep42,
     verifyStep43,
+    verifyStep43Chain,
     screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
@@ -328,7 +335,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep33 ||
   cliOptions.verifyStep41 ||
   cliOptions.verifyStep42 ||
-  cliOptions.verifyStep43;
+  cliOptions.verifyStep43 ||
+  cliOptions.verifyStep43Chain;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -2373,7 +2381,43 @@ async function bootstrap(): Promise<void> {
   }
 
   if (cliOptions.verifyStep41) {
-    if (cliOptions.verifyStep43) {
+    if (cliOptions.verifyStep43Chain) {
+    if (!engineResolution.onboardingRequired && browserManager && cliOptions.verifyPhase !== 'pass2') {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43ChainVerification({
+      phase: cliOptions.verifyPhase === 'pass2' ? 'pass2' : 'pass1',
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      keychainStore,
+      userDataDir: resolvedUserDataDir,
+      screenshotDir: cliOptions.screenshotDir,
+      stateFilePath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3-chain] PASS (phase=${report.phase}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-4.3-chain] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep43) {
     if (!engineResolution.onboardingRequired && browserManager) {
       await browserManager.initializeAllCages();
     }
@@ -2463,6 +2507,42 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-4.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep43Chain) {
+    if (!engineResolution.onboardingRequired && browserManager && cliOptions.verifyPhase !== 'pass2') {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep43ChainVerification({
+      phase: cliOptions.verifyPhase === 'pass2' ? 'pass2' : 'pass1',
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      keychainStore,
+      userDataDir: resolvedUserDataDir,
+      screenshotDir: cliOptions.screenshotDir,
+      stateFilePath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-4.3-chain] PASS (phase=${report.phase}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-4.3-chain] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

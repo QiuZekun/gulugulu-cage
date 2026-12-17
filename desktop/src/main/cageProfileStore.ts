@@ -7,6 +7,7 @@ import {
   countryCodeToFlag,
   DEFAULT_NURTURE_START_URL,
   getRegionPreset,
+  inferRegionDefaultsFromCountry,
   isSupportedMockRegion,
   isValidIanaTimezone,
   REGION_PRESETS,
@@ -22,18 +23,31 @@ import {
   type CreateCageProfileInput,
   type ProxyConfigInput,
   type ProxyProtocol,
+  type ProxyRoutingMode,
+  type RelayProxyConfigInput,
+  type RelayProxyProtocol,
   type UpdateCageProfileInput,
   type WorkspaceMount,
   type WorkspaceMountInput
 } from '../shared/types';
 import type { KeychainSecretStore } from './keychainSecretStore';
 
+interface StoredCageRelayProxy {
+  protocol: RelayProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  hasPassword: boolean;
+}
+
 interface StoredCageProfileProxy {
+  mode: ProxyRoutingMode;
   protocol: ProxyProtocol;
   host: string;
   port: number;
   username?: string;
   hasPassword: boolean;
+  relay?: StoredCageRelayProxy;
 }
 
 interface StoredCageProfile {
@@ -58,7 +72,18 @@ interface ProfilesDiskFile {
   profiles: StoredCageProfile[];
 }
 
+interface ParsedRelayProxyInput {
+  protocol: RelayProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  passwordProvided: boolean;
+  password?: string;
+  clearPassword: boolean;
+}
+
 interface ParsedProxyInput {
+  mode: ProxyRoutingMode;
   protocol: ProxyProtocol;
   host: string;
   port: number;
@@ -66,6 +91,13 @@ interface ParsedProxyInput {
   passwordProvided: boolean;
   password?: string;
   clearPassword: boolean;
+  relay?: ParsedRelayProxyInput;
+}
+
+export interface ResolvedCageProxyEndpoints {
+  upstreamUrl: string;
+  relayUrl?: string;
+  redactedUrl: string;
 }
 
 const MOUNT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -300,6 +332,20 @@ export function formatRedactedProxyUrl(
   return `${proxy.protocol}://${formattedHost}:${proxy.port}`;
 }
 
+export function formatRedactedProxyChain(
+  exitProxy: { protocol: ProxyProtocol; host: string; port: number; username?: string },
+  hasExitPassword: boolean,
+  relayProxy?: { protocol: RelayProxyProtocol; host: string; port: number; username?: string } | null,
+  hasRelayPassword = false
+): string {
+  const exitRedacted = formatRedactedProxyUrl(exitProxy, hasExitPassword);
+  if (relayProxy) {
+    const relayRedacted = formatRedactedProxyUrl(relayProxy, hasRelayPassword);
+    return `${relayRedacted} → ${exitRedacted}`;
+  }
+  return exitRedacted;
+}
+
 export function buildUpstreamProxyUrl(
   proxy: { protocol: ProxyProtocol; host: string; port: number; username?: string },
   secretPassword: string | null
@@ -341,7 +387,83 @@ export function profileToRegionPreset(profile: CageProfileDTO): CageRegionPreset
   };
 }
 
-export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput {
+export function parseRelayProxyConfigInput(
+  input: RelayProxyConfigInput
+): ParsedRelayProxyInput {
+  if (input.proxyUrl && input.proxyUrl.trim()) {
+    const raw = input.proxyUrl.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(
+        'Invalid relay proxy URL format (expected socks5://host:port or http://host:port)'
+      );
+    }
+    const schemeRaw = parsed.protocol.replace(/:$/, '').toLowerCase();
+    let protocol: RelayProxyProtocol;
+    if (schemeRaw === 'socks5' || schemeRaw === 'socks5h') {
+      protocol = 'socks5';
+    } else if (schemeRaw === 'http') {
+      protocol = 'http';
+    } else {
+      throw new Error(
+        `Unsupported relay proxy protocol '${schemeRaw}' (supported: socks5, http)`
+      );
+    }
+    const host = parsed.hostname.trim();
+    const port = Number(parsed.port);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Relay proxy URL must specify a valid host and port (1-65535)');
+    }
+    const urlUser = parsed.username ? decodeURIComponent(parsed.username) : undefined;
+    const urlPass = parsed.password ? decodeURIComponent(parsed.password) : undefined;
+    const explicitUser = input.username !== undefined ? input.username.trim() : urlUser;
+    const explicitPass = input.password !== undefined ? input.password : urlPass;
+    return {
+      protocol,
+      host,
+      port,
+      username: explicitUser || undefined,
+      passwordProvided: explicitPass !== undefined,
+      password: explicitPass,
+      clearPassword: Boolean(input.clearPassword)
+    };
+  }
+
+  const protocol: RelayProxyProtocol = input.protocol ?? 'socks5';
+  if (protocol !== 'socks5' && protocol !== 'http') {
+    throw new Error(`Unsupported relay proxy protocol '${String(protocol)}' (supported: socks5, http)`);
+  }
+
+  const host = (input.host ?? '').trim();
+  if (!host || host.includes('@') || /[\s/\\]/.test(host)) {
+    throw new Error(
+      'Relay proxy host must be a valid hostname or IP address without embedded credentials'
+    );
+  }
+
+  const port = Number(input.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Relay proxy port must be an integer between 1 and 65535');
+  }
+
+  const username = input.username?.trim() || undefined;
+  const hasExplicitPassword = input.password !== undefined && input.password.length > 0;
+  return {
+    protocol,
+    host,
+    port,
+    username,
+    passwordProvided: hasExplicitPassword,
+    password: hasExplicitPassword ? input.password : undefined,
+    clearPassword: Boolean(input.clearPassword) || (!username && !hasExplicitPassword)
+  };
+}
+
+function parseSingleHopProxyInput(
+  input: ProxyConfigInput
+): Omit<ParsedProxyInput, 'mode' | 'relay'> {
   if (input.proxyUrl && input.proxyUrl.trim()) {
     const raw = input.proxyUrl.trim();
     const lower = raw.toLowerCase();
@@ -448,6 +570,37 @@ export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput
   };
 }
 
+export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput {
+  const mode: ProxyRoutingMode =
+    input.mode === 'chain' || input.mode === 'single'
+      ? input.mode
+      : input.relay
+        ? 'chain'
+        : 'single';
+
+  const parsedExit = parseSingleHopProxyInput(input);
+
+  if (mode === 'chain') {
+    if (parsedExit.protocol === 'mock') {
+      throw new Error('Chain proxy mode requires a SOCKS5 or HTTP exit proxy endpoint');
+    }
+    if (!input.relay) {
+      throw new Error('Chain proxy mode requires first-hop relay proxy configuration');
+    }
+    const parsedRelay = parseRelayProxyConfigInput(input.relay);
+    return {
+      mode: 'chain',
+      ...parsedExit,
+      relay: parsedRelay
+    };
+  }
+
+  return {
+    mode: 'single',
+    ...parsedExit
+  };
+}
+
 export interface CageProfileStoreOptions {
   userDataDir: string;
   keychainStore: KeychainSecretStore;
@@ -484,14 +637,40 @@ export class CageProfileStore {
         this.profiles = [];
         for (const item of parsed.profiles) {
           const hasKeychainSecret = await this.keychainStore.hasProxyPassword(item.id);
+          const rawProxy = item.proxy as Partial<StoredCageProfileProxy>;
+          const rawRelay = rawProxy.relay;
+          const isChain =
+            (rawProxy.mode === 'chain' || (!rawProxy.mode && Boolean(rawRelay))) &&
+            Boolean(
+              rawRelay &&
+                (rawRelay.protocol === 'socks5' || rawRelay.protocol === 'http') &&
+                typeof rawRelay.host === 'string' &&
+                rawRelay.host.trim().length > 0 &&
+                Number.isInteger(rawRelay.port) &&
+                rawRelay.port >= 1 &&
+                rawRelay.port <= 65535
+            );
+          let normalizedRelay: StoredCageRelayProxy | undefined;
+          if (isChain && rawRelay) {
+            const hasRelaySecret = await this.keychainStore.hasRelayProxyPassword(item.id);
+            normalizedRelay = {
+              protocol: rawRelay.protocol,
+              host: rawRelay.host.trim(),
+              port: rawRelay.port,
+              ...(rawRelay.username ? { username: rawRelay.username } : {}),
+              hasPassword: hasRelaySecret
+            };
+          }
           this.profiles.push({
             ...item,
             proxy: {
+              mode: normalizedRelay ? 'chain' : 'single',
               protocol: item.proxy.protocol,
               host: item.proxy.host,
               port: item.proxy.port,
-              username: item.proxy.username,
-              hasPassword: hasKeychainSecret
+              ...(item.proxy.username ? { username: item.proxy.username } : {}),
+              hasPassword: hasKeychainSecret,
+              ...(normalizedRelay ? { relay: normalizedRelay } : {})
             },
             workspaceMounts: sanitizeStoredWorkspaceMountsOnLoad(
               (item as Partial<StoredCageProfile>).workspaceMounts
@@ -575,6 +754,7 @@ export class CageProfileStore {
     }
 
     const regionPreset = getRegionPreset(countryCode);
+    const inferredRegion = inferRegionDefaultsFromCountry(countryCode, input.timezone);
     const id = input.id?.trim() || this.generateCageId(countryCode);
     if (!/^[a-zA-Z0-9_-]{2,48}$/.test(id)) {
       throw new Error(`Invalid profile id '${id}' (use 2-48 alphanumeric, '-' or '_' characters)`);
@@ -588,15 +768,18 @@ export class CageProfileStore {
       throw new Error('Cage profile name must not be empty');
     }
 
-    const timezone = (input.timezone?.trim() || regionPreset?.defaultTimezone || 'UTC').trim();
+    const countryName = (input.countryName?.trim() || inferredRegion.countryName).trim();
+
+    const timezone = (input.timezone?.trim() || inferredRegion.timezone || 'UTC').trim();
     if (!isValidIanaTimezone(timezone)) {
       throw new Error(`Invalid IANA timezone '${timezone}'`);
     }
 
-    const locale = (input.locale?.trim() || regionPreset?.locale || 'en-US').trim();
-    const cdpLocale = regionPreset && regionPreset.locale === locale
-      ? regionPreset.cdpLocale
-      : toCdpLocale(locale);
+    const locale = (input.locale?.trim() || inferredRegion.locale || 'en-US').trim();
+    const cdpLocale =
+      regionPreset && regionPreset.locale === locale
+        ? regionPreset.cdpLocale
+        : toCdpLocale(locale);
     const acceptLanguage = (
       input.acceptLanguage?.trim() ||
       (regionPreset && regionPreset.locale === locale
@@ -619,24 +802,46 @@ export class CageProfileStore {
       await this.keychainStore.deleteProxyPassword(id);
     }
 
+    let storedRelay: StoredCageRelayProxy | undefined;
+    if (parsedProxy.mode === 'chain' && parsedProxy.relay) {
+      let hasRelayPassword = false;
+      if (parsedProxy.relay.passwordProvided && parsedProxy.relay.password) {
+        await this.keychainStore.setRelayProxyPassword(id, parsedProxy.relay.password);
+        hasRelayPassword = true;
+      } else {
+        await this.keychainStore.deleteRelayProxyPassword(id);
+      }
+      storedRelay = {
+        protocol: parsedProxy.relay.protocol,
+        host: parsedProxy.relay.host,
+        port: parsedProxy.relay.port,
+        ...(parsedProxy.relay.username ? { username: parsedProxy.relay.username } : {}),
+        hasPassword: hasRelayPassword
+      };
+    } else {
+      await this.keychainStore.deleteRelayProxyPassword(id);
+    }
+
     const now = new Date().toISOString();
     const stored: StoredCageProfile = {
       id,
       name,
       countryCode,
-      countryName: regionPreset?.countryName ?? countryCode,
-      flag: regionPreset?.flag ?? countryCodeToFlag(countryCode),
+      countryName,
+      flag: inferredRegion.flag || countryCodeToFlag(countryCode),
       timezone,
       locale,
       cdpLocale,
       acceptLanguage,
       startUrl,
       proxy: {
+        mode: storedRelay ? 'chain' : 'single',
         protocol: parsedProxy.protocol,
         host: parsedProxy.host,
         port: parsedProxy.port,
         ...(parsedProxy.username ? { username: parsedProxy.username } : {}),
-        hasPassword
+        hasPassword,
+        ...(storedRelay ? { relay: storedRelay } : {})
       },
       workspaceMounts: normalizedWorkspaces,
       createdAt: now,
@@ -665,17 +870,25 @@ export class CageProfileStore {
 
     const countryChanged = nextCountryCode !== current.countryCode;
     const regionPreset = getRegionPreset(nextCountryCode);
+    const inferredRegion = inferRegionDefaultsFromCountry(nextCountryCode, input.timezone);
 
     const nextName = input.name !== undefined ? input.name.trim() : current.name;
     if (!nextName) {
       throw new Error('Cage profile name must not be empty');
     }
 
+    const nextCountryName =
+      input.countryName !== undefined
+        ? input.countryName.trim() || inferredRegion.countryName
+        : countryChanged
+          ? inferredRegion.countryName
+          : current.countryName || inferredRegion.countryName;
+
     const nextTimezone =
       input.timezone !== undefined
         ? input.timezone.trim()
-        : countryChanged && regionPreset
-          ? regionPreset.defaultTimezone
+        : countryChanged
+          ? inferredRegion.timezone
           : current.timezone;
     if (!isValidIanaTimezone(nextTimezone)) {
       throw new Error(`Invalid IANA timezone '${nextTimezone}'`);
@@ -684,8 +897,8 @@ export class CageProfileStore {
     const nextLocale =
       input.locale !== undefined
         ? input.locale.trim()
-        : countryChanged && regionPreset
-          ? regionPreset.locale
+        : countryChanged
+          ? inferredRegion.locale
           : current.locale;
     const nextCdpLocale =
       regionPreset && regionPreset.locale === nextLocale
@@ -695,8 +908,8 @@ export class CageProfileStore {
     const nextAcceptLanguage =
       input.acceptLanguage !== undefined
         ? input.acceptLanguage.trim()
-        : countryChanged && regionPreset
-          ? regionPreset.acceptLanguage
+        : countryChanged
+          ? inferredRegion.acceptLanguage
           : nextLocale !== current.locale
             ? buildAcceptLanguage(nextLocale)
             : current.acceptLanguage;
@@ -704,7 +917,10 @@ export class CageProfileStore {
     let nextStartUrl =
       input.startUrl !== undefined ? input.startUrl.trim() || current.startUrl : current.startUrl;
 
-    let nextProxy: StoredCageProfileProxy = { ...current.proxy };
+    let nextProxy: StoredCageProfileProxy = {
+      ...current.proxy,
+      ...(current.proxy.relay ? { relay: { ...current.proxy.relay } } : {})
+    };
     if (input.proxy) {
       const parsedProxy = parseProxyConfigInput(input.proxy);
       let hasPassword = current.proxy.hasPassword;
@@ -730,12 +946,41 @@ export class CageProfileStore {
         }
       }
 
+      let nextRelay: StoredCageRelayProxy | undefined;
+      if (parsedProxy.mode === 'chain' && parsedProxy.relay) {
+        let hasRelayPassword = Boolean(current.proxy.relay?.hasPassword);
+        if (parsedProxy.relay.clearPassword) {
+          await this.keychainStore.deleteRelayProxyPassword(current.id);
+          hasRelayPassword = false;
+        } else if (parsedProxy.relay.passwordProvided) {
+          if (parsedProxy.relay.password && parsedProxy.relay.password.length > 0) {
+            await this.keychainStore.setRelayProxyPassword(current.id, parsedProxy.relay.password);
+            hasRelayPassword = true;
+          } else {
+            await this.keychainStore.deleteRelayProxyPassword(current.id);
+            hasRelayPassword = false;
+          }
+        }
+        nextRelay = {
+          protocol: parsedProxy.relay.protocol,
+          host: parsedProxy.relay.host,
+          port: parsedProxy.relay.port,
+          ...(parsedProxy.relay.username ? { username: parsedProxy.relay.username } : {}),
+          hasPassword: hasRelayPassword
+        };
+      } else {
+        // Switching back to single-node mode: deterministically wipe any stored relay Keychain secret
+        await this.keychainStore.deleteRelayProxyPassword(current.id);
+      }
+
       nextProxy = {
+        mode: nextRelay ? 'chain' : 'single',
         protocol: parsedProxy.protocol,
         host: parsedProxy.host,
         port: parsedProxy.port,
         ...(parsedProxy.username ? { username: parsedProxy.username } : {}),
-        hasPassword
+        hasPassword,
+        ...(nextRelay ? { relay: nextRelay } : {})
       };
     }
 
@@ -748,8 +993,8 @@ export class CageProfileStore {
       ...current,
       name: nextName,
       countryCode: nextCountryCode,
-      countryName: regionPreset?.countryName ?? nextCountryCode,
-      flag: regionPreset?.flag ?? countryCodeToFlag(nextCountryCode),
+      countryName: nextCountryName,
+      flag: inferredRegion.flag || countryCodeToFlag(nextCountryCode),
       timezone: nextTimezone,
       locale: nextLocale,
       cdpLocale: nextCdpLocale,
@@ -771,13 +1016,60 @@ export class CageProfileStore {
     if (idx === -1) {
       // Ensure orphaned keychain entries are still cleaned up if requested
       await this.keychainStore.deleteProxyPassword(cageId);
+      await this.keychainStore.deleteRelayProxyPassword(cageId);
       return false;
     }
 
     this.profiles.splice(idx, 1);
     await this.keychainStore.deleteProxyPassword(cageId);
+    await this.keychainStore.deleteRelayProxyPassword(cageId);
     this.persistToDisk();
     return true;
+  }
+
+  /**
+   * Resolves both exit (`upstreamUrl`) and optional first-hop (`relayUrl`) proxy URLs in main-process
+   * memory by fetching any secret passwords on-demand from macOS Keychain (`<id>` and `cage:<id>:relay`).
+   * NEVER persist or return credential-bearing URLs to the renderer!
+   */
+  public async resolveUpstreamProxyEndpoints(
+    cageId: CageId
+  ): Promise<ResolvedCageProxyEndpoints> {
+    this.ensureLoaded();
+    const stored = this.profiles.find((p) => p.id === cageId);
+    if (!stored) {
+      throw new Error(`Cage profile '${cageId}' not found`);
+    }
+
+    let exitPassword: string | null = null;
+    if (stored.proxy.protocol !== 'mock' && stored.proxy.hasPassword) {
+      exitPassword = await this.keychainStore.getProxyPassword(stored.id);
+    }
+
+    const upstreamUrl = buildUpstreamProxyUrl(stored.proxy, exitPassword);
+
+    if (stored.proxy.mode === 'chain' && stored.proxy.relay) {
+      let relayPassword: string | null = null;
+      if (stored.proxy.relay.hasPassword) {
+        relayPassword = await this.keychainStore.getRelayProxyPassword(stored.id);
+      }
+      const relayUrl = buildUpstreamProxyUrl(stored.proxy.relay, relayPassword);
+      return {
+        upstreamUrl,
+        relayUrl,
+        redactedUrl: formatRedactedProxyChain(
+          stored.proxy,
+          stored.proxy.hasPassword,
+          stored.proxy.relay,
+          stored.proxy.relay.hasPassword
+        )
+      };
+    }
+
+    return {
+      upstreamUrl,
+      redactedUrl: formatRedactedProxyUrl(stored.proxy, stored.proxy.hasPassword)
+    };
   }
 
   /**
@@ -785,53 +1077,86 @@ export class CageProfileStore {
    * on-demand from macOS Keychain. NEVER persist or return this string to the renderer!
    */
   public async resolveUpstreamProxyUrl(cageId: CageId): Promise<string> {
-    this.ensureLoaded();
-    const stored = this.profiles.find((p) => p.id === cageId);
-    if (!stored) {
-      throw new Error(`Cage profile '${cageId}' not found`);
-    }
-
-    let password: string | null = null;
-    if (stored.proxy.protocol !== 'mock' && stored.proxy.hasPassword) {
-      password = await this.keychainStore.getProxyPassword(stored.id);
-    }
-
-    return buildUpstreamProxyUrl(stored.proxy, password);
+    const resolved = await this.resolveUpstreamProxyEndpoints(cageId);
+    return resolved.upstreamUrl;
   }
 
   /**
-   * Resolves an ephemeral draft proxy configuration (e.g. from "一键测速" inside New/Edit modal)
-   * in memory without writing anything to disk or Keychain. If editing an existing cage and
-   * the user leaves the password field blank while `hasPassword` is true, reuses the existing Keychain secret.
+   * Resolves an ephemeral draft proxy configuration (single-node or 2-hop chain) in memory
+   * without writing anything to disk or Keychain. When editing an existing cage and a password
+   * field is left blank while `hasPassword` is true, reuses the stored Keychain secret.
    */
+  public async resolveDraftUpstreamProxyEndpoints(
+    proxyInput: ProxyConfigInput,
+    existingCageId?: CageId
+  ): Promise<ResolvedCageProxyEndpoints> {
+    const parsed = parseProxyConfigInput(proxyInput);
+    const existing = existingCageId
+      ? this.profiles.find((p) => p.id === existingCageId)
+      : undefined;
+
+    let exitSecret: string | null = null;
+    let hasExitPassword = false;
+
+    if (parsed.protocol !== 'mock') {
+      if (parsed.passwordProvided && parsed.password) {
+        exitSecret = parsed.password;
+        hasExitPassword = true;
+      } else if (!parsed.clearPassword && existingCageId && existing?.proxy.hasPassword) {
+        exitSecret = await this.keychainStore.getProxyPassword(existingCageId);
+        hasExitPassword = exitSecret !== null && exitSecret.length > 0;
+      }
+    }
+
+    const upstreamUrl = buildUpstreamProxyUrl(parsed, exitSecret);
+
+    if (parsed.mode === 'chain' && parsed.relay) {
+      let relaySecret: string | null = null;
+      let hasRelayPassword = false;
+      if (parsed.relay.passwordProvided && parsed.relay.password) {
+        relaySecret = parsed.relay.password;
+        hasRelayPassword = true;
+      } else if (
+        !parsed.relay.clearPassword &&
+        existingCageId &&
+        existing?.proxy.relay?.hasPassword
+      ) {
+        relaySecret = await this.keychainStore.getRelayProxyPassword(existingCageId);
+        hasRelayPassword = relaySecret !== null && relaySecret.length > 0;
+      }
+      const relayUrl = buildUpstreamProxyUrl(parsed.relay, relaySecret);
+      return {
+        upstreamUrl,
+        relayUrl,
+        redactedUrl: formatRedactedProxyChain(
+          parsed,
+          hasExitPassword,
+          parsed.relay,
+          hasRelayPassword
+        )
+      };
+    }
+
+    return {
+      upstreamUrl,
+      redactedUrl: formatRedactedProxyUrl(parsed, hasExitPassword)
+    };
+  }
+
   public async resolveDraftUpstreamProxyUrl(
     proxyInput: ProxyConfigInput,
     existingCageId?: CageId
   ): Promise<{ upstreamUrl: string; redactedUrl: string }> {
-    const parsed = parseProxyConfigInput(proxyInput);
-    let secret: string | null = null;
-    let hasPassword = false;
-
-    if (parsed.protocol !== 'mock') {
-      if (parsed.passwordProvided && parsed.password) {
-        secret = parsed.password;
-        hasPassword = true;
-      } else if (!parsed.clearPassword && existingCageId) {
-        const existing = this.profiles.find((p) => p.id === existingCageId);
-        if (existing?.proxy.hasPassword) {
-          secret = await this.keychainStore.getProxyPassword(existingCageId);
-          hasPassword = secret !== null && secret.length > 0;
-        }
-      }
-    }
-
+    const resolved = await this.resolveDraftUpstreamProxyEndpoints(proxyInput, existingCageId);
     return {
-      upstreamUrl: buildUpstreamProxyUrl(parsed, secret),
-      redactedUrl: formatRedactedProxyUrl(parsed, hasPassword)
+      upstreamUrl: resolved.upstreamUrl,
+      redactedUrl: resolved.redactedUrl
     };
   }
 
   private toDTO(stored: StoredCageProfile): CageProfileDTO {
+    const isChain = stored.proxy.mode === 'chain' && Boolean(stored.proxy.relay);
+    const relay = isChain ? stored.proxy.relay : undefined;
     return {
       id: stored.id,
       name: stored.name,
@@ -844,13 +1169,31 @@ export class CageProfileStore {
       acceptLanguage: stored.acceptLanguage,
       startUrl: stored.startUrl,
       proxy: {
+        mode: isChain ? 'chain' : 'single',
         protocol: stored.proxy.protocol,
         host: stored.proxy.host,
         port: stored.proxy.port,
-        ...(stored.proxy.username ? { username: stored.proxy.username } : {})
+        ...(stored.proxy.username ? { username: stored.proxy.username } : {}),
+        ...(relay
+          ? {
+              relay: {
+                protocol: relay.protocol,
+                host: relay.host,
+                port: relay.port,
+                ...(relay.username ? { username: relay.username } : {}),
+                hasPassword: Boolean(relay.hasPassword)
+              }
+            }
+          : {})
       },
       hasProxyPassword: stored.proxy.hasPassword,
-      redactedProxyUrl: formatRedactedProxyUrl(stored.proxy, stored.proxy.hasPassword),
+      hasRelayProxyPassword: Boolean(relay?.hasPassword),
+      redactedProxyUrl: formatRedactedProxyChain(
+        stored.proxy,
+        stored.proxy.hasPassword,
+        relay,
+        Boolean(relay?.hasPassword)
+      ),
       workspaceMounts: (stored.workspaceMounts ?? []).map((m) => ({
         id: m.id,
         name: m.name,
@@ -870,6 +1213,12 @@ export class CageProfileStore {
       if (p.proxy.host.includes('@')) {
         throw new Error(`Security invariant violation: proxy.host for '${p.id}' contains '@'`);
       }
+      if (p.proxy.relay?.host.includes('@')) {
+        throw new Error(
+          `Security invariant violation: proxy.relay.host for '${p.id}' contains '@'`
+        );
+      }
+      const isChain = p.proxy.mode === 'chain' && Boolean(p.proxy.relay);
       return {
         id: p.id,
         name: p.name,
@@ -882,11 +1231,23 @@ export class CageProfileStore {
         acceptLanguage: p.acceptLanguage,
         startUrl: p.startUrl,
         proxy: {
+          mode: isChain ? 'chain' : 'single',
           protocol: p.proxy.protocol,
           host: p.proxy.host,
           port: p.proxy.port,
           ...(p.proxy.username ? { username: p.proxy.username } : {}),
-          hasPassword: Boolean(p.proxy.hasPassword)
+          hasPassword: Boolean(p.proxy.hasPassword),
+          ...(isChain && p.proxy.relay
+            ? {
+                relay: {
+                  protocol: p.proxy.relay.protocol,
+                  host: p.proxy.relay.host,
+                  port: p.proxy.relay.port,
+                  ...(p.proxy.relay.username ? { username: p.proxy.relay.username } : {}),
+                  hasPassword: Boolean(p.proxy.relay.hasPassword)
+                }
+              }
+            : {})
         },
         workspaceMounts: (p.workspaceMounts ?? []).map((m) => ({
           id: m.id,

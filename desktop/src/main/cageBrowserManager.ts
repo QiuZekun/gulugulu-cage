@@ -71,7 +71,8 @@ import {
 } from './cageLockPreloadBuilder';
 import {
   profileToRegionPreset,
-  type CageProfileStore
+  type CageProfileStore,
+  type ResolvedCageProxyEndpoints
 } from './cageProfileStore';
 import { CagePtyManager } from './cagePtyManager';
 import {
@@ -289,11 +290,12 @@ export class CageBrowserManager {
       getEligibleCages: () => this.getHealthEligibleCages(),
       getTargetForCage: (cageId) => this.getHealthTargetForCage(cageId),
       probeCage: async (target, timeoutMs) => {
-        const upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(target.cageId);
+        const resolved = await this.profileStore.resolveUpstreamProxyEndpoints(target.cageId);
         return this.engineClient.preflightProbe({
           cage_id: target.cageId,
           expected_country: target.expectedCountry,
-          upstream_proxy: upstreamProxy,
+          upstream_proxy: resolved.upstreamUrl,
+          ...(resolved.relayUrl ? { relay_proxy: resolved.relayUrl } : {}),
           timeout_ms: timeoutMs,
           enforce_kill_switch: false
         });
@@ -700,9 +702,9 @@ export class CageBrowserManager {
       }
       this.emitState();
 
-      let upstreamProxy: string;
+      let resolvedEndpoints: ResolvedCageProxyEndpoints;
       try {
-        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+        resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cageId);
       } catch (err) {
         const failedResult: PreflightResult = {
           cageId,
@@ -729,7 +731,8 @@ export class CageBrowserManager {
       const preflight = await this.engineClient.preflightProbe({
         cage_id: cageId,
         expected_country: cage.profile.countryCode,
-        upstream_proxy: upstreamProxy,
+        upstream_proxy: resolvedEndpoints.upstreamUrl,
+        ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
         enforce_kill_switch: true
       });
 
@@ -768,7 +771,11 @@ export class CageBrowserManager {
       };
       this.healthMonitor.resetFailures(cage.id);
 
-      await this.lockCageSessionWithUpstream(cage, upstreamProxy);
+      await this.lockCageSessionWithUpstream(
+        cage,
+        resolvedEndpoints.upstreamUrl,
+        resolvedEndpoints.relayUrl
+      );
       await this.syncContainerFreezeState(cage, 'thaw');
 
       if (cage.tabs.length === 0) {
@@ -831,9 +838,12 @@ export class CageBrowserManager {
 
   public async testDraftProxyPreflight(input: DraftProxyProbeInput): Promise<PreflightResult> {
     const expectedCountry = input.expectedCountry.trim().toUpperCase();
-    let resolved: { upstreamUrl: string; redactedUrl: string };
+    let resolved: ResolvedCageProxyEndpoints;
     try {
-      resolved = await this.profileStore.resolveDraftUpstreamProxyUrl(input.proxy, input.cageId);
+      resolved = await this.profileStore.resolveDraftUpstreamProxyEndpoints(
+        input.proxy,
+        input.cageId
+      );
     } catch (err) {
       return {
         cageId: input.cageId ?? 'draft-probe',
@@ -844,6 +854,7 @@ export class CageBrowserManager {
         actualCountry: null,
         exitIp: null,
         city: null,
+        timezone: null,
         asn: null,
         org: null,
         dnsPop: null,
@@ -859,6 +870,7 @@ export class CageBrowserManager {
       cage_id: input.cageId ?? 'draft-probe',
       expected_country: expectedCountry,
       upstream_proxy: resolved.upstreamUrl,
+      ...(resolved.relayUrl ? { relay_proxy: resolved.relayUrl } : {}),
       enforce_kill_switch: false
     });
   }
@@ -925,11 +937,13 @@ export class CageBrowserManager {
 
   private async lockCageSessionWithUpstream(
     cage: ManagedCage,
-    upstreamProxy: string
+    upstreamProxy: string,
+    relayProxy?: string
   ): Promise<void> {
     const gw = await this.engineClient.bindGateway({
       cage_id: cage.id,
       upstream_proxy: upstreamProxy,
+      ...(relayProxy ? { relay_proxy: relayProxy } : {}),
       kill_switch_engaged: false
     });
     this.applyGatewayEndpointToCage(cage, gw);
@@ -1738,11 +1752,12 @@ export class CageBrowserManager {
       await this.wakeCage(cageId);
     }
     await this.ensureCageSessionLocked(cageId);
-    const upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+    const resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cageId);
 
     const ready = await this.engineClient.ensurePtyReady({
       cage_id: cage.id,
-      upstream_proxy: upstreamProxy,
+      upstream_proxy: resolvedEndpoints.upstreamUrl,
+      ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
       timezone: cage.profile.timezone,
       locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale),
       ephemeral_rootfs: true,
@@ -2083,16 +2098,17 @@ export class CageBrowserManager {
       const pf = await this.activateCage(cageId);
       return pf.latencyMs;
     }
-    let upstreamProxy: string;
+    let resolvedEndpoints: ResolvedCageProxyEndpoints;
     try {
-      upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cageId);
+      resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cageId);
     } catch {
       return cage.lastPreflight?.latencyMs ?? null;
     }
     const probe = await this.engineClient.preflightProbe({
       cage_id: cageId,
       expected_country: cage.profile.countryCode,
-      upstream_proxy: upstreamProxy,
+      upstream_proxy: resolvedEndpoints.upstreamUrl,
+      ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
       enforce_kill_switch: false
     });
     if (probe.blocked || !probe.ok || probe.actualCountry !== cage.profile.countryCode) {
@@ -2499,9 +2515,9 @@ export class CageBrowserManager {
       };
       this.emitState();
 
-      let upstreamProxy: string;
+      let resolvedEndpoints: ResolvedCageProxyEndpoints;
       try {
-        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+        resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cage.id);
       } catch (err) {
         const invalidPreflight: PreflightResult = {
           cageId: cage.id,
@@ -2537,7 +2553,8 @@ export class CageBrowserManager {
       const rpcRes = await this.engineClient.reconnectGateway({
         cage_id: cage.id,
         expected_country: cage.profile.countryCode,
-        upstream_proxy: upstreamProxy,
+        upstream_proxy: resolvedEndpoints.upstreamUrl,
+        ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
         timeout_ms: input.timeoutMs ?? 7000
       });
 
@@ -2838,9 +2855,9 @@ export class CageBrowserManager {
     cage: ManagedCage,
     expectedEpoch: number
   ): Promise<void> {
-    let upstreamProxy: string;
+    let resolvedEndpoints: ResolvedCageProxyEndpoints;
     try {
-      upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+      resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cage.id);
     } catch (err) {
       const invalidPreflight: PreflightResult = {
         cageId: cage.id,
@@ -2882,7 +2899,8 @@ export class CageBrowserManager {
     let lastRes = await this.engineClient.reconnectGateway({
       cage_id: cage.id,
       expected_country: cage.profile.countryCode,
-      upstream_proxy: upstreamProxy,
+      upstream_proxy: resolvedEndpoints.upstreamUrl,
+      ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
       timeout_ms: 4000,
       keep_sleep_guard_on_unreachable: true
     });
@@ -2905,14 +2923,15 @@ export class CageBrowserManager {
       }
       // Re-resolve in case user edited proxy during wake retry window
       try {
-        upstreamProxy = await this.profileStore.resolveUpstreamProxyUrl(cage.id);
+        resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cage.id);
       } catch {
         break;
       }
       lastRes = await this.engineClient.reconnectGateway({
         cage_id: cage.id,
         expected_country: cage.profile.countryCode,
-        upstream_proxy: upstreamProxy,
+        upstream_proxy: resolvedEndpoints.upstreamUrl,
+        ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
         timeout_ms: 4000,
         keep_sleep_guard_on_unreachable: true
       });
@@ -3412,7 +3431,9 @@ export class CageBrowserManager {
       proxyRules: cage.proxyRules,
       upstreamScheme:
         cage.gateway?.upstream_proxy.split('://')[0] ?? cage.profile.proxy.protocol,
-      upstreamEndpoint: cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
+      upstreamEndpoint: cage.gateway?.relay_proxy
+        ? `${cage.gateway.relay_proxy} → ${cage.gateway.upstream_proxy}`
+        : cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
       killSwitchEngaged: cage.killSwitchEngaged,
       manualKillSwitchEngaged: cage.manualKillSwitchEngaged,
       killSwitchReasons: [...cage.killSwitchReasons],

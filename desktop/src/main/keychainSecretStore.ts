@@ -199,6 +199,26 @@ export class KeychainSecretStore {
     );
   }
 
+  public relayAccountForCage(cageId: string): string {
+    return `cage:${this.normalizeAccount(cageId)}:relay`;
+  }
+
+  public async setRelayProxyPassword(cageId: string, password: string): Promise<void> {
+    await this.setProxyPassword(this.relayAccountForCage(cageId), password);
+  }
+
+  public async getRelayProxyPassword(cageId: string): Promise<string | null> {
+    return this.getProxyPassword(this.relayAccountForCage(cageId));
+  }
+
+  public async hasRelayProxyPassword(cageId: string): Promise<boolean> {
+    return this.hasProxyPassword(this.relayAccountForCage(cageId));
+  }
+
+  public async deleteRelayProxyPassword(cageId: string): Promise<boolean> {
+    return this.deleteProxyPassword(this.relayAccountForCage(cageId));
+  }
+
   /**
    * Removes an isolated test `.keychain-db` if one was created for ephemeral verification.
    */

@@ -4,6 +4,10 @@ export type CageId = string;
 
 export type ProxyProtocol = 'socks5' | 'http' | 'mock';
 
+export type RelayProxyProtocol = 'socks5' | 'http';
+
+export type ProxyRoutingMode = 'single' | 'chain';
+
 export type ResolvedThemeMode = 'dark' | 'light';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -680,15 +684,25 @@ export type WorkspaceFsWriteFileResult =
       diskTooLarge?: boolean;
     };
 
+export interface CageRelayProxyDTO {
+  protocol: RelayProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  hasPassword?: boolean;
+}
+
 /**
  * Redacted proxy configuration DTO returned to renderer / IPC callers.
  * NEVER contains a plaintext proxy password or credential-bearing full URL.
  */
 export interface CageProfileProxyDTO {
+  mode?: ProxyRoutingMode;
   protocol: ProxyProtocol;
   host: string;
   port: number;
   username?: string;
+  relay?: CageRelayProxyDTO;
 }
 
 export interface CageProfileDTO {
@@ -704,13 +718,29 @@ export interface CageProfileDTO {
   startUrl: string;
   proxy: CageProfileProxyDTO;
   hasProxyPassword: boolean;
+  hasRelayProxyPassword?: boolean;
   redactedProxyUrl: string;
   workspaceMounts: WorkspaceMount[];
   createdAt: string;
   updatedAt: string;
 }
 
+export interface RelayProxyConfigInput {
+  protocol?: RelayProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  /**
+   * Write-only secret field: stored directly into macOS Keychain (`cage:<id>:relay`)
+   * in the main process and immediately discarded; NEVER written to profiles.json or echoed back.
+   */
+  password?: string;
+  clearPassword?: boolean;
+  proxyUrl?: string;
+}
+
 export interface ProxyConfigInput {
+  mode?: ProxyRoutingMode;
   protocol?: ProxyProtocol;
   host?: string;
   port?: number;
@@ -726,12 +756,17 @@ export interface ProxyConfigInput {
    * Parsed in memory so password goes exclusively to macOS Keychain.
    */
   proxyUrl?: string;
+  /**
+   * Optional first-hop relay proxy configuration when `mode === 'chain'` (`Relay -> Exit -> Target`).
+   */
+  relay?: RelayProxyConfigInput | null;
 }
 
 export interface CreateCageProfileInput {
   id?: string;
   name: string;
   countryCode: string;
+  countryName?: string;
   timezone?: string;
   locale?: string;
   acceptLanguage?: string;
@@ -744,6 +779,7 @@ export interface UpdateCageProfileInput {
   id: CageId;
   name?: string;
   countryCode?: string;
+  countryName?: string;
   timezone?: string;
   locale?: string;
   acceptLanguage?: string;
@@ -857,6 +893,7 @@ export interface PreflightResult {
   actualCountry: string | null;
   exitIp: string | null;
   city: string | null;
+  timezone?: string | null;
   asn: string | null;
   org: string | null;
   dnsPop: string | null;

@@ -860,6 +860,28 @@ final class EngineHostController {
         }
     }
 
+    private func extractOptionalRelayProxyURL(params: [String: Any]) -> String? {
+        guard let raw = params["relay_proxy"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func resolveExplicitProbeURL(params: [String: Any]) -> String? {
+        if let direct = (params["probe_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !direct.isEmpty {
+            return direct
+        }
+        if options.mockProxies,
+           let offlineEnv = ProcessInfo.processInfo.environment["GULUGULU_OFFLINE_PROBE_URL"]?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !offlineEnv.isEmpty {
+            return offlineEnv
+        }
+        return nil
+    }
+
     private func handlePreflightProbe(params: [String: Any]) async throws -> Any {
         let cageID = (params["cage_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCageID = (cageID?.isEmpty == false) ? cageID! : "draft-probe"
@@ -869,10 +891,13 @@ final class EngineHostController {
         else {
             throw EngineHostRPCError.invalidParams("Missing non-empty ISO-2 string 'expected_country'")
         }
+        let cleanExpected = expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isAutoDetect = (cleanExpected == "AUTO")
 
-        let explicitProbeURL = params["probe_url"] as? String
+        let explicitProbeURL = resolveExplicitProbeURL(params: params)
         let timeoutMs = Self.extractInt(from: params["timeout_ms"]) ?? 7000
         let enforceKillSwitch = (params["enforce_kill_switch"] as? Bool) ?? true
+        let rawRelayURL = extractOptionalRelayProxyURL(params: params)
 
         let resolvedProxy: (rawURL: String, isMock: Bool)
         do {
@@ -883,20 +908,24 @@ final class EngineHostController {
                 ok: false,
                 blocked: true,
                 code: .invalidProxyConfig,
-                expectedCountry: expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                expectedCountry: cleanExpected,
                 actualCountry: nil,
                 exitIP: nil,
                 city: nil,
+                timezone: nil,
                 asn: nil,
                 org: nil,
                 dnsPop: nil,
                 latencyMs: nil,
                 probeSource: nil,
-                redactedProxy: PreflightRegionGuard.redactRawURL((params["upstream_proxy"] as? String) ?? ""),
+                redactedProxy: PreflightRegionGuard.formatRedactedChain(
+                    rawRelayURL: rawRelayURL,
+                    rawExitURL: (params["upstream_proxy"] as? String) ?? ""
+                ),
                 reason: error.localizedDescription,
                 checkedAt: ISO8601DateFormatter().string(from: Date())
             )
-            if enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
+            if !isAutoDetect, enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
                 _ = try? proxyMux.setKillSwitch(
                     engaged: true,
                     reason: .proxyDropped,
@@ -909,15 +938,17 @@ final class EngineHostController {
         let probeResult = await Task.detached(priority: .userInitiated) {
             PreflightRegionGuard.probe(
                 cageID: resolvedCageID,
-                expectedCountry: expectedCountry,
+                expectedCountry: cleanExpected,
                 rawProxyURL: resolvedProxy.rawURL,
+                rawRelayProxyURL: rawRelayURL,
+                allowAutoDetect: true,
                 mockMode: resolvedProxy.isMock,
                 explicitProbeURL: explicitProbeURL,
                 timeoutMs: timeoutMs
             )
         }.value
 
-        if probeResult.blocked, enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
+        if !isAutoDetect, probeResult.blocked, enforceKillSwitch, proxyMux.endpointInfo(forCage: resolvedCageID) != nil {
             let protectiveReason: CageKillSwitchReason =
                 (probeResult.code == .countryMismatch) ? .regionDrift : .proxyDropped
             _ = try? proxyMux.setKillSwitch(
@@ -940,6 +971,9 @@ final class EngineHostController {
         let rawProxyURL = try resolveUpstreamProxyURL(cageID: cageID, params: params).rawURL
 
         let endpoint = try UpstreamProxyEndpoint.parse(rawProxyURL)
+        let relayEndpoint = try extractOptionalRelayProxyURL(params: params).map {
+            try UpstreamProxyEndpoint.parse($0)
+        }
         let netns = params["netns"] as? String
         let remoteDNSHost = (params["remote_dns_host"] as? String) ?? options.remoteDNSHost
         let remoteDNSPort = Self.extractUInt16(from: params["remote_dns_port"]) ?? 53
@@ -950,6 +984,7 @@ final class EngineHostController {
         let info = try proxyMux.bindGateway(
             cageID: cageID,
             upstream: endpoint,
+            relay: relayEndpoint,
             netns: netns,
             remoteDNSHost: remoteDNSHost,
             remoteDNSPort: remoteDNSPort,
@@ -1040,15 +1075,18 @@ final class EngineHostController {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased()
 
-        let explicitProbeURL = params["probe_url"] as? String
+        let explicitProbeURL = resolveExplicitProbeURL(params: params)
         let timeoutMs = Self.extractInt(from: params["timeout_ms"]) ?? 7000
         let keepSleepGuardOnUnreachable = (params["keep_sleep_guard_on_unreachable"] as? Bool) ?? false
+        let rawRelayURL = extractOptionalRelayProxyURL(params: params)
 
         let resolvedProxy: (rawURL: String, isMock: Bool)
         let parsedEndpoint: UpstreamProxyEndpoint
+        let parsedRelayEndpoint: UpstreamProxyEndpoint?
         do {
             resolvedProxy = try resolveUpstreamProxyURL(cageID: cageID, params: params)
             parsedEndpoint = try UpstreamProxyEndpoint.parse(resolvedProxy.rawURL)
+            parsedRelayEndpoint = try rawRelayURL.map { try UpstreamProxyEndpoint.parse($0) }
         } catch {
             let failedPreflight = PreflightProbeResult(
                 cageID: cageID,
@@ -1059,12 +1097,16 @@ final class EngineHostController {
                 actualCountry: nil,
                 exitIP: nil,
                 city: nil,
+                timezone: nil,
                 asn: nil,
                 org: nil,
                 dnsPop: nil,
                 latencyMs: nil,
                 probeSource: nil,
-                redactedProxy: PreflightRegionGuard.redactRawURL((params["upstream_proxy"] as? String) ?? ""),
+                redactedProxy: PreflightRegionGuard.formatRedactedChain(
+                    rawRelayURL: rawRelayURL,
+                    rawExitURL: (params["upstream_proxy"] as? String) ?? ""
+                ),
                 reason: error.localizedDescription,
                 checkedAt: ISO8601DateFormatter().string(from: Date())
             )
@@ -1092,6 +1134,8 @@ final class EngineHostController {
                 cageID: cageID,
                 expectedCountry: cleanExpected,
                 rawProxyURL: resolvedProxy.rawURL,
+                rawRelayProxyURL: rawRelayURL,
+                allowAutoDetect: false,
                 mockMode: resolvedProxy.isMock,
                 explicitProbeURL: explicitProbeURL,
                 timeoutMs: timeoutMs
@@ -1115,6 +1159,7 @@ final class EngineHostController {
                     actualCountry: probeResult.actualCountry,
                     exitIP: probeResult.exitIP,
                     city: probeResult.city,
+                    timezone: probeResult.timezone,
                     asn: probeResult.asn,
                     org: probeResult.org,
                     dnsPop: probeResult.dnsPop,
@@ -1158,6 +1203,7 @@ final class EngineHostController {
         let updatedGateway = try proxyMux.hotReconnectGateway(
             forCage: cageID,
             upstream: parsedEndpoint,
+            relay: parsedRelayEndpoint,
             remoteDNSHost: remoteDNSHost,
             remoteDNSPort: remoteDNSPort
         )
@@ -1213,6 +1259,8 @@ final class EngineHostController {
                 throw EngineHostRPCError.invalidParams("Unsupported mock proxy region '\(regionCode)'")
             }
             let customIP = (params["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let customCity = (params["city"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let customTimezone = (params["timezone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let seq = nextDynamicMockSeq
             nextDynamicMockSeq += 1
             let mockID = "dyn-mock-\(regionCode.lowercased())-\(seq)"
@@ -1222,7 +1270,8 @@ final class EngineHostController {
                 ip: (customIP?.isEmpty == false) ? customIP! : baseIdentity.ip,
                 dnsPop: baseIdentity.dns_pop,
                 resolvedTargetIPv4: baseIdentity.resolvedTargetIPv4,
-                city: baseIdentity.city,
+                city: (customCity?.isEmpty == false) ? customCity! : baseIdentity.city,
+                timezone: (customTimezone?.isEmpty == false) ? customTimezone! : baseIdentity.timezone,
                 asn: baseIdentity.asn,
                 org: baseIdentity.org
             )
@@ -1235,6 +1284,8 @@ final class EngineHostController {
                 "ok": true,
                 "id": mockID,
                 "region": identity.country,
+                "city": identity.city,
+                "timezone": identity.timezone,
                 "host": "127.0.0.1",
                 "port": Int(boundPort),
                 "proxy_url": server.socks5URLString,
@@ -1464,6 +1515,9 @@ final class EngineHostController {
         let hasExplicitProxy = (params["upstream_proxy"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false
+            || (params["relay_proxy"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
             || (params["mock_region"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty == false
@@ -1471,6 +1525,9 @@ final class EngineHostController {
         if hasExplicitProxy || proxyMux.binding(forCage: cageID) == nil {
             let rawProxyURL = try resolveUpstreamProxyURL(cageID: cageID, params: params).rawURL
             let endpoint = try UpstreamProxyEndpoint.parse(rawProxyURL)
+            let relayEndpoint = try extractOptionalRelayProxyURL(params: params).map {
+                try UpstreamProxyEndpoint.parse($0)
+            }
             let netns = params["netns"] as? String
             let remoteDNSHost = (params["remote_dns_host"] as? String) ?? options.remoteDNSHost
             let remoteDNSPort = Self.extractUInt16(from: params["remote_dns_port"]) ?? 53
@@ -1481,6 +1538,7 @@ final class EngineHostController {
             _ = try proxyMux.bindGateway(
                 cageID: cageID,
                 upstream: endpoint,
+                relay: relayEndpoint,
                 netns: netns,
                 remoteDNSHost: remoteDNSHost,
                 remoteDNSPort: remoteDNSPort,
@@ -2030,6 +2088,9 @@ final class EngineHostController {
         let hasExplicitProxy = (params["upstream_proxy"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false
+            || (params["relay_proxy"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
             || (params["mock_region"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty == false

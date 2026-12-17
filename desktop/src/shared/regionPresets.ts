@@ -237,3 +237,374 @@ export function isValidIanaTimezone(timezone: string): boolean {
     return false;
   }
 }
+
+export interface InferredRegionDefaults {
+  countryCode: string;
+  countryName: string;
+  countryNameZh: string;
+  flag: string;
+  timezone: string;
+  timezoneOptions: string[];
+  locale: string;
+  cdpLocale: string;
+  acceptLanguage: string;
+  isBuiltinPreset: boolean;
+}
+
+interface CommonCountryMeta {
+  countryName: string;
+  countryNameZh: string;
+  defaultTimezone: string;
+  timezoneOptions?: string[];
+  locale: string;
+}
+
+const COMMON_COUNTRY_DEFAULTS: Readonly<Record<string, CommonCountryMeta>> = {
+  CA: {
+    countryName: 'Canada',
+    countryNameZh: '加拿大',
+    defaultTimezone: 'America/Toronto',
+    timezoneOptions: [
+      'America/Toronto',
+      'America/Vancouver',
+      'America/Edmonton',
+      'America/Winnipeg',
+      'America/Halifax'
+    ],
+    locale: 'en-CA'
+  },
+  AU: {
+    countryName: 'Australia',
+    countryNameZh: '澳大利亚',
+    defaultTimezone: 'Australia/Sydney',
+    timezoneOptions: [
+      'Australia/Sydney',
+      'Australia/Melbourne',
+      'Australia/Brisbane',
+      'Australia/Perth'
+    ],
+    locale: 'en-AU'
+  },
+  DE: {
+    countryName: 'Germany',
+    countryNameZh: '德国',
+    defaultTimezone: 'Europe/Berlin',
+    locale: 'de-DE'
+  },
+  FR: {
+    countryName: 'France',
+    countryNameZh: '法国',
+    defaultTimezone: 'Europe/Paris',
+    locale: 'fr-FR'
+  },
+  MY: {
+    countryName: 'Malaysia',
+    countryNameZh: '马来西亚',
+    defaultTimezone: 'Asia/Kuala_Lumpur',
+    locale: 'en-MY'
+  },
+  BR: {
+    countryName: 'Brazil',
+    countryNameZh: '巴西',
+    defaultTimezone: 'America/Sao_Paulo',
+    locale: 'pt-BR'
+  },
+  HK: {
+    countryName: 'Hong Kong',
+    countryNameZh: '中国香港',
+    defaultTimezone: 'Asia/Hong_Kong',
+    locale: 'zh-HK'
+  },
+  MO: {
+    countryName: 'Macao',
+    countryNameZh: '中国澳门',
+    defaultTimezone: 'Asia/Macau',
+    locale: 'zh-MO'
+  },
+  NL: {
+    countryName: 'Netherlands',
+    countryNameZh: '荷兰',
+    defaultTimezone: 'Europe/Amsterdam',
+    locale: 'nl-NL'
+  },
+  ID: {
+    countryName: 'Indonesia',
+    countryNameZh: '印度尼西亚',
+    defaultTimezone: 'Asia/Jakarta',
+    locale: 'id-ID'
+  },
+  PH: {
+    countryName: 'Philippines',
+    countryNameZh: '菲律宾',
+    defaultTimezone: 'Asia/Manila',
+    locale: 'en-PH'
+  },
+  TH: {
+    countryName: 'Thailand',
+    countryNameZh: '泰国',
+    defaultTimezone: 'Asia/Bangkok',
+    locale: 'th-TH'
+  },
+  VN: {
+    countryName: 'Vietnam',
+    countryNameZh: '越南',
+    defaultTimezone: 'Asia/Ho_Chi_Minh',
+    locale: 'vi-VN'
+  },
+  IT: {
+    countryName: 'Italy',
+    countryNameZh: '意大利',
+    defaultTimezone: 'Europe/Rome',
+    locale: 'it-IT'
+  },
+  ES: {
+    countryName: 'Spain',
+    countryNameZh: '西班牙',
+    defaultTimezone: 'Europe/Madrid',
+    locale: 'es-ES'
+  },
+  PT: {
+    countryName: 'Portugal',
+    countryNameZh: '葡萄牙',
+    defaultTimezone: 'Europe/Lisbon',
+    locale: 'pt-PT'
+  },
+  CH: {
+    countryName: 'Switzerland',
+    countryNameZh: '瑞士',
+    defaultTimezone: 'Europe/Zurich',
+    locale: 'de-CH'
+  },
+  AT: {
+    countryName: 'Austria',
+    countryNameZh: '奥地利',
+    defaultTimezone: 'Europe/Vienna',
+    locale: 'de-AT'
+  },
+  BE: {
+    countryName: 'Belgium',
+    countryNameZh: '比利时',
+    defaultTimezone: 'Europe/Brussels',
+    locale: 'nl-BE'
+  },
+  SE: {
+    countryName: 'Sweden',
+    countryNameZh: '瑞典',
+    defaultTimezone: 'Europe/Stockholm',
+    locale: 'sv-SE'
+  },
+  NO: {
+    countryName: 'Norway',
+    countryNameZh: '挪威',
+    defaultTimezone: 'Europe/Oslo',
+    locale: 'nb-NO'
+  },
+  DK: {
+    countryName: 'Denmark',
+    countryNameZh: '丹麦',
+    defaultTimezone: 'Europe/Copenhagen',
+    locale: 'da-DK'
+  },
+  FI: {
+    countryName: 'Finland',
+    countryNameZh: '芬兰',
+    defaultTimezone: 'Europe/Helsinki',
+    locale: 'fi-FI'
+  },
+  PL: {
+    countryName: 'Poland',
+    countryNameZh: '波兰',
+    defaultTimezone: 'Europe/Warsaw',
+    locale: 'pl-PL'
+  },
+  CZ: {
+    countryName: 'Czechia',
+    countryNameZh: '捷克',
+    defaultTimezone: 'Europe/Prague',
+    locale: 'cs-CZ'
+  },
+  IE: {
+    countryName: 'Ireland',
+    countryNameZh: '爱尔兰',
+    defaultTimezone: 'Europe/Dublin',
+    locale: 'en-IE'
+  },
+  NZ: {
+    countryName: 'New Zealand',
+    countryNameZh: '新西兰',
+    defaultTimezone: 'Pacific/Auckland',
+    locale: 'en-NZ'
+  },
+  MX: {
+    countryName: 'Mexico',
+    countryNameZh: '墨西哥',
+    defaultTimezone: 'America/Mexico_City',
+    locale: 'es-MX'
+  },
+  AR: {
+    countryName: 'Argentina',
+    countryNameZh: '阿根廷',
+    defaultTimezone: 'America/Argentina/Buenos_Aires',
+    locale: 'es-AR'
+  },
+  CL: {
+    countryName: 'Chile',
+    countryNameZh: '智利',
+    defaultTimezone: 'America/Santiago',
+    locale: 'es-CL'
+  },
+  CO: {
+    countryName: 'Colombia',
+    countryNameZh: '哥伦比亚',
+    defaultTimezone: 'America/Bogota',
+    locale: 'es-CO'
+  },
+  AE: {
+    countryName: 'United Arab Emirates',
+    countryNameZh: '阿联酋',
+    defaultTimezone: 'Asia/Dubai',
+    locale: 'en-AE'
+  },
+  SA: {
+    countryName: 'Saudi Arabia',
+    countryNameZh: '沙特阿拉伯',
+    defaultTimezone: 'Asia/Riyadh',
+    locale: 'ar-SA'
+  },
+  IL: {
+    countryName: 'Israel',
+    countryNameZh: '以色列',
+    defaultTimezone: 'Asia/Jerusalem',
+    locale: 'en-IL'
+  },
+  ZA: {
+    countryName: 'South Africa',
+    countryNameZh: '南非',
+    defaultTimezone: 'Africa/Johannesburg',
+    locale: 'en-ZA'
+  },
+  NG: {
+    countryName: 'Nigeria',
+    countryNameZh: '尼日利亚',
+    defaultTimezone: 'Africa/Lagos',
+    locale: 'en-NG'
+  },
+  EG: {
+    countryName: 'Egypt',
+    countryNameZh: '埃及',
+    defaultTimezone: 'Africa/Cairo',
+    locale: 'ar-EG'
+  },
+  PK: {
+    countryName: 'Pakistan',
+    countryNameZh: '巴基斯坦',
+    defaultTimezone: 'Asia/Karachi',
+    locale: 'en-PK'
+  },
+  BD: {
+    countryName: 'Bangladesh',
+    countryNameZh: '孟加拉国',
+    defaultTimezone: 'Asia/Dhaka',
+    locale: 'en-BD'
+  },
+  RU: {
+    countryName: 'Russia',
+    countryNameZh: '俄罗斯',
+    defaultTimezone: 'Europe/Moscow',
+    locale: 'ru-RU'
+  },
+  UA: {
+    countryName: 'Ukraine',
+    countryNameZh: '乌克兰',
+    defaultTimezone: 'Europe/Kyiv',
+    locale: 'uk-UA'
+  }
+};
+
+function lookupIntlRegionName(countryCode: string, lang: 'en' | 'zh-CN'): string | null {
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+      const dn = new Intl.DisplayNames([lang], { type: 'region' });
+      const resolved = dn.of(countryCode);
+      if (resolved && resolved.trim() && resolved.toUpperCase() !== countryCode) {
+        return resolved.trim();
+      }
+    }
+  } catch {
+    // Ignore Intl.DisplayNames fallback errors
+  }
+  return null;
+}
+
+/**
+ * Infers region-locking defaults (flag, English & Chinese names, exact IANA timezone,
+ * BCP-47 locale, CDP locale, and Accept-Language) from any ISO-2 country code, prioritizing
+ * the GeoIP-detected city IANA `detectedTimezone` whenever valid.
+ */
+export function inferRegionDefaultsFromCountry(
+  countryCode: string,
+  detectedTimezone?: string | null
+): InferredRegionDefaults {
+  const clean = (countryCode ?? '').trim().toUpperCase();
+  const validDetectedTz =
+    detectedTimezone && isValidIanaTimezone(detectedTimezone)
+      ? detectedTimezone.trim()
+      : null;
+
+  const preset = PRESET_MAP.get(clean);
+  if (preset) {
+    const timezone = validDetectedTz ?? preset.defaultTimezone;
+    const timezoneOptions = preset.timezoneOptions.includes(timezone)
+      ? [...preset.timezoneOptions]
+      : [timezone, ...preset.timezoneOptions];
+    return {
+      countryCode: preset.countryCode,
+      countryName: preset.countryName,
+      countryNameZh: preset.countryNameZh,
+      flag: preset.flag,
+      timezone,
+      timezoneOptions,
+      locale: preset.locale,
+      cdpLocale: preset.cdpLocale,
+      acceptLanguage: preset.acceptLanguage,
+      isBuiltinPreset: true
+    };
+  }
+
+  const validIso2 = /^[A-Z]{2}$/.test(clean);
+  const normalizedCode = validIso2 ? clean : 'US';
+  const common = COMMON_COUNTRY_DEFAULTS[normalizedCode];
+  const flag = countryCodeToFlag(normalizedCode);
+
+  const countryName =
+    common?.countryName ?? lookupIntlRegionName(normalizedCode, 'en') ?? normalizedCode;
+  const countryNameZh =
+    common?.countryNameZh ?? lookupIntlRegionName(normalizedCode, 'zh-CN') ?? countryName;
+
+  const fallbackTz =
+    common?.defaultTimezone && isValidIanaTimezone(common.defaultTimezone)
+      ? common.defaultTimezone
+      : 'UTC';
+  const timezone = validDetectedTz ?? fallbackTz;
+  const baseOptions = common?.timezoneOptions ?? [fallbackTz];
+  const timezoneOptions = baseOptions.includes(timezone)
+    ? [...baseOptions]
+    : [timezone, ...baseOptions];
+
+  const locale = common?.locale ?? `en-${normalizedCode}`;
+  const cdpLocale = toCdpLocale(locale);
+  const acceptLanguage = buildAcceptLanguage(locale);
+
+  return {
+    countryCode: normalizedCode,
+    countryName,
+    countryNameZh,
+    flag,
+    timezone,
+    timezoneOptions,
+    locale,
+    cdpLocale,
+    acceptLanguage,
+    isBuiltinPreset: false
+  };
+}

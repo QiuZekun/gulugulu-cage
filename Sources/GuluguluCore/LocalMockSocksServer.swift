@@ -9,6 +9,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
     public let dns_pop: String
     public let resolvedTargetIPv4: String
     public let city: String
+    public let timezone: String
     public let asn: String
     public let org: String
 
@@ -19,6 +20,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: String,
         resolvedTargetIPv4: String,
         city: String = "Unknown",
+        timezone: String = "Etc/UTC",
         asn: String = "AS64512",
         org: String = "AS64512 Mock ISP"
     ) {
@@ -28,6 +30,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         self.dns_pop = dnsPop
         self.resolvedTargetIPv4 = resolvedTargetIPv4
         self.city = city
+        self.timezone = timezone
         self.asn = asn
         self.org = org
     }
@@ -39,6 +42,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "BOM-India",
         resolvedTargetIPv4: "198.18.100.10",
         city: "Mumbai",
+        timezone: "Asia/Kolkata",
         asn: "AS45609",
         org: "AS45609 Bharti Airtel Ltd."
     )
@@ -50,6 +54,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "LAX-UnitedStates",
         resolvedTargetIPv4: "198.18.100.20",
         city: "Los Angeles",
+        timezone: "America/Los_Angeles",
         asn: "AS13335",
         org: "AS13335 Cloudflare, Inc."
     )
@@ -61,6 +66,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "TYO-Japan",
         resolvedTargetIPv4: "198.18.100.30",
         city: "Tokyo",
+        timezone: "Asia/Tokyo",
         asn: "AS9370",
         org: "AS9370 SAKURA Internet Inc."
     )
@@ -72,6 +78,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "SIN-Singapore",
         resolvedTargetIPv4: "198.18.100.40",
         city: "Singapore",
+        timezone: "Asia/Singapore",
         asn: "AS45090",
         org: "AS45090 Singtel Fibre"
     )
@@ -83,6 +90,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "IST-Turkey",
         resolvedTargetIPv4: "198.18.100.50",
         city: "Istanbul",
+        timezone: "Europe/Istanbul",
         asn: "AS9121",
         org: "AS9121 Turk Telekom"
     )
@@ -94,6 +102,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "TPE-Taiwan",
         resolvedTargetIPv4: "198.18.100.60",
         city: "Taipei",
+        timezone: "Asia/Taipei",
         asn: "AS3462",
         org: "AS3462 Chunghwa Telecom"
     )
@@ -105,6 +114,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "LON-UnitedKingdom",
         resolvedTargetIPv4: "198.18.100.70",
         city: "London",
+        timezone: "Europe/London",
         asn: "AS2856",
         org: "AS2856 British Telecommunications PLC"
     )
@@ -116,6 +126,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "ICN-SouthKorea",
         resolvedTargetIPv4: "198.18.100.80",
         city: "Seoul",
+        timezone: "Asia/Seoul",
         asn: "AS4766",
         org: "AS4766 Korea Telecom"
     )
@@ -127,6 +138,7 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         dnsPop: "FRA-Germany",
         resolvedTargetIPv4: "198.18.100.90",
         city: "Frankfurt",
+        timezone: "Europe/Berlin",
         asn: "AS3320",
         org: "AS3320 Deutsche Telekom AG"
     )
@@ -225,6 +237,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
         let ip: String
         let dns_pop: String
         let city: String
+        let timezone: String
         let asn: String
         let org: String
         let socks_atyp: String
@@ -802,6 +815,7 @@ public final class LocalMockSocksServer: @unchecked Sendable {
                 ip: identity.ip,
                 dns_pop: identity.dns_pop,
                 city: identity.city,
+                timezone: identity.timezone,
                 asn: identity.asn,
                 org: identity.org,
                 socks_atyp: atypLabel,
