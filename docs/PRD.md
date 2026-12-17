@@ -80,15 +80,15 @@
   - 面向零命令行/零虚拟机经验的新手：软件内嵌 Swift `gulugulu-engine-host` 并直接调用 macOS 14+ 原生 `Virtualization.framework`，**无需安装 Docker、Xcode 或任何外部运行环境**。
   - 首次打开检测到本地尚未部署底座时，弹出新手引导向导一键自动下载（支持断点续传、`SHA-256` 强校验与离线包导入）极简无头 `linux_arm64` 引擎镜像：底座彻底剥离 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 以及预装开箱即用的官方 `agy` CLI、Node.js LTS、Python 3、Git（完整预装工具链 `zstd` 压缩包仅 **~230MB**，比传统多 GB VM 镜像小 90%+）；就绪后衔接创建首个笼子并展示「Google 账号防改区三原则」提示卡。
   - 由常驻守护进程 **`gulugulu-engine-host`**（基于 Swift `GuluguluCore` + `Virtualization.framework`）静默拉起唯一的共享无头微内核底座（冷启动 **< 1 秒**，空载物理内存稳定压在 **~200MB**，配合 Virtio Memory Balloon 实时动态伸缩），通过本地 Unix Domain Socket（JSON-RPC + PTY 流）向 Electron 主进程提供服务。
-- **国家/地区养号模板与秒级新建笼子**：
-  - 新建 Cage 时选择**目标锁区国家**（内置 🇮🇳 印度、🇺🇸 美国、🇯🇵 日本、🇸🇬 新加坡、🇹🇷 土耳其、🇹🇼 台湾等模板，自动匹配标准 IANA 时区如 `Asia/Kolkata` 与语言 `en-IN`）。
-  - 毫秒级初始化宿主机侧独立持久化浏览器分区 `session.fromPartition('persist:cage-<id>')` 与底座内专属隔离数据卷（独立 `/home/cage`、独立 `~/.gemini/antigravity-cli`、独立随机持久化 `/etc/machine-id` 与主机名），**0.1 秒瞬时拉起**。
+- **节点优先自动识区、任意自定义地区与秒级新建笼子**：
+  - 新建/编辑笼子采用「先填名称与节点 → 一键检测自动匹配出口国、精确城市 IANA 时区与语言 Locale」流程：除内置 🇮🇳 印度、🇺🇸 美国、🇯🇵 日本、🇸🇬 新加坡、🇹🇷 土耳其、🇹🇼 台湾、🇬🇧 英国、🇰🇷 韩国、🇩🇪 德国 9 国模板外，支持任意 ISO-2 国家自动生成国旗/时区/Locale 与 `+ 自定义地区`。
+  - 毫秒级初始化宿主机侧独立持久化浏览器分区 `session.fromPartition('persist:cage-<id>')`、独立持久化浏览器指纹种子（`fingerprintSeed`）与底座内专属隔离数据卷（独立 `/home/cage`、独立 `~/.gemini/antigravity-cli`、独立随机持久化 `/etc/machine-id` 与主机名），**0.1 秒瞬时拉起**。
 - **多开并发与后台冷冻休眠**：
   - 支持多个不同国家的 Google 账号笼子同时在线运行、左侧边栏毫秒级无感切换；
   - 支持对暂不活跃的后台笼子一键 **「冷冻休眠（Freeze）」**（宿主机休眠/回收该笼后台 `WebContentsView` 渲染视图 + 底座内执行 `cgroup.freeze` 冻结容器进程），将闲置内存与 CPU 压至近乎为零。
 
 #### 模块 2：宿主机统一代理网关（`CageProxyMultiplexer`）与「锁区熔断器」
-- **单 Cage 独立代理绑定**：每个笼子独立配置 `SOCKS5` 或 `HTTP/HTTPS` 上游代理（代理密码加密存入 macOS Keychain，支持保存代理库与一键延迟测速）。
+- **单 Cage 独立代理绑定（支持单节点与 2 跳链式代理）**：每个笼子支持独立配置 **单节点**（`SOCKS5` / `HTTP`）或 **2 跳链式代理（中转代理 → 最终住宅/ISP 出口）**，双跳密码均独立加密托管于 macOS Keychain（磁盘 0 明文），支持一键测速、自动识区与精确城市时区匹配。
 - **Web + CLI 同源的架构级物理 Kill Switch**：
   - 宿主机 `CageProxyMultiplexer` 为每个激活笼子同时提供两条同源入口：**宿主机回环专属本地代理网关端口**（供该笼 Electron `WebContentsView` 通过 `session.setProxy()` 强制绑定）与 **专属 `vsock` 代理通道**（供无头底座内该笼 `netns-<cage_id>` 的唯一虚拟网卡 `tun0` + `hev-socks5-tunnel` 接入），二者 100% 汇聚至同一上游代理隧道。
   - **零直连回退保障**：`CageProxyMultiplexer` 内部无任何直连回退分支，`session.setProxy()` 不配置 `DIRECT` 兜底，无头底座 Root 环境**不挂载任何默认 NAT 网卡**并锁定 `net.vsock.ns_mode=local`。一旦上游代理断连或主动触发 Kill Switch，该笼网页端与 CLI 端瞬间 100% 物理断网，绝不回退宿主机真实宽带 IP。
@@ -103,8 +103,8 @@
   - **防 Google 归属地漂移全套会话锁**：
     - 独立持久化 `session.fromPartition('persist:cage-<id>')`（Cookie、LocalStorage、IndexedDB、Cache、HSTS 与登录态跨笼 100% 物理隔离）；
     - 会话级 `session.setProxy()` 强绑本笼本地网关端口 + 禁用 QUIC 与内置 DoH + 锁定 WebRTC `disable_non_proxied_udp`；
-    - **无常驻 CDP 全帧主世界 Preload 时区/语言锁**：通过 `ses.registerPreloadScript({ type: 'frame' })` 在主帧与子帧脚本执行前锁死目标国 IANA 时区（`Intl.DateTimeFormat` + DST 精确 `Date.prototype.*`）与 `navigator.language(s)` + 请求头 `Accept-Language`，彻底避免常驻 `wc.debugger.attach()` 触发 Google BotGuard `/v3/signin/rejected`；结合 `accounts.google.com` 路径级 UA 精准分流确保登录与 OAuth v3 / `myaccount` / `Gemini` 全链路零拦截；`setPermissionRequestHandler` 全局永久拒绝 `geolocation`；
-    - 开箱预置 4 个养号核心书签：`Gemini`、`Google AI Studio`、`账号归属地核查 (policies.google.com/terms)`、`IP/DNS 泄漏自检`。
+    - **无常驻 CDP 全帧主世界 Preload 时区/全量 Locale 与按笼独立硬件指纹锁**：通过 `ses.registerPreloadScript({ type: 'frame' })` 在主帧、子帧与 Web Worker 中锁死目标国 IANA 时区（`Intl.DateTimeFormat` + DST 精确 `Date.prototype.*`）、全部 8+ 个 `Intl.*` / `toLocale*` 语言 API（含空数组 `[]` 绕过封堵）与 `Accept-Language`，彻底避免常驻 `wc.debugger.attach()` 触发 Google BotGuard `/v3/signin/rejected`；结合 `accounts.google.com` 路径级 UA 精准分流确保登录与 OAuth v3 / `myaccount` / `Gemini` 全链路零拦截；基于每笼持久化 `fingerprintSeed` 对 **Canvas 2D、WebGL 与 AudioContext** 施加肉眼/人耳不可感知的确定性微扰（同笼跨重启 100% 恒定、多笼 100% 互异防关联）；`setPermissionRequestHandler` 全局永久拒绝 `geolocation`；
+    - 开箱预置 3 个高频养号书签（`Gemini`、`查账号归属地 policies.google.com/terms`、`IP 纯净度检测 ip.net.coffee/claude`）且支持在全局设置中自由增删改与恢复默认；首个标签页默认进 Gemini，`+` 新建标签页默认进干净 Google 主页。
 - **一等公民 B：终端（`xterm.js`）+ 代码编辑器（`Monaco Editor`）+ 项目文件树（面向 Antigravity CLI `agy`）**
   - **内置多标签高性能终端（`xterm.js`）**：经本地 Unix Domain Socket + `vsock` 直连无头底座内对应账号五重 Namespace 笼子的 PTY（支持 WebGL 渲染、`SIGWINCH` 尺寸同步与 `[✦ 启动 agy]` 快捷入口；终端内所见时区、网络、`127.0.0.1`、`HOME` 均严格隔离）。
   - **同笼 OAuth 自动回跳闭环**：笼内 `agy` CLI 发起 Google OAuth 登录 URL 时，由笼内 `$BROWSER` / `xdg-open` 钩子经 `vsock` + Unix Socket 通知 Electron 在**同一个笼子的 `WebContentsView` 中自动弹出新标签页**，直接复用已登录的该国 Google 账号一键确认授权，并将 OAuth 回调安全转发回该笼 `netns` 的 `127.0.0.1` 监听端口。

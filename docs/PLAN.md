@@ -133,13 +133,16 @@
   - 监听 macOS 系统休眠与唤醒事件（Electron `powerMonitor` + `gulugulu-engine-host` `NSWorkspace` 通知）：确保 MacBook 合盖休眠再异地开盖唤醒时，先挂起笼子网络请求、同步校准无头 VM 时钟并重新通过 Pre-flight 出口国家校验后，再放行 `WebContentsView` 与笼内 `netns` 流量。
   - **验收标准**：模拟运行中途掐断代理、Mac 休眠唤醒与网络切换，全过程抓包验证 `WebContentsView` 与 `agy` CLI 均 **0 宿主机真实 IP 数据包泄漏**。
 
-- [x] **Step 4.3：全应用前端 UI / UX 统一视觉精修与交互打磨**
-  - 在 Onboarding、三态工作台、实时文件树、内置可开关 `Monaco Editor`、`xterm.js` 与断网/唤醒告警态全部就位后，集中进行一轮全量 Apple 原生极简视觉精修：
-    - 收敛精简顶部导航栏与状态栏：消除双层顶栏按钮重复与拥挤，合并为 `45px` 单行可拖拽一体化顶栏，配备一体化锁区安全盾牌（展开实时六维锁区态势面板）、居中连体三态分段控制器，并将「纯代码省内存挂起 ON/OFF」、外观主题切换、引擎底座 SHA-256 校验与防改区三原则全部收纳进右上角设置 Popover；
-    - 新增可视化「🛡️ 六维锁区启动自检动画（Pre-flight Security Visualizer）」：在冷激活、唤醒复检与手动重检时于未挂载 `WebContentsView` 安全态逐项点亮六维防泄漏护盾（异常即红灯定格熔断），已在线笼子间切换保持 `< 50ms` 瞬切零打断；
-    - 优化左侧文件树头部排版：移除多余嵌套边框与常驻 `RW` 徽章，修复项目根目录名（如 `Test`）被行内操作图标挤压截断（`T...`）的问题，采用悬停渐显操作层与精致缩进参考线；
-    - 统一暗色（Obsidian）与亮色（Daylight）双主题的圆角、间距、字体层级、`tabular-nums`、Monaco/`xterm.js` 无缝底色与 `prefers-reduced-motion` 无障碍支持，确保小屏（13" MacBook `1280×800`）与大屏（`1440×900`）下均无截断、无重叠、无闪烁。
-  - **验收标准**：全页面暗/亮双主题实机截图自审与交互顺滑，`verify-4.3` / `verify-4.2` / `verify-4.1` / `verify-3.3` / `verify-3.2` / `verify-3.1` 全量自动化验收 100% 回归通过。
+- [x] **Step 4.3：全应用前端 UI / UX 统一视觉精修、链式代理与交互打磨**
+  - 在 Onboarding、三态工作台、实时文件树、内置可开关 `Monaco Editor`、`xterm.js` 与断网/唤醒告警态全部就位后，集中完成全量 Apple 原生极简视觉精修与核心交互升级：
+    - 收敛精简顶部导航栏与底部通栏：合并为 `45px` 单行可拖拽一体化顶栏（去冗余 IP、支持 `1080×680` 窄窗 0 重叠）与 `100%` 贯穿全宽一体化底栏（左侧只读引擎状态 + 隧道/IP/延迟 + 右侧永不截断时钟与总内存），全局设置纯净化（3 态跟随系统主题、按模式上下文切换分屏/纯代码上下或左右布局偏好、自定义书签管理、引擎详情与三原则）；
+    - 新增可视化「🛡️ 六维锁区启动自检动画（Pre-flight Security Visualizer）」：冷激活、唤醒复检与手动重检时 0 闪绿逐项点亮六维护盾、全绿后带 2 秒倒计时停留（可点击立即进入），已在线笼子瞬切 `< 50ms` 零打断；
+    - 重构新建/编辑笼子为「节点优先 → 一键检测自动匹配国家、精确城市 IANA 时区与 Locale + 自定义任意地区」，并在 Swift `CageProxyMultiplexer` / `PreflightRegionGuard` 与 Keychain 完整打通 Web + CLI + TCP-DNS 非阻塞 **2 跳链式代理（中转 → 住宅出口）**。
+  - **验收标准**：深/浅双主题多分辨率实机审图零瑕疵，`verify-4.3`、`verify-4.3-chain` 及全量历史回归 100% PASS。
+
+- [ ] **Step 4.3b：按笼持久化确定性浏览器硬件指纹隔离（Canvas 2D / WebGL / AudioContext）**
+  - 为每个 `CageProfile` 生成并持久化唯一 `fingerprintSeed`（支持开关与手动重置），在主世界 Preload（覆盖主帧与 `iframe` 子帧）中对 **Canvas 2D（`toDataURL` / `toBlob` / `getImageData`）**、**WebGL / WebGL2（`readPixels`）** 与 **AudioContext（`AudioBuffer.getChannelData` / `OfflineAudioContext`）** 施加肉眼/人耳不可感知的确定性微扰（不伪造假显卡名、不碰 `Function.prototype.toString`、零常驻 CDP），确保同一笼子跨刷新跨重启指纹 100% 恒定、不同笼子之间 100% 互异。
+  - **验收标准**：同时开启 3 个不同国家笼子在同类指纹检测脚本与 `ip.net.coffee/claude/` 中验证 Canvas / WebGL / Audio 哈希两两互异、同笼跨重启恒定，且 `verify-1.3` / `verify-2.5`（Google 登录与 OAuth v3）/ `verify-4.3` 全部零回归通过。
 
 - [ ] **Step 4.4：全链路红蓝对抗验收、高颜值开源文档与 `.dmg` 签名公证打包**
   - 在非目标国真实宿主机环境（如 `Europe/London` + `en-GB`）下对 4 国并发笼子进行完整防泄漏、跨笼隔离与内存压测（确认 4 笼全功能并发总内存 **≤ 2.8GB**）。
