@@ -31,7 +31,9 @@ playground.xcworkspace
 
 .build/
 
-# Guest image & local app bundle artifacts
+# Guest image & local app/DMG release artifacts
+dist/
+*.dmg
 *.ext4
 *.tar.zst
 vmlinuz*

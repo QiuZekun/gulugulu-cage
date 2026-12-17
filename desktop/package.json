@@ -1,6 +1,7 @@
 {
   "name": "@gulugulu-cage/desktop",
-  "version": "0.1.0",
+  "productName": "Gulugulu Cage",
+  "version": "1.0.0",
   "private": true,
   "description": "Gulugulu Cage macOS arm64 Electron + WebContentsView 120fps Region-Locked Browser Workbench",
   "main": "dist/main/index.cjs",
@@ -20,7 +21,8 @@
     "verify:3.3": "electron . --verify-step-3.3",
     "verify:4.1": "electron . --verify-step-4.1",
     "verify:4.2": "electron . --verify-step-4.2",
-    "verify:4.3": "electron . --verify-step-4.3"
+    "verify:4.3": "electron . --verify-step-4.3",
+    "verify:4.4": "electron . --verify-step-4.4"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",

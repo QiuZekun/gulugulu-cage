@@ -77,6 +77,7 @@ import { runStep42Verification } from './verifyStep42';
 import { runStep43Verification } from './verifyStep43';
 import { runStep43ChainVerification } from './verifyStep43Chain';
 import { runFingerprintIsolationVerification } from './verifyFingerprintIsolation';
+import { runStep44Verification, type Step44VerifyPhase } from './verifyStep44';
 
 interface CliOptions {
   liveMode: boolean;
@@ -95,12 +96,15 @@ interface CliOptions {
   verifyStep43: boolean;
   verifyStep43Chain: boolean;
   verifyFingerprint: boolean;
+  verifyStep44: boolean;
   screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
+  verifyStep44Phase: Step44VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
   repoRoot: string;
+  hasExplicitRepoRoot: boolean;
   explicitEngineDir?: string;
   explicitEngineHostBin?: string;
   simulateFreshInstall: boolean;
@@ -129,9 +133,11 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep43 = false;
   let verifyStep43Chain = false;
   let verifyFingerprint = false;
+  let verifyStep44 = false;
   let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
+  let verifyStep44Phase: Step44VerifyPhase = 'red-blue';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
   let explicitEngineDir: string | undefined;
@@ -141,6 +147,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let customUserDataDir: string | undefined;
   let explicitKeychainPath: string | undefined;
   let repoRoot = path.resolve(__dirname, '../../..');
+  let hasExplicitRepoRoot = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -176,6 +183,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep43Chain = true;
     } else if (arg === '--verify-fingerprint' || arg === '--verify-step-4.3b') {
       verifyFingerprint = true;
+    } else if (arg === '--verify-step-4.4' || arg === '--verify-step-4.4-electron') {
+      verifyStep44 = true;
     } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
       screenshotDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--screenshot-dir=')) {
@@ -207,10 +216,16 @@ function parseCliOptions(argv: string[]): CliOptions {
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
         verifyPhase = p;
       }
+      if (p === 'red-blue' || p === 'standalone-smoke') {
+        verifyStep44Phase = p;
+      }
     } else if (arg.startsWith('--verify-phase=')) {
       const p = arg.slice('--verify-phase='.length);
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
         verifyPhase = p;
+      }
+      if (p === 'red-blue' || p === 'standalone-smoke') {
+        verifyStep44Phase = p;
       }
     } else if (arg === '--verify-expected-layout' && i + 1 < argv.length) {
       verifyExpectedLayout = path.resolve(argv[++i]);
@@ -222,8 +237,10 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyOutput = arg.slice('--verify-output='.length);
     } else if (arg === '--repo-root' && i + 1 < argv.length) {
       repoRoot = path.resolve(argv[++i]);
+      hasExplicitRepoRoot = true;
     } else if (arg.startsWith('--repo-root=')) {
       repoRoot = path.resolve(arg.slice('--repo-root='.length));
+      hasExplicitRepoRoot = true;
     } else if (arg === '--user-data-dir' && i + 1 < argv.length) {
       customUserDataDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--user-data-dir=')) {
@@ -261,7 +278,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep42 ||
     verifyStep43 ||
     verifyStep43Chain ||
-    verifyFingerprint;
+    verifyFingerprint ||
+    verifyStep44;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -309,12 +327,15 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep43,
     verifyStep43Chain,
     verifyFingerprint,
+    verifyStep44,
     screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
+    verifyStep44Phase,
     verifyExpectedLayout,
     verifyOutput,
     repoRoot,
+    hasExplicitRepoRoot,
     explicitEngineDir,
     explicitEngineHostBin,
     simulateFreshInstall,
@@ -344,7 +365,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep42 ||
   cliOptions.verifyStep43 ||
   cliOptions.verifyStep43Chain ||
-  cliOptions.verifyFingerprint;
+  cliOptions.verifyFingerprint ||
+  cliOptions.verifyStep44;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -458,7 +480,7 @@ function writeFallbackBookmarksToUserData(list: BookmarkPreset[]): BookmarkPrese
   return cleaned;
 }
 
-function resolveEngineHostBinaryPath(repoRoot: string): string {
+function resolveEngineHostBinaryPath(repoRoot: string, hasExplicitRepoRoot: boolean): string {
   if (cliOptions.explicitEngineHostBin && fs.existsSync(cliOptions.explicitEngineHostBin)) {
     return cliOptions.explicitEngineHostBin;
   }
@@ -466,15 +488,21 @@ function resolveEngineHostBinaryPath(repoRoot: string): string {
   if (envBin && fs.existsSync(envBin)) {
     return path.resolve(envBin);
   }
-  if (app.isPackaged && process.resourcesPath) {
-    const packagedCandidates = [
-      path.join(process.resourcesPath, 'bin', 'gulugulu-engine-host'),
-      path.join(process.resourcesPath, 'gulugulu-engine-host'),
-      path.join(path.dirname(process.execPath), 'gulugulu-engine-host')
-    ];
-    for (const candidate of packagedCandidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
+  if (process.resourcesPath) {
+    const primaryBundled = path.join(process.resourcesPath, 'bin', 'gulugulu-engine-host');
+    if (app.isPackaged || fs.existsSync(primaryBundled)) {
+      const packagedCandidates = [
+        primaryBundled,
+        path.join(process.resourcesPath, 'gulugulu-engine-host'),
+        path.join(path.dirname(process.execPath), 'gulugulu-engine-host')
+      ];
+      for (const candidate of packagedCandidates) {
+        if (fs.existsSync(candidate)) {
+          return candidate;
+        }
+      }
+      if (app.isPackaged && !hasExplicitRepoRoot) {
+        return primaryBundled;
       }
     }
   }
@@ -945,7 +973,10 @@ async function ensureEngineRuntimeStarted(
       throw new Error('CageProfileStore 尚未初始化');
     }
 
-    const engineHostBinary = resolveEngineHostBinaryPath(cliOptions.repoRoot);
+    const engineHostBinary = resolveEngineHostBinaryPath(
+      cliOptions.repoRoot,
+      cliOptions.hasExplicitRepoRoot
+    );
     const client = new EngineHostClient({
       binaryPath: engineHostBinary,
       engineDir,
@@ -1016,7 +1047,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep33 ||
             cliOptions.verifyStep41 ||
             cliOptions.verifyStep42 ||
-            cliOptions.verifyStep43
+            cliOptions.verifyStep43 ||
+            cliOptions.verifyStep44
           ) {
             throw err;
           }
@@ -2002,12 +2034,30 @@ async function bootstrap(): Promise<void> {
   }
 
   const resolvedUserDataDir = app.getPath('userData');
-  const engineHostBinary = resolveEngineHostBinaryPath(cliOptions.repoRoot);
+  const engineHostBinary = resolveEngineHostBinaryPath(
+    cliOptions.repoRoot,
+    cliOptions.hasExplicitRepoRoot
+  );
+
+  // Set custom Dock icon in local unpacked developer runs (`make run-desktop`);
+  // packaged `Gulugulu Cage.app` natively uses `Contents/Resources/GuluguluCage.icns` via `Info.plist`.
+  if (!app.isPackaged && !isAnyVerifyCliMode && process.platform === 'darwin') {
+    const devIcnsPath = path.join(cliOptions.repoRoot, 'Resources', 'GuluguluCage.icns');
+    if (fs.existsSync(devIcnsPath)) {
+      try {
+        app.dock?.setIcon(devIcnsPath);
+      } catch {
+        // Ignore non-GUI / icns dock icon fallback
+      }
+    }
+  }
 
   onboardingService = new EngineOnboardingService({
     userDataDir: resolvedUserDataDir,
     repoRoot: cliOptions.repoRoot,
     engineHostBinaryPath: engineHostBinary,
+    isPackaged: app.isPackaged,
+    hasExplicitRepoRoot: cliOptions.hasExplicitRepoRoot,
     explicitEngineDir: cliOptions.explicitEngineDir,
     simulateFreshInstall: cliOptions.simulateFreshInstall,
     forceOnboarding: cliOptions.forceOnboarding,
@@ -2113,23 +2163,25 @@ async function bootstrap(): Promise<void> {
 
   const step33ExternalRequests: string[] = [];
   const step33ConsoleErrors: string[] = [];
-  if (cliOptions.verifyStep33) {
+  if (cliOptions.verifyStep33 || cliOptions.verifyStep44) {
     const mainWcId = mainWindow.webContents.id;
-    mainWindow.webContents.session.webRequest.onBeforeRequest((details, callback) => {
-      if (details.webContentsId === mainWcId) {
-        const u = details.url;
-        if (
-          !u.startsWith('file://') &&
-          !u.startsWith('blob:') &&
-          !u.startsWith('data:') &&
-          !u.startsWith('devtools://') &&
-          !u.startsWith('chrome-extension://')
-        ) {
-          step33ExternalRequests.push(u);
+    if (cliOptions.verifyStep33) {
+      mainWindow.webContents.session.webRequest.onBeforeRequest((details, callback) => {
+        if (details.webContentsId === mainWcId) {
+          const u = details.url;
+          if (
+            !u.startsWith('file://') &&
+            !u.startsWith('blob:') &&
+            !u.startsWith('data:') &&
+            !u.startsWith('devtools://') &&
+            !u.startsWith('chrome-extension://')
+          ) {
+            step33ExternalRequests.push(u);
+          }
         }
-      }
-      callback({});
-    });
+        callback({});
+      });
+    }
     mainWindow.webContents.on('console-message', (details) => {
       if (details.level === 'error') {
         step33ConsoleErrors.push(
@@ -2397,77 +2449,7 @@ async function bootstrap(): Promise<void> {
   }
 
   if (cliOptions.verifyStep41) {
-    if (cliOptions.verifyStep43Chain) {
-    if (!engineResolution.onboardingRequired && browserManager && cliOptions.verifyPhase !== 'pass2') {
-      await browserManager.initializeAllCages();
-    }
-    await mainWindow.webContents.executeJavaScript(
-      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
-      true
-    );
-    const report = await runStep43ChainVerification({
-      phase: cliOptions.verifyPhase === 'pass2' ? 'pass2' : 'pass1',
-      mainWindow,
-      engineClient: requireEngineClient(),
-      manager: requireBrowserManager(),
-      profileStore,
-      keychainStore,
-      userDataDir: resolvedUserDataDir,
-      screenshotDir: cliOptions.screenshotDir,
-      stateFilePath: cliOptions.verifyExpectedLayout,
-      outputPath: cliOptions.verifyOutput
-    });
-
-    if (report.ok) {
-      console.log(
-        `[verify-step-4.3-chain] PASS (phase=${report.phase}, screenshots=${report.screenshots.length})`
-      );
-      await shutdownAllAndExit(0);
-    } else {
-      console.error(`[verify-step-4.3-chain] FAIL (phase=${report.phase}):`);
-      for (const err of report.errors) {
-        console.error(`  - ${err}`);
-      }
-      await shutdownAllAndExit(1);
-    }
-    return;
-  }
-
-  if (cliOptions.verifyStep43) {
     if (!engineResolution.onboardingRequired && browserManager) {
-      await browserManager.initializeAllCages();
-    }
-    await mainWindow.webContents.executeJavaScript(
-      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
-      true
-    );
-    const report = await runStep43Verification({
-      mainWindow,
-      engineClient: requireEngineClient(),
-      manager: requireBrowserManager(),
-      profileStore,
-      onboardingService,
-      repoRoot: cliOptions.repoRoot,
-      screenshotDir: cliOptions.screenshotDir,
-      outputPath: cliOptions.verifyOutput
-    });
-
-    if (report.ok) {
-      console.log(
-        `[verify-step-4.3] PASS (mode=${report.mode}, screenshots=${report.screenshots.length}, topbarMaxH=${Math.max(...report.topbarSamples.map((s) => s.topbarHeightPx))}px, fileTreeTest180Truncated=${report.fileTreeAudit.atMin180Px.isTruncated}, sixDimItems=${report.preflightVisualizerAudit.itemCount}, maxOnlineSwitch=${report.preflightVisualizerAudit.onlineSwitchMaxMs.toFixed(2)}ms, transitionAll=${report.cssHygiene.transitionAllCount})`
-      );
-      await shutdownAllAndExit(0);
-    } else {
-      console.error('[verify-step-4.3] FAIL:');
-      for (const err of report.errors) {
-        console.error(`  - ${err}`);
-      }
-      await shutdownAllAndExit(1);
-    }
-    return;
-  }
-
-  if (!engineResolution.onboardingRequired && browserManager) {
       await browserManager.initializeAllCages();
     }
     await mainWindow.webContents.executeJavaScript(
@@ -2492,6 +2474,37 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error(`[verify-step-4.1] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep44) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep44Verification({
+      phase: cliOptions.verifyStep44Phase,
+      mainWindow,
+      onboardingService,
+      getEngineClient: () => engineClient,
+      getBrowserManager: () => browserManager,
+      profileStore,
+      hasExplicitRepoRoot: cliOptions.hasExplicitRepoRoot,
+      userDataDir: resolvedUserDataDir,
+      preCapturedConsoleErrors: step33ConsoleErrors,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(`[verify-step-4.4] PASS (phase=${report.phase})`);
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-4.4] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

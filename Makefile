@@ -22,7 +22,7 @@ ENGINE_DIR := .build/engine
 DESKTOP_DIR := desktop
 ELECTRON_BIN := $(DESKTOP_DIR)/node_modules/.bin/electron
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop build-icon package-dmg sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint verify-4.4 clean clean-all
 
 all: ensure-engine build-engine-host build-desktop
 
@@ -77,6 +77,12 @@ build-desktop:
 		fi; \
 	fi
 	cd $(DESKTOP_DIR) && npm run build
+
+build-icon:
+	./scripts/generate-app-icon.sh Resources/GuluguluCage.icns
+
+package-dmg:
+	./scripts/package-dmg.sh
 
 run-desktop: ensure-engine build-engine-host build-desktop
 	$(ELECTRON_BIN) $(DESKTOP_DIR) --repo-root "$(CURDIR)" $(RUN_ARGS)
@@ -149,8 +155,11 @@ verify-4.3-chain: ensure-engine build-engine-host build-desktop
 verify-fingerprint: ensure-engine build-engine-host build-desktop
 	./scripts/verify-fingerprint.sh $(VERIFY_ARGS)
 
+verify-4.4: ensure-engine build-engine-host build-desktop
+	./scripts/verify-step-4.4.sh $(VERIFY_ARGS)
+
 clean:
-	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) $(DESKTOP_DIR)/dist
+	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) .build/package $(DESKTOP_DIR)/dist dist
 	swift package clean
 
 clean-all: clean
