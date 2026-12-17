@@ -98,6 +98,8 @@ const api: GuluguluWorkbenchAPI = {
     ipcRenderer.invoke('profiles:create', input),
   updateProfile: (input: UpdateCageProfileInput) =>
     ipcRenderer.invoke('profiles:update', input),
+  resetFingerprintSeed: (cageId: CageId) =>
+    ipcRenderer.invoke('profiles:reset-fingerprint-seed', { cageId }),
   deleteProfile: (cageId: CageId) => ipcRenderer.invoke('profiles:delete', cageId),
   testProxyPreflight: (input: DraftProxyProbeInput) =>
     ipcRenderer.invoke('profiles:test-proxy', input),

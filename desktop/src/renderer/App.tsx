@@ -21,6 +21,10 @@ import {
   MIN_FILE_TREE_WIDTH_PX,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
+  APPLE_SILICON_HARDWARE_PROFILES,
+  isValidFingerprintSeed,
+  resolveFingerprintHardwareProfile,
+  resolveFingerprintHardwareSlotIndex,
   sanitizeWorkbenchLayoutState,
   type BookmarkPreset,
   type CageContextAction,
@@ -129,6 +133,8 @@ interface ProfileFormState {
   locale: string;
   acceptLanguage: string;
   startUrl: string;
+  fingerprintSeed: string;
+  fingerprintIsolationEnabled: boolean;
   proxyMode: ProxyRoutingMode;
   relayProtocol: RelayProxyProtocol;
   relayHost: string;
@@ -345,7 +351,62 @@ function suggestCageNameForRegion(
   return `${baseRegion}主力号`;
 }
 
-function buildCreateFormState(_liveMode: boolean): ProfileFormState {
+function generateBrowserFingerprintSeedHex(excludeSeeds?: Iterable<string>): string {
+  const excluded = new Set<string>();
+  const usedSlots = new Set<number>();
+  if (excludeSeeds) {
+    for (const item of excludeSeeds) {
+      if (typeof item === 'string' && item.trim()) {
+        const clean = item.trim().toLowerCase();
+        excluded.add(clean);
+        if (isValidFingerprintSeed(clean)) {
+          usedSlots.add(resolveFingerprintHardwareSlotIndex(clean));
+        }
+      }
+    }
+  }
+  const canAvoidSlot = usedSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
+  for (let attempt = 0; attempt < 256; attempt++) {
+    const bytes = new Uint8Array(32);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 32; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    if (excluded.has(hex)) {
+      continue;
+    }
+    if (canAvoidSlot && usedSlots.has(resolveFingerprintHardwareSlotIndex(hex))) {
+      continue;
+    }
+    return hex;
+  }
+  return 'a'.repeat(64);
+}
+
+function formatFingerprintSummary(seed?: string): string {
+  const clean = (seed ?? '').trim().toLowerCase();
+  if (clean.length >= 12) {
+    const hw = isValidFingerprintSeed(clean)
+      ? resolveFingerprintHardwareProfile(clean)
+      : null;
+    return hw
+      ? `${clean.slice(0, 12)}… · ${hw.chip} (${hw.hardwareConcurrency}C)`
+      : `${clean.slice(0, 12)}…`;
+  }
+  return clean || 'auto';
+}
+
+function buildCreateFormState(
+  _liveMode: boolean,
+  existingSeeds?: Iterable<string>
+): ProfileFormState {
   const defaultPreset = getRegionPreset('US') ?? REGION_PRESETS[0];
   return {
     mode: 'create',
@@ -359,6 +420,8 @@ function buildCreateFormState(_liveMode: boolean): ProfileFormState {
     locale: defaultPreset.locale,
     acceptLanguage: defaultPreset.acceptLanguage,
     startUrl: DEFAULT_NURTURE_START_URL,
+    fingerprintSeed: generateBrowserFingerprintSeedHex(existingSeeds),
+    fingerprintIsolationEnabled: true,
     proxyMode: 'single',
     relayProtocol: 'socks5',
     relayHost: '127.0.0.1',
@@ -398,6 +461,11 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
     locale: profile.locale,
     acceptLanguage: profile.acceptLanguage,
     startUrl: profile.startUrl,
+    fingerprintSeed:
+      profile.fingerprintSeed && /^[0-9a-f]{64}$/i.test(profile.fingerprintSeed.trim())
+        ? profile.fingerprintSeed.trim().toLowerCase()
+        : generateBrowserFingerprintSeedHex(),
+    fingerprintIsolationEnabled: profile.fingerprintIsolationEnabled !== false,
     proxyMode: isChain ? 'chain' : 'single',
     relayProtocol: relay?.protocol ?? 'socks5',
     relayHost: relay?.host ?? '127.0.0.1',
@@ -2032,8 +2100,11 @@ export function App(): React.JSX.Element {
     setSettingsPopoverOpen(false);
     setModalError(null);
     setModalProbeResult(null);
-    setModalForm(buildCreateFormState(Boolean(state?.liveMode)));
-  }, [state?.liveMode]);
+    const existingSeeds = Object.values(state?.cages ?? {})
+      .map((c) => c.profile.fingerprintSeed)
+      .filter((s): s is string => Boolean(s));
+    setModalForm(buildCreateFormState(Boolean(state?.liveMode), existingSeeds));
+  }, [state?.liveMode, state?.cages]);
 
   const openEditModal = useCallback((profile: CageProfileDTO) => {
     setShieldPopoverOpen(false);
@@ -2322,6 +2393,8 @@ export function App(): React.JSX.Element {
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
           startUrl: modalForm.startUrl,
+          fingerprintSeed: modalForm.fingerprintSeed,
+          fingerprintIsolationEnabled: modalForm.fingerprintIsolationEnabled,
           proxy: proxyInput,
           workspaceMounts: workspaceMountsInput
         });
@@ -2369,6 +2442,8 @@ export function App(): React.JSX.Element {
           locale: modalForm.locale,
           acceptLanguage: modalForm.acceptLanguage,
           startUrl: modalForm.startUrl,
+          fingerprintSeed: modalForm.fingerprintSeed,
+          fingerprintIsolationEnabled: modalForm.fingerprintIsolationEnabled,
           ...(proxyUnchanged ? {} : { proxy: proxyInput }),
           workspaceMounts: workspaceMountsInput
         });
@@ -4610,6 +4685,80 @@ export function App(): React.JSX.Element {
                     </div>
                   </div>
                 </div>
+
+                <div
+                  className="fingerprint-tuning-bar"
+                  data-testid="modal-fingerprint-section"
+                >
+                  <div className="fingerprint-tuning-meta">
+                    <div className="fingerprint-tuning-title-row">
+                      <span className="form-sublabel">
+                        浏览器硬件指纹隔离（Canvas 2D · WebGL · AudioContext）
+                      </span>
+                      <span
+                        className={`fingerprint-seed-badge mono-text ${
+                          modalForm.fingerprintIsolationEnabled ? 'enabled' : 'disabled'
+                        }`}
+                        data-testid="modal-fingerprint-summary"
+                        title={
+                          modalForm.fingerprintIsolationEnabled
+                            ? `持久化确定性指纹种子: ${modalForm.fingerprintSeed}`
+                            : `指纹微扰已关闭（保留种子: ${modalForm.fingerprintSeed}）`
+                        }
+                      >
+                        FP: {formatFingerprintSummary(modalForm.fingerprintSeed)}
+                        {!modalForm.fingerprintIsolationEnabled ? ' (已关闭)' : ''}
+                      </span>
+                    </div>
+                    <span className="fingerprint-tuning-hint">
+                      主帧与 iframe 确定性微扰 · 同笼跨刷新跨重启永久恒定 · 保留真实 Apple Metal 显卡标识
+                    </span>
+                  </div>
+
+                  <div className="fingerprint-tuning-controls">
+                    <label className="fingerprint-enable-toggle">
+                      <input
+                        type="checkbox"
+                        data-testid="modal-fingerprint-toggle"
+                        checked={modalForm.fingerprintIsolationEnabled}
+                        onChange={(e) =>
+                          setModalForm({
+                            ...modalForm,
+                            fingerprintIsolationEnabled: e.target.checked
+                          })
+                        }
+                      />
+                      <span>启用独立指纹</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn-probe fingerprint-reset-btn"
+                      data-testid="modal-fingerprint-reset-btn"
+                      disabled={modalSaving}
+                      onClick={() =>
+                        setModalForm((prev) => {
+                          if (!prev) {
+                            return prev;
+                          }
+                          const otherCageSeeds = Object.values(state?.cages ?? {})
+                            .filter((c) => c.id !== prev.editId)
+                            .map((c) => c.profile.fingerprintSeed)
+                            .filter((s): s is string => Boolean(s));
+                          return {
+                            ...prev,
+                            fingerprintSeed: generateBrowserFingerprintSeedHex([
+                              ...otherCageSeeds,
+                              prev.fingerprintSeed
+                            ])
+                          };
+                        })
+                      }
+                      title="重新生成 64 位随机十六进制指纹种子（保存后立即对本笼生效）"
+                    >
+                      重置指纹种子
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Step 4: VirtioFS Authorized Workspace Mounts */}
@@ -4715,7 +4864,12 @@ export function App(): React.JSX.Element {
                   >
                     取消
                   </button>
-                  <button type="submit" className="btn-primary" disabled={modalSaving}>
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    data-testid="modal-save-btn"
+                    disabled={modalSaving}
+                  >
                     {modalSaving
                       ? '正在保存…'
                       : modalForm.mode === 'create'

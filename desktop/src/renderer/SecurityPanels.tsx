@@ -153,7 +153,11 @@ export function buildSixDimensionChecks(params: {
     {
       id: 'fingerprint-clock',
       title: '原生浏览器指纹与时钟同步',
-      detail: `Chrome/${chromeVersion.split('.')[0] || chromeVersion} 标准指纹 · 隐藏 Automation · 0 直连回退`,
+      detail: `Chrome/${chromeVersion.split('.')[0] || chromeVersion} 标准指纹${
+        cage.profile.fingerprintIsolationEnabled !== false && cage.profile.fingerprintSeed
+          ? ` · FP:${cage.profile.fingerprintSeed.slice(0, 6)}`
+          : ''
+      } · 隐藏 Automation · 0 直连回退`,
       status: resolveSequentialStatus(5)
     }
   ];

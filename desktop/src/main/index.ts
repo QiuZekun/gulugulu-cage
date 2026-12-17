@@ -76,6 +76,7 @@ import { runStep41Verification } from './verifyStep41';
 import { runStep42Verification } from './verifyStep42';
 import { runStep43Verification } from './verifyStep43';
 import { runStep43ChainVerification } from './verifyStep43Chain';
+import { runFingerprintIsolationVerification } from './verifyFingerprintIsolation';
 
 interface CliOptions {
   liveMode: boolean;
@@ -93,6 +94,7 @@ interface CliOptions {
   verifyStep42: boolean;
   verifyStep43: boolean;
   verifyStep43Chain: boolean;
+  verifyFingerprint: boolean;
   screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
@@ -126,6 +128,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep42 = false;
   let verifyStep43 = false;
   let verifyStep43Chain = false;
+  let verifyFingerprint = false;
   let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
@@ -171,6 +174,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep43 = true;
     } else if (arg === '--verify-step-4.3-chain') {
       verifyStep43Chain = true;
+    } else if (arg === '--verify-fingerprint' || arg === '--verify-step-4.3b') {
+      verifyFingerprint = true;
     } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
       screenshotDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--screenshot-dir=')) {
@@ -255,7 +260,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep41 ||
     verifyStep42 ||
     verifyStep43 ||
-    verifyStep43Chain;
+    verifyStep43Chain ||
+    verifyFingerprint;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -302,6 +308,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep42,
     verifyStep43,
     verifyStep43Chain,
+    verifyFingerprint,
     screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
@@ -336,7 +343,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep41 ||
   cliOptions.verifyStep42 ||
   cliOptions.verifyStep43 ||
-  cliOptions.verifyStep43Chain;
+  cliOptions.verifyStep43Chain ||
+  cliOptions.verifyFingerprint;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -1353,6 +1361,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle('profiles:update', async (_event, input: UpdateCageProfileInput) => {
     return requireBrowserManager().updateCageProfile(input, { reactivateIfActive: true });
   });
+
+  ipcMain.handle(
+    'profiles:reset-fingerprint-seed',
+    async (_event, payload: { cageId?: CageId } | CageId) => {
+      const cageId = typeof payload === 'string' ? payload : payload?.cageId ?? '';
+      return requireBrowserManager().resetCageFingerprintSeed(cageId);
+    }
+  );
 
   ipcMain.handle('profiles:delete', async (_event, cageId: CageId) => {
     const ok = await requireBrowserManager().deleteCageProfile(cageId);
@@ -2507,6 +2523,36 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-4.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyFingerprint) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runFingerprintIsolationVerification({
+      phase: cliOptions.verifyPhase === 'pass2' ? 'pass2' : 'pass1',
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore,
+      keychainStore,
+      userDataDir: resolvedUserDataDir,
+      stateFilePath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(`[verify-fingerprint] PASS (phase=${report.phase})`);
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-fingerprint] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

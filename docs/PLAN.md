@@ -140,7 +140,7 @@
     - 重构新建/编辑笼子为「节点优先 → 一键检测自动匹配国家、精确城市 IANA 时区与 Locale + 自定义任意地区」，并在 Swift `CageProxyMultiplexer` / `PreflightRegionGuard` 与 Keychain 完整打通 Web + CLI + TCP-DNS 非阻塞 **2 跳链式代理（中转 → 住宅出口）**。
   - **验收标准**：深/浅双主题多分辨率实机审图零瑕疵，`verify-4.3`、`verify-4.3-chain` 及全量历史回归 100% PASS。
 
-- [ ] **Step 4.3b：按笼持久化确定性浏览器硬件指纹隔离（Canvas 2D / WebGL / AudioContext）**
+- [x] **Step 4.3b：按笼持久化确定性浏览器硬件指纹隔离（Canvas 2D / WebGL / AudioContext）**
   - 为每个 `CageProfile` 生成并持久化唯一 `fingerprintSeed`（支持开关与手动重置），在主世界 Preload（覆盖主帧与 `iframe` 子帧）中对 **Canvas 2D（`toDataURL` / `toBlob` / `getImageData`）**、**WebGL / WebGL2（`readPixels`）** 与 **AudioContext（`AudioBuffer.getChannelData` / `OfflineAudioContext`）** 施加肉眼/人耳不可感知的确定性微扰（不伪造假显卡名、不碰 `Function.prototype.toString`、零常驻 CDP），确保同一笼子跨刷新跨重启指纹 100% 恒定、不同笼子之间 100% 互异。
   - **验收标准**：同时开启 3 个不同国家笼子在同类指纹检测脚本与 `ip.net.coffee/claude/` 中验证 Canvas / WebGL / Audio 哈希两两互异、同笼跨重启恒定，且 `verify-1.3` / `verify-2.5`（Google 登录与 OAuth v3）/ `verify-4.3` 全部零回归通过。
 
