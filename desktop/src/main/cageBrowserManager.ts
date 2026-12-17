@@ -1057,18 +1057,32 @@ export class CageBrowserManager {
 
     cage.geolocationDeniedHandlerAtMs = performance.now();
 
-    // Register per-cage Main-World IANA Timezone & Locale session preload (`0600`) across all frames
-    // WITHOUT attaching CDP `wc.debugger`, eliminating Google BotGuard `/v3/signin/rejected`.
+    // Register per-cage Main-World IANA Timezone, Locale & Hardware Fingerprint session preload (`0600`)
+    // across all frames WITHOUT attaching CDP `wc.debugger`, eliminating Google BotGuard `/v3/signin/rejected`.
+    this.syncCageSessionPreload(cage, ses);
+    cage.preloadLockedAtMs = performance.now();
+    cage.sessionLocked = true;
+  }
+
+  private syncCageSessionPreload(cage: ManagedCage, explicitSession?: Session): void {
+    const ses = explicitSession ?? cage.session;
+    if (!ses) {
+      return;
+    }
     const languages = buildLanguageListFromPreset(
       cage.preset.locale,
       cage.preset.acceptLanguage
     );
+    const fingerprintIsolationEnabled = cage.profile.fingerprintIsolationEnabled !== false;
+    const fingerprintSeed = cage.profile.fingerprintSeed ?? '';
     const preloadSig = JSON.stringify({
-      v: 3,
+      v: 4,
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
       languages,
-      signInUa: this.googleSignInUserAgent
+      signInUa: this.googleSignInUserAgent,
+      fpEnabled: fingerprintIsolationEnabled,
+      fpSeed: fingerprintSeed
     });
     if (
       !cage.registeredPreloadScriptId ||
@@ -1095,7 +1109,9 @@ export class CageBrowserManager {
         timezone: cage.preset.timezone,
         locale: cage.preset.locale,
         languages,
-        googleSignInUserAgent: this.googleSignInUserAgent
+        googleSignInUserAgent: this.googleSignInUserAgent,
+        fingerprintSeed,
+        fingerprintIsolationEnabled
       });
       cage.registeredPreloadScriptId = ses.registerPreloadScript({
         type: 'frame',
@@ -1111,8 +1127,54 @@ export class CageBrowserManager {
       }
       cage.registeredPreloadSignature = preloadSig;
     }
-    cage.preloadLockedAtMs = performance.now();
-    cage.sessionLocked = true;
+  }
+
+  private async reloadCageTabsForPreloadUpdate(
+    cage: ManagedCage,
+    timeoutMs = 5000
+  ): Promise<void> {
+    const liveTabs = cage.tabs.filter((t) => !t.view.webContents.isDestroyed());
+    if (liveTabs.length === 0) {
+      return;
+    }
+    await Promise.all(
+      liveTabs.map(
+        (tab) =>
+          new Promise<void>((resolve) => {
+            const wc = tab.view.webContents;
+            if (wc.isDestroyed()) {
+              resolve();
+              return;
+            }
+            const curUrl = wc.getURL();
+            if (!curUrl || curUrl === 'about:blank') {
+              resolve();
+              return;
+            }
+            let settled = false;
+            const finish = () => {
+              if (settled) {
+                return;
+              }
+              settled = true;
+              clearTimeout(timer);
+              if (!wc.isDestroyed()) {
+                wc.removeListener('did-stop-loading', finish);
+                wc.removeListener('did-fail-load', finish);
+              }
+              resolve();
+            };
+            const timer = setTimeout(finish, timeoutMs);
+            wc.once('did-stop-loading', finish);
+            wc.once('did-fail-load', finish);
+            try {
+              wc.reload();
+            } catch {
+              finish();
+            }
+          })
+      )
+    );
   }
 
   // ===========================================================================
@@ -1146,6 +1208,10 @@ export class CageBrowserManager {
       prev.timezone !== updated.timezone ||
       prev.locale !== updated.locale ||
       prev.acceptLanguage !== updated.acceptLanguage;
+    const fingerprintChanged =
+      prev.fingerprintSeed !== updated.fingerprintSeed ||
+      (prev.fingerprintIsolationEnabled !== false) !==
+        (updated.fingerprintIsolationEnabled !== false);
     const proxyChanged = input.proxy !== undefined;
     const securityCriticalChanged = regionIdentityChanged || proxyChanged;
 
@@ -1153,6 +1219,10 @@ export class CageBrowserManager {
     cage.preset = profileToRegionPreset(updated);
     if (regionIdentityChanged && cage.session) {
       this.applyCageSessionLocaleLock(cage.session, cage);
+    }
+    if ((fingerprintChanged || regionIdentityChanged) && cage.session) {
+      this.syncCageSessionPreload(cage, cage.session);
+      cage.preloadLockedAtMs = performance.now();
     }
 
     if (input.workspaceMounts !== undefined) {
@@ -1230,8 +1300,25 @@ export class CageBrowserManager {
       }
     }
 
+    if (
+      !securityCriticalChanged &&
+      fingerprintChanged &&
+      cage.sessionLocked &&
+      !cage.hibernated &&
+      cage.tabs.length > 0
+    ) {
+      await this.reloadCageTabsForPreloadUpdate(cage);
+    }
+
     this.emitState();
     return updated;
+  }
+
+  public async resetCageFingerprintSeed(cageId: CageId): Promise<CageProfileDTO> {
+    return this.updateCageProfile({
+      id: cageId,
+      regenerateFingerprintSeed: true
+    });
   }
 
   public async deleteCageProfile(

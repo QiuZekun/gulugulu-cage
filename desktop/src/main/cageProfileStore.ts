@@ -16,6 +16,7 @@ import {
   type RegionPreset
 } from '../shared/regionPresets';
 import {
+  isValidFingerprintSeed,
   MOCK_INSPECT_URL,
   type CageId,
   type CageProfileDTO,
@@ -61,6 +62,8 @@ interface StoredCageProfile {
   cdpLocale: string;
   acceptLanguage: string;
   startUrl: string;
+  fingerprintSeed: string;
+  fingerprintIsolationEnabled: boolean;
   proxy: StoredCageProfileProxy;
   workspaceMounts: WorkspaceMount[];
   createdAt: string;
@@ -101,6 +104,50 @@ export interface ResolvedCageProxyEndpoints {
 }
 
 const MOUNT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function generateRandomFingerprintSeed(excludeSeeds?: Iterable<string>): string {
+  const excluded = new Set<string>();
+  if (excludeSeeds) {
+    for (const item of excludeSeeds) {
+      if (typeof item === 'string' && item.trim()) {
+        excluded.add(item.trim().toLowerCase());
+      }
+    }
+  }
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const candidate = crypto.randomBytes(32).toString('hex').toLowerCase();
+    if (!excluded.has(candidate)) {
+      return candidate;
+    }
+  }
+  return crypto.randomBytes(32).toString('hex').toLowerCase();
+}
+
+export function deriveLegacyFingerprintSeed(
+  cageId: CageId,
+  excludeSeeds?: Iterable<string>
+): string {
+  const excluded = new Set<string>();
+  if (excludeSeeds) {
+    for (const item of excludeSeeds) {
+      if (typeof item === 'string' && item.trim()) {
+        excluded.add(item.trim().toLowerCase());
+      }
+    }
+  }
+  for (let salt = 0; salt < 16; salt++) {
+    const suffix = salt === 0 ? '' : `:${salt}`;
+    const candidate = crypto
+      .createHash('sha256')
+      .update(`gulugulu-cage-fp-seed-v1:${cageId}${suffix}`, 'utf8')
+      .digest('hex')
+      .toLowerCase();
+    if (!excluded.has(candidate)) {
+      return candidate;
+    }
+  }
+  return generateRandomFingerprintSeed(excluded);
+}
 
 export function sanitizeSuggestedMountName(rawBaseName: string): string {
   const cleaned = rawBaseName
@@ -635,6 +682,7 @@ export class CageProfileStore {
       const parsed = JSON.parse(rawText) as Partial<ProfilesDiskFile>;
       if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
         this.profiles = [];
+        const assignedSeeds = new Set<string>();
         for (const item of parsed.profiles) {
           const hasKeychainSecret = await this.keychainStore.hasProxyPassword(item.id);
           const rawProxy = item.proxy as Partial<StoredCageProfileProxy>;
@@ -661,8 +709,26 @@ export class CageProfileStore {
               hasPassword: hasRelaySecret
             };
           }
+          const rawItem = item as Partial<StoredCageProfile>;
+          let resolvedSeed: string;
+          if (
+            isValidFingerprintSeed(rawItem.fingerprintSeed) &&
+            !assignedSeeds.has(rawItem.fingerprintSeed.trim().toLowerCase())
+          ) {
+            resolvedSeed = rawItem.fingerprintSeed.trim().toLowerCase();
+          } else {
+            resolvedSeed = deriveLegacyFingerprintSeed(item.id, assignedSeeds);
+          }
+          assignedSeeds.add(resolvedSeed);
+          const resolvedFpEnabled =
+            typeof rawItem.fingerprintIsolationEnabled === 'boolean'
+              ? rawItem.fingerprintIsolationEnabled
+              : true;
+
           this.profiles.push({
             ...item,
+            fingerprintSeed: resolvedSeed,
+            fingerprintIsolationEnabled: resolvedFpEnabled,
             proxy: {
               mode: normalizedRelay ? 'chain' : 'single',
               protocol: item.proxy.protocol,
@@ -672,9 +738,7 @@ export class CageProfileStore {
               hasPassword: hasKeychainSecret,
               ...(normalizedRelay ? { relay: normalizedRelay } : {})
             },
-            workspaceMounts: sanitizeStoredWorkspaceMountsOnLoad(
-              (item as Partial<StoredCageProfile>).workspaceMounts
-            )
+            workspaceMounts: sanitizeStoredWorkspaceMountsOnLoad(rawItem.workspaceMounts)
           });
         }
         this.loaded = true;
@@ -822,6 +886,26 @@ export class CageProfileStore {
       await this.keychainStore.deleteRelayProxyPassword(id);
     }
 
+    const existingSeeds = this.profiles.map((p) => p.fingerprintSeed);
+    let fingerprintSeed: string;
+    if (input.fingerprintSeed !== undefined && input.fingerprintSeed.trim().length > 0) {
+      if (!isValidFingerprintSeed(input.fingerprintSeed)) {
+        throw new Error(
+          `Invalid fingerprintSeed '${input.fingerprintSeed}' (expected 64-character hex string)`
+        );
+      }
+      const candidate = input.fingerprintSeed.trim().toLowerCase();
+      fingerprintSeed = existingSeeds.includes(candidate)
+        ? generateRandomFingerprintSeed(existingSeeds)
+        : candidate;
+    } else {
+      fingerprintSeed = generateRandomFingerprintSeed(existingSeeds);
+    }
+    const fingerprintIsolationEnabled =
+      typeof input.fingerprintIsolationEnabled === 'boolean'
+        ? input.fingerprintIsolationEnabled
+        : true;
+
     const now = new Date().toISOString();
     const stored: StoredCageProfile = {
       id,
@@ -834,6 +918,8 @@ export class CageProfileStore {
       cdpLocale,
       acceptLanguage,
       startUrl,
+      fingerprintSeed,
+      fingerprintIsolationEnabled,
       proxy: {
         mode: storedRelay ? 'chain' : 'single',
         protocol: parsedProxy.protocol,
@@ -989,6 +1075,31 @@ export class CageProfileStore {
         ? normalizeWorkspaceMountsInput(input.workspaceMounts)
         : current.workspaceMounts;
 
+    const otherSeeds = this.profiles
+      .filter((p) => p.id !== current.id)
+      .map((p) => p.fingerprintSeed);
+    let nextFingerprintSeed = current.fingerprintSeed;
+    if (input.regenerateFingerprintSeed) {
+      nextFingerprintSeed = generateRandomFingerprintSeed([...otherSeeds, current.fingerprintSeed]);
+    } else if (input.fingerprintSeed !== undefined && input.fingerprintSeed.trim().length > 0) {
+      if (!isValidFingerprintSeed(input.fingerprintSeed)) {
+        throw new Error(
+          `Invalid fingerprintSeed '${input.fingerprintSeed}' (expected 64-character hex string)`
+        );
+      }
+      const candidate = input.fingerprintSeed.trim().toLowerCase();
+      if (otherSeeds.includes(candidate)) {
+        throw new Error(
+          `Fingerprint seed collides with another existing cage profile; choose a unique 64-hex seed`
+        );
+      }
+      nextFingerprintSeed = candidate;
+    }
+    const nextFingerprintIsolationEnabled =
+      typeof input.fingerprintIsolationEnabled === 'boolean'
+        ? input.fingerprintIsolationEnabled
+        : current.fingerprintIsolationEnabled !== false;
+
     const updated: StoredCageProfile = {
       ...current,
       name: nextName,
@@ -1000,6 +1111,8 @@ export class CageProfileStore {
       cdpLocale: nextCdpLocale,
       acceptLanguage: nextAcceptLanguage,
       startUrl: nextStartUrl,
+      fingerprintSeed: nextFingerprintSeed,
+      fingerprintIsolationEnabled: nextFingerprintIsolationEnabled,
       proxy: nextProxy,
       workspaceMounts: nextWorkspaceMounts,
       updatedAt: new Date().toISOString()
@@ -1008,6 +1121,13 @@ export class CageProfileStore {
     this.profiles[idx] = updated;
     this.persistToDisk();
     return this.toDTO(updated);
+  }
+
+  public async resetFingerprintSeed(cageId: CageId): Promise<CageProfileDTO> {
+    return this.updateProfile({
+      id: cageId,
+      regenerateFingerprintSeed: true
+    });
   }
 
   public async deleteProfile(cageId: CageId): Promise<boolean> {
@@ -1168,6 +1288,8 @@ export class CageProfileStore {
       cdpLocale: stored.cdpLocale,
       acceptLanguage: stored.acceptLanguage,
       startUrl: stored.startUrl,
+      fingerprintSeed: stored.fingerprintSeed,
+      fingerprintIsolationEnabled: stored.fingerprintIsolationEnabled !== false,
       proxy: {
         mode: isChain ? 'chain' : 'single',
         protocol: stored.proxy.protocol,
@@ -1230,6 +1352,8 @@ export class CageProfileStore {
         cdpLocale: p.cdpLocale,
         acceptLanguage: p.acceptLanguage,
         startUrl: p.startUrl,
+        fingerprintSeed: p.fingerprintSeed,
+        fingerprintIsolationEnabled: p.fingerprintIsolationEnabled !== false,
         proxy: {
           mode: isChain ? 'chain' : 'single',
           protocol: p.proxy.protocol,

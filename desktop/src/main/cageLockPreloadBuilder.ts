@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -7,6 +8,8 @@ export interface CageWebLockConfig {
   locale: string;
   languages: string[];
   googleSignInUserAgent?: string;
+  fingerprintSeed?: string;
+  fingerprintIsolationEnabled?: boolean;
 }
 
 export function buildLanguageListFromPreset(locale: string, acceptLanguage: string): string[] {
@@ -46,45 +49,98 @@ export function buildLanguageListFromPreset(locale: string, acceptLanguage: stri
 
 /**
  * Generates the pure Main-World JavaScript IIFE that locks IANA Timezone (`Intl.DateTimeFormat` +
- * `Date.prototype.*`) and Locale (`navigator.language` / `navigator.languages`) without attaching
- * CDP `wc.debugger` (preventing Google BotGuard `/v3/signin/rejected`), without touching native
- * `navigator.webdriver === false` or `Function.prototype.toString`, and leaving zero globals on `window`.
+ * `Date.prototype.*`), Locale (`navigator.language` / `navigator.languages`), and deterministic
+ * per-cage hardware fingerprint perturbations (Canvas 2D + WebGL/WebGL2 + AudioContext across main
+ * frames, `iframe` subframes, and Workers) without attaching CDP `wc.debugger` (preventing Google
+ * BotGuard `/v3/signin/rejected`), without touching native `navigator.webdriver === false` or
+ * `Function.prototype.toString`, and leaving zero globals on `window`.
  */
 export function buildMainWorldLockScript(config: CageWebLockConfig): string {
+  const cleanSeed =
+    typeof config.fingerprintSeed === 'string' ? config.fingerprintSeed.trim().toLowerCase() : '';
   const serializedConfig = JSON.stringify({
     timezone: config.timezone,
     locale: config.locale,
     languages: config.languages,
-    googleSignInUserAgent: config.googleSignInUserAgent || ''
+    googleSignInUserAgent: config.googleSignInUserAgent || '',
+    fingerprintSeed: /^[0-9a-f]{64}$/.test(cleanSeed) ? cleanSeed : '',
+    fingerprintIsolationEnabled: config.fingerprintIsolationEnabled !== false
   });
 
   return `(() => {
   'use strict';
-  const applyCageWebLock = (cfg) => {
+  const FunctionToString = Function.prototype.toString;
+  const ObjectProtoToString = Object.prototype.toString;
+  const JSONStringify = JSON.stringify;
+  const MathImul = Math.imul;
+  const MathFloor = Math.floor;
+  const MathMin = Math.min;
+  const MathMax = Math.max;
+  const NumberIsFinite = Number.isFinite;
+  const parseIntFn = parseInt;
+  const sharedPerturbedAudioBuffers = new WeakSet();
+
+  const isRealmAlreadyLocked = (targetWin) => {
+    try {
+      if (!targetWin) {
+        return true;
+      }
+      const navCtor =
+        typeof targetWin.Navigator === 'function'
+          ? targetWin.Navigator
+          : typeof targetWin.WorkerNavigator === 'function'
+            ? targetWin.WorkerNavigator
+            : null;
+      if (!navCtor || !navCtor.prototype) {
+        return false;
+      }
+      const desc = targetWin.Object.getOwnPropertyDescriptor(navCtor.prototype, 'language');
+      if (!desc || typeof desc.get !== 'function') {
+        return false;
+      }
+      return FunctionToString.call(desc.get).indexOf('[native code]') === -1;
+    } catch (_) {
+      return true;
+    }
+  };
+
+  const applyCageWebLock = (cfg, explicitGlobal) => {
+    const G =
+      explicitGlobal ||
+      (typeof globalThis !== 'undefined'
+        ? globalThis
+        : typeof self !== 'undefined'
+          ? self
+          : typeof window !== 'undefined'
+            ? window
+            : null);
+    if (!G || isRealmAlreadyLocked(G)) {
+      return;
+    }
+
     const lockedTZ = cfg.timezone;
     const primaryLocale = cfg.locale;
-    const frozenLanguages = Object.freeze(cfg.languages.slice());
-    const FunctionToString = Function.prototype.toString;
-    const JSONStringify = JSON.stringify;
+    const GObject = G.Object || Object;
+    const frozenLanguages = GObject.freeze(cfg.languages.slice());
 
     try {
       const navProtos = [];
-      if (typeof Navigator !== 'undefined' && Navigator.prototype) {
-        navProtos.push(Navigator.prototype);
+      if (typeof G.Navigator !== 'undefined' && G.Navigator.prototype) {
+        navProtos.push(G.Navigator.prototype);
       }
-      if (typeof WorkerNavigator !== 'undefined' && WorkerNavigator.prototype) {
-        navProtos.push(WorkerNavigator.prototype);
+      if (typeof G.WorkerNavigator !== 'undefined' && G.WorkerNavigator.prototype) {
+        navProtos.push(G.WorkerNavigator.prototype);
       }
       for (let i = 0; i < navProtos.length; i++) {
         const navProto = navProtos[i];
-        Object.defineProperty(navProto, 'language', {
+        GObject.defineProperty(navProto, 'language', {
           get: function language() {
             return primaryLocale;
           },
           enumerable: true,
           configurable: true
         });
-        Object.defineProperty(navProto, 'languages', {
+        GObject.defineProperty(navProto, 'languages', {
           get: function languages() {
             return frozenLanguages;
           },
@@ -93,18 +149,16 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         });
       }
 
-      if (cfg.googleSignInUserAgent && typeof Navigator !== 'undefined' && Navigator.prototype) {
-        const host = (typeof location !== 'undefined' && location.hostname
-          ? location.hostname
-          : ''
-        ).toLowerCase();
+      if (cfg.googleSignInUserAgent && typeof G.Navigator !== 'undefined' && G.Navigator.prototype) {
+        const loc = G.location;
+        const host = (loc && loc.hostname ? loc.hostname : '').toLowerCase();
         const isGoogleSignInHost =
           host === 'accounts.google.com' ||
           host.endsWith('.accounts.google.com') ||
           host === 'accounts.youtube.com';
         if (isGoogleSignInHost) {
-          const origUaDesc = Object.getOwnPropertyDescriptor(
-            Navigator.prototype,
+          const origUaDesc = GObject.getOwnPropertyDescriptor(
+            G.Navigator.prototype,
             'userAgent'
           );
           const origUaGetter = origUaDesc && origUaDesc.get;
@@ -152,12 +206,10 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
             );
           };
           if (origUaGetter) {
-            Object.defineProperty(Navigator.prototype, 'userAgent', {
+            GObject.defineProperty(G.Navigator.prototype, 'userAgent', {
               get: function userAgent() {
-                const curPath =
-                  typeof location !== 'undefined' && location.pathname
-                    ? location.pathname
-                    : '/';
+                const curLoc = G.location;
+                const curPath = curLoc && curLoc.pathname ? curLoc.pathname : '/';
                 if (isInteractiveSignInPath(curPath)) {
                   return cfg.googleSignInUserAgent;
                 }
@@ -172,12 +224,15 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
     } catch (_) {}
 
     try {
-      const ArrayIsArray = Array.isArray;
-      const ObjectAssign = Object.assign;
-      const ObjectDefineProperty = Object.defineProperty;
-      const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-      const ObjectSetPrototypeOf = Object.setPrototypeOf;
-      const ReflectConstruct = Reflect.construct;
+      const GArray = G.Array || Array;
+      const GReflect = G.Reflect || Reflect;
+      const GIntl = G.Intl || Intl;
+      const ArrayIsArray = GArray.isArray;
+      const ObjectAssign = GObject.assign;
+      const ObjectDefineProperty = GObject.defineProperty;
+      const ObjectGetOwnPropertyDescriptor = GObject.getOwnPropertyDescriptor;
+      const ObjectSetPrototypeOf = GObject.setPrototypeOf;
+      const ReflectConstruct = GReflect.construct;
 
       const resolveEffectiveLocales = (locales) => {
         if (
@@ -190,7 +245,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         return locales;
       };
 
-      const OrigDate = Date;
+      const OrigDate = G.Date || Date;
       const OrigDateUTC = OrigDate.UTC;
       const OrigGetTime = OrigDate.prototype.getTime;
       const OrigGetUTCFullYear = OrigDate.prototype.getUTCFullYear;
@@ -204,7 +259,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
       const OrigToLocaleDateString = OrigDate.prototype.toLocaleDateString;
       const OrigToLocaleTimeString = OrigDate.prototype.toLocaleTimeString;
 
-      const NativeDTF = Intl.DateTimeFormat;
+      const NativeDTF = GIntl.DateTimeFormat;
       const OrigResolvedOptions = NativeDTF.prototype.resolvedOptions;
       const defaultZoneInstances = new WeakSet();
 
@@ -376,7 +431,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         enumerable: false,
         configurable: true
       });
-      ObjectDefineProperty(Intl, 'DateTimeFormat', {
+      ObjectDefineProperty(GIntl, 'DateTimeFormat', {
         value: DateTimeFormat,
         writable: true,
         enumerable: false,
@@ -384,7 +439,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
       });
 
       const wrapIntlConstructor = (ctorName) => {
-        const NativeCtor = Intl[ctorName];
+        const NativeCtor = GIntl[ctorName];
         if (typeof NativeCtor !== 'function') {
           return;
         }
@@ -434,7 +489,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           enumerable: false,
           configurable: true
         });
-        ObjectDefineProperty(Intl, ctorName, {
+        ObjectDefineProperty(GIntl, ctorName, {
           value: WrappedCtor,
           writable: true,
           enumerable: false,
@@ -568,25 +623,26 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         });
       };
 
-      if (typeof Number !== 'undefined') {
-        wrapPrototypeToLocaleString(Number.prototype);
+      if (typeof G.Number !== 'undefined') {
+        wrapPrototypeToLocaleString(G.Number.prototype);
       }
-      if (typeof BigInt !== 'undefined') {
-        wrapPrototypeToLocaleString(BigInt.prototype);
+      if (typeof G.BigInt !== 'undefined') {
+        wrapPrototypeToLocaleString(G.BigInt.prototype);
       }
-      if (typeof Array !== 'undefined') {
-        wrapPrototypeToLocaleString(Array.prototype);
+      if (typeof G.Array !== 'undefined') {
+        wrapPrototypeToLocaleString(G.Array.prototype);
       }
-      if (typeof Uint8Array !== 'undefined') {
-        const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
-        if (typedArrayProto && typedArrayProto !== Object.prototype) {
+      if (typeof G.Uint8Array !== 'undefined') {
+        const typedArrayProto = GObject.getPrototypeOf(G.Uint8Array.prototype);
+        if (typedArrayProto && typedArrayProto !== GObject.prototype) {
           wrapPrototypeToLocaleString(typedArrayProto);
         }
       }
 
-      if (typeof String !== 'undefined' && String.prototype) {
-        if (typeof String.prototype.localeCompare === 'function') {
-          const OrigLocaleCompare = String.prototype.localeCompare;
+      if (typeof G.String !== 'undefined' && G.String.prototype) {
+        const GStringProto = G.String.prototype;
+        if (typeof GStringProto.localeCompare === 'function') {
+          const OrigLocaleCompare = GStringProto.localeCompare;
           const lcLenDesc = ObjectGetOwnPropertyDescriptor(OrigLocaleCompare, 'length');
           const wrappedLocaleCompare = function localeCompare(that) {
             const rawLocales = arguments.length > 1 ? arguments[1] : undefined;
@@ -598,7 +654,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           if (lcLenDesc) {
             ObjectDefineProperty(wrappedLocaleCompare, 'length', lcLenDesc);
           }
-          ObjectDefineProperty(String.prototype, 'localeCompare', {
+          ObjectDefineProperty(GStringProto, 'localeCompare', {
             value: wrappedLocaleCompare,
             writable: true,
             enumerable: false,
@@ -606,8 +662,8 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           });
         }
 
-        if (typeof String.prototype.toLocaleLowerCase === 'function') {
-          const OrigToLocaleLowerCase = String.prototype.toLocaleLowerCase;
+        if (typeof GStringProto.toLocaleLowerCase === 'function') {
+          const OrigToLocaleLowerCase = GStringProto.toLocaleLowerCase;
           const llLenDesc = ObjectGetOwnPropertyDescriptor(OrigToLocaleLowerCase, 'length');
           const wrappedToLocaleLowerCase = function toLocaleLowerCase(locales) {
             return OrigToLocaleLowerCase.call(this, resolveEffectiveLocales(locales));
@@ -615,7 +671,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           if (llLenDesc) {
             ObjectDefineProperty(wrappedToLocaleLowerCase, 'length', llLenDesc);
           }
-          ObjectDefineProperty(String.prototype, 'toLocaleLowerCase', {
+          ObjectDefineProperty(GStringProto, 'toLocaleLowerCase', {
             value: wrappedToLocaleLowerCase,
             writable: true,
             enumerable: false,
@@ -623,8 +679,8 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           });
         }
 
-        if (typeof String.prototype.toLocaleUpperCase === 'function') {
-          const OrigToLocaleUpperCase = String.prototype.toLocaleUpperCase;
+        if (typeof GStringProto.toLocaleUpperCase === 'function') {
+          const OrigToLocaleUpperCase = GStringProto.toLocaleUpperCase;
           const luLenDesc = ObjectGetOwnPropertyDescriptor(OrigToLocaleUpperCase, 'length');
           const wrappedToLocaleUpperCase = function toLocaleUpperCase(locales) {
             return OrigToLocaleUpperCase.call(this, resolveEffectiveLocales(locales));
@@ -632,7 +688,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           if (luLenDesc) {
             ObjectDefineProperty(wrappedToLocaleUpperCase, 'length', luLenDesc);
           }
-          ObjectDefineProperty(String.prototype, 'toLocaleUpperCase', {
+          ObjectDefineProperty(GStringProto, 'toLocaleUpperCase', {
             value: wrappedToLocaleUpperCase,
             writable: true,
             enumerable: false,
@@ -641,14 +697,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         }
       }
 
-      const globalScope =
-        typeof globalThis !== 'undefined'
-          ? globalThis
-          : typeof self !== 'undefined'
-            ? self
-            : typeof window !== 'undefined'
-              ? window
-              : null;
+      const globalScope = G;
       const OrigBlob =
         globalScope && typeof globalScope.Blob === 'function' ? globalScope.Blob : null;
       const OrigURL =
@@ -672,11 +721,41 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         const getWorkerBootstrapPrefix = () => {
           if (cachedWorkerPrefix === null) {
             cachedWorkerPrefix =
-              '(' +
+              '(() => {' +
+              NL +
+              'const FunctionToString = Function.prototype.toString;' +
+              NL +
+              'const ObjectProtoToString = Object.prototype.toString;' +
+              NL +
+              'const JSONStringify = JSON.stringify;' +
+              NL +
+              'const MathImul = Math.imul;' +
+              NL +
+              'const MathFloor = Math.floor;' +
+              NL +
+              'const MathMin = Math.min;' +
+              NL +
+              'const MathMax = Math.max;' +
+              NL +
+              'const NumberIsFinite = Number.isFinite;' +
+              NL +
+              'const parseIntFn = parseInt;' +
+              NL +
+              'const sharedPerturbedAudioBuffers = new WeakSet();' +
+              NL +
+              'const isRealmAlreadyLocked = ' +
+              FunctionToString.call(isRealmAlreadyLocked) +
+              ';' +
+              NL +
+              'const applyCageWebLock = ' +
               FunctionToString.call(applyCageWebLock) +
-              ')(' +
+              ';' +
+              NL +
+              'applyCageWebLock(' +
               JSONStringify(cfg) +
               ');' +
+              NL +
+              '})();' +
               NL;
           }
           return cachedWorkerPrefix;
@@ -837,6 +916,846 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         wrapWorkerConstructor('Worker');
         wrapWorkerConstructor('SharedWorker');
       }
+
+      // Synchronously lock un-navigated same-origin about:blank / srcdoc iframes on first access
+      if (typeof G.HTMLIFrameElement === 'function' && G.HTMLIFrameElement.prototype) {
+        const iframeProto = G.HTMLIFrameElement.prototype;
+        const cwDesc = ObjectGetOwnPropertyDescriptor(iframeProto, 'contentWindow');
+        if (cwDesc && typeof cwDesc.get === 'function' && cwDesc.configurable) {
+          const origCwGet = cwDesc.get;
+          const cwNameDesc = ObjectGetOwnPropertyDescriptor(origCwGet, 'name');
+          const cwLenDesc = ObjectGetOwnPropertyDescriptor(origCwGet, 'length');
+          const wrappedCwGet = ({
+            contentWindow() {
+              const subWin = origCwGet.call(this);
+              if (subWin) {
+                try {
+                  if (!isRealmAlreadyLocked(subWin)) {
+                    applyCageWebLock(cfg, subWin);
+                  }
+                } catch (_) {}
+              }
+              return subWin;
+            }
+          }).contentWindow;
+          if (cwNameDesc && cwNameDesc.configurable) {
+            ObjectDefineProperty(wrappedCwGet, 'name', cwNameDesc);
+          }
+          if (cwLenDesc && cwLenDesc.configurable) {
+            ObjectDefineProperty(wrappedCwGet, 'length', cwLenDesc);
+          }
+          ObjectDefineProperty(iframeProto, 'contentWindow', {
+            get: wrappedCwGet,
+            set: cwDesc.set,
+            enumerable: Boolean(cwDesc.enumerable),
+            configurable: true
+          });
+        }
+
+        const cdDesc = ObjectGetOwnPropertyDescriptor(iframeProto, 'contentDocument');
+        if (cdDesc && typeof cdDesc.get === 'function' && cdDesc.configurable) {
+          const origCdGet = cdDesc.get;
+          const cdNameDesc = ObjectGetOwnPropertyDescriptor(origCdGet, 'name');
+          const cdLenDesc = ObjectGetOwnPropertyDescriptor(origCdGet, 'length');
+          const wrappedCdGet = ({
+            contentDocument() {
+              const subDoc = origCdGet.call(this);
+              if (subDoc && subDoc.defaultView) {
+                try {
+                  if (!isRealmAlreadyLocked(subDoc.defaultView)) {
+                    applyCageWebLock(cfg, subDoc.defaultView);
+                  }
+                } catch (_) {}
+              }
+              return subDoc;
+            }
+          }).contentDocument;
+          if (cdNameDesc && cdNameDesc.configurable) {
+            ObjectDefineProperty(wrappedCdGet, 'name', cdNameDesc);
+          }
+          if (cdLenDesc && cdLenDesc.configurable) {
+            ObjectDefineProperty(wrappedCdGet, 'length', cdLenDesc);
+          }
+          ObjectDefineProperty(iframeProto, 'contentDocument', {
+            get: wrappedCdGet,
+            set: cdDesc.set,
+            enumerable: Boolean(cdDesc.enumerable),
+            configurable: true
+          });
+        }
+      }
+
+      // =========================================================================
+      // Deterministic Per-Cage Hardware Fingerprint Isolation
+      // (Canvas 2D + WebGL / WebGL2 + AudioContext / OfflineAudioContext)
+      // =========================================================================
+      if (
+        cfg.fingerprintIsolationEnabled !== false &&
+        typeof cfg.fingerprintSeed === 'string' &&
+        /^[0-9a-f]{64}$/.test(cfg.fingerprintSeed)
+      ) {
+        const fmix32 = (h) => {
+          h ^= h >>> 16;
+          h = MathImul(h, 0x85ebca6b);
+          h ^= h >>> 13;
+          h = MathImul(h, 0xc2b2ae35);
+          h ^= h >>> 16;
+          return h >>> 0;
+        };
+
+        const seedHex = cfg.fingerprintSeed;
+        const w0 = parseIntFn(seedHex.slice(0, 8), 16) >>> 0;
+        const w1 = parseIntFn(seedHex.slice(8, 16), 16) >>> 0;
+        const w2 = parseIntFn(seedHex.slice(16, 24), 16) >>> 0;
+        const w3 = parseIntFn(seedHex.slice(24, 32), 16) >>> 0;
+        const w4 = parseIntFn(seedHex.slice(32, 40), 16) >>> 0;
+        const w5 = parseIntFn(seedHex.slice(40, 48), 16) >>> 0;
+        const w6 = parseIntFn(seedHex.slice(48, 56), 16) >>> 0;
+        const w7 = parseIntFn(seedHex.slice(56, 64), 16) >>> 0;
+
+        const baseK0 = fmix32(w0 ^ fmix32(w4 ^ 0x9e3779b9));
+        const baseK1 = fmix32(w1 ^ fmix32(w5 ^ 0x7f4a7c15));
+        const baseK2 = fmix32(w2 ^ fmix32(w6 ^ 0xf39cc060));
+        const baseK3 = fmix32(w3 ^ fmix32(w7 ^ 0x5cedc834));
+
+        // 128-bit SFC32 PRNG keyed deterministically per operation (stateless across calls)
+        const makeSeededPrng = (domainTag, dimA, dimB, extraTag) => {
+          let a = fmix32(baseK0 ^ (domainTag >>> 0));
+          let b = fmix32(baseK1 ^ (dimA >>> 0));
+          let c = fmix32(baseK2 ^ (dimB >>> 0));
+          let d = fmix32(baseK3 ^ (extraTag >>> 0));
+          const nextU32 = () => {
+            a >>>= 0;
+            b >>>= 0;
+            c >>>= 0;
+            d >>>= 0;
+            const t = (((a + b) | 0) + d) >>> 0;
+            d = (d + 1) >>> 0;
+            a = b ^ (b >>> 9);
+            b = (c + (c << 3)) >>> 0;
+            c = ((c << 21) | (c >>> 11)) >>> 0;
+            c = (c + t) >>> 0;
+            return t;
+          };
+          for (let warm = 0; warm < 12; warm++) {
+            nextU32();
+          }
+          return nextU32;
+        };
+
+        const defineWebIdlMethod = (proto, methodName, buildWrapper) => {
+          if (!proto) {
+            return null;
+          }
+          const propDesc = ObjectGetOwnPropertyDescriptor(proto, methodName);
+          const origFn =
+            propDesc && typeof propDesc.value === 'function'
+              ? propDesc.value
+              : typeof proto[methodName] === 'function'
+                ? proto[methodName]
+                : null;
+          if (!origFn || (propDesc && !propDesc.configurable && !propDesc.writable)) {
+            return null;
+          }
+          const lenDesc = ObjectGetOwnPropertyDescriptor(origFn, 'length');
+          const nameDesc = ObjectGetOwnPropertyDescriptor(origFn, 'name');
+          const wrapped = buildWrapper(origFn);
+          if (nameDesc && nameDesc.configurable) {
+            ObjectDefineProperty(wrapped, 'name', nameDesc);
+          }
+          if (lenDesc && lenDesc.configurable) {
+            ObjectDefineProperty(wrapped, 'length', lenDesc);
+          }
+          ObjectDefineProperty(proto, methodName, {
+            value: wrapped,
+            writable: propDesc ? Boolean(propDesc.writable) : true,
+            enumerable: propDesc ? Boolean(propDesc.enumerable) : true,
+            configurable: propDesc ? Boolean(propDesc.configurable) : true
+          });
+          return origFn;
+        };
+
+        const DOMAIN_CANVAS_2D = 0x43324431;
+        const DOMAIN_WEBGL_U8 = 0x57474c31;
+        const DOMAIN_WEBGL_F32 = 0x57474c46;
+        const DOMAIN_AUDIO_F32 = 0x41554431;
+
+        // Perturbs 4..8 deterministic non-transparent pixels in a COPY buffer by +-1 in RGB
+        // (never touching Alpha, skipping blank/transparent or tiny <4x4 / <16px buffers).
+        // Returns array of perturbed pixel indices (0..pixelCount-1) or null if skipped.
+        const perturbPixelBytes = (
+          buf,
+          startOffset,
+          pixelCount,
+          channels,
+          width,
+          height,
+          domainTag
+        ) => {
+          if (width < 4 || height < 4 || pixelCount < 16) {
+            return null;
+          }
+          const avail = MathFloor((buf.length - startOffset) / channels);
+          if (avail < 16) {
+            return null;
+          }
+          const total = MathMin(pixelCount, avail);
+          const colorPool = [];
+          const opaquePool = [];
+          const stride = total > 65536 ? MathMax(1, MathFloor(total / 32768)) : 1;
+
+          const collectPass = (step, maxScan) => {
+            const limit = MathMin(total, maxScan);
+            for (let p = 0; p < limit; p += step) {
+              const off = startOffset + p * channels;
+              const a = channels === 4 ? buf[off + 3] : 255;
+              if (a === 0) {
+                continue;
+              }
+              const r = buf[off];
+              const g = buf[off + 1];
+              const b = buf[off + 2];
+              if (a === 255 && (r > 0 || g > 0 || b > 0)) {
+                if (colorPool.length < 512) {
+                  colorPool.push(p);
+                }
+              } else if (r > 0 || g > 0 || b > 0 || a > 0) {
+                if (opaquePool.length < 512) {
+                  opaquePool.push(p);
+                }
+              }
+              if (colorPool.length >= 512 && opaquePool.length >= 512) {
+                break;
+              }
+            }
+          };
+
+          collectPass(stride, total);
+          if (stride > 1 && colorPool.length < 8 && opaquePool.length < 8) {
+            colorPool.length = 0;
+            opaquePool.length = 0;
+            collectPass(1, 262144);
+          }
+
+          const pool = colorPool.length >= 4 ? colorPool : opaquePool;
+          if (pool.length < 4) {
+            return null;
+          }
+
+          const pFirst = startOffset + pool[0] * channels;
+          const pMid = startOffset + pool[pool.length >> 1] * channels;
+          const pLast = startOffset + pool[pool.length - 1] * channels;
+          const sig =
+            (pool.length ^
+              ((buf[pFirst] << 16) | (buf[pMid + 1] << 8) | buf[pLast + 2])) >>>
+            0;
+          const rng = makeSeededPrng(domainTag, width, height, sig);
+
+          const targetCount = MathMin(8, pool.length);
+          const chosenPixels = [];
+          let guard = 0;
+          while (chosenPixels.length < targetCount && guard < 64) {
+            guard++;
+            const cand = pool[rng() % pool.length];
+            let dup = false;
+            for (let k = 0; k < chosenPixels.length; k++) {
+              if (chosenPixels[k] === cand) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              chosenPixels.push(cand);
+            }
+          }
+
+          for (let i = 0; i < chosenPixels.length; i++) {
+            const pIdx = chosenPixels[i];
+            const off = startOffset + pIdx * channels;
+            const chMask = (rng() % 7) + 1;
+            for (let c = 0; c < 3; c++) {
+              if ((chMask & (1 << c)) === 0) {
+                continue;
+              }
+              const v = buf[off + c];
+              if (v <= 0) {
+                buf[off + c] = 1;
+              } else if (v >= 255) {
+                buf[off + c] = 254;
+              } else {
+                buf[off + c] = v + ((rng() & 1) === 0 ? 1 : -1);
+              }
+            }
+          }
+          return chosenPixels;
+        };
+
+        // 1. Canvas 2D (+ WebGL canvas toDataURL / toBlob readout path)
+        const OrigHTMLCanvas =
+          typeof G.HTMLCanvasElement === 'function' ? G.HTMLCanvasElement : null;
+        const OrigCtx2D =
+          typeof G.CanvasRenderingContext2D === 'function'
+            ? G.CanvasRenderingContext2D
+            : null;
+        const OrigDocProto =
+          typeof G.Document === 'function' && G.Document.prototype
+            ? G.Document.prototype
+            : null;
+        const origCreateElement =
+          OrigDocProto && typeof OrigDocProto.createElement === 'function'
+            ? OrigDocProto.createElement
+            : null;
+        const origCanvasGetContext =
+          OrigHTMLCanvas &&
+          OrigHTMLCanvas.prototype &&
+          typeof OrigHTMLCanvas.prototype.getContext === 'function'
+            ? OrigHTMLCanvas.prototype.getContext
+            : null;
+        const origDrawImage2D =
+          OrigCtx2D &&
+          OrigCtx2D.prototype &&
+          typeof OrigCtx2D.prototype.drawImage === 'function'
+            ? OrigCtx2D.prototype.drawImage
+            : null;
+        const origGetImageData2D =
+          OrigCtx2D &&
+          OrigCtx2D.prototype &&
+          typeof OrigCtx2D.prototype.getImageData === 'function'
+            ? OrigCtx2D.prototype.getImageData
+            : null;
+        const origPutImageData2D =
+          OrigCtx2D &&
+          OrigCtx2D.prototype &&
+          typeof OrigCtx2D.prototype.putImageData === 'function'
+            ? OrigCtx2D.prototype.putImageData
+            : null;
+
+        if (OrigCtx2D && OrigCtx2D.prototype && origGetImageData2D) {
+          defineWebIdlMethod(OrigCtx2D.prototype, 'getImageData', (origFn) =>
+            ({
+              getImageData() {
+                const imgData = origFn.apply(this, arguments);
+                try {
+                  if (imgData && imgData.data) {
+                    const w = imgData.width >>> 0;
+                    const h = imgData.height >>> 0;
+                    perturbPixelBytes(
+                      imgData.data,
+                      0,
+                      w * h,
+                      4,
+                      w,
+                      h,
+                      DOMAIN_CANVAS_2D
+                    );
+                  }
+                } catch (_) {}
+                return imgData;
+              }
+            }).getImageData
+          );
+        }
+
+        const buildPerturbedScratchCanvas = (sourceCanvas) => {
+          if (
+            !sourceCanvas ||
+            !origCreateElement ||
+            !origCanvasGetContext ||
+            !origDrawImage2D ||
+            !origGetImageData2D ||
+            !origPutImageData2D
+          ) {
+            return null;
+          }
+          const doc =
+            (sourceCanvas.ownerDocument &&
+              typeof sourceCanvas.ownerDocument.createElement === 'function'
+              ? sourceCanvas.ownerDocument
+              : G.document) || null;
+          if (!doc) {
+            return null;
+          }
+          const w = sourceCanvas.width >>> 0;
+          const h = sourceCanvas.height >>> 0;
+          if (w < 4 || h < 4 || w * h < 16 || w > 8192 || h > 8192) {
+            return null;
+          }
+          const scratch = origCreateElement.call(doc, 'canvas');
+          scratch.width = w;
+          scratch.height = h;
+          const sCtx = origCanvasGetContext.call(scratch, '2d', {
+            willReadFrequently: true
+          });
+          if (!sCtx) {
+            return null;
+          }
+          sCtx.imageSmoothingEnabled = false;
+          origDrawImage2D.call(sCtx, sourceCanvas, 0, 0);
+          const imgData = origGetImageData2D.call(sCtx, 0, 0, w, h);
+          const touched = perturbPixelBytes(
+            imgData.data,
+            0,
+            w * h,
+            4,
+            w,
+            h,
+            DOMAIN_CANVAS_2D
+          );
+          if (!touched || touched.length === 0) {
+            return null;
+          }
+          for (let i = 0; i < touched.length; i++) {
+            const pIdx = touched[i];
+            const px = pIdx % w;
+            const py = MathFloor(pIdx / w);
+            origPutImageData2D.call(sCtx, imgData, 0, 0, px, py, 1, 1);
+          }
+          return scratch;
+        };
+
+        if (OrigHTMLCanvas && OrigHTMLCanvas.prototype) {
+          defineWebIdlMethod(OrigHTMLCanvas.prototype, 'toDataURL', (origFn) =>
+            ({
+              toDataURL() {
+                let scratch = null;
+                try {
+                  scratch = buildPerturbedScratchCanvas(this);
+                } catch (_) {
+                  scratch = null;
+                }
+                return origFn.apply(scratch || this, arguments);
+              }
+            }).toDataURL
+          );
+
+          defineWebIdlMethod(OrigHTMLCanvas.prototype, 'toBlob', (origFn) =>
+            ({
+              toBlob(callback) {
+                if (typeof callback !== 'function') {
+                  return origFn.apply(this, arguments);
+                }
+                let scratch = null;
+                try {
+                  scratch = buildPerturbedScratchCanvas(this);
+                } catch (_) {
+                  scratch = null;
+                }
+                return origFn.apply(scratch || this, arguments);
+              }
+            }).toBlob
+          );
+        }
+
+        // OffscreenCanvas (Main Thread & Web Workers)
+        const OrigOffscreen =
+          typeof G.OffscreenCanvas === 'function' ? G.OffscreenCanvas : null;
+        const OrigOffscreenCtx2D =
+          typeof G.OffscreenCanvasRenderingContext2D === 'function'
+            ? G.OffscreenCanvasRenderingContext2D
+            : null;
+        const origOffGetContext =
+          OrigOffscreen &&
+          OrigOffscreen.prototype &&
+          typeof OrigOffscreen.prototype.getContext === 'function'
+            ? OrigOffscreen.prototype.getContext
+            : null;
+        const origOffDrawImage =
+          OrigOffscreenCtx2D &&
+          OrigOffscreenCtx2D.prototype &&
+          typeof OrigOffscreenCtx2D.prototype.drawImage === 'function'
+            ? OrigOffscreenCtx2D.prototype.drawImage
+            : null;
+        const origOffGetImageData =
+          OrigOffscreenCtx2D &&
+          OrigOffscreenCtx2D.prototype &&
+          typeof OrigOffscreenCtx2D.prototype.getImageData === 'function'
+            ? OrigOffscreenCtx2D.prototype.getImageData
+            : null;
+        const origOffPutImageData =
+          OrigOffscreenCtx2D &&
+          OrigOffscreenCtx2D.prototype &&
+          typeof OrigOffscreenCtx2D.prototype.putImageData === 'function'
+            ? OrigOffscreenCtx2D.prototype.putImageData
+            : null;
+
+        if (OrigOffscreenCtx2D && OrigOffscreenCtx2D.prototype && origOffGetImageData) {
+          defineWebIdlMethod(OrigOffscreenCtx2D.prototype, 'getImageData', (origFn) =>
+            ({
+              getImageData() {
+                const imgData = origFn.apply(this, arguments);
+                try {
+                  if (imgData && imgData.data) {
+                    const w = imgData.width >>> 0;
+                    const h = imgData.height >>> 0;
+                    perturbPixelBytes(
+                      imgData.data,
+                      0,
+                      w * h,
+                      4,
+                      w,
+                      h,
+                      DOMAIN_CANVAS_2D
+                    );
+                  }
+                } catch (_) {}
+                return imgData;
+              }
+            }).getImageData
+          );
+        }
+
+        if (
+          OrigOffscreen &&
+          OrigOffscreen.prototype &&
+          typeof OrigOffscreen.prototype.convertToBlob === 'function'
+        ) {
+          defineWebIdlMethod(OrigOffscreen.prototype, 'convertToBlob', (origFn) =>
+            ({
+              convertToBlob() {
+                let scratch = null;
+                try {
+                  if (
+                    origOffGetContext &&
+                    origOffDrawImage &&
+                    origOffGetImageData &&
+                    origOffPutImageData
+                  ) {
+                    const w = this.width >>> 0;
+                    const h = this.height >>> 0;
+                    if (w >= 4 && h >= 4 && w * h >= 16 && w <= 8192 && h <= 8192) {
+                      const candScratch = new OrigOffscreen(w, h);
+                      const sCtx = origOffGetContext.call(candScratch, '2d', {
+                        willReadFrequently: true
+                      });
+                      if (sCtx) {
+                        sCtx.imageSmoothingEnabled = false;
+                        origOffDrawImage.call(sCtx, this, 0, 0);
+                        const imgData = origOffGetImageData.call(sCtx, 0, 0, w, h);
+                        const touched = perturbPixelBytes(
+                          imgData.data,
+                          0,
+                          w * h,
+                          4,
+                          w,
+                          h,
+                          DOMAIN_CANVAS_2D
+                        );
+                        if (touched && touched.length > 0) {
+                          for (let i = 0; i < touched.length; i++) {
+                            const pIdx = touched[i];
+                            origOffPutImageData.call(
+                              sCtx,
+                              imgData,
+                              0,
+                              0,
+                              pIdx % w,
+                              MathFloor(pIdx / w),
+                              1,
+                              1
+                            );
+                          }
+                          scratch = candScratch;
+                        }
+                      }
+                    }
+                  }
+                } catch (_) {
+                  scratch = null;
+                }
+                return origFn.apply(scratch || this, arguments);
+              }
+            }).convertToBlob
+          );
+        }
+
+        // 2. WebGL / WebGL2 readPixels (preserving authentic Apple Metal renderer strings!)
+        const wrapWebGlReadPixels = (glProto) => {
+          if (!glProto || typeof glProto.readPixels !== 'function') {
+            return;
+          }
+          defineWebIdlMethod(glProto, 'readPixels', (origFn) =>
+            ({
+              readPixels(x, y, width, height, format, type, dstData) {
+                const ret = origFn.apply(this, arguments);
+                try {
+                  if (!dstData || typeof dstData !== 'object') {
+                    return ret;
+                  }
+                  const w = width >>> 0;
+                  const h = height >>> 0;
+                  if (w < 4 || h < 4 || w * h < 16) {
+                    return ret;
+                  }
+                  const channels = format === 0x1908 ? 4 : format === 0x1907 ? 3 : 0;
+                  if (channels === 0) {
+                    return ret;
+                  }
+                  const dstOffset =
+                    arguments.length >= 8 && typeof arguments[7] === 'number'
+                      ? arguments[7] >>> 0
+                      : 0;
+                  const tag = ObjectProtoToString.call(dstData);
+                  if (
+                    type === 0x1401 &&
+                    (tag === '[object Uint8Array]' || tag === '[object Uint8ClampedArray]')
+                  ) {
+                    perturbPixelBytes(
+                      dstData,
+                      dstOffset,
+                      w * h,
+                      channels,
+                      w,
+                      h,
+                      DOMAIN_WEBGL_U8
+                    );
+                  } else if (type === 0x1406 && tag === '[object Float32Array]') {
+                    const avail = MathFloor((dstData.length - dstOffset) / channels);
+                    const total = MathMin(w * h, avail);
+                    if (total >= 16) {
+                      const pool = [];
+                      const step = total > 65536 ? MathMax(1, MathFloor(total / 32768)) : 1;
+                      for (let p = 0; p < total && pool.length < 512; p += step) {
+                        const off = dstOffset + p * channels;
+                        const r = dstData[off];
+                        const g = dstData[off + 1];
+                        const b = dstData[off + 2];
+                        const a = channels === 4 ? dstData[off + 3] : 1;
+                        if (
+                          NumberIsFinite(r) &&
+                          NumberIsFinite(g) &&
+                          NumberIsFinite(b) &&
+                          (r !== 0 || g !== 0 || b !== 0 || a !== 0)
+                        ) {
+                          pool.push(p);
+                        }
+                      }
+                      if (pool.length >= 4) {
+                        const rng = makeSeededPrng(DOMAIN_WEBGL_F32, w, h, pool.length);
+                        const targetCount = MathMin(8, pool.length);
+                        const chosen = [];
+                        let guard = 0;
+                        while (chosen.length < targetCount && guard < 64) {
+                          guard++;
+                          const cand = pool[rng() % pool.length];
+                          if (chosen.indexOf(cand) === -1) {
+                            chosen.push(cand);
+                          }
+                        }
+                        for (let i = 0; i < chosen.length; i++) {
+                          const off = dstOffset + chosen[i] * channels;
+                          const chMask = (rng() % 7) + 1;
+                          for (let c = 0; c < 3; c++) {
+                            if ((chMask & (1 << c)) === 0) {
+                              continue;
+                            }
+                            const v = dstData[off + c];
+                            if (!NumberIsFinite(v)) {
+                              continue;
+                            }
+                            const mag = ((rng() % 7) + 2) * 1e-5;
+                            let delta = (rng() & 1) === 0 ? mag : -mag;
+                            if (v >= 0 && v <= 1 && (v + delta < 0 || v + delta > 1)) {
+                              delta = -delta;
+                            }
+                            dstData[off + c] = v + delta;
+                          }
+                        }
+                      }
+                    }
+                  }
+                } catch (_) {}
+                return ret;
+              }
+            }).readPixels
+          );
+        };
+
+        if (typeof G.WebGLRenderingContext === 'function') {
+          wrapWebGlReadPixels(G.WebGLRenderingContext.prototype);
+        }
+        if (typeof G.WebGL2RenderingContext === 'function') {
+          wrapWebGlReadPixels(G.WebGL2RenderingContext.prototype);
+        }
+
+        // 3. AudioContext / OfflineAudioContext (idempotent WeakSet per AudioBuffer, ~1e-7 offset)
+        const OrigAudioBuffer =
+          typeof G.AudioBuffer === 'function' ? G.AudioBuffer : null;
+        const OrigOfflineAudioCtx =
+          typeof G.OfflineAudioContext === 'function'
+            ? G.OfflineAudioContext
+            : typeof G.webkitOfflineAudioContext === 'function'
+              ? G.webkitOfflineAudioContext
+              : null;
+        const origGetChannelData =
+          OrigAudioBuffer &&
+          OrigAudioBuffer.prototype &&
+          typeof OrigAudioBuffer.prototype.getChannelData === 'function'
+            ? OrigAudioBuffer.prototype.getChannelData
+            : null;
+
+        if (OrigAudioBuffer && OrigAudioBuffer.prototype && origGetChannelData) {
+          const perturbAudioBufferOnce = (audioBuf) => {
+            if (
+              !audioBuf ||
+              typeof audioBuf !== 'object' ||
+              sharedPerturbedAudioBuffers.has(audioBuf)
+            ) {
+              return audioBuf;
+            }
+            const numCh = audioBuf.numberOfChannels >>> 0;
+            const len = audioBuf.length >>> 0;
+            if (numCh === 0 || len < 32) {
+              return audioBuf;
+            }
+
+            // Do not mark or dirty freshly allocated all-zero silent buffers before audio renders
+            const channels = [];
+            let hasNonZeroSample = false;
+            for (let ch = 0; ch < numCh; ch++) {
+              const arr = origGetChannelData.call(audioBuf, ch);
+              channels.push(arr);
+              if (!hasNonZeroSample && arr && arr.length > 0) {
+                const probeStep = arr.length > 2048 ? MathMax(1, MathFloor(arr.length / 1024)) : 1;
+                for (let i = 0; i < arr.length; i += probeStep) {
+                  if (arr[i] !== 0 && NumberIsFinite(arr[i])) {
+                    hasNonZeroSample = true;
+                    break;
+                  }
+                }
+                if (!hasNonZeroSample && arr.length > 4500) {
+                  const winEnd = MathMin(arr.length, 5000);
+                  for (let i = 4500; i < winEnd; i++) {
+                    if (arr[i] !== 0 && NumberIsFinite(arr[i])) {
+                      hasNonZeroSample = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (!hasNonZeroSample) {
+              return audioBuf;
+            }
+
+            sharedPerturbedAudioBuffers.add(audioBuf);
+
+            const applySampleOffsets = (arr, pool, rng, maxPicks) => {
+              if (pool.length < 4) {
+                return;
+              }
+              const picks = MathMin(maxPicks, pool.length);
+              const chosen = [];
+              let guard = 0;
+              while (chosen.length < picks && guard < 96) {
+                guard++;
+                const cand = pool[rng() % pool.length];
+                if (chosen.indexOf(cand) === -1) {
+                  chosen.push(cand);
+                }
+              }
+              for (let k = 0; k < chosen.length; k++) {
+                const idx = chosen[k];
+                const v = arr[idx];
+                if (!NumberIsFinite(v) || v === 0) {
+                  continue;
+                }
+                // 2e-7..9e-7 (> 1.68 * Float32_ULP(1.0) so Float32 bit representation always changes,
+                // yet <-120 dBFS / 100x below 16-bit PCM LSB so 100% physically inaudible).
+                const mag = ((rng() % 8) + 2) * 1e-7;
+                if (v >= 0) {
+                  arr[idx] = v > 0.999 ? v - mag : v + mag;
+                } else {
+                  arr[idx] = v < -0.999 ? v + mag : v - mag;
+                }
+              }
+            };
+
+            for (let ch = 0; ch < channels.length; ch++) {
+              const arr = channels[ch];
+              if (!arr || arr.length < 32) {
+                continue;
+              }
+              const rng = makeSeededPrng(DOMAIN_AUDIO_F32, len, numCh, ch);
+
+              // Window 1: Standard [4500, 5000) oscillator/compressor fingerprint window
+              if (arr.length > 4500) {
+                const winEnd = MathMin(arr.length, 5000);
+                const winPool = [];
+                for (let i = 4500; i < winEnd; i++) {
+                  if (arr[i] !== 0 && NumberIsFinite(arr[i])) {
+                    winPool.push(i);
+                  }
+                }
+                applySampleOffsets(arr, winPool, rng, 12);
+              }
+
+              // Window 2: Full-buffer sparse deterministic indices outside [4500, 5000)
+              const fullPool = [];
+              const fullStep = arr.length > 4096 ? MathMax(1, MathFloor(arr.length / 512)) : 1;
+              for (let i = 0; i < arr.length && fullPool.length < 512; i += fullStep) {
+                if (i >= 4500 && i < 5000) {
+                  continue;
+                }
+                if (arr[i] !== 0 && NumberIsFinite(arr[i])) {
+                  fullPool.push(i);
+                }
+              }
+              applySampleOffsets(arr, fullPool, rng, 12);
+            }
+            return audioBuf;
+          };
+
+          defineWebIdlMethod(OrigAudioBuffer.prototype, 'getChannelData', (origFn) =>
+            ({
+              getChannelData() {
+                const res = origFn.apply(this, arguments);
+                try {
+                  perturbAudioBufferOnce(this);
+                } catch (_) {}
+                return res;
+              }
+            }).getChannelData
+          );
+
+          if (typeof OrigAudioBuffer.prototype.copyFromChannel === 'function') {
+            defineWebIdlMethod(OrigAudioBuffer.prototype, 'copyFromChannel', (origFn) =>
+              ({
+                copyFromChannel() {
+                  if (ObjectProtoToString.call(this) === '[object AudioBuffer]') {
+                    try {
+                      perturbAudioBufferOnce(this);
+                    } catch (_) {}
+                  }
+                  return origFn.apply(this, arguments);
+                }
+              }).copyFromChannel
+            );
+          }
+
+          if (
+            OrigOfflineAudioCtx &&
+            OrigOfflineAudioCtx.prototype &&
+            typeof OrigOfflineAudioCtx.prototype.startRendering === 'function'
+          ) {
+            defineWebIdlMethod(OrigOfflineAudioCtx.prototype, 'startRendering', (origFn) =>
+              ({
+                startRendering() {
+                  const p = origFn.apply(this, arguments);
+                  if (p && typeof p.then === 'function') {
+                    return p.then((renderedBuf) => {
+                      try {
+                        perturbAudioBufferOnce(renderedBuf);
+                      } catch (_) {}
+                      return renderedBuf;
+                    });
+                  }
+                  return p;
+                }
+              }).startRendering
+            );
+          }
+        }
+      }
     } catch (_) {}
   };
 
@@ -856,8 +1775,15 @@ export function writeCageSessionPreloadFile(
 ): string {
   fs.mkdirSync(preloadBaseDir, { recursive: true, mode: 0o700 });
   const safeId = config.cageId.replace(/[^A-Za-z0-9._-]/g, '_');
-  const filePath = path.join(preloadBaseDir, `cage-web-lock-${safeId}.cjs`);
   const mainWorldCode = buildMainWorldLockScript(config);
+  const digest8 = crypto
+    .createHash('sha256')
+    .update(mainWorldCode, 'utf8')
+    .digest('hex')
+    .slice(0, 8);
+  const prefix = `cage-web-lock-${safeId}`;
+  const targetFileName = `${prefix}-${digest8}.cjs`;
+  const filePath = path.join(preloadBaseDir, targetFileName);
 
   const fileContents = `'use strict';
 if (typeof process !== 'undefined' && process.type === 'service-worker') {
@@ -876,6 +1802,20 @@ if (typeof process !== 'undefined' && process.type === 'service-worker') {
   fs.writeFileSync(tmpPath, fileContents, { encoding: 'utf8', mode: 0o600 });
   fs.chmodSync(tmpPath, 0o600);
   fs.renameSync(tmpPath, filePath);
+
+  try {
+    for (const entry of fs.readdirSync(preloadBaseDir)) {
+      if (
+        entry !== targetFileName &&
+        (entry === `${prefix}.cjs` || (entry.startsWith(`${prefix}-`) && entry.endsWith('.cjs')))
+      ) {
+        fs.rmSync(path.join(preloadBaseDir, entry), { force: true });
+      }
+    }
+  } catch {
+    // Ignore stale preload cleanup race
+  }
+
   return filePath;
 }
 

@@ -705,6 +705,12 @@ export interface CageProfileProxyDTO {
   relay?: CageRelayProxyDTO;
 }
 
+export const FINGERPRINT_SEED_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+export function isValidFingerprintSeed(value: unknown): value is string {
+  return typeof value === 'string' && FINGERPRINT_SEED_HEX_REGEX.test(value.trim());
+}
+
 export interface CageProfileDTO {
   id: CageId;
   name: string;
@@ -716,6 +722,8 @@ export interface CageProfileDTO {
   cdpLocale: string;
   acceptLanguage: string;
   startUrl: string;
+  fingerprintSeed?: string;
+  fingerprintIsolationEnabled?: boolean;
   proxy: CageProfileProxyDTO;
   hasProxyPassword: boolean;
   hasRelayProxyPassword?: boolean;
@@ -724,6 +732,8 @@ export interface CageProfileDTO {
   createdAt: string;
   updatedAt: string;
 }
+
+export type CageProfile = CageProfileDTO;
 
 export interface RelayProxyConfigInput {
   protocol?: RelayProxyProtocol;
@@ -771,6 +781,8 @@ export interface CreateCageProfileInput {
   locale?: string;
   acceptLanguage?: string;
   startUrl?: string;
+  fingerprintSeed?: string;
+  fingerprintIsolationEnabled?: boolean;
   proxy: ProxyConfigInput;
   workspaceMounts?: WorkspaceMountInput[];
 }
@@ -784,6 +796,9 @@ export interface UpdateCageProfileInput {
   locale?: string;
   acceptLanguage?: string;
   startUrl?: string;
+  fingerprintSeed?: string;
+  regenerateFingerprintSeed?: boolean;
+  fingerprintIsolationEnabled?: boolean;
   proxy?: ProxyConfigInput;
   workspaceMounts?: WorkspaceMountInput[];
 }
@@ -1046,6 +1061,7 @@ export interface GuluguluWorkbenchAPI {
   listProfiles: () => Promise<CageProfileDTO[]>;
   createProfile: (input: CreateCageProfileInput) => Promise<CageProfileDTO>;
   updateProfile: (input: UpdateCageProfileInput) => Promise<CageProfileDTO>;
+  resetFingerprintSeed: (cageId: CageId) => Promise<CageProfileDTO>;
   deleteProfile: (cageId: CageId) => Promise<{ deletedId: CageId; ok: boolean }>;
   testProxyPreflight: (input: DraftProxyProbeInput) => Promise<PreflightResult>;
 
