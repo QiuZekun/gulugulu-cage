@@ -16,8 +16,10 @@ import {
   type RegionPreset
 } from '../shared/regionPresets';
 import {
+  APPLE_SILICON_HARDWARE_PROFILES,
   isValidFingerprintSeed,
   MOCK_INSPECT_URL,
+  resolveFingerprintHardwareSlotIndex,
   type CageId,
   type CageProfileDTO,
   type CageRegionPreset,
@@ -107,16 +109,42 @@ const MOUNT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function generateRandomFingerprintSeed(excludeSeeds?: Iterable<string>): string {
   const excluded = new Set<string>();
+  const usedSlots = new Set<number>();
   if (excludeSeeds) {
     for (const item of excludeSeeds) {
       if (typeof item === 'string' && item.trim()) {
-        excluded.add(item.trim().toLowerCase());
+        const clean = item.trim().toLowerCase();
+        excluded.add(clean);
+        if (isValidFingerprintSeed(clean)) {
+          usedSlots.add(resolveFingerprintHardwareSlotIndex(clean));
+        }
       }
     }
   }
-  for (let attempt = 0; attempt < 16; attempt++) {
+  const canAvoidSlotCollision = usedSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
+  for (let attempt = 0; attempt < 256; attempt++) {
     const candidate = crypto.randomBytes(32).toString('hex').toLowerCase();
-    if (!excluded.has(candidate)) {
+    if (excluded.has(candidate)) {
+      continue;
+    }
+    if (
+      canAvoidSlotCollision &&
+      usedSlots.has(resolveFingerprintHardwareSlotIndex(candidate))
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+  const baseHex = crypto.randomBytes(30).toString('hex').toLowerCase();
+  for (let suffixNum = 0; suffixNum < 65536; suffixNum++) {
+    const candidate = `${baseHex}${suffixNum.toString(16).padStart(4, '0')}`;
+    if (excluded.has(candidate)) {
+      continue;
+    }
+    if (
+      !canAvoidSlotCollision ||
+      !usedSlots.has(resolveFingerprintHardwareSlotIndex(candidate))
+    ) {
       return candidate;
     }
   }
@@ -128,21 +156,33 @@ export function deriveLegacyFingerprintSeed(
   excludeSeeds?: Iterable<string>
 ): string {
   const excluded = new Set<string>();
+  const usedSlots = new Set<number>();
   if (excludeSeeds) {
     for (const item of excludeSeeds) {
       if (typeof item === 'string' && item.trim()) {
-        excluded.add(item.trim().toLowerCase());
+        const clean = item.trim().toLowerCase();
+        excluded.add(clean);
+        if (isValidFingerprintSeed(clean)) {
+          usedSlots.add(resolveFingerprintHardwareSlotIndex(clean));
+        }
       }
     }
   }
-  for (let salt = 0; salt < 16; salt++) {
+  const canAvoidSlotCollision = usedSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
+  for (let salt = 0; salt < 512; salt++) {
     const suffix = salt === 0 ? '' : `:${salt}`;
     const candidate = crypto
       .createHash('sha256')
       .update(`gulugulu-cage-fp-seed-v1:${cageId}${suffix}`, 'utf8')
       .digest('hex')
       .toLowerCase();
-    if (!excluded.has(candidate)) {
+    if (excluded.has(candidate)) {
+      continue;
+    }
+    if (
+      !canAvoidSlotCollision ||
+      !usedSlots.has(resolveFingerprintHardwareSlotIndex(candidate))
+    ) {
       return candidate;
     }
   }
@@ -683,6 +723,7 @@ export class CageProfileStore {
       if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
         this.profiles = [];
         const assignedSeeds = new Set<string>();
+        const assignedSlots = new Set<number>();
         for (const item of parsed.profiles) {
           const hasKeychainSecret = await this.keychainStore.hasProxyPassword(item.id);
           const rawProxy = item.proxy as Partial<StoredCageProfileProxy>;
@@ -711,15 +752,25 @@ export class CageProfileStore {
           }
           const rawItem = item as Partial<StoredCageProfile>;
           let resolvedSeed: string;
+          const rawCandidate = isValidFingerprintSeed(rawItem.fingerprintSeed)
+            ? rawItem.fingerprintSeed.trim().toLowerCase()
+            : '';
+          const rawSlot = rawCandidate
+            ? resolveFingerprintHardwareSlotIndex(rawCandidate)
+            : -1;
+          const canEnforceDistinctSlot =
+            assignedSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
           if (
-            isValidFingerprintSeed(rawItem.fingerprintSeed) &&
-            !assignedSeeds.has(rawItem.fingerprintSeed.trim().toLowerCase())
+            rawCandidate &&
+            !assignedSeeds.has(rawCandidate) &&
+            (!canEnforceDistinctSlot || !assignedSlots.has(rawSlot))
           ) {
-            resolvedSeed = rawItem.fingerprintSeed.trim().toLowerCase();
+            resolvedSeed = rawCandidate;
           } else {
             resolvedSeed = deriveLegacyFingerprintSeed(item.id, assignedSeeds);
           }
           assignedSeeds.add(resolvedSeed);
+          assignedSlots.add(resolveFingerprintHardwareSlotIndex(resolvedSeed));
           const resolvedFpEnabled =
             typeof rawItem.fingerprintIsolationEnabled === 'boolean'
               ? rawItem.fingerprintIsolationEnabled
@@ -887,6 +938,11 @@ export class CageProfileStore {
     }
 
     const existingSeeds = this.profiles.map((p) => p.fingerprintSeed);
+    const existingSlots = new Set(
+      existingSeeds.map((s) => resolveFingerprintHardwareSlotIndex(s))
+    );
+    const canAvoidSlotOnCreate =
+      existingSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
     let fingerprintSeed: string;
     if (input.fingerprintSeed !== undefined && input.fingerprintSeed.trim().length > 0) {
       if (!isValidFingerprintSeed(input.fingerprintSeed)) {
@@ -895,9 +951,12 @@ export class CageProfileStore {
         );
       }
       const candidate = input.fingerprintSeed.trim().toLowerCase();
-      fingerprintSeed = existingSeeds.includes(candidate)
-        ? generateRandomFingerprintSeed(existingSeeds)
-        : candidate;
+      const candidateSlot = resolveFingerprintHardwareSlotIndex(candidate);
+      fingerprintSeed =
+        existingSeeds.includes(candidate) ||
+        (canAvoidSlotOnCreate && existingSlots.has(candidateSlot))
+          ? generateRandomFingerprintSeed(existingSeeds)
+          : candidate;
     } else {
       fingerprintSeed = generateRandomFingerprintSeed(existingSeeds);
     }

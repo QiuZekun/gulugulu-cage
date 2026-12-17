@@ -711,6 +711,125 @@ export function isValidFingerprintSeed(value: unknown): value is string {
   return typeof value === 'string' && FINGERPRINT_SEED_HEX_REGEX.test(value.trim());
 }
 
+export interface AppleSiliconHardwareProfile {
+  readonly chip: string;
+  readonly angleRenderer: string;
+  readonly unmaskedVendor: string;
+  readonly hardwareConcurrency: number;
+}
+
+export const APPLE_SILICON_UNMASKED_VENDOR = 'Google Inc. (Apple)';
+
+/**
+ * Authentic macOS Apple Silicon ANGLE Metal Renderer & matching CPU core-count pool.
+ * Every entry is a real, mainstream Apple Silicon Mac configuration (zero fake NVIDIA/AMD/Intel GPUs),
+ * ensuring 100% consistency with macOS Chrome UA & BotGuard while differentiating WebGL metadata
+ * fingerprints (`UNMASKED_VENDOR_WEBGL ~ UNMASKED_RENDERER_WEBGL ~ VERSION ~ SHADING_LANGUAGE_VERSION`).
+ */
+export const APPLE_SILICON_HARDWARE_PROFILES: readonly AppleSiliconHardwareProfile[] = [
+  {
+    chip: 'Apple M1',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 8
+  },
+  {
+    chip: 'Apple M1 Pro',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 10
+  },
+  {
+    chip: 'Apple M1 Max',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Max, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 10
+  },
+  {
+    chip: 'Apple M2',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 8
+  },
+  {
+    chip: 'Apple M2 Pro',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 12
+  },
+  {
+    chip: 'Apple M2 Max',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 12
+  },
+  {
+    chip: 'Apple M3',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 8
+  },
+  {
+    chip: 'Apple M3 Pro',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 12
+  },
+  {
+    chip: 'Apple M3 Max',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Max, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 14
+  },
+  {
+    chip: 'Apple M4',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 10
+  },
+  {
+    chip: 'Apple M4 Pro',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 14
+  },
+  {
+    chip: 'Apple M4 Max',
+    angleRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max, Unspecified Version)',
+    unmaskedVendor: APPLE_SILICON_UNMASKED_VENDOR,
+    hardwareConcurrency: 16
+  }
+] as const;
+
+export function computeFingerprintSeedHashU32(seedHex: string): number {
+  const clean = seedHex.trim().toLowerCase();
+  const fmix32 = (h: number): number => {
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
+    return h >>> 0;
+  };
+  let acc = 0x9e3779b9;
+  for (let i = 0; i + 8 <= clean.length && i < 64; i += 8) {
+    const word = parseInt(clean.slice(i, i + 8), 16) >>> 0;
+    acc = fmix32(acc ^ word);
+  }
+  return acc >>> 0;
+}
+
+export function resolveFingerprintHardwareSlotIndex(seedHex: string): number {
+  if (!isValidFingerprintSeed(seedHex)) {
+    return 0;
+  }
+  return computeFingerprintSeedHashU32(seedHex) % APPLE_SILICON_HARDWARE_PROFILES.length;
+}
+
+export function resolveFingerprintHardwareProfile(seedHex: string): AppleSiliconHardwareProfile {
+  return APPLE_SILICON_HARDWARE_PROFILES[resolveFingerprintHardwareSlotIndex(seedHex)];
+}
+
 export interface CageProfileDTO {
   id: CageId;
   name: string;

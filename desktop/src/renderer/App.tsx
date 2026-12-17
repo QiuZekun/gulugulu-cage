@@ -21,6 +21,10 @@ import {
   MIN_FILE_TREE_WIDTH_PX,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
+  APPLE_SILICON_HARDWARE_PROFILES,
+  isValidFingerprintSeed,
+  resolveFingerprintHardwareProfile,
+  resolveFingerprintHardwareSlotIndex,
   sanitizeWorkbenchLayoutState,
   type BookmarkPreset,
   type CageContextAction,
@@ -347,9 +351,22 @@ function suggestCageNameForRegion(
   return `${baseRegion}主力号`;
 }
 
-function generateBrowserFingerprintSeedHex(excludeSeed?: string): string {
-  const excluded = (excludeSeed ?? '').trim().toLowerCase();
-  for (let attempt = 0; attempt < 8; attempt++) {
+function generateBrowserFingerprintSeedHex(excludeSeeds?: Iterable<string>): string {
+  const excluded = new Set<string>();
+  const usedSlots = new Set<number>();
+  if (excludeSeeds) {
+    for (const item of excludeSeeds) {
+      if (typeof item === 'string' && item.trim()) {
+        const clean = item.trim().toLowerCase();
+        excluded.add(clean);
+        if (isValidFingerprintSeed(clean)) {
+          usedSlots.add(resolveFingerprintHardwareSlotIndex(clean));
+        }
+      }
+    }
+  }
+  const canAvoidSlot = usedSlots.size < APPLE_SILICON_HARDWARE_PROFILES.length;
+  for (let attempt = 0; attempt < 256; attempt++) {
     const bytes = new Uint8Array(32);
     if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
       crypto.getRandomValues(bytes);
@@ -362,9 +379,13 @@ function generateBrowserFingerprintSeedHex(excludeSeed?: string): string {
     for (let i = 0; i < bytes.length; i++) {
       hex += bytes[i].toString(16).padStart(2, '0');
     }
-    if (hex !== excluded) {
-      return hex;
+    if (excluded.has(hex)) {
+      continue;
     }
+    if (canAvoidSlot && usedSlots.has(resolveFingerprintHardwareSlotIndex(hex))) {
+      continue;
+    }
+    return hex;
   }
   return 'a'.repeat(64);
 }
@@ -372,12 +393,20 @@ function generateBrowserFingerprintSeedHex(excludeSeed?: string): string {
 function formatFingerprintSummary(seed?: string): string {
   const clean = (seed ?? '').trim().toLowerCase();
   if (clean.length >= 12) {
-    return `${clean.slice(0, 12)}…`;
+    const hw = isValidFingerprintSeed(clean)
+      ? resolveFingerprintHardwareProfile(clean)
+      : null;
+    return hw
+      ? `${clean.slice(0, 12)}… · ${hw.chip} (${hw.hardwareConcurrency}C)`
+      : `${clean.slice(0, 12)}…`;
   }
   return clean || 'auto';
 }
 
-function buildCreateFormState(_liveMode: boolean): ProfileFormState {
+function buildCreateFormState(
+  _liveMode: boolean,
+  existingSeeds?: Iterable<string>
+): ProfileFormState {
   const defaultPreset = getRegionPreset('US') ?? REGION_PRESETS[0];
   return {
     mode: 'create',
@@ -391,7 +420,7 @@ function buildCreateFormState(_liveMode: boolean): ProfileFormState {
     locale: defaultPreset.locale,
     acceptLanguage: defaultPreset.acceptLanguage,
     startUrl: DEFAULT_NURTURE_START_URL,
-    fingerprintSeed: generateBrowserFingerprintSeedHex(),
+    fingerprintSeed: generateBrowserFingerprintSeedHex(existingSeeds),
     fingerprintIsolationEnabled: true,
     proxyMode: 'single',
     relayProtocol: 'socks5',
@@ -2071,8 +2100,11 @@ export function App(): React.JSX.Element {
     setSettingsPopoverOpen(false);
     setModalError(null);
     setModalProbeResult(null);
-    setModalForm(buildCreateFormState(Boolean(state?.liveMode)));
-  }, [state?.liveMode]);
+    const existingSeeds = Object.values(state?.cages ?? {})
+      .map((c) => c.profile.fingerprintSeed)
+      .filter((s): s is string => Boolean(s));
+    setModalForm(buildCreateFormState(Boolean(state?.liveMode), existingSeeds));
+  }, [state?.liveMode, state?.cages]);
 
   const openEditModal = useCallback((profile: CageProfileDTO) => {
     setShieldPopoverOpen(false);
@@ -4704,16 +4736,22 @@ export function App(): React.JSX.Element {
                       data-testid="modal-fingerprint-reset-btn"
                       disabled={modalSaving}
                       onClick={() =>
-                        setModalForm((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                fingerprintSeed: generateBrowserFingerprintSeedHex(
-                                  prev.fingerprintSeed
-                                )
-                              }
-                            : prev
-                        )
+                        setModalForm((prev) => {
+                          if (!prev) {
+                            return prev;
+                          }
+                          const otherCageSeeds = Object.values(state?.cages ?? {})
+                            .filter((c) => c.id !== prev.editId)
+                            .map((c) => c.profile.fingerprintSeed)
+                            .filter((s): s is string => Boolean(s));
+                          return {
+                            ...prev,
+                            fingerprintSeed: generateBrowserFingerprintSeedHex([
+                              ...otherCageSeeds,
+                              prev.fingerprintSeed
+                            ])
+                          };
+                        })
                       }
                       title="重新生成 64 位随机十六进制指纹种子（保存后立即对本笼生效）"
                     >

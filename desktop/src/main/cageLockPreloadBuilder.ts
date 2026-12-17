@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  isValidFingerprintSeed,
+  resolveFingerprintHardwareProfile
+} from '../shared/types';
 
 export interface CageWebLockConfig {
   cageId: string;
@@ -58,13 +62,19 @@ export function buildLanguageListFromPreset(locale: string, acceptLanguage: stri
 export function buildMainWorldLockScript(config: CageWebLockConfig): string {
   const cleanSeed =
     typeof config.fingerprintSeed === 'string' ? config.fingerprintSeed.trim().toLowerCase() : '';
+  const fpEnabled = config.fingerprintIsolationEnabled !== false;
+  const validSeed = isValidFingerprintSeed(cleanSeed) ? cleanSeed : '';
+  const hwProfile = fpEnabled && validSeed ? resolveFingerprintHardwareProfile(validSeed) : null;
   const serializedConfig = JSON.stringify({
     timezone: config.timezone,
     locale: config.locale,
     languages: config.languages,
     googleSignInUserAgent: config.googleSignInUserAgent || '',
-    fingerprintSeed: /^[0-9a-f]{64}$/.test(cleanSeed) ? cleanSeed : '',
-    fingerprintIsolationEnabled: config.fingerprintIsolationEnabled !== false
+    fingerprintSeed: validSeed,
+    fingerprintIsolationEnabled: fpEnabled,
+    webglUnmaskedVendor: hwProfile ? hwProfile.unmaskedVendor : '',
+    webglAngleRenderer: hwProfile ? hwProfile.angleRenderer : '',
+    hardwareConcurrency: hwProfile ? hwProfile.hardwareConcurrency : 0
   });
 
   return `(() => {
@@ -147,6 +157,38 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           enumerable: true,
           configurable: true
         });
+
+        if (
+          cfg.fingerprintIsolationEnabled !== false &&
+          typeof cfg.hardwareConcurrency === 'number' &&
+          cfg.hardwareConcurrency > 0
+        ) {
+          const targetCores = cfg.hardwareConcurrency >>> 0;
+          const hcDesc = GObject.getOwnPropertyDescriptor(navProto, 'hardwareConcurrency');
+          if (hcDesc && typeof hcDesc.get === 'function' && hcDesc.configurable) {
+            const origHcGet = hcDesc.get;
+            const hcNameDesc = GObject.getOwnPropertyDescriptor(origHcGet, 'name');
+            const hcLenDesc = GObject.getOwnPropertyDescriptor(origHcGet, 'length');
+            const wrappedHcGet = ({
+              hardwareConcurrency() {
+                origHcGet.call(this);
+                return targetCores;
+              }
+            }).hardwareConcurrency;
+            if (hcNameDesc && hcNameDesc.configurable) {
+              GObject.defineProperty(wrappedHcGet, 'name', hcNameDesc);
+            }
+            if (hcLenDesc && hcLenDesc.configurable) {
+              GObject.defineProperty(wrappedHcGet, 'length', hcLenDesc);
+            }
+            GObject.defineProperty(navProto, 'hardwareConcurrency', {
+              get: wrappedHcGet,
+              set: undefined,
+              enumerable: Boolean(hcDesc.enumerable),
+              configurable: true
+            });
+          }
+        }
       }
 
       if (cfg.googleSignInUserAgent && typeof G.Navigator !== 'undefined' && G.Navigator.prototype) {
@@ -1468,9 +1510,40 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           );
         }
 
-        // 2. WebGL / WebGL2 readPixels (preserving authentic Apple Metal renderer strings!)
-        const wrapWebGlReadPixels = (glProto) => {
-          if (!glProto || typeof glProto.readPixels !== 'function') {
+        // 2. WebGL / WebGL2 getParameter (deterministic authentic Apple Silicon ANGLE Metal profile) & readPixels
+        const wrapWebGlContextProto = (glProto) => {
+          if (!glProto) {
+            return;
+          }
+          if (cfg.webglAngleRenderer && typeof glProto.getParameter === 'function') {
+            defineWebIdlMethod(glProto, 'getParameter', (origFn) =>
+              ({
+                getParameter(pname) {
+                  const nativeVal = origFn.apply(this, arguments);
+                  if (pname === 0x9246 && typeof nativeVal === 'string') {
+                    return cfg.webglAngleRenderer;
+                  }
+                  if (
+                    pname === 0x9245 &&
+                    typeof nativeVal === 'string' &&
+                    cfg.webglUnmaskedVendor
+                  ) {
+                    return cfg.webglUnmaskedVendor;
+                  }
+                  if (
+                    pname === 0x1f01 &&
+                    typeof nativeVal === 'string' &&
+                    nativeVal.indexOf('ANGLE Metal Renderer:') !== -1
+                  ) {
+                    return cfg.webglAngleRenderer;
+                  }
+                  return nativeVal;
+                }
+              }).getParameter
+            );
+          }
+
+          if (typeof glProto.readPixels !== 'function') {
             return;
           }
           defineWebIdlMethod(glProto, 'readPixels', (origFn) =>
@@ -1571,10 +1644,10 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
         };
 
         if (typeof G.WebGLRenderingContext === 'function') {
-          wrapWebGlReadPixels(G.WebGLRenderingContext.prototype);
+          wrapWebGlContextProto(G.WebGLRenderingContext.prototype);
         }
         if (typeof G.WebGL2RenderingContext === 'function') {
-          wrapWebGlReadPixels(G.WebGL2RenderingContext.prototype);
+          wrapWebGlContextProto(G.WebGL2RenderingContext.prototype);
         }
 
         // 3. AudioContext / OfflineAudioContext (idempotent WeakSet per AudioBuffer, ~1e-7 offset)

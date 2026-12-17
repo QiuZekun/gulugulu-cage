@@ -4,8 +4,10 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  APPLE_SILICON_UNMASKED_VENDOR,
   isValidFingerprintSeed,
-  MOCK_INSPECT_URL
+  MOCK_INSPECT_URL,
+  resolveFingerprintHardwareProfile
 } from '../shared/types';
 import type { CageBrowserManager } from './cageBrowserManager';
 import { CageProfileStore } from './cageProfileStore';
@@ -33,8 +35,16 @@ export interface CageFingerprintSample {
   webgl2ReadPixelsHash: string;
   webglVendor: string;
   webglRenderer: string;
+  webgl2Renderer: string;
+  webglMetaTuple: string;
+  webglMetaHash: string;
+  webgl2MetaHash: string;
+  webglUnmaskedBeforeExtIsNull: boolean;
   webglMaxTextureSize: number;
   webgl1x1PickExactPreserved: boolean;
+  hardwareConcurrency: number;
+  workerHardwareConcurrency: number;
+  workerWebglRenderer: string;
   audioChannelHash: string;
   audioWindowSum: string;
   audioRepeatIdempotent: boolean;
@@ -45,9 +55,13 @@ export interface CageFingerprintSample {
     canvas2dToDataUrlHash: string;
     webglReadPixelsHash: string;
     webglToDataUrlHash: string;
+    webglRenderer: string;
+    webglMetaHash: string;
+    hardwareConcurrency: number;
     audioChannelHash: string;
   };
   iframeAboutBlankStolenToDataUrlHash: string;
+  iframeAboutBlankStolenWebglRenderer: string;
   stealthAudit: {
     webdriver: unknown;
     functionToStringIsNative: boolean;
@@ -95,6 +109,9 @@ export interface FingerprintVerificationReport {
     canvasBlobPairwiseDistinct: boolean;
     canvasImageDataPairwiseDistinct: boolean;
     offscreenCanvasPairwiseDistinct: boolean;
+    webglMetaHashPairwiseDistinct: boolean;
+    webglRendererPairwiseDistinct: boolean;
+    webgl2MetaHashPairwiseDistinct: boolean;
     webglReadPixelsPairwiseDistinct: boolean;
     webglToDataUrlPairwiseDistinct: boolean;
     webgl2ReadPixelsPairwiseDistinct: boolean;
@@ -535,7 +552,7 @@ async function collectCageFingerprintSample(
       const pixel1x1ExactPreserved =
         px1[0] === 12 && px1[1] === 34 && px1[2] === 56 && px1[3] === 255;
 
-      // 2. WebGL & WebGL2 Fingerprint (3D shaded geometry -> readPixels + toDataURL)
+      // 2. WebGL & WebGL2 Fingerprint (ip.net.coffee 4-tuple metadata hash + 3D shaded geometry -> readPixels + toDataURL)
       const renderWebGlScene = (contextId) => {
         const glCanvas = doc.createElement('canvas');
         glCanvas.width = 256;
@@ -544,6 +561,10 @@ async function collectCageFingerprintSample(
         if (!gl) {
           return null;
         }
+        // WebGL spec check: querying 0x9246 before enabling WEBGL_debug_renderer_info must return null
+        const unmaskedBeforeExt = gl.getParameter(0x9246);
+        const unmaskedBeforeExtIsNull = unmaskedBeforeExt === null;
+
         const vsSrc = [
           'attribute vec2 aPos;',
           'attribute vec3 aCol;',
@@ -613,6 +634,11 @@ async function collectCageFingerprintSample(
         const renderer = dbg
           ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL))
           : String(gl.getParameter(gl.RENDERER));
+        const glVer = String(gl.getParameter(gl.VERSION));
+        const glslVer = String(gl.getParameter(gl.SHADING_LANGUAGE_VERSION));
+        // Exact https://ip.net.coffee/claude/claude-page.js WebGL fingerprint formula:
+        const metaTuple = vendor + '~' + renderer + '~' + glVer + '~' + glslVer;
+        const metaHash = sha256String(metaTuple);
         const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
 
         // 1x1 WebGL GPU object-picking preservation check
@@ -624,10 +650,14 @@ async function collectCageFingerprintSample(
           pick1[0] === 255 && pick1[1] === 0 && pick1[2] === 255 && pick1[3] === 255;
 
         return {
+          glContext: gl,
           readPixelsHash,
           toDataUrlHash,
           vendor,
           renderer,
+          metaTuple,
+          metaHash,
+          unmaskedBeforeExtIsNull,
           maxTex,
           pick1x1Exact
         };
@@ -635,6 +665,7 @@ async function collectCageFingerprintSample(
 
       const wgl1 = renderWebGlScene('webgl');
       const wgl2 = renderWebGlScene('webgl2');
+      const hardwareConcurrency = Number(win.navigator.hardwareConcurrency || 0);
 
       // 3. OfflineAudioContext Fingerprint (Oscillator + DynamicsCompressor @ 44.1kHz, 5000 frames)
       const OfflineCtx = win.OfflineAudioContext || win.webkitOfflineAudioContext;
@@ -677,6 +708,7 @@ async function collectCageFingerprintSample(
 
       return {
         c2dElement: c2d,
+        wgl1Context: wgl1 ? wgl1.glContext : null,
         canvas2dToDataUrlHash,
         canvas2dToBlobHash,
         canvas2dGetImageDataHash,
@@ -689,8 +721,14 @@ async function collectCageFingerprintSample(
         webgl2ReadPixelsHash: wgl2 ? wgl2.readPixelsHash : 'unavailable',
         webglVendor: wgl1 ? wgl1.vendor : '',
         webglRenderer: wgl1 ? wgl1.renderer : '',
+        webgl2Renderer: wgl2 ? wgl2.renderer : '',
+        webglMetaTuple: wgl1 ? wgl1.metaTuple : '',
+        webglMetaHash: wgl1 ? wgl1.metaHash : '',
+        webgl2MetaHash: wgl2 ? wgl2.metaHash : '',
+        webglUnmaskedBeforeExtIsNull: Boolean(wgl1 && wgl1.unmaskedBeforeExtIsNull),
         webglMaxTextureSize: wgl1 ? wgl1.maxTex : 0,
         webgl1x1PickExactPreserved: Boolean(wgl1 && wgl1.pick1x1Exact),
+        hardwareConcurrency,
         audioChannelHash: hashAudio1,
         audioWindowSum: winSum.toFixed(12),
         audioRepeatIdempotent: hashAudio1 === hashAudio2 && hashAudio2 === hashAudio3,
@@ -700,8 +738,51 @@ async function collectCageFingerprintSample(
 
     const mainRes = await runProbeInRealm(window);
 
+    // 3b. Blob Web Worker consistency check (WorkerNavigator.hardwareConcurrency + OffscreenCanvas WebGL renderer)
+    const workerProbe = await new Promise((resolve) => {
+      let blobUrl = null;
+      try {
+        const src = [
+          "let renderer = '';",
+          "try {",
+          "  if (typeof OffscreenCanvas === 'function') {",
+          "    const oc = new OffscreenCanvas(32, 32);",
+          "    const gl = oc.getContext('webgl');",
+          "    const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');",
+          "    renderer = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';",
+          "  }",
+          "} catch (_) {}",
+          "self.postMessage({ cores: Number(self.navigator.hardwareConcurrency || 0), renderer });"
+        ].join('\\n');
+        blobUrl = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+        const w = new Worker(blobUrl);
+        const finish = (val) => {
+          try { w.terminate(); } catch (_) {}
+          if (blobUrl) {
+            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+          }
+          resolve(val);
+        };
+        const t = setTimeout(() => finish({ cores: 0, renderer: '' }), 3500);
+        w.onmessage = (ev) => {
+          clearTimeout(t);
+          finish(ev.data || { cores: 0, renderer: '' });
+        };
+        w.onerror = () => {
+          clearTimeout(t);
+          finish({ cores: 0, renderer: '' });
+        };
+      } catch (_) {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        }
+        resolve({ cores: 0, renderer: '' });
+      }
+    });
+
     // 4a. Synchronous un-navigated about:blank iframe prototype-stealing test (ip.net.coffee / CreepJS technique)
     let iframeAboutBlankStolenToDataUrlHash = '';
+    let iframeAboutBlankStolenWebglRenderer = '';
     const blankIframe = document.createElement('iframe');
     blankIframe.style.display = 'none';
     (document.body || document.documentElement).appendChild(blankIframe);
@@ -709,6 +790,12 @@ async function collectCageFingerprintSample(
       const stolenToDataURL = blankIframe.contentWindow.HTMLCanvasElement.prototype.toDataURL;
       const stolenOut = stolenToDataURL.call(mainRes.c2dElement, 'image/png');
       iframeAboutBlankStolenToDataUrlHash = sha256String(stolenOut);
+      if (mainRes.wgl1Context) {
+        const stolenGetParam = blankIframe.contentWindow.WebGLRenderingContext.prototype.getParameter;
+        iframeAboutBlankStolenWebglRenderer = String(
+          stolenGetParam.call(mainRes.wgl1Context, 0x9246)
+        );
+      }
     } finally {
       blankIframe.remove();
     }
@@ -728,6 +815,9 @@ async function collectCageFingerprintSample(
           canvas2dToDataUrlHash: '',
           webglReadPixelsHash: '',
           webglToDataUrlHash: '',
+          webglRenderer: '',
+          webglMetaHash: '',
+          hardwareConcurrency: 0,
           audioChannelHash: ''
         });
       }, 6000);
@@ -742,6 +832,9 @@ async function collectCageFingerprintSample(
             canvas2dToDataUrlHash: subRes.canvas2dToDataUrlHash,
             webglReadPixelsHash: subRes.webglReadPixelsHash,
             webglToDataUrlHash: subRes.webglToDataUrlHash,
+            webglRenderer: subRes.webglRenderer,
+            webglMetaHash: subRes.webglMetaHash,
+            hardwareConcurrency: subRes.hardwareConcurrency,
             audioChannelHash: subRes.audioChannelHash
           });
         } catch (err) {
@@ -752,6 +845,9 @@ async function collectCageFingerprintSample(
             canvas2dToDataUrlHash: '',
             webglReadPixelsHash: '',
             webglToDataUrlHash: '',
+            webglRenderer: '',
+            webglMetaHash: '',
+            hardwareConcurrency: 0,
             audioChannelHash: ''
           });
         }
@@ -766,8 +862,8 @@ async function collectCageFingerprintSample(
     const functionToStringIsNative = fnToStrSource.includes('[native code]');
     const toDataUrlHasNoPrototypeProp = !('prototype' in HTMLCanvasElement.prototype.toDataURL);
     const suspiciousRe = /^(?:__?gulu|__?cage|fingerprintSeed|applyCageWebLock|mulberry|sfc32)/i;
-    const leakedWindowGlobals = Object.getOwnPropertyNames(window).filter((k) =>
-      suspiciousRe.test(k)
+    const leakedWindowGlobals = Object.getOwnPropertyNames(window).filter(
+      (k) => k !== '__GULUGULU_PROBE__' && suspiciousRe.test(k)
     );
 
     return {
@@ -783,14 +879,23 @@ async function collectCageFingerprintSample(
       webgl2ReadPixelsHash: mainRes.webgl2ReadPixelsHash,
       webglVendor: mainRes.webglVendor,
       webglRenderer: mainRes.webglRenderer,
+      webgl2Renderer: mainRes.webgl2Renderer,
+      webglMetaTuple: mainRes.webglMetaTuple,
+      webglMetaHash: mainRes.webglMetaHash,
+      webgl2MetaHash: mainRes.webgl2MetaHash,
+      webglUnmaskedBeforeExtIsNull: mainRes.webglUnmaskedBeforeExtIsNull,
       webglMaxTextureSize: mainRes.webglMaxTextureSize,
       webgl1x1PickExactPreserved: mainRes.webgl1x1PickExactPreserved,
+      hardwareConcurrency: mainRes.hardwareConcurrency,
+      workerHardwareConcurrency: workerProbe.cores,
+      workerWebglRenderer: workerProbe.renderer,
       audioChannelHash: mainRes.audioChannelHash,
       audioWindowSum: mainRes.audioWindowSum,
       audioRepeatIdempotent: mainRes.audioRepeatIdempotent,
       audioCopyFromChannelMatches: mainRes.audioCopyFromChannelMatches,
       iframeNavigated,
       iframeAboutBlankStolenToDataUrlHash,
+      iframeAboutBlankStolenWebglRenderer,
       webdriver: navigator.webdriver,
       functionToStringIsNative,
       toDataUrlHasNoPrototypeProp,
@@ -833,14 +938,23 @@ async function collectCageFingerprintSample(
     webgl2ReadPixelsHash: raw.webgl2ReadPixelsHash,
     webglVendor: raw.webglVendor,
     webglRenderer: raw.webglRenderer,
+    webgl2Renderer: raw.webgl2Renderer,
+    webglMetaTuple: raw.webglMetaTuple,
+    webglMetaHash: raw.webglMetaHash,
+    webgl2MetaHash: raw.webgl2MetaHash,
+    webglUnmaskedBeforeExtIsNull: raw.webglUnmaskedBeforeExtIsNull,
     webglMaxTextureSize: raw.webglMaxTextureSize,
     webgl1x1PickExactPreserved: raw.webgl1x1PickExactPreserved,
+    hardwareConcurrency: raw.hardwareConcurrency,
+    workerHardwareConcurrency: raw.workerHardwareConcurrency,
+    workerWebglRenderer: raw.workerWebglRenderer,
     audioChannelHash: raw.audioChannelHash,
     audioWindowSum: raw.audioWindowSum,
     audioRepeatIdempotent: raw.audioRepeatIdempotent,
     audioCopyFromChannelMatches: raw.audioCopyFromChannelMatches,
     iframeNavigated: raw.iframeNavigated,
     iframeAboutBlankStolenToDataUrlHash: raw.iframeAboutBlankStolenToDataUrlHash,
+    iframeAboutBlankStolenWebglRenderer: raw.iframeAboutBlankStolenWebglRenderer,
     stealthAudit: {
       webdriver: raw.webdriver,
       functionToStringIsNative: raw.functionToStringIsNative,
@@ -868,9 +982,42 @@ function assertSampleStealthAndFidelity(
   if (!s.pixel1x1ExactPreserved) {
     errors.push(`${label}: 1x1 Canvas getImageData pixel was perturbed instead of preserved`);
   }
-  if (!/apple/i.test(s.webglRenderer) && !/apple/i.test(s.webglVendor)) {
+  const expectedHw = resolveFingerprintHardwareProfile(s.fingerprintSeed);
+  const angleAppleMRe =
+    /^ANGLE \(Apple, ANGLE Metal Renderer: Apple M\d+(?: (?:Pro|Max|Ultra))?, Unspecified Version\)$/;
+  if (s.webglVendor !== APPLE_SILICON_UNMASKED_VENDOR) {
     errors.push(
-      `${label}: authentic Apple Metal WebGL renderer/vendor was lost: vendor='${s.webglVendor}', renderer='${s.webglRenderer}'`
+      `${label}: UNMASKED_VENDOR_WEBGL expected '${APPLE_SILICON_UNMASKED_VENDOR}', got '${s.webglVendor}'`
+    );
+  }
+  if (!angleAppleMRe.test(s.webglRenderer) || s.webglRenderer !== expectedHw.angleRenderer) {
+    errors.push(
+      `${label}: UNMASKED_RENDERER_WEBGL expected '${expectedHw.angleRenderer}', got '${s.webglRenderer}'`
+    );
+  }
+  if (s.webgl2Renderer !== s.webglRenderer) {
+    errors.push(
+      `${label}: WebGL2 UNMASKED_RENDERER_WEBGL ('${s.webgl2Renderer}') diverged from WebGL1 ('${s.webglRenderer}')`
+    );
+  }
+  if (!s.webglUnmaskedBeforeExtIsNull) {
+    errors.push(
+      `${label}: getParameter(0x9246) before getExtension('WEBGL_debug_renderer_info') must return null`
+    );
+  }
+  if (s.hardwareConcurrency !== expectedHw.hardwareConcurrency) {
+    errors.push(
+      `${label}: navigator.hardwareConcurrency expected ${expectedHw.hardwareConcurrency}, got ${s.hardwareConcurrency}`
+    );
+  }
+  if (s.workerHardwareConcurrency !== s.hardwareConcurrency) {
+    errors.push(
+      `${label}: WorkerNavigator.hardwareConcurrency (${s.workerHardwareConcurrency}) != main (${s.hardwareConcurrency})`
+    );
+  }
+  if (s.workerWebglRenderer && s.workerWebglRenderer !== s.webglRenderer) {
+    errors.push(
+      `${label}: Worker OffscreenCanvas WebGL renderer ('${s.workerWebglRenderer}') != main ('${s.webglRenderer}')`
     );
   }
   if (s.webglMaxTextureSize < 4096) {
@@ -897,6 +1044,15 @@ function assertSampleStealthAndFidelity(
     if (s.iframeNavigated.webglToDataUrlHash !== s.webglToDataUrlHash) {
       errors.push(`${label}: navigated iframe WebGL toDataURL hash diverged from main frame`);
     }
+    if (s.iframeNavigated.webglRenderer !== s.webglRenderer) {
+      errors.push(`${label}: navigated iframe WebGL renderer diverged from main frame`);
+    }
+    if (s.iframeNavigated.webglMetaHash !== s.webglMetaHash) {
+      errors.push(`${label}: navigated iframe WebGL metadata hash diverged from main frame`);
+    }
+    if (s.iframeNavigated.hardwareConcurrency !== s.hardwareConcurrency) {
+      errors.push(`${label}: navigated iframe hardwareConcurrency diverged from main frame`);
+    }
     if (s.iframeNavigated.audioChannelHash !== s.audioChannelHash) {
       errors.push(`${label}: navigated iframe AudioContext hash diverged from main frame`);
     }
@@ -904,6 +1060,11 @@ function assertSampleStealthAndFidelity(
   if (s.iframeAboutBlankStolenToDataUrlHash !== s.canvas2dToDataUrlHash) {
     errors.push(
       `${label}: synchronous about:blank iframe prototype steal bypassed Canvas 2D fingerprint lock`
+    );
+  }
+  if (s.iframeAboutBlankStolenWebglRenderer !== s.webglRenderer) {
+    errors.push(
+      `${label}: synchronous about:blank iframe prototype steal bypassed WebGL getParameter lock`
     );
   }
   if (s.stealthAudit.webdriver !== false) {
@@ -941,6 +1102,14 @@ function diffSamples(a: CageFingerprintSample, b: CageFingerprintSample): string
   check('webglReadPixelsHash', a.webglReadPixelsHash, b.webglReadPixelsHash);
   check('webglToDataUrlHash', a.webglToDataUrlHash, b.webglToDataUrlHash);
   check('webgl2ReadPixelsHash', a.webgl2ReadPixelsHash, b.webgl2ReadPixelsHash);
+  check('webglVendor', a.webglVendor, b.webglVendor);
+  check('webglRenderer', a.webglRenderer, b.webglRenderer);
+  check('webgl2Renderer', a.webgl2Renderer, b.webgl2Renderer);
+  check('webglMetaHash', a.webglMetaHash, b.webglMetaHash);
+  check('webgl2MetaHash', a.webgl2MetaHash, b.webgl2MetaHash);
+  check('hardwareConcurrency', a.hardwareConcurrency, b.hardwareConcurrency);
+  check('workerHardwareConcurrency', a.workerHardwareConcurrency, b.workerHardwareConcurrency);
+  check('workerWebglRenderer', a.workerWebglRenderer, b.workerWebglRenderer);
   check('audioChannelHash', a.audioChannelHash, b.audioChannelHash);
   check('audioWindowSum', a.audioWindowSum, b.audioWindowSum);
   check(
@@ -954,6 +1123,21 @@ function diffSamples(a: CageFingerprintSample, b: CageFingerprintSample): string
     b.iframeNavigated.webglReadPixelsHash
   );
   check(
+    'iframeNavigated.webglRenderer',
+    a.iframeNavigated.webglRenderer,
+    b.iframeNavigated.webglRenderer
+  );
+  check(
+    'iframeNavigated.webglMetaHash',
+    a.iframeNavigated.webglMetaHash,
+    b.iframeNavigated.webglMetaHash
+  );
+  check(
+    'iframeNavigated.hardwareConcurrency',
+    a.iframeNavigated.hardwareConcurrency,
+    b.iframeNavigated.hardwareConcurrency
+  );
+  check(
     'iframeNavigated.audioChannelHash',
     a.iframeNavigated.audioChannelHash,
     b.iframeNavigated.audioChannelHash
@@ -962,6 +1146,11 @@ function diffSamples(a: CageFingerprintSample, b: CageFingerprintSample): string
     'iframeAboutBlankStolenToDataUrlHash',
     a.iframeAboutBlankStolenToDataUrlHash,
     b.iframeAboutBlankStolenToDataUrlHash
+  );
+  check(
+    'iframeAboutBlankStolenWebglRenderer',
+    a.iframeAboutBlankStolenWebglRenderer,
+    b.iframeAboutBlankStolenWebglRenderer
   );
   return diffs;
 }
@@ -1123,9 +1312,9 @@ export async function runFingerprintIsolationVerification(params: {
       ? (JSON.parse(managedA.registeredPreloadSignature) as { v?: number; fpSeed?: string })
       : null;
     const preloadSigVersion = parsedSigA?.v ?? null;
-    if (preloadSigVersion !== 4 || !isValidFingerprintSeed(parsedSigA?.fpSeed)) {
+    if (preloadSigVersion !== 5 || !isValidFingerprintSeed(parsedSigA?.fpSeed)) {
       errors.push(
-        `Expected preloadSig v=4 with 64-hex fpSeed, got ${managedA.registeredPreloadSignature}`
+        `Expected preloadSig v=5 with 64-hex fpSeed, got ${managedA.registeredPreloadSignature}`
       );
     }
 
@@ -1162,6 +1351,21 @@ export async function runFingerprintIsolationVerification(params: {
         sampleA1.offscreenConvertToBlobHash,
         sampleB1.offscreenConvertToBlobHash,
         sampleC1.offscreenConvertToBlobHash
+      ),
+      webglMetaHashPairwiseDistinct: pairwiseDistinct3(
+        sampleA1.webglMetaHash,
+        sampleB1.webglMetaHash,
+        sampleC1.webglMetaHash
+      ),
+      webglRendererPairwiseDistinct: pairwiseDistinct3(
+        sampleA1.webglRenderer,
+        sampleB1.webglRenderer,
+        sampleC1.webglRenderer
+      ),
+      webgl2MetaHashPairwiseDistinct: pairwiseDistinct3(
+        sampleA1.webgl2MetaHash,
+        sampleB1.webgl2MetaHash,
+        sampleC1.webgl2MetaHash
       ),
       webglReadPixelsPairwiseDistinct: pairwiseDistinct3(
         sampleA1.webglReadPixelsHash,
@@ -1304,6 +1508,10 @@ export async function runFingerprintIsolationVerification(params: {
       sampleC2AfterReset.fingerprintSeed !== sampleC1.fingerprintSeed;
     const allHashesChangedAfterSeedReset =
       sampleC2AfterReset.canvas2dToDataUrlHash !== sampleC1.canvas2dToDataUrlHash &&
+      sampleC2AfterReset.webglMetaHash !== sampleC1.webglMetaHash &&
+      sampleC2AfterReset.webglRenderer !== sampleC1.webglRenderer &&
+      sampleC2AfterReset.webglMetaHash !== sampleA1.webglMetaHash &&
+      sampleC2AfterReset.webglMetaHash !== sampleB1.webglMetaHash &&
       sampleC2AfterReset.webglReadPixelsHash !== sampleC1.webglReadPixelsHash &&
       sampleC2AfterReset.webglToDataUrlHash !== sampleC1.webglToDataUrlHash &&
       sampleC2AfterReset.audioChannelHash !== sampleC1.audioChannelHash &&
@@ -1330,9 +1538,12 @@ export async function runFingerprintIsolationVerification(params: {
       id: 'cage-b',
       fingerprintIsolationEnabled: false
     });
+    const hostCpuCores = os.cpus().length;
     const sampleBDisabled = await collectCageFingerprintSample(manager, 'cage-b');
     const disabledToggleRestoresNativeUnperturbedHash =
       sampleBDisabled.fingerprintIsolationEnabled === false &&
+      sampleBDisabled.hardwareConcurrency === hostCpuCores &&
+      sampleBDisabled.workerHardwareConcurrency === hostCpuCores &&
       sampleBDisabled.canvas2dToDataUrlHash !== sampleB1.canvas2dToDataUrlHash &&
       sampleBDisabled.webglReadPixelsHash !== sampleB1.webglReadPixelsHash &&
       sampleBDisabled.audioChannelHash !== sampleB1.audioChannelHash;
@@ -1389,22 +1600,31 @@ export async function runFingerprintIsolationVerification(params: {
         cageAMainEqualsIframe:
           sampleA1.iframeNavigated.ok &&
           sampleA1.iframeNavigated.canvas2dToDataUrlHash === sampleA1.canvas2dToDataUrlHash &&
+          sampleA1.iframeNavigated.webglMetaHash === sampleA1.webglMetaHash &&
+          sampleA1.iframeNavigated.webglRenderer === sampleA1.webglRenderer &&
           sampleA1.iframeNavigated.webglReadPixelsHash === sampleA1.webglReadPixelsHash &&
           sampleA1.iframeNavigated.audioChannelHash === sampleA1.audioChannelHash,
         cageBMainEqualsIframe:
           sampleB1.iframeNavigated.ok &&
           sampleB1.iframeNavigated.canvas2dToDataUrlHash === sampleB1.canvas2dToDataUrlHash &&
+          sampleB1.iframeNavigated.webglMetaHash === sampleB1.webglMetaHash &&
+          sampleB1.iframeNavigated.webglRenderer === sampleB1.webglRenderer &&
           sampleB1.iframeNavigated.webglReadPixelsHash === sampleB1.webglReadPixelsHash &&
           sampleB1.iframeNavigated.audioChannelHash === sampleB1.audioChannelHash,
         cageCMainEqualsIframe:
           sampleC1.iframeNavigated.ok &&
           sampleC1.iframeNavigated.canvas2dToDataUrlHash === sampleC1.canvas2dToDataUrlHash &&
+          sampleC1.iframeNavigated.webglMetaHash === sampleC1.webglMetaHash &&
+          sampleC1.iframeNavigated.webglRenderer === sampleC1.webglRenderer &&
           sampleC1.iframeNavigated.webglReadPixelsHash === sampleC1.webglReadPixelsHash &&
           sampleC1.iframeNavigated.audioChannelHash === sampleC1.audioChannelHash,
         aboutBlankPrototypeStealBlocked:
           sampleA1.iframeAboutBlankStolenToDataUrlHash === sampleA1.canvas2dToDataUrlHash &&
           sampleB1.iframeAboutBlankStolenToDataUrlHash === sampleB1.canvas2dToDataUrlHash &&
-          sampleC1.iframeAboutBlankStolenToDataUrlHash === sampleC1.canvas2dToDataUrlHash
+          sampleC1.iframeAboutBlankStolenToDataUrlHash === sampleC1.canvas2dToDataUrlHash &&
+          sampleA1.iframeAboutBlankStolenWebglRenderer === sampleA1.webglRenderer &&
+          sampleB1.iframeAboutBlankStolenWebglRenderer === sampleB1.webglRenderer &&
+          sampleC1.iframeAboutBlankStolenWebglRenderer === sampleC1.webglRenderer
       },
       toggleAndResetAudit: {
         uiSummaryRenderedBeforeReset: uiBeforeReset.summary,

@@ -1076,7 +1076,7 @@ export class CageBrowserManager {
     const fingerprintIsolationEnabled = cage.profile.fingerprintIsolationEnabled !== false;
     const fingerprintSeed = cage.profile.fingerprintSeed ?? '';
     const preloadSig = JSON.stringify({
-      v: 4,
+      v: 5,
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
       languages,

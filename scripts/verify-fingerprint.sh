@@ -129,7 +129,7 @@ if not rep.get("ok"):
 
 assert rep["legacyMigrationVerified"] is True
 assert rep["preloadModeOctal"] == "0600"
-assert rep["preloadSigVersion"] == 4
+assert rep["preloadSigVersion"] == 5
 assert rep["sameCageStability"]["cageARun1EqualsRun2Reload"] is True
 for key, val in rep["crossCageUniqueness"].items():
     assert val is True, f"crossCageUniqueness.{key} failed"
@@ -225,20 +225,23 @@ ca3 = r2["coldRestartSamples"]["cageA_IN_run3"]
 print("----------------------------------------------------------------------")
 print("  3-Cage Hardware Fingerprint Isolation Summary (SHA-256):")
 print(f"  - Cage A (IN · {ca['timezone']} · {ca['locale']}):")
-print(f"      Seed         : {ca['fingerprintSeed'][:16]}...")
+print(f"      Seed         : {ca['fingerprintSeed'][:16]}... (CPU Cores={ca['hardwareConcurrency']}, Worker Cores={ca['workerHardwareConcurrency']})")
 print(f"      Canvas 2D    : {ca['canvas2dToDataUrlHash']} (Run1==Reload==Restart: {ca['canvas2dToDataUrlHash'] == ca3['canvas2dToDataUrlHash']})")
-print(f"      WebGL Pixels : {ca['webglReadPixelsHash']} | toDataURL: {ca['webglToDataUrlHash'][:16]}...")
 print(f"      WebGL GPU    : {ca['webglRenderer']}")
+print(f"      WebGL Meta   : {ca['webglMetaHash']} (ip.net.coffee 4-tuple, Run1==Reload==Restart: {ca['webglMetaHash'] == ca3['webglMetaHash']})")
+print(f"      WebGL Pixels : {ca['webglReadPixelsHash'][:24]}... | toDataURL: {ca['webglToDataUrlHash'][:24]}...")
 print(f"      AudioContext : {ca['audioChannelHash']} (sum[4500..4999]={ca['audioWindowSum']})")
-print(f"      iframe Match : {ca['iframeNavigated']['canvas2dToDataUrlHash'] == ca['canvas2dToDataUrlHash']} (about:blank steal blocked: {ca['iframeAboutBlankStolenToDataUrlHash'] == ca['canvas2dToDataUrlHash']})")
+print(f"      iframe Match : {ca['iframeNavigated']['webglMetaHash'] == ca['webglMetaHash'] and ca['iframeNavigated']['canvas2dToDataUrlHash'] == ca['canvas2dToDataUrlHash']} (about:blank steal blocked: {ca['iframeAboutBlankStolenWebglRenderer'] == ca['webglRenderer']})")
 print(f"  - Cage B (US · {cb['timezone']} · {cb['locale']}):")
-print(f"      Seed         : {cb['fingerprintSeed'][:16]}...")
+print(f"      Seed         : {cb['fingerprintSeed'][:16]}... (CPU Cores={cb['hardwareConcurrency']}, Worker Cores={cb['workerHardwareConcurrency']})")
 print(f"      Canvas 2D    : {cb['canvas2dToDataUrlHash']}")
-print(f"      WebGL Pixels : {cb['webglReadPixelsHash']} | toDataURL: {cb['webglToDataUrlHash'][:16]}...")
+print(f"      WebGL GPU    : {cb['webglRenderer']}")
+print(f"      WebGL Meta   : {cb['webglMetaHash']} (ip.net.coffee 4-tuple)")
+print(f"      WebGL Pixels : {cb['webglReadPixelsHash'][:24]}... | toDataURL: {cb['webglToDataUrlHash'][:24]}...")
 print(f"      AudioContext : {cb['audioChannelHash']} (sum[4500..4999]={cb['audioWindowSum']})")
 print(f"  - Cage C (FR · {cc_init['timezone']} · {cc_init['locale']}):")
-print(f"      Seed (Init)  : {cc_init['fingerprintSeed'][:16]}... -> Canvas={cc_init['canvas2dToDataUrlHash'][:16]}... | WebGL={cc_init['webglReadPixelsHash'][:16]}... | Audio={cc_init['audioChannelHash'][:16]}...")
-print(f"      Seed (Reset) : {cc_reset['fingerprintSeed'][:16]}... -> Canvas={cc_reset['canvas2dToDataUrlHash']} | WebGL={cc_reset['webglReadPixelsHash']} | Audio={cc_reset['audioChannelHash']} (sum={cc_reset['audioWindowSum']})")
+print(f"      Seed (Init)  : {cc_init['fingerprintSeed'][:16]}... (Cores={cc_init['hardwareConcurrency']}) -> GPU='{cc_init['webglRenderer']}' | Meta={cc_init['webglMetaHash'][:20]}... | Canvas={cc_init['canvas2dToDataUrlHash'][:16]}...")
+print(f"      Seed (Reset) : {cc_reset['fingerprintSeed'][:16]}... (Cores={cc_reset['hardwareConcurrency']}) -> GPU='{cc_reset['webglRenderer']}' | Meta={cc_reset['webglMetaHash']} | Canvas={cc_reset['canvas2dToDataUrlHash'][:16]}... | Audio={cc_reset['audioChannelHash'][:16]}...")
 print(f"  - Stealth & Redlines: webdriver={ca['stealthAudit']['webdriver']} | native fn.toString={ca['stealthAudit']['functionToStringIsNative']} | debuggerAttached={ca['stealthAudit']['debuggerAttached']} | windowLeaks={len(ca['stealthAudit']['leakedWindowGlobals'])}")
 print("----------------------------------------------------------------------")
 PY
