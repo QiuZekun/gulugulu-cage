@@ -115,11 +115,16 @@
 
 ---
 
-### 5.2 以后再做的演进功能（v1.1 / v2.0+ — Later / Out of Scope for v1）
+### 5.2 演进规划（v1.1 / v1.2 / v2.0+）
 
-1. **主流代理协议直连与订阅导入（v1.1）**：内置完整 `sing-box` 协议栈，支持直接导入 VLESS / VMess / Trojan / Shadowsocks / WireGuard / 住宅静态 ISP 代理链接或订阅，免去宿主机前置代理客户端。
-2. **Google 账号归属地状态巡检与养号日历（v1.1）**：辅助记录账号活跃天数与 `policies.google.com/terms` 国家版本核查记录。
-3. **浏览器指纹细粒度调优与 Gemini Live 媒体权限面板（v1.1）**：利用原生 `WebContentsView` 宿主机媒体栈优势，提供按笼受控开启麦克风语音对话（支持 Gemini Live 实时语音）及 User-Agent Client Hints 精细一致性巡检。
+1. **主流代理协议、本机 Clash 客户端一键导入与融合链式代理（v1.1 — 下一里程碑）**：
+   - **架构融合（保留现有护城河 + 吸收 `mihomo` 协议生态）**：在保留宿主机 Swift `CageProxyMultiplexer`（每笼独立本地端口、`<3.5ms` 双端物理 Kill Switch、按笼 RFC 1035 DNS 反查 `ATYP=0x03` 域名还原、休眠唤醒护盾）的前提下，随 `.dmg` 原生内嵌经 `SHA-256` 校验的 macOS `arm64` **`mihomo`（Clash Meta）** 独立子进程核心（附 `THIRD_PARTY_LICENSES` 合规声明）。
+   - **按需懒加载与严格零直连隔离**：仅当存在笼子选用导入节点时才拉起全机唯一 1 个受控 `mihomo` 实例（全手动 SOCKS5/HTTP 场景 `0 MB` 增量）；监听 `127.0.0.1` 随机端口 + 随机高熵 `authentication` + `IN-USER` 按笼隔离分流 + 末尾强制 `MATCH,REJECT`（绝不直连）；自动探测并绑定宿主机物理网卡（如 `en0`），彻底绕过宿主机 Clash Verge 等客户端的 `utun` 防止套娃/串区。
+   - **本机代理客户端只读扫描与多源节点池**：只读扫描本机 Clash Verge Rev、ClashX / ClashX Meta、Clash Party（Mihomo Party）、Clash Nyanpasu、FlClash、Clash Mi、Surge、ShadowsocksX-NG 配置（绝不启动原软件、不改原文件、不执行覆写脚本、剔除本地路径危险字段、识别私有加密配置并提示，严禁把本机 `127.0.0.1` 代理端口当作节点），同时支持订阅链接拉取与手动更新、本地 YAML/Conf 导入及 `vless://` / `vmess://` / `trojan://` / `ss://` / `hysteria2://` / `tuic://` 分享链接导入，内置按国家分组筛选与批量真延迟测速。
+   - **「机场节点中转 × 静态住宅 ISP 出口」黄金混搭**：单节点与 2 跳链式代理的中转跳/出口跳均可自由混选「节点池导入节点」或「手动填写 SOCKS5/HTTP」，零门槛实现「Clash Verge 机场节点中转 → 自购静态住宅 ISP 出口」养号链路。
+   - **顺手体验打磨**：翻译 macOS Keychain 锁定错误（`-25308`）为清晰的中文解锁引导。
+2. **Google 账号归属地状态巡检与养号日历（v1.1+）**：辅助记录账号活跃天数与 `policies.google.com/terms` 国家版本核查记录。
+3. **浏览器指纹细粒度调优与 Gemini Live 媒体权限面板（v1.1+）**：利用原生 `WebContentsView` 宿主机媒体栈优势，提供按笼受控开启麦克风语音对话（支持 Gemini Live 实时语音）及 User-Agent Client Hints 精细一致性巡检。
 4. **更多 AI CLI 一键启用与账号环境导入导出（v1.2）**：除首发内置的 `agy` 外，支持一键启用 Gemini CLI、Claude Code、Codex CLI；支持将养好的单个账号笼子（含 `persist:cage-<id>` 浏览器状态与 CLI 凭证）加密打包备份迁移到另一台 Mac。
 5. **外部 IDE 桥接与影子副本 Diff 审批（v2.0）**：支持外部 Antigravity IDE / VS Code 通过隔离 Unix Socket / `vsock` 连接指定笼子，或提供文件修改 Diff 审批合并。
 

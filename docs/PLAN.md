@@ -154,3 +154,27 @@
   - 下载 `.dmg` 后强制拉取 `SHA256SUMS.txt` 流式校验摘要（不匹配立即销毁阻断），静默只读挂载 `.dmg` 核验 `CFBundleIdentifier === "com.gulugulu.cage"`、深层 `codesign` 及 `gulugulu-engine-host` `com.apple.security.virtualization` 权限，并在 `finally` 中确保干净卸载；独立打包态通过 `ditto` 同级暂存 + 独立脱离脚本轮询旧 PID 优雅退出后完成 `.backup` 原子 `mv` 切换（失败秒级回滚）与 `open -n` 自动拉起新版，开发态（`!app.isPackaged`）与只读卷提供安全兜底。
   - 右上角 `⚙️` 全局设置新增「软件更新」区块与菜单栏 `Gulugulu Cage → 检查更新…` 标准入口，后台静默发现新版时仅亮起极简翡翠绿提示圆点（零弹窗打扰）。
   - **验收标准**：`make verify-updater` 在隔离目录 `/tmp/gulu-updater-e2e/Gulugulu Cage.app` 完成真实独立 `.app` 从 `1.0.0` 到 `1.0.1` 在线校验、篡改 `.dmg` 100% 拦截、原位原子替换自动重启、引擎独立 `0.2.0 -> 0.2.1` 热升级及 `<userData>` / Keychain 100% 无损保留与 `0` 孤儿进程端到端闭环验收。
+
+---
+
+## 里程碑五（v1.1）：内置 `mihomo` 节点池、本机 Clash 客户端一键导入与「机场中转 × 住宅出口」混搭链式代理
+
+> **交付价值**：在 100% 保留 Gulugulu Cage 轻量化单 VM、120fps 原生浏览器、按笼独立指纹、`<3.5ms` 双端物理 Kill Switch 与按笼 DNS 反查 `ATYP=0x03` 域名还原的基础上，通过随 `.dmg` 内嵌按需拉起的单实例受控 `mihomo` 协议核心，实现 **一键扫描复用本机 Clash Verge Rev / ClashX / Clash Party / FlClash / Surge 订阅节点**，原生通吃 VLESS / VMess / Trojan / SS / Hysteria2 / TUIC，并支持 **「机场导入节点中转 → 自购静态住宅 ISP 出口」** 黄金养号链式组合与物理网卡绑定防宿主机 TUN 套娃。
+
+- [ ] **Step 5.1：内嵌受控单实例 `mihomo` 核心、本机代理客户端只读扫描器与订阅/分享链接节点池后端**
+  - **可复现内嵌 `mihomo` 打包与合规**：新增 `scripts/fetch-mihomo.sh`（锁定官方 `mihomo` `darwin-arm64` 版本与硬编码 `SHA-256` 校验，支持缓存复用），接入 `Makefile`、`scripts/package-dmg.sh` 与 `.github/workflows/release.yml` 打入 `Contents/Resources/bin/mihomo`（含签名校验与 `THIRD_PARTY_LICENSES` GPL-3.0 独立子进程合规声明），开发态与打包态统一可寻址。
+  - **本机代理客户端只读扫描器与多格式节点池（`proxyClientScanner.ts` + `proxyNodePoolService.ts`）**：
+    - 只读扫描 macOS 已知客户端配置目录（Clash Verge Rev、ClashX / ClashX Meta、Clash Party / Mihomo Party、Clash Nyanpasu、FlClash、Clash Mi、Surge、ShadowsocksX-NG，以及识别 `age` / `FLEN` / `SakuraCat` / `Vortex` 私有加密配置并给出友好中文迁移提示），绝不启动原软件、不改原文件、不执行增强脚本；
+    - 统一解析 Clash/Mihomo YAML、Surge `.conf`、订阅链接（通过 `electronNetClient.ts` `net.fetch` 支持系统代理与手动刷新）、Base64 节点列表与标准分享链接（`vless://`、`vmess://`、`trojan://`、`ss://`、`hysteria2://`/`hy2://`、`tuic://`、`socks5://`、`http://`）；严格过滤 `ca`/`certificate`/`private-key`/`interface-name`/`routing-mark` 等本地危险字段，拒绝把 `127.0.0.1` / `localhost` 回环地址作为上游节点，敏感节点配置以 `0600` 私有权限落盘、IPC 元数据与日志零明文泄漏。
+  - **按需懒加载单实例受控 `mihomo` 引擎 + 物理网卡防 TUN 套娃（`managedMihomoService.ts`）**：
+    - 全手动 SOCKS5/HTTP 笼子时 **0 进程启动（+0 MB）**；任一笼子选用导入节点或发起批量测速/草稿探测时懒加载唯一 1 个受控 `mihomo` 进程（`127.0.0.1:<随机端口>`、`tun.enable: false`、`allow-lan: false`、`find-process-mode: off`、`external-controller-unix`、`unified-delay: true`、`geo-auto-update: false`、高熵随机账密 + `IN-USER` 按笼分流 + 末尾强制 `MATCH,REJECT` 零直连）；
+    - 自动识别并绑定宿主机活动物理网卡（如 `en0`，排除 `utun`/`lo0`/`awdl`/`llw`/`bridge`/`gif`/`stf` 等虚拟接口，支持手动指定覆盖），彻底绕过宿主机 Clash TUN 防套娃串区；
+    - 无缝接入现有 `CageBrowserManager` 与 Swift `CageProxyMultiplexer`：支持单节点（导入节点）与全部 4 种 2 跳链式组合（`导入→导入`、`导入→手填住宅 ISP`、`手填→导入`、`手填→手填`），完整保留 Web + CLI 同源网关、`<3.5ms` Kill Switch、按笼 `ATYP=0x03` 域名还原与休眠唤醒保护；支持节点池并发延迟测速与 Keychain `-25308` 锁定错误中文友好翻译。
+  - **验收标准**：`make verify-5.1` 自动化验证 `mihomo` `SHA-256` 校验与按需懒加载生命周期、多客户端只读扫描与危险字段/加密文件/回环拦截、分享链接与订阅解析、`IN-USER` 双笼独立节点隔离 + `MATCH,REJECT` 零直连、物理网卡筛选防 `utun`、以及「导入节点中转 → 本地模拟住宅 SOCKS5 出口」2 跳链式端到端连通 + Kill Switch `<100ms` 断流，历史 `verify-4.3-chain` / `verify-updater` 全部零回归通过。
+
+- [ ] **Step 5.2：前端「订阅/客户端一键导入 + 节点池管理」UI、混搭链式代理交互与全链路实机打磨**
+  - 遵循全局 `gemini-frontend-design` 视觉规范，在新建/编辑笼子「2. 上游代理配置」升级直观三态切换（`订阅导入` | `单节点` | `链式代理`）：
+    - **订阅导入 / 节点池视图**：一键「自动检测本机代理软件」（列出 Clash Verge Rev / ClashX / Clash Party / FlClash / Surge 等及可导入节点数，一键「导入此配置」）、`+ 添加来源`（订阅链接可刷新 / 本地 YAML·Conf 文件 / 粘贴分享链接）、国家国旗分组胶囊筛选、搜索框、协议徽章（`VLESS` / `Trojan` / `SS` / `Hy2` 等）、一键批量测速与点选直用；
+    - **单节点 & 链式代理无缝混搭**：单节点支持「从节点池选」或「手动填 SOCKS5/HTTP」；链式代理的中转跳（第 1 跳）与最终出口（第 2 跳）各自支持自由切换「节点池选择」与「手动填 SOCKS5/HTTP」，顶部链路预览实时可视化（如 `Cage → [🇭🇰 机场中转 (VLESS)] → [🇮🇳 静态住宅 ISP] → 目标网站`），一键检测自动匹配出口国、精确城市 IANA 时区与 Locale；
+    - **全局设置新增「内置代理核心与防套娃出口网卡」卡片**：展示 `mihomo` 运行态（未按需启动 `0 MB` / 运行中及独立端口）与物理出口网卡选择器（默认「自动绕过宿主机 TUN (`en0`)」），并美化 macOS Keychain `-25308` 锁定时的中文解锁指引弹窗。
+  - **验收标准**：深/浅双主题与 `1080×680` / `1440×900` 实机截图肉眼自审零瑕疵；`make verify-5.2` 覆盖前端扫描导入、节点搜索筛选、测速、单节点与「导入中转 × 手填出口」混搭链式保存激活端到端断言，并完成 `make package-dmg` 验证打包 `.app` 内嵌 `mihomo` 开箱即用。
