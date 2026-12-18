@@ -18,6 +18,10 @@ ELECTRON_HELPER_ENTITLEMENTS="${REPO_ROOT}/Resources/ElectronHelper.entitlements
 
 ENGINE_DIR="${REPO_ROOT}/.build/engine"
 ENGINE_HOST_RELEASE_BIN="${REPO_ROOT}/.build/release/gulugulu-engine-host"
+MIHOMO_DIR="${REPO_ROOT}/.build/mihomo"
+MIHOMO_BIN="${MIHOMO_DIR}/mihomo"
+THIRD_PARTY_LICENSES_SOURCE="${REPO_ROOT}/THIRD_PARTY_LICENSES"
+LICENSE_SOURCE="${REPO_ROOT}/LICENSE"
 ELECTRON_TEMPLATE_APP="${REPO_ROOT}/desktop/node_modules/electron/dist/Electron.app"
 
 PACKAGE_BUILD_ROOT="${PACKAGE_BUILD_ROOT:-${REPO_ROOT}/.build/package}"
@@ -63,7 +67,9 @@ else
     echo "==> [1/7] Verified custom macOS icon: ${ICNS_SOURCE}"
 fi
 
-# 2. Ensure headless engine distribution artifacts (.tar.zst + manifest.json)
+# 2. Ensure headless engine distribution artifacts (.tar.zst + manifest.json) & pinned mihomo binary
+"${REPO_ROOT}/scripts/fetch-mihomo.sh" "${MIHOMO_DIR}"
+
 if [[ "${PACKAGE_SKIP_REBUILD}" != "1" ]]; then
     echo "==> [2/7] Ensuring headless engine distribution package (${ENGINE_DIR})..."
     "${REPO_ROOT}/guest-image/engine/build-engine-image.sh" --ensure "${ENGINE_DIR}"
@@ -85,6 +91,14 @@ if [[ ! -x "${ENGINE_HOST_RELEASE_BIN}" ]]; then
     echo "ERROR: Release gulugulu-engine-host binary missing at ${ENGINE_HOST_RELEASE_BIN}" >&2
     exit 1
 fi
+if [[ ! -x "${MIHOMO_BIN}" ]]; then
+    echo "ERROR: Pinned mihomo binary missing at ${MIHOMO_BIN}" >&2
+    exit 1
+fi
+if [[ ! -f "${THIRD_PARTY_LICENSES_SOURCE}" ]]; then
+    echo "ERROR: THIRD_PARTY_LICENSES missing at ${THIRD_PARTY_LICENSES_SOURCE}" >&2
+    exit 1
+fi
 
 # 4. Assemble standalone Apple Silicon arm64 `Gulugulu Cage.app`
 echo "==> [4/7] Assembling standalone '${APP_DISPLAY_NAME}.app' bundle..."
@@ -101,10 +115,24 @@ cp -f "${ICNS_SOURCE}" "${STAGED_APP}/Contents/Resources/${ICON_BASENAME}.icns"
 mv "${STAGED_APP}/Contents/MacOS/Electron" "${STAGED_APP}/Contents/MacOS/${APP_DISPLAY_NAME}"
 chmod 0755 "${STAGED_APP}/Contents/MacOS/${APP_DISPLAY_NAME}"
 
-# Embed Release Swift virtualization daemon into Contents/Resources/bin/gulugulu-engine-host
+# Embed Release Swift virtualization daemon & pinned standalone mihomo core into Contents/Resources/bin/
 mkdir -p "${STAGED_APP}/Contents/Resources/bin"
 cp -f "${ENGINE_HOST_RELEASE_BIN}" "${STAGED_APP}/Contents/Resources/bin/gulugulu-engine-host"
 chmod 0755 "${STAGED_APP}/Contents/Resources/bin/gulugulu-engine-host"
+cp -f "${MIHOMO_BIN}" "${STAGED_APP}/Contents/Resources/bin/mihomo"
+chmod 0755 "${STAGED_APP}/Contents/Resources/bin/mihomo"
+if [[ -f "${MIHOMO_DIR}/manifest.json" ]]; then
+    cp -f "${MIHOMO_DIR}/manifest.json" "${STAGED_APP}/Contents/Resources/bin/mihomo-manifest.json"
+    chmod 0644 "${STAGED_APP}/Contents/Resources/bin/mihomo-manifest.json"
+fi
+
+# Bundle open-source compliance notices (MIT LICENSE + GPL-3.0 standalone subprocess THIRD_PARTY_LICENSES)
+cp -f "${THIRD_PARTY_LICENSES_SOURCE}" "${STAGED_APP}/Contents/Resources/THIRD_PARTY_LICENSES"
+chmod 0644 "${STAGED_APP}/Contents/Resources/THIRD_PARTY_LICENSES"
+if [[ -f "${LICENSE_SOURCE}" ]]; then
+    cp -f "${LICENSE_SOURCE}" "${STAGED_APP}/Contents/Resources/LICENSE"
+    chmod 0644 "${STAGED_APP}/Contents/Resources/LICENSE"
+fi
 
 # Install production Electron app files into Contents/Resources/app/ (strip source maps & dev bloat)
 APP_RESOURCES_DIR="${STAGED_APP}/Contents/Resources/app"
@@ -206,9 +234,13 @@ sign_and_verify() {
     /usr/bin/codesign --verify --strict "${target}"
 }
 
-# 5a. Embedded Swift Virtualization Daemon (MUST retain com.apple.security.virtualization)
+# 5a. Embedded Swift Virtualization Daemon (ONLY gulugulu-engine-host gets com.apple.security.virtualization!)
 EMBEDDED_ENGINE_HOST="${STAGED_APP}/Contents/Resources/bin/gulugulu-engine-host"
 sign_and_verify "${EMBEDDED_ENGINE_HOST}" --entitlements "${VZ_ENTITLEMENTS}"
+
+# 5a-2. Embedded standalone mihomo subprocess binary (signed WITHOUT virtualization entitlements!)
+EMBEDDED_MIHOMO="${STAGED_APP}/Contents/Resources/bin/mihomo"
+sign_and_verify "${EMBEDDED_MIHOMO}"
 
 # 5b. Nested Framework Mach-O libraries & helper executables
 FW_DIR="${STAGED_APP}/Contents/Frameworks"
@@ -253,7 +285,15 @@ if ! grep -q "com.apple.security.virtualization" <<<"${EMBEDDED_ENT_XML}"; then
     echo "FAIL: Embedded gulugulu-engine-host lost com.apple.security.virtualization entitlement!" >&2
     exit 1
 fi
-echo "    PASS: Deep codesign verification & com.apple.security.virtualization entitlement confirmed."
+
+# Confirm embedded mihomo is strictly signed and NEVER carries com.apple.security.virtualization
+/usr/bin/codesign --verify --strict "${EMBEDDED_MIHOMO}"
+MIHOMO_ENT_XML="$(/usr/bin/codesign -d --entitlements - --xml "${EMBEDDED_MIHOMO}" 2>/dev/null || true)"
+if grep -q "com.apple.security.virtualization" <<<"${MIHOMO_ENT_XML}"; then
+    echo "FAIL: Embedded mihomo must NEVER carry com.apple.security.virtualization entitlement!" >&2
+    exit 1
+fi
+echo "    PASS: Deep codesign verification, gulugulu-engine-host virtualization entitlement & mihomo least-privilege seal confirmed."
 
 if [[ "${PACKAGE_SKIP_DMG}" == "1" ]]; then
     echo "======================================================================"

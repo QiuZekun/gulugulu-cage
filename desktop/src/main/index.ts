@@ -32,6 +32,12 @@ import {
   type OnboardingOfflineImportInput,
   type OnboardingPickedOfflineSource,
   type OnboardingStartDownloadInput,
+  type ProxyLatencyTestInput,
+  type ProxyPoolImportDiscoveredInput,
+  type ProxyPoolImportFileInput,
+  type ProxyPoolImportLinksInput,
+  type ProxyPoolImportResult,
+  type ProxyPoolImportUrlInput,
   type ThemePreference,
   type UpdateCageProfileInput,
   type ViewportBounds,
@@ -62,6 +68,9 @@ import {
 import { EngineOnboardingService } from './engineOnboardingService';
 import { AppUpdateService } from './appUpdateService';
 import { KeychainSecretStore } from './keychainSecretStore';
+import { ManagedMihomoService } from './managedMihomoService';
+import { ProxyClientScanner } from './proxyClientScanner';
+import { ProxyNodePoolService } from './proxyNodePoolService';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
 import { runStep15Verification } from './verifyStep15';
@@ -83,6 +92,7 @@ import { runFingerprintIsolationVerification } from './verifyFingerprintIsolatio
 import { runStep44Verification, type Step44VerifyPhase } from './verifyStep44';
 import { runUpdaterVerification } from './verifyUpdater';
 import { runLiveGithubReleaseSmokeTest } from './verifyLiveGithubSmoke';
+import { runStep51Verification } from './verifyStep51';
 
 interface CliOptions {
   liveMode: boolean;
@@ -104,6 +114,7 @@ interface CliOptions {
   verifyStep44: boolean;
   verifyUpdater: boolean;
   verifyLiveGithubSmoke: boolean;
+  verifyStep51: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -145,6 +156,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep44 = false;
   let verifyUpdater = false;
   let verifyLiveGithubSmoke = false;
+  let verifyStep51 = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -202,6 +214,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyUpdater = true;
     } else if (arg === '--verify-live-github-smoke') {
       verifyLiveGithubSmoke = true;
+    } else if (arg === '--verify-step-5.1' || arg === '--verify-step-5.1-electron') {
+      verifyStep51 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -310,7 +324,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyFingerprint ||
     verifyStep44 ||
     verifyUpdater ||
-    verifyLiveGithubSmoke;
+    verifyLiveGithubSmoke ||
+    verifyStep51;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -361,6 +376,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep44,
     verifyUpdater,
     verifyLiveGithubSmoke,
+    verifyStep51,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -403,7 +419,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyFingerprint ||
   cliOptions.verifyStep44 ||
   cliOptions.verifyUpdater ||
-  cliOptions.verifyLiveGithubSmoke;
+  cliOptions.verifyLiveGithubSmoke ||
+  cliOptions.verifyStep51;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -411,9 +428,10 @@ if (isAnyVerifyCliMode) {
   dialog.showErrorBox = (title: string, content: string) => {
     console.error(`[gulugulu-verify-error-box] ${title}: ${content}`);
   };
+  const defaultTimeoutMs = cliOptions.verifyStep51 ? 180000 : 120000;
   const hardTimeoutMs = Math.max(
     15000,
-    Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || 120000)
+    Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || defaultTimeoutMs)
   );
   const watchdog = setTimeout(() => {
     console.error(
@@ -474,6 +492,9 @@ let mainWindow: BrowserWindow | null = null;
 let engineClient: EngineHostClient | null = null;
 let keychainStore: KeychainSecretStore | null = null;
 let profileStore: CageProfileStore | null = null;
+let proxyClientScanner: ProxyClientScanner | null = null;
+let proxyNodePoolService: ProxyNodePoolService | null = null;
+let managedMihomoService: ManagedMihomoService | null = null;
 let browserManager: CageBrowserManager | null = null;
 let onboardingService: EngineOnboardingService | null = null;
 let appUpdateService: AppUpdateService | null = null;
@@ -644,6 +665,18 @@ async function shutdownAllAndExit(exitCode = 0): Promise<void> {
   } catch {
     // Ignore view disposal errors on exit
   }
+
+  if (managedMihomoService) {
+    try {
+      await managedMihomoService.dispose();
+    } catch {
+      // Ignore managed mihomo teardown errors
+    }
+    managedMihomoService = null;
+  }
+  proxyClientScanner?.clearSessions();
+  proxyClientScanner = null;
+  proxyNodePoolService = null;
 
   if (engineClient) {
     try {
@@ -1124,7 +1157,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep41 ||
             cliOptions.verifyStep42 ||
             cliOptions.verifyStep43 ||
-            cliOptions.verifyStep44
+            cliOptions.verifyStep44 ||
+            cliOptions.verifyStep51
           ) {
             throw err;
           }
@@ -2153,6 +2187,171 @@ function registerIpcHandlers(): void {
     }
     return appUpdateService.openVerifiedDmg();
   });
+
+  // ===========================================================================
+  // Step 5.1: Read-Only Proxy Client Scanner, Multi-Format Node Pool & Managed Single-Instance mihomo IPCs
+  // ===========================================================================
+  const requireProxyPoolServices = (): {
+    scanner: ProxyClientScanner;
+    pool: ProxyNodePoolService;
+    mihomo: ManagedMihomoService;
+  } => {
+    if (!proxyClientScanner || !proxyNodePoolService || !managedMihomoService) {
+      throw new Error('代理节点池与受控 mihomo 服务尚未完成初始化');
+    }
+    return {
+      scanner: proxyClientScanner,
+      pool: proxyNodePoolService,
+      mihomo: managedMihomoService
+    };
+  };
+
+  ipcMain.handle('proxy-pool:scan-clients', () => {
+    const { scanner } = requireProxyPoolServices();
+    return scanner.scan();
+  });
+
+  ipcMain.handle(
+    'proxy-pool:import-discovered',
+    (_event, input: ProxyPoolImportDiscoveredInput) => {
+      const { scanner, pool } = requireProxyPoolServices();
+      const configId = (input?.configId ?? '').trim();
+      if (!configId) {
+        throw new Error('缺少待导入客户端配置标识 (configId)');
+      }
+      const resolved = scanner.resolveDiscoveredForImport(
+        configId,
+        input?.sessionHandleId?.trim() || undefined
+      );
+      return pool.importPreParsedClientSource({
+        clientName: resolved.clientName,
+        configName: input?.name?.trim() || resolved.configName,
+        subscriptionUrl: resolved.subscriptionUrl,
+        parsed: resolved.parsed
+      });
+    }
+  );
+
+  ipcMain.handle(
+    'proxy-pool:import-url',
+    async (_event, input: ProxyPoolImportUrlInput) => {
+      const { pool } = requireProxyPoolServices();
+      return pool.importFromSubscriptionUrl(input);
+    }
+  );
+
+  ipcMain.handle(
+    'proxy-pool:import-file',
+    async (_event, input?: ProxyPoolImportFileInput): Promise<ProxyPoolImportResult> => {
+      const { pool } = requireProxyPoolServices();
+      let targetPath = input?.filePath?.trim() ?? '';
+      if (!targetPath) {
+        const dialogOpts: Electron.OpenDialogOptions = {
+          title: '选择 Clash/Mihomo YAML 或 Surge .conf 配置文件',
+          properties: ['openFile'],
+          filters: [
+            {
+              name: '代理配置文件 (.yaml, .yml, .conf)',
+              extensions: ['yaml', 'yml', 'conf', 'txt', 'json']
+            }
+          ]
+        };
+        const picked =
+          mainWindow && !mainWindow.isDestroyed()
+            ? await dialog.showOpenDialog(mainWindow, dialogOpts)
+            : await dialog.showOpenDialog(dialogOpts);
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return {
+            ok: false,
+            canceled: true,
+            source: null,
+            importedNodes: [],
+            importedCount: 0,
+            skippedCount: 0,
+            skippedIssues: [],
+            pool: pool.getSnapshot()
+          };
+        }
+        targetPath = picked.filePaths[0];
+      }
+      return pool.importFromLocalFilePath(targetPath, input?.name);
+    }
+  );
+
+  ipcMain.handle(
+    'proxy-pool:import-links',
+    (_event, input: ProxyPoolImportLinksInput) => {
+      const { pool } = requireProxyPoolServices();
+      return pool.importFromShareLinks(input);
+    }
+  );
+
+  ipcMain.handle(
+    'proxy-pool:refresh-source',
+    async (_event, payload: string | { sourceId?: string }) => {
+      const { pool, mihomo } = requireProxyPoolServices();
+      const sourceId =
+        typeof payload === 'string'
+          ? payload.trim()
+          : (payload?.sourceId ?? '').trim();
+      if (!sourceId) {
+        throw new Error('缺少待刷新的节点来源 ID (sourceId)');
+      }
+      const res = await pool.refreshSource(sourceId);
+      await mihomo.reconcileAfterPoolMutation();
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    'proxy-pool:delete-source',
+    async (_event, payload: string | { sourceId?: string }) => {
+      const { pool, mihomo } = requireProxyPoolServices();
+      const sourceId =
+        typeof payload === 'string'
+          ? payload.trim()
+          : (payload?.sourceId ?? '').trim();
+      if (!sourceId) {
+        throw new Error('缺少待删除的节点来源 ID (sourceId)');
+      }
+      const res = pool.deleteSource(sourceId);
+      await mihomo.reconcileAfterPoolMutation();
+      return res;
+    }
+  );
+
+  ipcMain.handle('proxy-pool:list', () => {
+    const { pool } = requireProxyPoolServices();
+    return pool.getSnapshot();
+  });
+
+  ipcMain.handle(
+    'proxy-pool:test-latency',
+    async (_event, input?: ProxyLatencyTestInput) => {
+      const { mihomo } = requireProxyPoolServices();
+      return mihomo.testNodesLatency(input ?? {});
+    }
+  );
+
+  ipcMain.handle('proxy-pool:engine-status', () => {
+    const { mihomo } = requireProxyPoolServices();
+    return mihomo.getEngineStatus();
+  });
+
+  ipcMain.handle('proxy-pool:list-nics', async () => {
+    const { mihomo } = requireProxyPoolServices();
+    return mihomo.listEgressNics();
+  });
+
+  ipcMain.handle(
+    'proxy-pool:set-egress-nic',
+    async (_event, payload: string | { interfaceName?: string }) => {
+      const { mihomo } = requireProxyPoolServices();
+      const interfaceName =
+        typeof payload === 'string' ? payload : (payload?.interfaceName ?? '');
+      return mihomo.setEgressInterface(interfaceName);
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -2293,7 +2492,19 @@ async function bootstrap(): Promise<void> {
       }
       let shouldRestoreVmOnFailure = false;
       const previousEngineDir = onboardingService.getActiveEngineDir();
-      if (engineClient) {
+      if (managedMihomoService) {
+    try {
+      await managedMihomoService.dispose();
+    } catch {
+      // Ignore managed mihomo teardown errors
+    }
+    managedMihomoService = null;
+  }
+  proxyClientScanner?.clearSessions();
+  proxyClientScanner = null;
+  proxyNodePoolService = null;
+
+  if (engineClient) {
         try {
           const st = await engineClient.getStatus(false);
           shouldRestoreVmOnFailure = Boolean(st.vm_running);
@@ -2366,9 +2577,22 @@ async function bootstrap(): Promise<void> {
     serviceName: cliOptions.keychainServiceName,
     isolatedKeychainPath: cliOptions.isolatedKeychainPath
   });
+  proxyClientScanner = new ProxyClientScanner();
+  proxyNodePoolService = new ProxyNodePoolService({
+    userDataDir: resolvedUserDataDir
+  });
+  managedMihomoService = new ManagedMihomoService({
+    userDataDir: resolvedUserDataDir,
+    poolService: proxyNodePoolService,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    repoRoot: cliOptions.repoRoot
+  });
   profileStore = new CageProfileStore({
     userDataDir: resolvedUserDataDir,
-    keychainStore
+    keychainStore,
+    poolService: proxyNodePoolService,
+    mihomoService: managedMihomoService
   });
   await profileStore.initialize({
     liveMode: cliOptions.liveMode,
@@ -2884,6 +3108,43 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error(`[verify-fingerprint] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep51) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep51Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore: profileStore!,
+      keychainStore: keychainStore!,
+      scanner: proxyClientScanner!,
+      poolService: proxyNodePoolService!,
+      mihomoService: managedMihomoService!,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-5.1] PASS (idleZeroProc=${report.idleLazyLoad.mihomoRunningWhenAllManual === false}, scannedClients=${report.clientScanner.discoveredCount}, formatsParsed=${report.multiFormatPool.totalImportedNodes}, dualCageIsolated=${report.mihomoDualCageIsolation.isolatedOk}, hybridChainOk=${report.hybridTwoHopChain.endToEndOk}, ksMs=${report.hybridTwoHopChain.killSwitchWebSeverMs}/${report.hybridTwoHopChain.killSwitchCliSeverMs})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-5.1] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

@@ -25,6 +25,7 @@ import {
   type CageRegionPreset,
   type CreateCageProfileInput,
   type ProxyConfigInput,
+  type ProxyHopSource,
   type ProxyProtocol,
   type ProxyRoutingMode,
   type RelayProxyConfigInput,
@@ -34,6 +35,12 @@ import {
   type WorkspaceMountInput
 } from '../shared/types';
 import type { KeychainSecretStore } from './keychainSecretStore';
+import type {
+  ManagedMihomoService,
+  MihomoHopSpec,
+  MihomoRouteSpec
+} from './managedMihomoService';
+import type { ProxyNodePoolService } from './proxyNodePoolService';
 
 interface StoredCageRelayProxy {
   protocol: RelayProxyProtocol;
@@ -51,6 +58,14 @@ interface StoredCageProfileProxy {
   username?: string;
   hasPassword: boolean;
   relay?: StoredCageRelayProxy;
+  exitSource?: ProxyHopSource;
+  exitNodeId?: string;
+  exitNodeName?: string;
+  exitNodeProtocol?: string;
+  relaySource?: ProxyHopSource;
+  relayNodeId?: string;
+  relayNodeName?: string;
+  relayNodeProtocol?: string;
 }
 
 interface StoredCageProfile {
@@ -89,6 +104,10 @@ interface ParsedRelayProxyInput {
 
 interface ParsedProxyInput {
   mode: ProxyRoutingMode;
+  exitSource: ProxyHopSource;
+  exitNodeId?: string;
+  exitNodeName?: string;
+  exitNodeProtocol?: string;
   protocol: ProxyProtocol;
   host: string;
   port: number;
@@ -96,6 +115,10 @@ interface ParsedProxyInput {
   passwordProvided: boolean;
   password?: string;
   clearPassword: boolean;
+  relaySource: ProxyHopSource;
+  relayNodeId?: string;
+  relayNodeName?: string;
+  relayNodeProtocol?: string;
   relay?: ParsedRelayProxyInput;
 }
 
@@ -103,6 +126,7 @@ export interface ResolvedCageProxyEndpoints {
   upstreamUrl: string;
   relayUrl?: string;
   redactedUrl: string;
+  releaseEphemeral?: () => Promise<void>;
 }
 
 const MOUNT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -433,6 +457,58 @@ export function formatRedactedProxyChain(
   return exitRedacted;
 }
 
+export function formatPoolHopRedactedLabel(
+  nodeName?: string,
+  nodeId?: string,
+  nodeProtocol?: string
+): string {
+  const label = (nodeName ?? '').trim() || (nodeId ?? '').trim() || '未知节点';
+  const proto = (nodeProtocol ?? '').trim();
+  return `[节点池] ${label}${proto ? ` (${proto.toUpperCase()})` : ''}`;
+}
+
+export function formatStoredProxyRedactedDisplay(proxy: StoredCageProfileProxy): string {
+  const isPoolExit = proxy.exitSource === 'pool' && Boolean(proxy.exitNodeId);
+  const isChain =
+    proxy.mode === 'chain' &&
+    Boolean((proxy.relaySource === 'pool' && proxy.relayNodeId) || proxy.relay);
+  const isPoolRelay =
+    isChain && proxy.relaySource === 'pool' && Boolean(proxy.relayNodeId);
+
+  if (!isPoolExit && !isPoolRelay) {
+    return formatRedactedProxyChain(
+      proxy,
+      proxy.hasPassword,
+      isChain ? proxy.relay : undefined,
+      Boolean(proxy.relay?.hasPassword)
+    );
+  }
+
+  const exitText = isPoolExit
+    ? formatPoolHopRedactedLabel(
+        proxy.exitNodeName,
+        proxy.exitNodeId,
+        proxy.exitNodeProtocol
+      )
+    : formatRedactedProxyUrl(proxy, proxy.hasPassword);
+
+  if (!isChain) {
+    return exitText;
+  }
+
+  const relayText = isPoolRelay
+    ? formatPoolHopRedactedLabel(
+        proxy.relayNodeName,
+        proxy.relayNodeId,
+        proxy.relayNodeProtocol
+      )
+    : proxy.relay
+      ? formatRedactedProxyUrl(proxy.relay, Boolean(proxy.relay.hasPassword))
+      : '[未知中转]';
+
+  return `${relayText} → ${exitText}`;
+}
+
 export function buildUpstreamProxyUrl(
   proxy: { protocol: ProxyProtocol; host: string; port: number; username?: string },
   secretPassword: string | null
@@ -550,7 +626,19 @@ export function parseRelayProxyConfigInput(
 
 function parseSingleHopProxyInput(
   input: ProxyConfigInput
-): Omit<ParsedProxyInput, 'mode' | 'relay'> {
+): Omit<
+  ParsedProxyInput,
+  | 'mode'
+  | 'exitSource'
+  | 'exitNodeId'
+  | 'exitNodeName'
+  | 'exitNodeProtocol'
+  | 'relaySource'
+  | 'relayNodeId'
+  | 'relayNodeName'
+  | 'relayNodeProtocol'
+  | 'relay'
+> {
   if (input.proxyUrl && input.proxyUrl.trim()) {
     const raw = input.proxyUrl.trim();
     const lower = raw.toLowerCase();
@@ -658,45 +746,128 @@ function parseSingleHopProxyInput(
 }
 
 export function parseProxyConfigInput(input: ProxyConfigInput): ParsedProxyInput {
+  const exitSource: ProxyHopSource = input.exitSource === 'pool' ? 'pool' : 'manual';
+  const relaySource: ProxyHopSource = input.relaySource === 'pool' ? 'pool' : 'manual';
   const mode: ProxyRoutingMode =
     input.mode === 'chain' || input.mode === 'single'
       ? input.mode
-      : input.relay
+      : input.relay || (relaySource === 'pool' && input.relayNodeId?.trim())
         ? 'chain'
         : 'single';
 
-  const parsedExit = parseSingleHopProxyInput(input);
+  let parsedExit: Omit<
+    ParsedProxyInput,
+    | 'mode'
+    | 'exitSource'
+    | 'exitNodeId'
+    | 'exitNodeName'
+    | 'exitNodeProtocol'
+    | 'relaySource'
+    | 'relayNodeId'
+    | 'relayNodeName'
+    | 'relayNodeProtocol'
+    | 'relay'
+  >;
+  let exitNodeId: string | undefined;
+  let exitNodeName: string | undefined;
+  let exitNodeProtocol: string | undefined;
+
+  if (exitSource === 'pool') {
+    exitNodeId = (input.exitNodeId ?? '').trim();
+    if (!exitNodeId) {
+      throw new Error('选择节点池出口模式时，必须指定有效的出口节点 (exitNodeId)');
+    }
+    exitNodeName = input.exitNodeName?.trim() || undefined;
+    exitNodeProtocol = input.exitNodeProtocol?.trim() || undefined;
+    const rawFallbackHost = (input.host ?? '').trim();
+    const safeHost =
+      rawFallbackHost && !rawFallbackHost.includes('@') && !/[\s/\\]/.test(rawFallbackHost)
+        ? rawFallbackHost
+        : 'pool.node';
+    const rawPort = Number(input.port);
+    const safePort =
+      Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 443;
+    parsedExit = {
+      protocol: 'socks5',
+      host: safeHost,
+      port: safePort,
+      username: undefined,
+      passwordProvided: false,
+      password: undefined,
+      clearPassword: true
+    };
+  } else {
+    parsedExit = parseSingleHopProxyInput(input);
+  }
 
   if (mode === 'chain') {
-    if (parsedExit.protocol === 'mock') {
+    if (exitSource === 'manual' && parsedExit.protocol === 'mock') {
       throw new Error('Chain proxy mode requires a SOCKS5 or HTTP exit proxy endpoint');
     }
+    if (relaySource === 'pool') {
+      const relayNodeId = (input.relayNodeId ?? '').trim();
+      if (!relayNodeId) {
+        throw new Error('链式代理选择节点池中转时，必须指定有效的中转节点 (relayNodeId)');
+      }
+      if (exitSource === 'pool' && exitNodeId === relayNodeId) {
+        throw new Error('链式代理的中转节点与出口节点不能选择同一个节点');
+      }
+      return {
+        mode: 'chain',
+        exitSource,
+        ...(exitNodeId ? { exitNodeId } : {}),
+        ...(exitNodeName ? { exitNodeName } : {}),
+        ...(exitNodeProtocol ? { exitNodeProtocol } : {}),
+        ...parsedExit,
+        relaySource: 'pool',
+        relayNodeId,
+        ...(input.relayNodeName?.trim() ? { relayNodeName: input.relayNodeName.trim() } : {}),
+        ...(input.relayNodeProtocol?.trim()
+          ? { relayNodeProtocol: input.relayNodeProtocol.trim() }
+          : {})
+      };
+    }
+
     if (!input.relay) {
       throw new Error('Chain proxy mode requires first-hop relay proxy configuration');
     }
     const parsedRelay = parseRelayProxyConfigInput(input.relay);
     return {
       mode: 'chain',
+      exitSource,
+      ...(exitNodeId ? { exitNodeId } : {}),
+      ...(exitNodeName ? { exitNodeName } : {}),
+      ...(exitNodeProtocol ? { exitNodeProtocol } : {}),
       ...parsedExit,
+      relaySource: 'manual',
       relay: parsedRelay
     };
   }
 
   return {
     mode: 'single',
-    ...parsedExit
+    exitSource,
+    ...(exitNodeId ? { exitNodeId } : {}),
+    ...(exitNodeName ? { exitNodeName } : {}),
+    ...(exitNodeProtocol ? { exitNodeProtocol } : {}),
+    ...parsedExit,
+    relaySource: 'manual'
   };
 }
 
 export interface CageProfileStoreOptions {
   userDataDir: string;
   keychainStore: KeychainSecretStore;
+  poolService?: ProxyNodePoolService;
+  mihomoService?: ManagedMihomoService;
 }
 
 export class CageProfileStore {
   public readonly userDataDir: string;
   public readonly profilesFilePath: string;
   public readonly keychainStore: KeychainSecretStore;
+  private poolService?: ProxyNodePoolService;
+  private mihomoService?: ManagedMihomoService;
 
   private profiles: StoredCageProfile[] = [];
   private loaded = false;
@@ -705,6 +876,16 @@ export class CageProfileStore {
     this.userDataDir = path.resolve(options.userDataDir);
     this.profilesFilePath = path.join(this.userDataDir, 'profiles.json');
     this.keychainStore = options.keychainStore;
+    this.poolService = options.poolService;
+    this.mihomoService = options.mihomoService;
+  }
+
+  public attachProxyPoolServices(services: {
+    poolService: ProxyNodePoolService;
+    mihomoService: ManagedMihomoService;
+  }): void {
+    this.poolService = services.poolService;
+    this.mihomoService = services.mihomoService;
   }
 
   public getRegionPresets(): RegionPreset[] {
@@ -724,23 +905,41 @@ export class CageProfileStore {
         this.profiles = [];
         const assignedSeeds = new Set<string>();
         const assignedSlots = new Set<number>();
-        for (const item of parsed.profiles) {
-          const hasKeychainSecret = await this.keychainStore.hasProxyPassword(item.id);
+          for (const item of parsed.profiles) {
           const rawProxy = item.proxy as Partial<StoredCageProfileProxy>;
+          const exitSource: ProxyHopSource =
+            rawProxy.exitSource === 'pool' &&
+            typeof rawProxy.exitNodeId === 'string' &&
+            rawProxy.exitNodeId.trim().length > 0
+              ? 'pool'
+              : 'manual';
+          const hasKeychainSecret =
+            exitSource === 'manual'
+              ? await this.keychainStore.hasProxyPassword(item.id)
+              : false;
+
           const rawRelay = rawProxy.relay;
+          const hasPoolRelay =
+            rawProxy.relaySource === 'pool' &&
+            typeof rawProxy.relayNodeId === 'string' &&
+            rawProxy.relayNodeId.trim().length > 0;
+          const hasManualRelay = Boolean(
+            rawRelay &&
+              (rawRelay.protocol === 'socks5' || rawRelay.protocol === 'http') &&
+              typeof rawRelay.host === 'string' &&
+              rawRelay.host.trim().length > 0 &&
+              Number.isInteger(rawRelay.port) &&
+              rawRelay.port >= 1 &&
+              rawRelay.port <= 65535
+          );
           const isChain =
-            (rawProxy.mode === 'chain' || (!rawProxy.mode && Boolean(rawRelay))) &&
-            Boolean(
-              rawRelay &&
-                (rawRelay.protocol === 'socks5' || rawRelay.protocol === 'http') &&
-                typeof rawRelay.host === 'string' &&
-                rawRelay.host.trim().length > 0 &&
-                Number.isInteger(rawRelay.port) &&
-                rawRelay.port >= 1 &&
-                rawRelay.port <= 65535
-            );
+            (rawProxy.mode === 'chain' || (!rawProxy.mode && (hasPoolRelay || hasManualRelay))) &&
+            (hasPoolRelay || hasManualRelay);
+
           let normalizedRelay: StoredCageRelayProxy | undefined;
-          if (isChain && rawRelay) {
+          const relaySource: ProxyHopSource =
+            isChain && hasPoolRelay ? 'pool' : 'manual';
+          if (isChain && relaySource === 'manual' && rawRelay) {
             const hasRelaySecret = await this.keychainStore.hasRelayProxyPassword(item.id);
             normalizedRelay = {
               protocol: rawRelay.protocol,
@@ -776,18 +975,71 @@ export class CageProfileStore {
               ? rawItem.fingerprintIsolationEnabled
               : true;
 
+          const liveExitNode =
+            exitSource === 'pool' && rawProxy.exitNodeId
+              ? this.poolService?.getNodeSummaryById(rawProxy.exitNodeId.trim()) ?? null
+              : null;
+          const liveRelayNode =
+            isChain && relaySource === 'pool' && rawProxy.relayNodeId
+              ? this.poolService?.getNodeSummaryById(rawProxy.relayNodeId.trim()) ?? null
+              : null;
+
           this.profiles.push({
             ...item,
             fingerprintSeed: resolvedSeed,
             fingerprintIsolationEnabled: resolvedFpEnabled,
             proxy: {
-              mode: normalizedRelay ? 'chain' : 'single',
-              protocol: item.proxy.protocol,
-              host: item.proxy.host,
-              port: item.proxy.port,
-              ...(item.proxy.username ? { username: item.proxy.username } : {}),
+              mode: isChain ? 'chain' : 'single',
+              protocol:
+                rawProxy.protocol === 'http' ||
+                rawProxy.protocol === 'mock' ||
+                rawProxy.protocol === 'socks5'
+                  ? rawProxy.protocol
+                  : 'socks5',
+              host:
+                typeof rawProxy.host === 'string' && rawProxy.host.trim()
+                  ? rawProxy.host.trim()
+                  : liveExitNode?.serverMasked || 'pool.node',
+              port:
+                typeof rawProxy.port === 'number' && Number.isFinite(rawProxy.port)
+                  ? rawProxy.port
+                  : liveExitNode?.port || 443,
+              ...(exitSource === 'manual' && rawProxy.username
+                ? { username: rawProxy.username }
+                : {}),
               hasPassword: hasKeychainSecret,
-              ...(normalizedRelay ? { relay: normalizedRelay } : {})
+              exitSource,
+              ...(exitSource === 'pool' && rawProxy.exitNodeId
+                ? {
+                    exitNodeId: rawProxy.exitNodeId.trim(),
+                    ...(liveExitNode?.name || rawProxy.exitNodeName
+                      ? { exitNodeName: liveExitNode?.name || rawProxy.exitNodeName }
+                      : {}),
+                    ...(liveExitNode?.type || rawProxy.exitNodeProtocol
+                      ? { exitNodeProtocol: liveExitNode?.type || rawProxy.exitNodeProtocol }
+                      : {})
+                  }
+                : {}),
+              ...(isChain
+                ? {
+                    relaySource,
+                    ...(relaySource === 'pool' && rawProxy.relayNodeId
+                      ? {
+                          relayNodeId: rawProxy.relayNodeId.trim(),
+                          ...(liveRelayNode?.name || rawProxy.relayNodeName
+                            ? { relayNodeName: liveRelayNode?.name || rawProxy.relayNodeName }
+                            : {}),
+                          ...(liveRelayNode?.type || rawProxy.relayNodeProtocol
+                            ? {
+                                relayNodeProtocol:
+                                  liveRelayNode?.type || rawProxy.relayNodeProtocol
+                              }
+                            : {})
+                        }
+                      : {}),
+                    ...(normalizedRelay ? { relay: normalizedRelay } : {})
+                  }
+                : {})
             },
             workspaceMounts: sanitizeStoredWorkspaceMountsOnLoad(rawItem.workspaceMounts)
           });
@@ -909,8 +1161,15 @@ export class CageProfileStore {
 
     const normalizedWorkspaces = normalizeWorkspaceMountsInput(input.workspaceMounts);
     const parsedProxy = parseProxyConfigInput(input.proxy);
+    const resolvedSnapshots = this.resolvePoolNodeDisplaySnapshots(parsedProxy, true);
+
     let hasPassword = false;
-    if (parsedProxy.protocol !== 'mock' && parsedProxy.passwordProvided && parsedProxy.password) {
+    if (
+      parsedProxy.exitSource === 'manual' &&
+      parsedProxy.protocol !== 'mock' &&
+      parsedProxy.passwordProvided &&
+      parsedProxy.password
+    ) {
       await this.keychainStore.setProxyPassword(id, parsedProxy.password);
       hasPassword = true;
     } else {
@@ -918,7 +1177,14 @@ export class CageProfileStore {
     }
 
     let storedRelay: StoredCageRelayProxy | undefined;
-    if (parsedProxy.mode === 'chain' && parsedProxy.relay) {
+    const isChainMode =
+      parsedProxy.mode === 'chain' &&
+      Boolean(
+        (parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId) ||
+          parsedProxy.relay
+      );
+
+    if (isChainMode && parsedProxy.relaySource === 'manual' && parsedProxy.relay) {
       let hasRelayPassword = false;
       if (parsedProxy.relay.passwordProvided && parsedProxy.relay.password) {
         await this.keychainStore.setRelayProxyPassword(id, parsedProxy.relay.password);
@@ -980,13 +1246,43 @@ export class CageProfileStore {
       fingerprintSeed,
       fingerprintIsolationEnabled,
       proxy: {
-        mode: storedRelay ? 'chain' : 'single',
+        mode: isChainMode ? 'chain' : 'single',
         protocol: parsedProxy.protocol,
-        host: parsedProxy.host,
-        port: parsedProxy.port,
-        ...(parsedProxy.username ? { username: parsedProxy.username } : {}),
+        host: resolvedSnapshots.exitHost ?? parsedProxy.host,
+        port: resolvedSnapshots.exitPort ?? parsedProxy.port,
+        ...(parsedProxy.exitSource === 'manual' && parsedProxy.username
+          ? { username: parsedProxy.username }
+          : {}),
         hasPassword,
-        ...(storedRelay ? { relay: storedRelay } : {})
+        exitSource: parsedProxy.exitSource,
+        ...(parsedProxy.exitSource === 'pool' && parsedProxy.exitNodeId
+          ? {
+              exitNodeId: parsedProxy.exitNodeId,
+              ...(resolvedSnapshots.exitNodeName
+                ? { exitNodeName: resolvedSnapshots.exitNodeName }
+                : {}),
+              ...(resolvedSnapshots.exitNodeProtocol
+                ? { exitNodeProtocol: resolvedSnapshots.exitNodeProtocol }
+                : {})
+            }
+          : {}),
+        ...(isChainMode
+          ? {
+              relaySource: parsedProxy.relaySource,
+              ...(parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId
+                ? {
+                    relayNodeId: parsedProxy.relayNodeId,
+                    ...(resolvedSnapshots.relayNodeName
+                      ? { relayNodeName: resolvedSnapshots.relayNodeName }
+                      : {}),
+                    ...(resolvedSnapshots.relayNodeProtocol
+                      ? { relayNodeProtocol: resolvedSnapshots.relayNodeProtocol }
+                      : {})
+                  }
+                : {}),
+              ...(storedRelay ? { relay: storedRelay } : {})
+            }
+          : {})
       },
       workspaceMounts: normalizedWorkspaces,
       createdAt: now,
@@ -1068,17 +1364,22 @@ export class CageProfileStore {
     };
     if (input.proxy) {
       const parsedProxy = parseProxyConfigInput(input.proxy);
+      const resolvedSnapshots = this.resolvePoolNodeDisplaySnapshots(parsedProxy, true);
       let hasPassword = current.proxy.hasPassword;
 
       if (
-        parsedProxy.protocol !== 'mock' &&
+        (parsedProxy.exitSource === 'pool' || parsedProxy.protocol !== 'mock') &&
         nextStartUrl.toLowerCase().includes('whoami.cage.test') &&
         input.startUrl === undefined
       ) {
         nextStartUrl = regionPreset?.defaultStartUrl ?? DEFAULT_NURTURE_START_URL;
       }
 
-      if (parsedProxy.protocol === 'mock' || parsedProxy.clearPassword) {
+      if (
+        parsedProxy.exitSource === 'pool' ||
+        parsedProxy.protocol === 'mock' ||
+        parsedProxy.clearPassword
+      ) {
         await this.keychainStore.deleteProxyPassword(current.id);
         hasPassword = false;
       } else if (parsedProxy.passwordProvided) {
@@ -1091,8 +1392,15 @@ export class CageProfileStore {
         }
       }
 
+      const isChainMode =
+        parsedProxy.mode === 'chain' &&
+        Boolean(
+          (parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId) ||
+            parsedProxy.relay
+        );
+
       let nextRelay: StoredCageRelayProxy | undefined;
-      if (parsedProxy.mode === 'chain' && parsedProxy.relay) {
+      if (isChainMode && parsedProxy.relaySource === 'manual' && parsedProxy.relay) {
         let hasRelayPassword = Boolean(current.proxy.relay?.hasPassword);
         if (parsedProxy.relay.clearPassword) {
           await this.keychainStore.deleteRelayProxyPassword(current.id);
@@ -1114,18 +1422,56 @@ export class CageProfileStore {
           hasPassword: hasRelayPassword
         };
       } else {
-        // Switching back to single-node mode: deterministically wipe any stored relay Keychain secret
+        // Switching back to single-node mode or pool-relay mode: deterministically wipe manual relay Keychain secret
         await this.keychainStore.deleteRelayProxyPassword(current.id);
       }
 
+      // If updated profile no longer uses any pool hop, release any bound mihomo route for this cage
+      const usesPoolNow =
+        parsedProxy.exitSource === 'pool' ||
+        (isChainMode && parsedProxy.relaySource === 'pool');
+      if (!usesPoolNow && this.mihomoService) {
+        await this.mihomoService.releaseCageRoute(current.id);
+      }
+
       nextProxy = {
-        mode: nextRelay ? 'chain' : 'single',
+        mode: isChainMode ? 'chain' : 'single',
         protocol: parsedProxy.protocol,
-        host: parsedProxy.host,
-        port: parsedProxy.port,
-        ...(parsedProxy.username ? { username: parsedProxy.username } : {}),
+        host: resolvedSnapshots.exitHost ?? parsedProxy.host,
+        port: resolvedSnapshots.exitPort ?? parsedProxy.port,
+        ...(parsedProxy.exitSource === 'manual' && parsedProxy.username
+          ? { username: parsedProxy.username }
+          : {}),
         hasPassword,
-        ...(nextRelay ? { relay: nextRelay } : {})
+        exitSource: parsedProxy.exitSource,
+        ...(parsedProxy.exitSource === 'pool' && parsedProxy.exitNodeId
+          ? {
+              exitNodeId: parsedProxy.exitNodeId,
+              ...(resolvedSnapshots.exitNodeName
+                ? { exitNodeName: resolvedSnapshots.exitNodeName }
+                : {}),
+              ...(resolvedSnapshots.exitNodeProtocol
+                ? { exitNodeProtocol: resolvedSnapshots.exitNodeProtocol }
+                : {})
+            }
+          : {}),
+        ...(isChainMode
+          ? {
+              relaySource: parsedProxy.relaySource,
+              ...(parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId
+                ? {
+                    relayNodeId: parsedProxy.relayNodeId,
+                    ...(resolvedSnapshots.relayNodeName
+                      ? { relayNodeName: resolvedSnapshots.relayNodeName }
+                      : {}),
+                    ...(resolvedSnapshots.relayNodeProtocol
+                      ? { relayNodeProtocol: resolvedSnapshots.relayNodeProtocol }
+                      : {})
+                  }
+                : {}),
+              ...(nextRelay ? { relay: nextRelay } : {})
+            }
+          : {})
       };
     }
 
@@ -1193,22 +1539,86 @@ export class CageProfileStore {
     this.ensureLoaded();
     const idx = this.profiles.findIndex((p) => p.id === cageId);
     if (idx === -1) {
-      // Ensure orphaned keychain entries are still cleaned up if requested
+      // Ensure orphaned keychain entries & mihomo routes are still cleaned up if requested
+      await this.mihomoService?.releaseCageRoute(cageId);
       await this.keychainStore.deleteProxyPassword(cageId);
       await this.keychainStore.deleteRelayProxyPassword(cageId);
       return false;
     }
 
     this.profiles.splice(idx, 1);
+    await this.mihomoService?.releaseCageRoute(cageId);
     await this.keychainStore.deleteProxyPassword(cageId);
     await this.keychainStore.deleteRelayProxyPassword(cageId);
     this.persistToDisk();
     return true;
   }
 
+  private resolvePoolNodeDisplaySnapshots(
+    parsed: ParsedProxyInput,
+    strictRequirePresent: boolean
+  ): {
+    exitNodeName?: string;
+    exitNodeProtocol?: string;
+    exitHost?: string;
+    exitPort?: number;
+    relayNodeName?: string;
+    relayNodeProtocol?: string;
+  } {
+    let exitNodeName = parsed.exitNodeName;
+    let exitNodeProtocol = parsed.exitNodeProtocol;
+    let exitHost: string | undefined;
+    let exitPort: number | undefined;
+    let relayNodeName = parsed.relayNodeName;
+    let relayNodeProtocol = parsed.relayNodeProtocol;
+
+    if (parsed.exitSource === 'pool' && parsed.exitNodeId) {
+      if (this.poolService) {
+        const node = this.poolService.getNodeSummaryById(parsed.exitNodeId);
+        if (!node && strictRequirePresent) {
+          throw new Error(
+            `所选出口节点「${exitNodeName || parsed.exitNodeId}」不在当前节点池中，请重新选择代理节点`
+          );
+        }
+        if (node) {
+          exitNodeName = node.name;
+          exitNodeProtocol = node.type;
+          exitHost = node.serverMasked || 'pool.node';
+          exitPort = node.port || 443;
+        }
+      }
+    }
+
+    if (parsed.mode === 'chain' && parsed.relaySource === 'pool' && parsed.relayNodeId) {
+      if (this.poolService) {
+        const rNode = this.poolService.getNodeSummaryById(parsed.relayNodeId);
+        if (!rNode && strictRequirePresent) {
+          throw new Error(
+            `所选前置中转节点「${relayNodeName || parsed.relayNodeId}」不在当前节点池中，请重新选择中转节点`
+          );
+        }
+        if (rNode) {
+          relayNodeName = rNode.name;
+          relayNodeProtocol = rNode.type;
+        }
+      }
+    }
+
+    return {
+      exitNodeName,
+      exitNodeProtocol,
+      exitHost,
+      exitPort,
+      relayNodeName,
+      relayNodeProtocol
+    };
+  }
+
   /**
    * Resolves both exit (`upstreamUrl`) and optional first-hop (`relayUrl`) proxy URLs in main-process
-   * memory by fetching any secret passwords on-demand from macOS Keychain (`<id>` and `cage:<id>:relay`).
+   * memory by fetching any secret passwords on-demand from macOS Keychain (`<id>` and `cage:<id>:relay`),
+   * OR lazily binding an isolated `IN-USER` loopback SOCKS5 route on `ManagedMihomoService` when any hop
+   * uses an imported Node Pool node (`exitSource === 'pool'` or `relaySource === 'pool'`).
    * NEVER persist or return credential-bearing URLs to the renderer!
    */
   public async resolveUpstreamProxyEndpoints(
@@ -1220,34 +1630,125 @@ export class CageProfileStore {
       throw new Error(`Cage profile '${cageId}' not found`);
     }
 
-    let exitPassword: string | null = null;
-    if (stored.proxy.protocol !== 'mock' && stored.proxy.hasPassword) {
-      exitPassword = await this.keychainStore.getProxyPassword(stored.id);
-    }
+    const isPoolExit =
+      stored.proxy.exitSource === 'pool' && Boolean(stored.proxy.exitNodeId);
+    const isPoolRelay =
+      stored.proxy.mode === 'chain' &&
+      stored.proxy.relaySource === 'pool' &&
+      Boolean(stored.proxy.relayNodeId);
 
-    const upstreamUrl = buildUpstreamProxyUrl(stored.proxy, exitPassword);
-
-    if (stored.proxy.mode === 'chain' && stored.proxy.relay) {
-      let relayPassword: string | null = null;
-      if (stored.proxy.relay.hasPassword) {
-        relayPassword = await this.keychainStore.getRelayProxyPassword(stored.id);
+    // Pure manual path (single manual node OR manual relay -> manual exit): ZERO mihomo process overhead!
+    if (!isPoolExit && !isPoolRelay) {
+      if (this.mihomoService) {
+        await this.mihomoService.releaseCageRoute(stored.id);
       }
-      const relayUrl = buildUpstreamProxyUrl(stored.proxy.relay, relayPassword);
+
+      let exitPassword: string | null = null;
+      if (stored.proxy.protocol !== 'mock' && stored.proxy.hasPassword) {
+        exitPassword = await this.keychainStore.getProxyPassword(stored.id);
+      }
+
+      const upstreamUrl = buildUpstreamProxyUrl(stored.proxy, exitPassword);
+
+      if (stored.proxy.mode === 'chain' && stored.proxy.relay) {
+        let relayPassword: string | null = null;
+        if (stored.proxy.relay.hasPassword) {
+          relayPassword = await this.keychainStore.getRelayProxyPassword(stored.id);
+        }
+        const relayUrl = buildUpstreamProxyUrl(stored.proxy.relay, relayPassword);
+        return {
+          upstreamUrl,
+          relayUrl,
+          redactedUrl: formatRedactedProxyChain(
+            stored.proxy,
+            stored.proxy.hasPassword,
+            stored.proxy.relay,
+            stored.proxy.relay.hasPassword
+          )
+        };
+      }
+
       return {
         upstreamUrl,
-        relayUrl,
-        redactedUrl: formatRedactedProxyChain(
-          stored.proxy,
-          stored.proxy.hasPassword,
-          stored.proxy.relay,
-          stored.proxy.relay.hasPassword
-        )
+        redactedUrl: formatRedactedProxyUrl(stored.proxy, stored.proxy.hasPassword)
       };
     }
 
+    if (!this.poolService || !this.mihomoService) {
+      throw new Error('内置 mihomo 节点池服务尚未初始化，无法解析节点池代理');
+    }
+
+    let exitHop: MihomoHopSpec;
+    if (isPoolExit && stored.proxy.exitNodeId) {
+      const liveExit = this.poolService.getNodeSummaryById(stored.proxy.exitNodeId);
+      if (!liveExit) {
+        throw new Error(
+          `所选出口节点「${stored.proxy.exitNodeName || stored.proxy.exitNodeId}」已从节点池删除，请在编辑笼子中重新选择代理节点`
+        );
+      }
+      exitHop = {
+        source: 'pool',
+        nodeId: stored.proxy.exitNodeId
+      };
+    } else {
+      if (stored.proxy.protocol === 'mock') {
+        throw new Error('链式代理模式不支持 mock 出口节点');
+      }
+      let exitPassword: string | null = null;
+      if (stored.proxy.hasPassword) {
+        exitPassword = await this.keychainStore.getProxyPassword(stored.id);
+      }
+      exitHop = {
+        source: 'manual',
+        protocol: stored.proxy.protocol,
+        host: stored.proxy.host,
+        port: stored.proxy.port,
+        ...(stored.proxy.username ? { username: stored.proxy.username } : {}),
+        password: exitPassword
+      };
+    }
+
+    let relayHop: MihomoHopSpec | undefined;
+    if (stored.proxy.mode === 'chain') {
+      if (isPoolRelay && stored.proxy.relayNodeId) {
+        const liveRelay = this.poolService.getNodeSummaryById(stored.proxy.relayNodeId);
+        if (!liveRelay) {
+          throw new Error(
+            `所选前置中转节点「${stored.proxy.relayNodeName || stored.proxy.relayNodeId}」已从节点池删除，请在编辑笼子中重新选择中转节点`
+          );
+        }
+        relayHop = {
+          source: 'pool',
+          nodeId: stored.proxy.relayNodeId
+        };
+      } else if (stored.proxy.relay) {
+        let relayPassword: string | null = null;
+        if (stored.proxy.relay.hasPassword) {
+          relayPassword = await this.keychainStore.getRelayProxyPassword(stored.id);
+        }
+        relayHop = {
+          source: 'manual',
+          protocol: stored.proxy.relay.protocol,
+          host: stored.proxy.relay.host,
+          port: stored.proxy.relay.port,
+          ...(stored.proxy.relay.username ? { username: stored.proxy.relay.username } : {}),
+          password: relayPassword
+        };
+      } else {
+        throw new Error('链式代理模式缺少前置中转节点配置');
+      }
+    }
+
+    const spec: MihomoRouteSpec = {
+      mode: stored.proxy.mode === 'chain' ? 'chain' : 'single',
+      exit: exitHop,
+      ...(relayHop ? { relay: relayHop } : {})
+    };
+
+    const bound = await this.mihomoService.bindCageRoute(stored.id, spec);
     return {
-      upstreamUrl,
-      redactedUrl: formatRedactedProxyUrl(stored.proxy, stored.proxy.hasPassword)
+      upstreamUrl: bound.socks5Url,
+      redactedUrl: bound.redactedLabel
     };
   }
 
@@ -1274,51 +1775,151 @@ export class CageProfileStore {
       ? this.profiles.find((p) => p.id === existingCageId)
       : undefined;
 
-    let exitSecret: string | null = null;
-    let hasExitPassword = false;
+    const isPoolExit = parsed.exitSource === 'pool' && Boolean(parsed.exitNodeId);
+    const isPoolRelay =
+      parsed.mode === 'chain' &&
+      parsed.relaySource === 'pool' &&
+      Boolean(parsed.relayNodeId);
 
-    if (parsed.protocol !== 'mock') {
-      if (parsed.passwordProvided && parsed.password) {
-        exitSecret = parsed.password;
-        hasExitPassword = true;
-      } else if (!parsed.clearPassword && existingCageId && existing?.proxy.hasPassword) {
-        exitSecret = await this.keychainStore.getProxyPassword(existingCageId);
-        hasExitPassword = exitSecret !== null && exitSecret.length > 0;
+    // Pure manual draft probe: ZERO mihomo process overhead
+    if (!isPoolExit && !isPoolRelay) {
+      let exitSecret: string | null = null;
+      let hasExitPassword = false;
+
+      if (parsed.protocol !== 'mock') {
+        if (parsed.passwordProvided && parsed.password) {
+          exitSecret = parsed.password;
+          hasExitPassword = true;
+        } else if (!parsed.clearPassword && existingCageId && existing?.proxy.hasPassword) {
+          exitSecret = await this.keychainStore.getProxyPassword(existingCageId);
+          hasExitPassword = exitSecret !== null && exitSecret.length > 0;
+        }
       }
-    }
 
-    const upstreamUrl = buildUpstreamProxyUrl(parsed, exitSecret);
+      const upstreamUrl = buildUpstreamProxyUrl(parsed, exitSecret);
 
-    if (parsed.mode === 'chain' && parsed.relay) {
-      let relaySecret: string | null = null;
-      let hasRelayPassword = false;
-      if (parsed.relay.passwordProvided && parsed.relay.password) {
-        relaySecret = parsed.relay.password;
-        hasRelayPassword = true;
-      } else if (
-        !parsed.relay.clearPassword &&
-        existingCageId &&
-        existing?.proxy.relay?.hasPassword
-      ) {
-        relaySecret = await this.keychainStore.getRelayProxyPassword(existingCageId);
-        hasRelayPassword = relaySecret !== null && relaySecret.length > 0;
+      if (parsed.mode === 'chain' && parsed.relay) {
+        let relaySecret: string | null = null;
+        let hasRelayPassword = false;
+        if (parsed.relay.passwordProvided && parsed.relay.password) {
+          relaySecret = parsed.relay.password;
+          hasRelayPassword = true;
+        } else if (
+          !parsed.relay.clearPassword &&
+          existingCageId &&
+          existing?.proxy.relay?.hasPassword
+        ) {
+          relaySecret = await this.keychainStore.getRelayProxyPassword(existingCageId);
+          hasRelayPassword = relaySecret !== null && relaySecret.length > 0;
+        }
+        const relayUrl = buildUpstreamProxyUrl(parsed.relay, relaySecret);
+        return {
+          upstreamUrl,
+          relayUrl,
+          redactedUrl: formatRedactedProxyChain(
+            parsed,
+            hasExitPassword,
+            parsed.relay,
+            hasRelayPassword
+          )
+        };
       }
-      const relayUrl = buildUpstreamProxyUrl(parsed.relay, relaySecret);
+
       return {
         upstreamUrl,
-        relayUrl,
-        redactedUrl: formatRedactedProxyChain(
-          parsed,
-          hasExitPassword,
-          parsed.relay,
-          hasRelayPassword
-        )
+        redactedUrl: formatRedactedProxyUrl(parsed, hasExitPassword)
       };
     }
 
+    if (!this.poolService || !this.mihomoService) {
+      throw new Error('内置 mihomo 节点池服务尚未初始化，无法检测节点池代理');
+    }
+
+    let exitHop: MihomoHopSpec;
+    if (isPoolExit && parsed.exitNodeId) {
+      const liveExit = this.poolService.getNodeSummaryById(parsed.exitNodeId);
+      if (!liveExit) {
+        throw new Error(
+          `所选出口节点「${parsed.exitNodeName || parsed.exitNodeId}」不在当前节点池中，请重新选择`
+        );
+      }
+      exitHop = {
+        source: 'pool',
+        nodeId: parsed.exitNodeId
+      };
+    } else {
+      if (parsed.protocol === 'mock') {
+        throw new Error('链式代理模式不支持 mock 出口节点');
+      }
+      let exitSecret: string | null = null;
+      if (parsed.passwordProvided && parsed.password) {
+        exitSecret = parsed.password;
+      } else if (
+        !parsed.clearPassword &&
+        existingCageId &&
+        existing?.proxy.exitSource !== 'pool' &&
+        existing?.proxy.hasPassword
+      ) {
+        exitSecret = await this.keychainStore.getProxyPassword(existingCageId);
+      }
+      exitHop = {
+        source: 'manual',
+        protocol: parsed.protocol,
+        host: parsed.host,
+        port: parsed.port,
+        ...(parsed.username ? { username: parsed.username } : {}),
+        password: exitSecret
+      };
+    }
+
+    let relayHop: MihomoHopSpec | undefined;
+    if (parsed.mode === 'chain') {
+      if (isPoolRelay && parsed.relayNodeId) {
+        const liveRelay = this.poolService.getNodeSummaryById(parsed.relayNodeId);
+        if (!liveRelay) {
+          throw new Error(
+            `所选前置中转节点「${parsed.relayNodeName || parsed.relayNodeId}」不在当前节点池中，请重新选择`
+          );
+        }
+        relayHop = {
+          source: 'pool',
+          nodeId: parsed.relayNodeId
+        };
+      } else if (parsed.relay) {
+        let relaySecret: string | null = null;
+        if (parsed.relay.passwordProvided && parsed.relay.password) {
+          relaySecret = parsed.relay.password;
+        } else if (
+          !parsed.relay.clearPassword &&
+          existingCageId &&
+          existing?.proxy.relaySource !== 'pool' &&
+          existing?.proxy.relay?.hasPassword
+        ) {
+          relaySecret = await this.keychainStore.getRelayProxyPassword(existingCageId);
+        }
+        relayHop = {
+          source: 'manual',
+          protocol: parsed.relay.protocol,
+          host: parsed.relay.host,
+          port: parsed.relay.port,
+          ...(parsed.relay.username ? { username: parsed.relay.username } : {}),
+          password: relaySecret
+        };
+      } else {
+        throw new Error('链式代理模式缺少前置中转节点配置');
+      }
+    }
+
+    const lease = await this.mihomoService.acquireEphemeralRoute({
+      mode: parsed.mode === 'chain' ? 'chain' : 'single',
+      exit: exitHop,
+      ...(relayHop ? { relay: relayHop } : {})
+    });
+
     return {
-      upstreamUrl,
-      redactedUrl: formatRedactedProxyUrl(parsed, hasExitPassword)
+      upstreamUrl: lease.socks5Url,
+      redactedUrl: lease.redactedLabel,
+      releaseEphemeral: lease.release
     };
   }
 
@@ -1334,8 +1935,29 @@ export class CageProfileStore {
   }
 
   private toDTO(stored: StoredCageProfile): CageProfileDTO {
-    const isChain = stored.proxy.mode === 'chain' && Boolean(stored.proxy.relay);
-    const relay = isChain ? stored.proxy.relay : undefined;
+    const exitSource: ProxyHopSource =
+      stored.proxy.exitSource === 'pool' && stored.proxy.exitNodeId ? 'pool' : 'manual';
+    const hasPoolRelay =
+      stored.proxy.relaySource === 'pool' && Boolean(stored.proxy.relayNodeId);
+    const isChain =
+      stored.proxy.mode === 'chain' && (hasPoolRelay || Boolean(stored.proxy.relay));
+    const relaySource: ProxyHopSource = isChain && hasPoolRelay ? 'pool' : 'manual';
+    const relay = isChain && relaySource === 'manual' ? stored.proxy.relay : undefined;
+
+    const liveExitNode =
+      exitSource === 'pool' && stored.proxy.exitNodeId
+        ? this.poolService?.getNodeSummaryById(stored.proxy.exitNodeId) ?? null
+        : null;
+    const liveRelayNode =
+      isChain && relaySource === 'pool' && stored.proxy.relayNodeId
+        ? this.poolService?.getNodeSummaryById(stored.proxy.relayNodeId) ?? null
+        : null;
+
+    const exitNodeName = liveExitNode?.name ?? stored.proxy.exitNodeName;
+    const exitNodeProtocol = liveExitNode?.type ?? stored.proxy.exitNodeProtocol;
+    const relayNodeName = liveRelayNode?.name ?? stored.proxy.relayNodeName;
+    const relayNodeProtocol = liveRelayNode?.type ?? stored.proxy.relayNodeProtocol;
+
     return {
       id: stored.id,
       name: stored.name,
@@ -1354,27 +1976,52 @@ export class CageProfileStore {
         protocol: stored.proxy.protocol,
         host: stored.proxy.host,
         port: stored.proxy.port,
-        ...(stored.proxy.username ? { username: stored.proxy.username } : {}),
-        ...(relay
+        ...(exitSource === 'manual' && stored.proxy.username
+          ? { username: stored.proxy.username }
+          : {}),
+        exitSource,
+        ...(exitSource === 'pool' && stored.proxy.exitNodeId
           ? {
-              relay: {
-                protocol: relay.protocol,
-                host: relay.host,
-                port: relay.port,
-                ...(relay.username ? { username: relay.username } : {}),
-                hasPassword: Boolean(relay.hasPassword)
-              }
+              exitNodeId: stored.proxy.exitNodeId,
+              ...(exitNodeName ? { exitNodeName } : {}),
+              ...(exitNodeProtocol ? { exitNodeProtocol } : {})
+            }
+          : {}),
+        ...(isChain
+          ? {
+              relaySource,
+              ...(relaySource === 'pool' && stored.proxy.relayNodeId
+                ? {
+                    relayNodeId: stored.proxy.relayNodeId,
+                    ...(relayNodeName ? { relayNodeName } : {}),
+                    ...(relayNodeProtocol ? { relayNodeProtocol } : {})
+                  }
+                : {}),
+              ...(relay
+                ? {
+                    relay: {
+                      protocol: relay.protocol,
+                      host: relay.host,
+                      port: relay.port,
+                      ...(relay.username ? { username: relay.username } : {}),
+                      hasPassword: Boolean(relay.hasPassword)
+                    }
+                  }
+                : {})
             }
           : {})
       },
-      hasProxyPassword: stored.proxy.hasPassword,
+      hasProxyPassword: exitSource === 'manual' ? stored.proxy.hasPassword : false,
       hasRelayProxyPassword: Boolean(relay?.hasPassword),
-      redactedProxyUrl: formatRedactedProxyChain(
-        stored.proxy,
-        stored.proxy.hasPassword,
-        relay,
-        Boolean(relay?.hasPassword)
-      ),
+      redactedProxyUrl: formatStoredProxyRedactedDisplay({
+        ...stored.proxy,
+        exitSource,
+        exitNodeName,
+        exitNodeProtocol,
+        relaySource,
+        relayNodeName,
+        relayNodeProtocol
+      }),
       workspaceMounts: (stored.workspaceMounts ?? []).map((m) => ({
         id: m.id,
         name: m.name,
@@ -1399,7 +2046,14 @@ export class CageProfileStore {
           `Security invariant violation: proxy.relay.host for '${p.id}' contains '@'`
         );
       }
-      const isChain = p.proxy.mode === 'chain' && Boolean(p.proxy.relay);
+      const exitSource: ProxyHopSource =
+        p.proxy.exitSource === 'pool' && p.proxy.exitNodeId ? 'pool' : 'manual';
+      const hasPoolRelay =
+        p.proxy.relaySource === 'pool' && Boolean(p.proxy.relayNodeId);
+      const isChain =
+        p.proxy.mode === 'chain' && (hasPoolRelay || Boolean(p.proxy.relay));
+      const relaySource: ProxyHopSource = isChain && hasPoolRelay ? 'pool' : 'manual';
+
       return {
         id: p.id,
         name: p.name,
@@ -1418,17 +2072,43 @@ export class CageProfileStore {
           protocol: p.proxy.protocol,
           host: p.proxy.host,
           port: p.proxy.port,
-          ...(p.proxy.username ? { username: p.proxy.username } : {}),
-          hasPassword: Boolean(p.proxy.hasPassword),
-          ...(isChain && p.proxy.relay
+          ...(exitSource === 'manual' && p.proxy.username
+            ? { username: p.proxy.username }
+            : {}),
+          hasPassword: exitSource === 'manual' ? Boolean(p.proxy.hasPassword) : false,
+          ...(exitSource === 'pool' && p.proxy.exitNodeId
             ? {
-                relay: {
-                  protocol: p.proxy.relay.protocol,
-                  host: p.proxy.relay.host,
-                  port: p.proxy.relay.port,
-                  ...(p.proxy.relay.username ? { username: p.proxy.relay.username } : {}),
-                  hasPassword: Boolean(p.proxy.relay.hasPassword)
-                }
+                exitSource: 'pool',
+                exitNodeId: p.proxy.exitNodeId,
+                ...(p.proxy.exitNodeName ? { exitNodeName: p.proxy.exitNodeName } : {}),
+                ...(p.proxy.exitNodeProtocol
+                  ? { exitNodeProtocol: p.proxy.exitNodeProtocol }
+                  : {})
+              }
+            : {}),
+          ...(isChain
+            ? {
+                ...(relaySource === 'pool' && p.proxy.relayNodeId
+                  ? {
+                      relaySource: 'pool',
+                      relayNodeId: p.proxy.relayNodeId,
+                      ...(p.proxy.relayNodeName ? { relayNodeName: p.proxy.relayNodeName } : {}),
+                      ...(p.proxy.relayNodeProtocol
+                        ? { relayNodeProtocol: p.proxy.relayNodeProtocol }
+                        : {})
+                    }
+                  : {}),
+                ...(relaySource === 'manual' && p.proxy.relay
+                  ? {
+                      relay: {
+                        protocol: p.proxy.relay.protocol,
+                        host: p.proxy.relay.host,
+                        port: p.proxy.relay.port,
+                        ...(p.proxy.relay.username ? { username: p.proxy.relay.username } : {}),
+                        hasPassword: Boolean(p.proxy.relay.hasPassword)
+                      }
+                    }
+                  : {})
               }
             : {})
         },

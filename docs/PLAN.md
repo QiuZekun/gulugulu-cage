@@ -161,7 +161,7 @@
 
 > **交付价值**：在 100% 保留 Gulugulu Cage 轻量化单 VM、120fps 原生浏览器、按笼独立指纹、`<3.5ms` 双端物理 Kill Switch 与按笼 DNS 反查 `ATYP=0x03` 域名还原的基础上，通过随 `.dmg` 内嵌按需拉起的单实例受控 `mihomo` 协议核心，实现 **一键扫描复用本机 Clash Verge Rev / ClashX / Clash Party / FlClash / Surge 订阅节点**，原生通吃 VLESS / VMess / Trojan / SS / Hysteria2 / TUIC，并支持 **「机场导入节点中转 → 自购静态住宅 ISP 出口」** 黄金养号链式组合与物理网卡绑定防宿主机 TUN 套娃。
 
-- [ ] **Step 5.1：内嵌受控单实例 `mihomo` 核心、本机代理客户端只读扫描器与订阅/分享链接节点池后端**
+- [x] **Step 5.1：内嵌受控单实例 `mihomo` 核心、本机代理客户端只读扫描器与订阅/分享链接节点池后端**
   - **可复现内嵌 `mihomo` 打包与合规**：新增 `scripts/fetch-mihomo.sh`（锁定官方 `mihomo` `darwin-arm64` 版本与硬编码 `SHA-256` 校验，支持缓存复用），接入 `Makefile`、`scripts/package-dmg.sh` 与 `.github/workflows/release.yml` 打入 `Contents/Resources/bin/mihomo`（含签名校验与 `THIRD_PARTY_LICENSES` GPL-3.0 独立子进程合规声明），开发态与打包态统一可寻址。
   - **本机代理客户端只读扫描器与多格式节点池（`proxyClientScanner.ts` + `proxyNodePoolService.ts`）**：
     - 只读扫描 macOS 已知客户端配置目录（Clash Verge Rev、ClashX / ClashX Meta、Clash Party / Mihomo Party、Clash Nyanpasu、FlClash、Clash Mi、Surge、ShadowsocksX-NG，以及识别 `age` / `FLEN` / `SakuraCat` / `Vortex` 私有加密配置并给出友好中文迁移提示），绝不启动原软件、不改原文件、不执行增强脚本；
