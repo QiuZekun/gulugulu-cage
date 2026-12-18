@@ -1,7 +1,7 @@
 {
   "name": "@gulugulu-cage/desktop",
   "productName": "Gulugulu Cage",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Gulugulu Cage macOS arm64 Electron + WebContentsView 120fps Region-Locked Browser Workbench",
   "main": "dist/main/index.cjs",

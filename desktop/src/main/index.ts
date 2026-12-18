@@ -82,6 +82,7 @@ import { runStep43ChainVerification } from './verifyStep43Chain';
 import { runFingerprintIsolationVerification } from './verifyFingerprintIsolation';
 import { runStep44Verification, type Step44VerifyPhase } from './verifyStep44';
 import { runUpdaterVerification } from './verifyUpdater';
+import { runLiveGithubReleaseSmokeTest } from './verifyLiveGithubSmoke';
 
 interface CliOptions {
   liveMode: boolean;
@@ -102,6 +103,7 @@ interface CliOptions {
   verifyFingerprint: boolean;
   verifyStep44: boolean;
   verifyUpdater: boolean;
+  verifyLiveGithubSmoke: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -142,6 +144,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyFingerprint = false;
   let verifyStep44 = false;
   let verifyUpdater = false;
+  let verifyLiveGithubSmoke = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -197,6 +200,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep44 = true;
     } else if (arg === '--verify-updater') {
       verifyUpdater = true;
+    } else if (arg === '--verify-live-github-smoke') {
+      verifyLiveGithubSmoke = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -304,7 +309,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep43Chain ||
     verifyFingerprint ||
     verifyStep44 ||
-    verifyUpdater;
+    verifyUpdater ||
+    verifyLiveGithubSmoke;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -354,6 +360,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyFingerprint,
     verifyStep44,
     verifyUpdater,
+    verifyLiveGithubSmoke,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -395,7 +402,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep43Chain ||
   cliOptions.verifyFingerprint ||
   cliOptions.verifyStep44 ||
-  cliOptions.verifyUpdater;
+  cliOptions.verifyUpdater ||
+  cliOptions.verifyLiveGithubSmoke;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -2148,6 +2156,24 @@ function registerIpcHandlers(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  if (cliOptions.verifyLiveGithubSmoke) {
+    const report = await runLiveGithubReleaseSmokeTest(15000);
+    if (cliOptions.verifyOutput) {
+      fs.mkdirSync(path.dirname(path.resolve(cliOptions.verifyOutput)), {
+        recursive: true,
+        mode: 0o700
+      });
+      fs.writeFileSync(
+        path.resolve(cliOptions.verifyOutput),
+        JSON.stringify(report, null, 2) + '\n',
+        'utf8'
+      );
+    }
+    console.log(`[verify-live-github-smoke] PASS ${JSON.stringify(report)}`);
+    await shutdownAllAndExit(0);
+    return;
+  }
+
   if (cliOptions.liveMode) {
     if (!process.env.CAGE_A_PROXY?.trim() || !process.env.CAGE_B_PROXY?.trim()) {
       throw new Error(
@@ -2216,7 +2242,9 @@ async function bootstrap(): Promise<void> {
 
   appUpdateService = new AppUpdateService({
     userDataDir: resolvedUserDataDir,
-    currentAppVersion: app.getVersion(),
+    currentAppVersion:
+      (isAnyVerifyCliMode && process.env.GULUGULU_VERIFY_APP_VERSION?.trim()) ||
+      app.getVersion(),
     isPackaged: app.isPackaged,
     backgroundRelaunch: isAnyVerifyCliMode,
     getRelaunchOpenArguments: () => {

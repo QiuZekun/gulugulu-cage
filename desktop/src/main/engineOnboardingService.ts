@@ -1,14 +1,16 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+import {
+  formatHttpStatusLabel,
+  openElectronNetStream
+} from './electronNetClient';
 import type {
   EngineArtifactManifestEntry,
   EngineManifestSummary,
@@ -30,8 +32,8 @@ export const DEFAULT_ENGINE_MANIFEST_URL =
 
 export const RECOMMENDED_FREE_DISK_BYTES = 3 * 1024 * 1024 * 1024; // 3.0 GiB
 const STREAM_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB streaming buffer (zero OOM on 2.0 GiB rootfs)
-const MAX_HTTP_REDIRECTS = 10;
 const HTTP_CONNECT_IDLE_TIMEOUT_MS = 30000;
+const ONBOARDING_HTTP_USER_AGENT = 'GuluguluCage-Onboarding/1.0.1 (macOS; arm64)';
 const PROGRESS_THROTTLE_MS = 75;
 const TAR_BLOCK_SIZE = 512;
 
@@ -783,154 +785,56 @@ function normalizeManifestEndpointUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-function resolveArchiveUrlFromManifest(
+/**
+ * Resolves the engine `.tar.zst` archive URL from `manifest.json`.
+ *
+ * When `manifest.archive.downloadUrl` does not specify an explicit absolute URL,
+ * resolution MUST strictly use `requestedManifestUrl` (e.g.
+ * `https://github.com/<owner>/<repo>/releases/latest/download/manifest.json`),
+ * NEVER a cross-domain or异路径 302 object-storage redirect target
+ * (such as `https://release-assets.githubusercontent.com/github-production-release-asset/<id>/<uuid>?sig=...`).
+ */
+export function resolveArchiveUrlFromManifest(
   manifest: EngineManifestSummary,
-  effectiveManifestUrl: string
+  requestedManifestUrl: string
 ): string {
+  const normalizedBaseUrl = normalizeManifestEndpointUrl(requestedManifestUrl);
   if (manifest.archive.downloadUrl) {
-    return new URL(manifest.archive.downloadUrl, effectiveManifestUrl).toString();
+    return new URL(manifest.archive.downloadUrl, normalizedBaseUrl).toString();
   }
-  return new URL(manifest.archive.filename, effectiveManifestUrl).toString();
+  return new URL(manifest.archive.filename, normalizedBaseUrl).toString();
 }
 
-function openHttpStreamWithRedirects(
+export async function fetchJsonWithRedirects(
   targetUrl: string,
-  headers: Record<string, string>,
   signal: AbortSignal,
-  redirectDepth = 0
-): Promise<{
-  res: http.IncomingMessage;
-  finalUrl: string;
-}> {
-  if (redirectDepth > MAX_HTTP_REDIRECTS) {
-    return Promise.reject(new Error('下载源重定向次数过多（超过 10 次）'));
-  }
+  timeoutMs = HTTP_CONNECT_IDLE_TIMEOUT_MS
+): Promise<{ bodyText: string; status: number }> {
+  const stream = await openElectronNetStream({
+    url: targetUrl,
+    headers: { Accept: 'application/json, */*' },
+    userAgent: ONBOARDING_HTTP_USER_AGENT,
+    signal,
+    timeoutMs,
+    timeoutErrorMessage: `连接下载服务器超时（${Math.round(timeoutMs / 1000)}s），请检查网络、macOS 系统代理或切换镜像源（URL: ${targetUrl}）`
+  });
 
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('ABORTED'));
-      return;
-    }
-
-    let parsed: URL;
-    try {
-      parsed = new URL(targetUrl);
-    } catch {
-      reject(new Error(`无效的请求地址: ${targetUrl}`));
-      return;
-    }
-
-    const client = parsed.protocol === 'https:' ? https : http;
-    let settled = false;
-
-    const req = client.get(
-      parsed,
-      {
-        headers: {
-          'User-Agent': 'GuluguluCage-Onboarding/1.0 (macOS; arm64)',
-          Accept: '*/*',
-          ...headers
-        },
-        timeout: HTTP_CONNECT_IDLE_TIMEOUT_MS
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (
-          (status === 301 ||
-            status === 302 ||
-            status === 303 ||
-            status === 307 ||
-            status === 308) &&
-          res.headers.location
-        ) {
-          res.resume();
-          const nextUrl = new URL(res.headers.location, parsed).toString();
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          openHttpStreamWithRedirects(nextUrl, headers, signal, redirectDepth + 1).then(
-            resolve,
-            reject
-          );
-          return;
-        }
-
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve({ res, finalUrl: parsed.toString() });
-      }
+  if (stream.status < 200 || stream.status >= 300) {
+    await stream.cancel();
+    throw new Error(
+      `拉取引擎清单失败（${formatHttpStatusLabel(stream.status, stream.statusText)}，URL: ${targetUrl}）`
     );
-
-    const onAbort = () => {
-      req.destroy(new Error('ABORTED'));
-      if (!settled) {
-        settled = true;
-        reject(new Error('ABORTED'));
-      }
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    req.on('timeout', () => {
-      req.destroy(new Error('连接下载服务器超时（30s），请检查网络或切换镜像源'));
-    });
-
-    req.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort);
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-  });
-}
-
-async function fetchJsonWithRedirects(
-  targetUrl: string,
-  signal: AbortSignal
-): Promise<{ bodyText: string; finalUrl: string }> {
-  const { res, finalUrl } = await openHttpStreamWithRedirects(
-    targetUrl,
-    { Accept: 'application/json, */*' },
-    signal
-  );
-
-  const status = res.statusCode ?? 0;
-  if (status < 200 || status >= 300) {
-    res.resume();
-    throw new Error(`拉取引擎清单失败（HTTP ${status}）：${targetUrl}`);
   }
 
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const onAbort = () => {
-      res.destroy(new Error('ABORTED'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    res.on('data', (chunk: Buffer) => {
-      total += chunk.length;
-      if (total > 2 * 1024 * 1024) {
-        res.destroy(new Error('引擎清单体积异常超出 2MB 限制'));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    res.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    res.on('end', () => {
-      signal.removeEventListener('abort', onAbort);
-      if (!res.complete) {
-        reject(new Error('拉取引擎清单时连接意外中断'));
-        return;
-      }
-      resolve({
-        bodyText: Buffer.concat(chunks).toString('utf8'),
-        finalUrl
-      });
-    });
+  const bodyText = await stream.readBodyText({
+    maxBytes: 2 * 1024 * 1024,
+    overflowErrorMessage: '引擎清单体积异常超出 2MB 限制'
   });
+
+  return {
+    bodyText,
+    status: stream.status
+  };
 }
 
 function mapDarwinMajorToFriendlyMacos(darwinMajor: number): string {
@@ -1674,13 +1578,13 @@ export class EngineOnboardingService {
         true
       );
 
-      const { bodyText, finalUrl: resolvedManifestUrl } = await fetchJsonWithRedirects(
+      const { bodyText } = await fetchJsonWithRedirects(
         requestedManifestUrl,
         abortController.signal
       );
       const rawManifestObj = JSON.parse(bodyText) as Record<string, unknown>;
       const manifest = parseEngineManifest(rawManifestObj);
-      const archiveUrl = resolveArchiveUrlFromManifest(manifest, resolvedManifestUrl);
+      const archiveUrl = resolveArchiveUrlFromManifest(manifest, requestedManifestUrl);
 
       fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
       partPath = path.join(this.stagingDir, `${manifest.archive.filename}.part`);
@@ -1688,7 +1592,7 @@ export class EngineOnboardingService {
 
       await this.downloadArchiveWithRangeSupport({
         manifest,
-        manifestUrl: resolvedManifestUrl,
+        manifestUrl: requestedManifestUrl,
         archiveUrl,
         partPath,
         partMetaPath,
@@ -1939,11 +1843,18 @@ export class EngineOnboardingService {
       reqHeaders.Range = `bytes=${existingBytes}-`;
     }
 
-    const { res } = await openHttpStreamWithRedirects(archiveUrl, reqHeaders, signal);
-    const status = res.statusCode ?? 0;
+    const stream = await openElectronNetStream({
+      url: archiveUrl,
+      headers: reqHeaders,
+      userAgent: ONBOARDING_HTTP_USER_AGENT,
+      signal,
+      timeoutMs: HTTP_CONNECT_IDLE_TIMEOUT_MS,
+      timeoutErrorMessage: `连接下载服务器超时（30s），请检查网络、macOS 系统代理或切换镜像源（URL: ${archiveUrl}）`
+    });
+    const status = stream.status;
 
     if (status === 416 && existingBytes > 0 && allowRetryWithoutRange) {
-      res.resume();
+      await stream.cancel();
       this.cleanupPartFiles(partPath, partMetaPath);
       await this.downloadArchiveWithRangeSupport({
         ...params,
@@ -1953,13 +1864,16 @@ export class EngineOnboardingService {
     }
 
     if (status !== 200 && status !== 206) {
-      res.resume();
-      throw new Error(`引擎包下载失败（HTTP ${status}）：${archiveUrl}`);
+      await stream.cancel();
+      throw new Error(
+        `引擎包下载失败（${formatHttpStatusLabel(status, stream.statusText)}，URL: ${archiveUrl}）`
+      );
     }
 
+    const rawEtagHeader = stream.headers.get('etag');
     const responseEtag =
-      typeof res.headers.etag === 'string' && res.headers.etag.trim()
-        ? res.headers.etag.trim()
+      typeof rawEtagHeader === 'string' && rawEtagHeader.trim()
+        ? rawEtagHeader.trim()
         : null;
 
     let appendMode = false;
@@ -1974,8 +1888,8 @@ export class EngineOnboardingService {
         savedMeta!.etag !== responseEtag;
 
       let rangeStartValid = true;
-      const contentRange = res.headers['content-range'];
-      if (typeof contentRange === 'string') {
+      const contentRange = stream.headers.get('content-range');
+      if (typeof contentRange === 'string' && contentRange.trim()) {
         const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
         if (!match || Number(match[1]) !== existingBytes) {
           rangeStartValid = false;
@@ -1983,7 +1897,7 @@ export class EngineOnboardingService {
       }
 
       if ((etagChanged || !rangeStartValid) && allowRetryWithoutRange) {
-        res.destroy();
+        await stream.cancel();
         this.cleanupPartFiles(partPath, partMetaPath);
         await this.downloadArchiveWithRangeSupport({
           ...params,
@@ -2054,50 +1968,12 @@ export class EngineOnboardingService {
     let lastSpeedSampleBytes = downloadedBytes;
     let smoothedSpeed = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-
-      const closeWriteStreamAndFinish = (err?: Error) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        ws.end(() => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        });
-      };
-
-      const onAbort = () => {
-        res.destroy(new Error('ABORTED'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      res.on('data', (chunk: Buffer) => {
-        downloadedBytes += chunk.length;
-        if (downloadedBytes > expectedTotalBytes) {
-          res.destroy(
-            new Error(
-              `下载数据超出清单声明大小（期望 ${expectedTotalBytes} 字节，已收 ${downloadedBytes} 字节）`
-            )
-          );
-          return;
-        }
-
-        const ok = ws.write(chunk);
-        if (!ok) {
-          res.pause();
-          ws.once('drain', () => {
-            if (!res.destroyed) {
-              res.resume();
-            }
-          });
-        }
-
+    const finalTotalBytes = await stream.readBodyToWriteStream({
+      ws,
+      initialBytes: resumedFromBytes,
+      maxTotalBytes: expectedTotalBytes,
+      onProgress: (cumulativeBytes) => {
+        downloadedBytes = cumulativeBytes;
         const now = Date.now();
         const dtSec = (now - lastSpeedSampleMs) / 1000;
         if (dtSec >= 0.25) {
@@ -2137,51 +2013,14 @@ export class EngineOnboardingService {
               ? `断点续传下载中 (${pct}%)…`
               : `正在下载引擎组件包 (${pct}%)…`
         });
-      });
-
-      res.on('aborted', () => {
-        closeWriteStreamAndFinish(new Error('下载数据流中途断开'));
-      });
-
-      res.on('error', (err) => {
-        closeWriteStreamAndFinish(err);
-      });
-
-      ws.on('error', (err) => {
-        res.destroy();
-        if (!settled) {
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          reject(err);
-        }
-      });
-
-      res.on('end', () => {
-        if (!res.complete || downloadedBytes !== expectedTotalBytes) {
-          closeWriteStreamAndFinish(
-            new Error(
-              `下载连接提前断开（已接收 ${downloadedBytes} / ${expectedTotalBytes} 字节）`
-            )
-          );
-          return;
-        }
-        closeWriteStreamAndFinish();
-      });
-
-      res.on('close', () => {
-        if (!settled) {
-          if (!res.complete || downloadedBytes !== expectedTotalBytes) {
-            closeWriteStreamAndFinish(
-              new Error(
-                `下载连接意外关闭（已接收 ${downloadedBytes} / ${expectedTotalBytes} 字节）`
-              )
-            );
-          } else {
-            closeWriteStreamAndFinish();
-          }
-        }
-      });
+      }
     });
+
+    if (finalTotalBytes !== expectedTotalBytes) {
+      throw new Error(
+        `下载连接提前断开（已接收 ${finalTotalBytes} / ${expectedTotalBytes} 字节，URL: ${archiveUrl}）`
+      );
+    }
   }
 
   public async importOfflineEngine(

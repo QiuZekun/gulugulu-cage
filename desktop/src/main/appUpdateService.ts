@@ -2,10 +2,12 @@ import { shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  formatHttpStatusLabel,
+  openElectronNetStream
+} from './electronNetClient';
 import type {
   AppUpdateProgressPayload,
   AppUpdaterCheckOptions,
@@ -30,8 +32,8 @@ export const DEFAULT_GITHUB_RELEASES_LATEST_URL =
 export const EXPECTED_APP_BUNDLE_IDENTIFIER = 'com.gulugulu.cage';
 export const EXPECTED_APP_BUNDLE_DISPLAY_NAME = 'Gulugulu Cage.app';
 
-const MAX_HTTP_REDIRECTS = 10;
 const HTTP_CONNECT_IDLE_TIMEOUT_MS = 30000;
+const UPDATER_HTTP_USER_AGENT = 'GuluguluCage-Updater/1.0.1 (macOS; arm64)';
 const PROGRESS_THROTTLE_MS = 75;
 const SAFE_DMG_FILENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.dmg$/i;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
@@ -217,146 +219,38 @@ function normalizeUpdateFeedUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
-function openHttpStreamWithRedirects(
-  targetUrl: string,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  redirectDepth = 0
-): Promise<{
-  res: http.IncomingMessage;
-  finalUrl: string;
-}> {
-  if (redirectDepth > MAX_HTTP_REDIRECTS) {
-    return Promise.reject(new Error('更新源重定向次数过多（超过 10 次）'));
-  }
-
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('ABORTED'));
-      return;
-    }
-
-    let parsed: URL;
-    try {
-      parsed = new URL(targetUrl);
-    } catch {
-      reject(new Error(`无效的请求地址: ${targetUrl}`));
-      return;
-    }
-
-    const client = parsed.protocol === 'https:' ? https : http;
-    let settled = false;
-
-    const req = client.get(
-      parsed,
-      {
-        headers: {
-          'User-Agent': 'GuluguluCage-Updater/1.0 (macOS; arm64)',
-          Accept: '*/*',
-          ...headers
-        },
-        timeout: HTTP_CONNECT_IDLE_TIMEOUT_MS
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (
-          (status === 301 ||
-            status === 302 ||
-            status === 303 ||
-            status === 307 ||
-            status === 308) &&
-          res.headers.location
-        ) {
-          res.resume();
-          const nextUrl = new URL(res.headers.location, parsed).toString();
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          openHttpStreamWithRedirects(nextUrl, headers, signal, redirectDepth + 1).then(
-            resolve,
-            reject
-          );
-          return;
-        }
-
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve({ res, finalUrl: parsed.toString() });
-      }
-    );
-
-    const onAbort = () => {
-      req.destroy(new Error('ABORTED'));
-      if (!settled) {
-        settled = true;
-        reject(new Error('ABORTED'));
-      }
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    req.on('timeout', () => {
-      req.destroy(new Error('连接更新服务器超时（30s），请检查网络或配置镜像地址'));
-    });
-
-    req.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort);
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-  });
-}
-
-async function fetchTextWithRedirects(
+export async function fetchTextWithRedirects(
   targetUrl: string,
   signal: AbortSignal,
   acceptHeader = 'application/vnd.github+json, application/json, text/plain, */*',
-  maxBytes = 4 * 1024 * 1024
-): Promise<{ bodyText: string; finalUrl: string }> {
-  const { res, finalUrl } = await openHttpStreamWithRedirects(
-    targetUrl,
-    { Accept: acceptHeader },
-    signal
-  );
+  maxBytes = 4 * 1024 * 1024,
+  timeoutMs = HTTP_CONNECT_IDLE_TIMEOUT_MS
+): Promise<{ bodyText: string; status: number }> {
+  const stream = await openElectronNetStream({
+    url: targetUrl,
+    headers: { Accept: acceptHeader },
+    userAgent: UPDATER_HTTP_USER_AGENT,
+    signal,
+    timeoutMs,
+    timeoutErrorMessage: `连接更新服务器超时（${Math.round(timeoutMs / 1000)}s），请检查网络、macOS 系统代理或配置镜像地址（URL: ${targetUrl}）`
+  });
 
-  const status = res.statusCode ?? 0;
-  if (status < 200 || status >= 300) {
-    res.resume();
-    throw new Error(`请求更新源失败（HTTP ${status}）：${targetUrl}`);
+  if (stream.status < 200 || stream.status >= 300) {
+    await stream.cancel();
+    throw new Error(
+      `请求更新源失败（${formatHttpStatusLabel(stream.status, stream.statusText)}，URL: ${targetUrl}）`
+    );
   }
 
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const onAbort = () => {
-      res.destroy(new Error('ABORTED'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    res.on('data', (chunk: Buffer) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        res.destroy(new Error('更新清单响应体积超出安全上限'));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    res.on('error', (err) => {
-      signal.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    res.on('end', () => {
-      signal.removeEventListener('abort', onAbort);
-      if (!res.complete) {
-        reject(new Error('读取更新清单时连接意外中断'));
-        return;
-      }
-      resolve({
-        bodyText: Buffer.concat(chunks).toString('utf8'),
-        finalUrl
-      });
-    });
+  const bodyText = await stream.readBodyText({
+    maxBytes,
+    overflowErrorMessage: '更新清单响应体积超出安全上限'
   });
+
+  return {
+    bodyText,
+    status: stream.status
+  };
 }
 
 async function parsePlistBufferToJson<T = Record<string, unknown>>(
@@ -1120,13 +1014,15 @@ export class AppUpdateService {
         );
       }
 
-      const { bodyText, finalUrl } = await fetchTextWithRedirects(
+      // Strictly resolve relative asset URLs (dmgUrl / sha256SumsUrl / engineManifestUrl)
+      // against the requested `feedUrl`, NEVER against a 302-redirected cross-domain CDN blob URL!
+      const { bodyText } = await fetchTextWithRedirects(
         feedUrl,
         abortController.signal
       );
       const { release, embeddedEngineManifest } = parseReleaseFeedPayload(
         bodyText,
-        finalUrl
+        feedUrl
       );
 
       // 1. App Semver comparison
@@ -1833,14 +1729,22 @@ export class AppUpdateService {
     signal: AbortSignal;
   }): Promise<number> {
     const { downloadUrl, expectedBytes, partPath, version, signal } = params;
-    const { res } = await openHttpStreamWithRedirects(downloadUrl, {}, signal);
-    const status = res.statusCode ?? 0;
-    if (status !== 200) {
-      res.resume();
-      throw new Error(`DOWNLOAD_HTTP_${status}: 下载安装包失败（HTTP ${status}）`);
+    const stream = await openElectronNetStream({
+      url: downloadUrl,
+      userAgent: UPDATER_HTTP_USER_AGENT,
+      signal,
+      timeoutMs: HTTP_CONNECT_IDLE_TIMEOUT_MS,
+      timeoutErrorMessage: `连接更新服务器超时（30s），请检查网络、macOS 系统代理或配置镜像地址（URL: ${downloadUrl}）`
+    });
+    const status = stream.status;
+    if (status !== 200 && status !== 206) {
+      await stream.cancel();
+      throw new Error(
+        `DOWNLOAD_HTTP_${status}: 下载安装包失败（${formatHttpStatusLabel(status, stream.statusText)}，URL: ${downloadUrl}）`
+      );
     }
 
-    const contentLengthHeader = Number(res.headers['content-length'] ?? 0);
+    const contentLengthHeader = Number(stream.headers.get('content-length') ?? 0);
     const totalBytes =
       expectedBytes > 0
         ? expectedBytes
@@ -1864,73 +1768,34 @@ export class AppUpdateService {
     );
 
     const ws = fs.createWriteStream(partPath, { flags: 'w', mode: 0o600 });
-    let downloadedBytes = 0;
     const startMs = Date.now();
     let lastSampleMs = startMs;
     let lastSampleBytes = 0;
     let smoothedSpeed = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-
-      const finish = (err?: Error) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        ws.end(() => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        });
-      };
-
-      const onAbort = () => {
-        res.destroy(new Error('ABORTED'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      res.on('data', (chunk: Buffer) => {
-        downloadedBytes += chunk.length;
-        if (expectedBytes > 0 && downloadedBytes > expectedBytes) {
-          res.destroy(
-            new Error(
-              `DOWNLOAD_SIZE_OVERFLOW: 下载体积超出声明大小（期望 ${expectedBytes} 字节，实际已收 ${downloadedBytes} 字节）`
-            )
-          );
-          return;
-        }
-
-        const ok = ws.write(chunk);
-        if (!ok) {
-          res.pause();
-          ws.once('drain', () => {
-            if (!res.destroyed) {
-              res.resume();
-            }
-          });
-        }
-
+    const downloadedBytes = await stream.readBodyToWriteStream({
+      ws,
+      initialBytes: 0,
+      maxTotalBytes: expectedBytes > 0 ? expectedBytes : 0,
+      onProgress: (cumulativeBytes) => {
         const now = Date.now();
         const dtSec = (now - lastSampleMs) / 1000;
         if (dtSec >= 0.25) {
-          const instant = (downloadedBytes - lastSampleBytes) / dtSec;
+          const instant = (cumulativeBytes - lastSampleBytes) / dtSec;
           smoothedSpeed =
             smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instant * 0.35 : instant;
           lastSampleMs = now;
-          lastSampleBytes = downloadedBytes;
+          lastSampleBytes = cumulativeBytes;
         } else if (smoothedSpeed === 0 && now > startMs) {
-          smoothedSpeed = (downloadedBytes * 1000) / Math.max(1, now - startMs);
+          smoothedSpeed = (cumulativeBytes * 1000) / Math.max(1, now - startMs);
         }
 
         const pct =
           totalBytes > 0
-            ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+            ? Math.min(100, Math.round((cumulativeBytes / totalBytes) * 100))
             : 0;
-        const remaining = totalBytes > 0 ? Math.max(0, totalBytes - downloadedBytes) : 0;
+        const remaining =
+          totalBytes > 0 ? Math.max(0, totalBytes - cumulativeBytes) : 0;
         const etaSeconds =
           totalBytes > 0 && smoothedSpeed > 1024
             ? Math.max(0, Math.ceil(remaining / smoothedSpeed))
@@ -1938,7 +1803,7 @@ export class AppUpdateService {
 
         this.emitProgress({
           phase: 'downloading',
-          downloadedBytes,
+          downloadedBytes: cumulativeBytes,
           totalBytes,
           percent: pct,
           speedBytesPerSec: Math.round(smoothedSpeed),
@@ -1948,44 +1813,17 @@ export class AppUpdateService {
               ? `正在下载 Gulugulu Cage v${version} (${pct}%)…`
               : `正在下载 Gulugulu Cage v${version}…`
         });
-      });
-
-      res.on('aborted', () => finish(new Error('下载连接中途断开')));
-      res.on('error', (err) => finish(err));
-      ws.on('error', (err) => {
-        res.destroy();
-        if (!settled) {
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          reject(err);
-        }
-      });
-      res.on('end', () => {
-        if (!res.complete || (totalBytes > 0 && downloadedBytes !== totalBytes)) {
-          finish(
-            new Error(
-              `下载未完整结束（已接收 ${downloadedBytes}${
-                totalBytes > 0 ? ` / ${totalBytes}` : ''
-              } 字节）`
-            )
-          );
-          return;
-        }
-        finish();
-      });
-      res.on('close', () => {
-        if (!settled) {
-          if (!res.complete || (totalBytes > 0 && downloadedBytes !== totalBytes)) {
-            finish(new Error('下载连接意外关闭'));
-          } else {
-            finish();
-          }
-        }
-      });
+      }
     });
 
+    if (totalBytes > 0 && downloadedBytes !== totalBytes) {
+      throw new Error(
+        `下载未完整结束（已接收 ${downloadedBytes} / ${totalBytes} 字节，URL: ${downloadUrl}）`
+      );
+    }
+
     if (downloadedBytes <= 0) {
-      throw new Error('DOWNLOAD_EMPTY: 下载的安装包为空文件');
+      throw new Error(`DOWNLOAD_EMPTY: 下载的安装包为空文件（URL: ${downloadUrl}）`);
     }
     return downloadedBytes;
   }

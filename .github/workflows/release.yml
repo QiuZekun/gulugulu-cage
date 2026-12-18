@@ -22,9 +22,9 @@ on:
   workflow_dispatch:
     inputs:
       app_version:
-        description: 'Override semantic version (e.g. 1.0.0)'
+        description: 'Override semantic version (defaults to desktop/package.json version)'
         required: false
-        default: '1.0.0'
+        default: ''
 
 permissions:
   contents: write
@@ -63,8 +63,10 @@ jobs:
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.app_version }}" ]]; then
+            VER="${{ inputs.app_version }}"
           else
-            VER="${{ inputs.app_version || '1.0.0' }}"
+            VER="$(node -p "require('./desktop/package.json').version")"
           fi
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "Resolved APP_VERSION=${VER}"

@@ -168,7 +168,10 @@ assert fs_chk["onboardingActiveOnBoot"] and not fs_chk["engineInstalledOnBoot"]
 assert fs_chk["daemonNotStartedBeforeOnboarding"] and fs_chk["webViewNotMountedDuringOnboarding"]
 assert fs_chk["envCheckAllGreen"] and fs_chk["zeroDepCopyDisplayed"]
 assert tg["interceptedSha256Mismatch"] and tg["corruptPartFileCleaned"] and tg["userDataEngineRemainedAbsent"]
-assert rr["returned206Count"] >= 1 and len(rr["observedRangeHeaders"]) >= 1
+assert rr["manifestRedirect302Count"] >= 1 and rr["cdnManifestBlobFetches"] >= 1
+assert rr["forbiddenCdnSiblingRequests"] == []
+assert rr["releaseArchiveRequests"] >= 3 and len(rr["releaseArchiveRangeHeaders"]) >= 2
+assert rr["returned206Count"] >= 2 and len(rr["observedRangeHeaders"]) >= 2
 assert rr["allFourSha256Verified"] and rr["stagingCleanedAfterInstall"]
 assert rr["daemonStartedPointingToUserDataEngine"] and rr["headlessVmColdBootedWithoutRestart"]
 assert rr["tarSlipTraversalBlocked"] and rr["tarAbsolutePathBlocked"] and rr["tarSymlinkBlocked"]

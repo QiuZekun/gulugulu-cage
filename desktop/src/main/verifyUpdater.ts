@@ -2,7 +2,10 @@ import { app, BrowserWindow } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppUpdateService } from './appUpdateService';
-import { resolveCurrentAppBundlePath } from './appUpdateService';
+import {
+  fetchTextWithRedirects,
+  resolveCurrentAppBundlePath
+} from './appUpdateService';
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
 import type { EngineHostClient } from './engineHostClient';
@@ -54,7 +57,17 @@ export interface UpdaterVerificationReport {
     engineShaChangedDetected: boolean;
     engineVersionBumpDetected: boolean;
     engineHotUpgradedTo021: boolean;
+    allFourSha256VerifiedAfterUpgrade: boolean;
     vmRunningAfterEngineHotUpgrade: boolean;
+    githubRedirect302Audit: {
+      manifest302Hits: number;
+      cdnManifestBlobHits: number;
+      releaseArchiveHits: number;
+      releaseArchiveRangeHeaders: string[];
+      cdnArchive206Hits: number;
+      forbiddenCdnArchiveRequests: string[];
+      resumedFromPartBytes: number;
+    };
   };
   devModeAudit?: {
     isUnpackedDev: boolean;
@@ -528,31 +541,60 @@ export async function runUpdaterVerification(params: {
       );
     }
 
-    // Assertion 3c: Independent Engine Version Bump (0.2.0 -> 0.2.1) & Live Hot Engine Upgrade
+    // Assertion 3c: Independent Engine Version Bump (0.2.0 -> 0.2.1),
+    // Cross-Origin / Signed-Blob 302 Redirect (/releases/latest/download/manifest.json -> /cdn-blob/random-uuid-12345?sig=abc),
+    // HTTP 206 Range Resume on /releases/latest/download/gulugulu-engine-arm64.tar.zst,
+    // 4/4 SHA-256 Verification & Live Headless VM Hot Reboot!
     appUpdateService.updateSettings({
       customFeedUrl: `${baseOrigin}/api/releases/engine-bump`
     });
     const engBumpSnap = await appUpdateService.checkForUpdates({ silent: false });
+    const expectedRedirectManifestUrl = `${baseOrigin}/releases/latest/download/manifest.json`;
     const engineVersionBumpDetected =
       !engBumpSnap.appUpdateAvailable &&
       engBumpSnap.engineUpdateAvailable &&
       engBumpSnap.engineUpdateReason === 'version-bump' &&
-      engBumpSnap.remoteEngineVersion === '0.2.1';
+      engBumpSnap.remoteEngineVersion === '0.2.1' &&
+      engBumpSnap.remoteEngineManifestUrl === expectedRedirectManifestUrl;
     if (!engineVersionBumpDetected) {
       errors.push(
         `Engine version bump detection failed: ${JSON.stringify({
           appAvail: engBumpSnap.appUpdateAvailable,
           engAvail: engBumpSnap.engineUpdateAvailable,
           reason: engBumpSnap.engineUpdateReason,
-          remoteVer: engBumpSnap.remoteEngineVersion
+          remoteVer: engBumpSnap.remoteEngineVersion,
+          manifestUrl: engBumpSnap.remoteEngineManifestUrl
         })}`
       );
     }
 
+    // Attempt #1: Server simulates 25% TCP drop so partial .part is preserved for HTTP 206 Range resume
+    const interruptedEngineSnap = await appUpdateService.installEngineUpdate();
+    const expectedEnginePartPath = path.join(
+      userDataDir,
+      'engine-staging',
+      'gulugulu-engine-arm64.tar.zst.part'
+    );
+    const resumedFromPartBytes = fs.existsSync(expectedEnginePartPath)
+      ? fs.statSync(expectedEnginePartPath).size
+      : 0;
+    if (interruptedEngineSnap.progress.phase !== 'error' || resumedFromPartBytes <= 0) {
+      errors.push(
+        `Expected resumable .part after 25% disconnect during engine hot update (partBytes=${resumedFromPartBytes}, progress=${JSON.stringify(
+          interruptedEngineSnap.progress
+        )})`
+      );
+    }
+
+    // Attempt #2: Resumes via HTTP 206 Range against /releases/latest/download/gulugulu-engine-arm64.tar.zst!
     const afterEngineInstall = await appUpdateService.installEngineUpdate();
+    const upgradedEngineCheck = await verifyEngineDirectoryIntegrity(userEngineDir);
+    const allFourSha256VerifiedAfterUpgrade =
+      upgradedEngineCheck.ok && upgradedEngineCheck.manifest?.imageVersion === '0.2.1';
     const engineHotUpgradedTo021 =
       !afterEngineInstall.engineUpdateAvailable &&
-      afterEngineInstall.currentEngineVersion === '0.2.1';
+      afterEngineInstall.currentEngineVersion === '0.2.1' &&
+      allFourSha256VerifiedAfterUpgrade;
     const vmStatusAfterHotUpgrade = engineClient
       ? await engineClient.getStatus(true)
       : null;
@@ -560,8 +602,65 @@ export async function runUpdaterVerification(params: {
 
     if (!engineHotUpgradedTo021 || !vmRunningAfterEngineHotUpgrade) {
       errors.push(
-        `Engine hot upgrade to 0.2.1 failed: curVer=${afterEngineInstall.currentEngineVersion}, engAvail=${afterEngineInstall.engineUpdateAvailable}, vmRunning=${vmRunningAfterEngineHotUpgrade}, progress=${JSON.stringify(
+        `Engine hot upgrade to 0.2.1 failed: curVer=${afterEngineInstall.currentEngineVersion}, engAvail=${afterEngineInstall.engineUpdateAvailable}, sha4of4=${allFourSha256VerifiedAfterUpgrade}, vmRunning=${vmRunningAfterEngineHotUpgrade}, progress=${JSON.stringify(
           afterEngineInstall.progress
+        )}`
+      );
+    }
+
+    const metricsAc = new AbortController();
+    const { bodyText: rawServerMetrics } = await fetchTextWithRedirects(
+      `${baseOrigin}/api/test-metrics`,
+      metricsAc.signal,
+      'application/json'
+    );
+    const parsedMetrics = JSON.parse(rawServerMetrics) as {
+      manifest_302_hits: number;
+      cdn_manifest_blob_hits: number;
+      release_archive_hits: number;
+      release_archive_range_headers: string[];
+      cdn_archive_206_hits: number;
+      forbidden_cdn_archive_requests: string[];
+    };
+
+    const githubRedirect302Audit = {
+      manifest302Hits: parsedMetrics.manifest_302_hits,
+      cdnManifestBlobHits: parsedMetrics.cdn_manifest_blob_hits,
+      releaseArchiveHits: parsedMetrics.release_archive_hits,
+      releaseArchiveRangeHeaders: parsedMetrics.release_archive_range_headers,
+      cdnArchive206Hits: parsedMetrics.cdn_archive_206_hits,
+      forbiddenCdnArchiveRequests: parsedMetrics.forbidden_cdn_archive_requests,
+      resumedFromPartBytes
+    };
+
+    if (
+      githubRedirect302Audit.manifest302Hits < 2 ||
+      githubRedirect302Audit.cdnManifestBlobHits < 2
+    ) {
+      errors.push(
+        `Expected /releases/latest/download/manifest.json -> 302 -> /cdn-blob/random-uuid-12345?sig=abc hits >= 2, got ${JSON.stringify(
+          githubRedirect302Audit
+        )}`
+      );
+    }
+    if (githubRedirect302Audit.forbiddenCdnArchiveRequests.length > 0) {
+      errors.push(
+        `Regression: Updater engine downloader requested forbidden /cdn-blob/gulugulu-engine-arm64.tar.zst: ${JSON.stringify(
+          githubRedirect302Audit.forbiddenCdnArchiveRequests
+        )}`
+      );
+    }
+    if (
+      githubRedirect302Audit.releaseArchiveHits < 2 ||
+      githubRedirect302Audit.releaseArchiveRangeHeaders.length < 1 ||
+      !githubRedirect302Audit.releaseArchiveRangeHeaders[0].startsWith(
+        `bytes=${resumedFromPartBytes}-`
+      ) ||
+      githubRedirect302Audit.cdnArchive206Hits < 1
+    ) {
+      errors.push(
+        `Expected HTTP 206 Range request routed to /releases/latest/download/gulugulu-engine-arm64.tar.zst from byte ${resumedFromPartBytes}, got ${JSON.stringify(
+          githubRedirect302Audit
         )}`
       );
     }
@@ -580,7 +679,9 @@ export async function runUpdaterVerification(params: {
       engineShaChangedDetected,
       engineVersionBumpDetected,
       engineHotUpgradedTo021,
-      vmRunningAfterEngineHotUpgrade
+      allFourSha256VerifiedAfterUpgrade,
+      vmRunningAfterEngineHotUpgrade,
+      githubRedirect302Audit
     };
 
     report.ok = errors.length === 0;

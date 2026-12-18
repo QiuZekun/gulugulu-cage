@@ -6,7 +6,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 APP_DISPLAY_NAME="Gulugulu Cage"
 APP_BUNDLE_ID="com.gulugulu.cage"
-APP_VERSION="${APP_VERSION:-1.0.0}"
+DEFAULT_PKG_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"].strip())' "${REPO_ROOT}/desktop/package.json")"
+APP_VERSION="${APP_VERSION:-${DEFAULT_PKG_VERSION}}"
 MIN_MACOS_VERSION="14.0"
 ICON_BASENAME="GuluguluCage"
 

@@ -76,6 +76,11 @@ export interface Step41VerificationReport {
       partPreservedAfterDisconnectBytes: number;
       userPausedAtBytes: number;
       observedRangeHeaders: string[];
+      releaseArchiveRangeHeaders: string[];
+      releaseArchiveRequests: number;
+      manifestRedirect302Count: number;
+      cdnManifestBlobFetches: number;
+      forbiddenCdnSiblingRequests: string[];
       returned206Count: number;
       redirectsFollowed: number;
       observedPhases: OnboardingPhase[];
@@ -206,10 +211,16 @@ function buildCraftedTarZstBuffer(params: {
 
 interface ControlledServerHandle {
   baseUrl: string;
+  cdnBaseUrl: string;
   metrics: {
     firstAttemptDropped: boolean;
     firstAttemptSentBytes: number;
     observedRangeHeaders: string[];
+    releaseArchiveRangeHeaders: string[];
+    releaseArchiveRequests: number;
+    manifestRedirect302Count: number;
+    cdnManifestBlobFetches: number;
+    forbiddenCdnSiblingRequests: string[];
     returned206Count: number;
     redirectsFollowed: number;
     corruptRequests: number;
@@ -232,12 +243,163 @@ async function startControlledEngineHttpServer(params: {
     firstAttemptDropped: false,
     firstAttemptSentBytes: 0,
     observedRangeHeaders: [] as string[],
+    releaseArchiveRangeHeaders: [] as string[],
+    releaseArchiveRequests: 0,
+    manifestRedirect302Count: 0,
+    cdnManifestBlobFetches: 0,
+    forbiddenCdnSiblingRequests: [] as string[],
     returned206Count: 0,
     redirectsFollowed: 0,
     corruptRequests: 0
   };
 
   let droppedInitialAttemptDone = false;
+  let cdnBaseUrl = '';
+
+  const serveVerifiedEngineArchive = (
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): void => {
+    const rangeHeader = req.headers.range;
+    if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      metrics.observedRangeHeaders.push(rangeHeader);
+      const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+      const start = match ? Number(match[1]) : 0;
+      const end =
+        match && match[2]
+          ? Math.min(params.archiveSizeBytes - 1, Number(match[2]))
+          : params.archiveSizeBytes - 1;
+
+      if (start < 0 || start >= params.archiveSizeBytes || start > end) {
+        res.writeHead(416, {
+          'Content-Range': `bytes */${params.archiveSizeBytes}`
+        });
+        res.end();
+        return;
+      }
+
+      metrics.returned206Count += 1;
+      const contentLen = end - start + 1;
+      res.writeHead(206, {
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${params.archiveSizeBytes}`,
+        'Content-Length': contentLen,
+        ETag: etag
+      });
+
+      // Stream 4 MiB chunks with a tiny 8ms pacing tick (~500 MiB/s) so UI mid-stream Pause -> 206 Resume is 100% deterministic!
+      const rs = fs.createReadStream(archiveFilePath, {
+        start,
+        end,
+        highWaterMark: 4 * 1024 * 1024
+      });
+      rs.on('data', (chunk) => {
+        rs.pause();
+        const ok = res.write(chunk);
+        const resumeLater = () => {
+          setTimeout(() => {
+            if (!res.destroyed) {
+              rs.resume();
+            }
+          }, 8);
+        };
+        if (!ok) {
+          res.once('drain', resumeLater);
+        } else {
+          resumeLater();
+        }
+      });
+      rs.on('end', () => res.end());
+      rs.on('error', () => res.destroy());
+      res.on('close', () => rs.destroy());
+      return;
+    }
+
+    // Initial non-Range GET: if first attempt hasn't been dropped yet, drop TCP connection at 25%!
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Accept-Ranges': 'bytes',
+      'Content-Length': params.archiveSizeBytes,
+      ETag: etag
+    });
+
+    if (!droppedInitialAttemptDone) {
+      droppedInitialAttemptDone = true;
+      let sent = 0;
+      const rs = fs.createReadStream(archiveFilePath, {
+        start: 0,
+        end: dropCutoffBytes - 1,
+        highWaterMark: 1024 * 1024
+      });
+      rs.on('data', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        sent += buf.length;
+        if (!res.write(buf)) {
+          rs.pause();
+          res.once('drain', () => rs.resume());
+        }
+      });
+      rs.on('end', () => {
+        metrics.firstAttemptDropped = true;
+        metrics.firstAttemptSentBytes = sent;
+        // Sever socket mid-body while Content-Length promised full archiveSizeBytes!
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 50);
+      });
+      rs.on('error', () => res.destroy());
+      return;
+    }
+
+    const rs = fs.createReadStream(archiveFilePath, { highWaterMark: 4 * 1024 * 1024 });
+    rs.pipe(res);
+    res.on('close', () => rs.destroy());
+  };
+
+  // Simulated cross-origin signed object-storage server (`release-assets.githubusercontent.com`)
+  const cdnServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = reqUrl.pathname;
+
+    if (
+      pathname === '/cdn-blob/random-uuid-12345' &&
+      reqUrl.searchParams.get('sig') === 'abc'
+    ) {
+      metrics.cdnManifestBlobFetches += 1;
+      const archiveEntry = { ...(rawManifest.archive as Record<string, unknown>) };
+      delete archiveEntry.downloadUrl;
+      const githubReleaseManifest = {
+        ...rawManifest,
+        archive: archiveEntry
+      };
+      const body = JSON.stringify(githubReleaseManifest, null, 2);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body)
+      });
+      res.end(body);
+      return;
+    }
+
+    if (
+      pathname === '/cdn-blob/engine-archive-uuid-67890' &&
+      reqUrl.searchParams.get('sig') === 'def'
+    ) {
+      serveVerifiedEngineArchive(req, res);
+      return;
+    }
+
+    if (pathname.startsWith('/cdn-blob/') && pathname.endsWith('.tar.zst')) {
+      metrics.forbiddenCdnSiblingRequests.push(`cdn:${req.url ?? pathname}`);
+      res.writeHead(404);
+      res.end('Forbidden CDN sibling archive URL');
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not Found on CDN');
+  });
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -290,136 +452,36 @@ async function startControlledEngineHttpServer(params: {
       return;
     }
 
-    // 2. Redirect routes (302 & 307, mimicking GitHub Releases -> CDN object storage)
-    if (pathname === '/redirect/manifest.json') {
+    // 2. Authentic GitHub Releases cross-origin / signed-blob 302 redirect simulation:
+    //    /releases/latest/download/manifest.json -> 302 -> <cdnBaseUrl>/cdn-blob/random-uuid-12345?sig=abc
+    if (pathname === '/releases/latest/download/manifest.json') {
+      metrics.manifestRedirect302Count += 1;
       metrics.redirectsFollowed += 1;
-      res.writeHead(302, { Location: '/good/manifest.json' });
+      res.writeHead(302, {
+        Location: `${cdnBaseUrl}/cdn-blob/random-uuid-12345?sig=abc`
+      });
       res.end();
       return;
     }
 
-    if (pathname === '/redirect/gulugulu-engine-arm64.tar.zst') {
+    //    /releases/latest/download/gulugulu-engine-arm64.tar.zst -> 302 -> <cdnBaseUrl>/cdn-blob/engine-archive-uuid-67890?sig=def
+    if (pathname === `/releases/latest/download/${params.archiveFilename}`) {
+      metrics.releaseArchiveRequests += 1;
       metrics.redirectsFollowed += 1;
-      res.writeHead(307, { Location: '/good/gulugulu-engine-arm64.tar.zst' });
+      if (typeof req.headers.range === 'string' && req.headers.range.startsWith('bytes=')) {
+        metrics.releaseArchiveRangeHeaders.push(req.headers.range);
+      }
+      res.writeHead(302, {
+        Location: `${cdnBaseUrl}/cdn-blob/engine-archive-uuid-67890?sig=def`
+      });
       res.end();
       return;
     }
 
-    // 3. Good manifest pointing to 307-redirected archive URL
-    if (pathname === '/good/manifest.json') {
-      const goodManifest = {
-        ...rawManifest,
-        archive: {
-          ...(rawManifest.archive as Record<string, unknown>),
-          downloadUrl: '/redirect/gulugulu-engine-arm64.tar.zst'
-        }
-      };
-      const body = JSON.stringify(goodManifest, null, 2);
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(body)
-      });
-      res.end(body);
-      return;
-    }
-
-    // 4. Good archive supporting HTTP 206 Range + controlled 25% disconnect on Attempt #1
-    if (pathname === '/good/gulugulu-engine-arm64.tar.zst') {
-      const rangeHeader = req.headers.range;
-      if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
-        metrics.observedRangeHeaders.push(rangeHeader);
-        const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
-        const start = match ? Number(match[1]) : 0;
-        const end =
-          match && match[2]
-            ? Math.min(params.archiveSizeBytes - 1, Number(match[2]))
-            : params.archiveSizeBytes - 1;
-
-        if (start < 0 || start >= params.archiveSizeBytes || start > end) {
-          res.writeHead(416, {
-            'Content-Range': `bytes */${params.archiveSizeBytes}`
-          });
-          res.end();
-          return;
-        }
-
-        metrics.returned206Count += 1;
-        const contentLen = end - start + 1;
-        res.writeHead(206, {
-          'Content-Type': 'application/octet-stream',
-          'Accept-Ranges': 'bytes',
-          'Content-Range': `bytes ${start}-${end}/${params.archiveSizeBytes}`,
-          'Content-Length': contentLen,
-          ETag: etag
-        });
-
-        // Stream 4 MiB chunks with a tiny 8ms pacing tick (~500 MiB/s) so UI mid-stream Pause -> 206 Resume is 100% deterministic!
-        const rs = fs.createReadStream(archiveFilePath, {
-          start,
-          end,
-          highWaterMark: 4 * 1024 * 1024
-        });
-        rs.on('data', (chunk) => {
-          rs.pause();
-          const ok = res.write(chunk);
-          const resumeLater = () => {
-            setTimeout(() => {
-              if (!res.destroyed) {
-                rs.resume();
-              }
-            }, 8);
-          };
-          if (!ok) {
-            res.once('drain', resumeLater);
-          } else {
-            resumeLater();
-          }
-        });
-        rs.on('end', () => res.end());
-        rs.on('error', () => res.destroy());
-        res.on('close', () => rs.destroy());
-        return;
-      }
-
-      // Initial non-Range GET: if first attempt hasn't been dropped yet, drop TCP connection at 25%!
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Accept-Ranges': 'bytes',
-        'Content-Length': params.archiveSizeBytes,
-        ETag: etag
-      });
-
-      if (!droppedInitialAttemptDone) {
-        droppedInitialAttemptDone = true;
-        let sent = 0;
-        const rs = fs.createReadStream(archiveFilePath, {
-          start: 0,
-          end: dropCutoffBytes - 1,
-          highWaterMark: 1024 * 1024
-        });
-        rs.on('data', (chunk: Buffer | string) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          sent += buf.length;
-          if (!res.write(buf)) {
-            rs.pause();
-            res.once('drain', () => rs.resume());
-          }
-        });
-        rs.on('end', () => {
-          metrics.firstAttemptDropped = true;
-          metrics.firstAttemptSentBytes = sent;
-          // Sever socket mid-body while Content-Length promised full archiveSizeBytes!
-          setTimeout(() => {
-            res.socket?.destroy();
-          }, 50);
-        });
-        rs.on('error', () => res.destroy());
-        return;
-      }
-
-      const rs = fs.createReadStream(archiveFilePath, { highWaterMark: 4 * 1024 * 1024 });
-      rs.pipe(res);
-      res.on('close', () => rs.destroy());
+    if (pathname.startsWith('/cdn-blob/') && pathname.endsWith('.tar.zst')) {
+      metrics.forbiddenCdnSiblingRequests.push(`release:${req.url ?? pathname}`);
+      res.writeHead(404);
+      res.end('Forbidden CDN sibling archive URL');
       return;
     }
 
@@ -428,22 +490,30 @@ async function startControlledEngineHttpServer(params: {
   });
 
   await new Promise<void>((resolve, reject) => {
+    cdnServer.once('error', reject);
+    cdnServer.listen(0, '127.0.0.1', () => resolve());
+  });
+  await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => resolve());
   });
 
+  const cdnAddr = cdnServer.address();
   const addr = server.address();
-  if (!addr || typeof addr === 'string') {
-    throw new Error('Failed binding local HTTP test server');
+  if (!addr || typeof addr === 'string' || !cdnAddr || typeof cdnAddr === 'string') {
+    throw new Error('Failed binding local HTTP test servers');
   }
+  cdnBaseUrl = `http://127.0.0.1:${cdnAddr.port}`;
 
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
+    cdnBaseUrl,
     metrics,
     close: () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      })
+      Promise.all([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => cdnServer.close(() => resolve()))
+      ]).then(() => {})
   };
 }
 
@@ -670,11 +740,12 @@ async function runPass1FullOnboardingAssertions(
     }
 
     // =========================================================================
-    // 3. HTTP Range (206) Resume (Server 25% Disconnect + User Pause/Resume)
-    //    + Zero-Homebrew Streaming Zstd/Tar Extraction + 4/4 SHA-256 + VM Boot
+    // 3. GitHub Releases Cross-Origin 302 Signed-Blob Redirect + HTTP Range (206)
+    //    Resume (Server 25% Disconnect + User Pause/Resume) + Zero-Dep Zstd/Tar
+    //    Extraction + 4/4 SHA-256 + Headless VM Boot
     // =========================================================================
     observedPhases.length = 0;
-    const goodRedirectManifestUrl = `${server.baseUrl}/redirect/manifest.json`;
+    const goodRedirectManifestUrl = `${server.baseUrl}/releases/latest/download/manifest.json`;
     const tDeployStart = performance.now();
 
     // Attempt #1: Server sends first 25% (~60.8 MB) and abruptly severs TCP connection
@@ -790,15 +861,38 @@ async function runPass1FullOnboardingAssertions(
     }
 
     if (
+      server.metrics.manifestRedirect302Count < 1 ||
+      server.metrics.cdnManifestBlobFetches < 1
+    ) {
+      errors.push(
+        `Expected /releases/latest/download/manifest.json -> 302 -> /cdn-blob/random-uuid-12345?sig=abc redirect flow, got manifest302=${server.metrics.manifestRedirect302Count}, cdnBlobFetches=${server.metrics.cdnManifestBlobFetches}`
+      );
+    }
+
+    if (server.metrics.forbiddenCdnSiblingRequests.length > 0) {
+      errors.push(
+        `Regression: Downloader erroneously requested sibling archive on CDN blob path: ${JSON.stringify(server.metrics.forbiddenCdnSiblingRequests)}`
+      );
+    }
+
+    if (
+      server.metrics.releaseArchiveRequests < 3 ||
+      server.metrics.releaseArchiveRangeHeaders.length < 2 ||
       server.metrics.returned206Count < 2 ||
       server.metrics.observedRangeHeaders.length < 2 ||
+      !server.metrics.releaseArchiveRangeHeaders[0].startsWith(
+        `bytes=${partPreservedAfterDisconnectBytes}-`
+      ) ||
+      !server.metrics.releaseArchiveRangeHeaders[1].startsWith(
+        `bytes=${userPausedAtBytes}-`
+      ) ||
       !server.metrics.observedRangeHeaders[0].startsWith(
         `bytes=${partPreservedAfterDisconnectBytes}-`
       ) ||
       !server.metrics.observedRangeHeaders[1].startsWith(`bytes=${userPausedAtBytes}-`)
     ) {
       errors.push(
-        `Expected 2 HTTP Range 206 resumes (from ${partPreservedAfterDisconnectBytes} and ${userPausedAtBytes}), got headers=${JSON.stringify(server.metrics.observedRangeHeaders)}, 206count=${server.metrics.returned206Count}`
+        `Expected 2 HTTP Range 206 resumes routed via /releases/latest/download/${sourceManifest.archive.filename} (from ${partPreservedAfterDisconnectBytes} and ${userPausedAtBytes}), got releaseRangeHeaders=${JSON.stringify(server.metrics.releaseArchiveRangeHeaders)}, cdnRangeHeaders=${JSON.stringify(server.metrics.observedRangeHeaders)}, 206count=${server.metrics.returned206Count}`
       );
     }
 
@@ -1169,6 +1263,11 @@ async function runPass1FullOnboardingAssertions(
         partPreservedAfterDisconnectBytes,
         userPausedAtBytes,
         observedRangeHeaders: server.metrics.observedRangeHeaders,
+        releaseArchiveRangeHeaders: server.metrics.releaseArchiveRangeHeaders,
+        releaseArchiveRequests: server.metrics.releaseArchiveRequests,
+        manifestRedirect302Count: server.metrics.manifestRedirect302Count,
+        cdnManifestBlobFetches: server.metrics.cdnManifestBlobFetches,
+        forbiddenCdnSiblingRequests: server.metrics.forbiddenCdnSiblingRequests,
         returned206Count: server.metrics.returned206Count,
         redirectsFollowed: server.metrics.redirectsFollowed,
         observedPhases,
