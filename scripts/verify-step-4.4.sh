@@ -204,7 +204,8 @@ echo "==> [3/5] Building Release .dmg ('make package-dmg'), mounting image & ext
 make -C "${REPO_ROOT}" package-dmg
 
 RELEASE_DIR="${REPO_ROOT}/dist/release"
-DMG_PATH="${RELEASE_DIR}/Gulugulu-Cage-1.0.0-arm64.dmg"
+EXPECTED_APP_VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"].strip())' "${REPO_ROOT}/desktop/package.json")"
+DMG_PATH="${RELEASE_DIR}/Gulugulu-Cage-${EXPECTED_APP_VERSION}-arm64.dmg"
 for required_asset in \
     "${DMG_PATH}" \
     "${RELEASE_DIR}/gulugulu-engine-arm64.tar.zst" \
@@ -234,12 +235,12 @@ ditto "${DMG_MOUNT_DIR}/Gulugulu Cage.app" "${STANDALONE_APP}"
 /usr/bin/hdiutil detach "${DMG_MOUNT_DIR}" >/dev/null
 
 # Verify standalone .app Info.plist, custom .icns, deep signature & embedded virtualization entitlement
-python3 - "${STANDALONE_APP}" <<'PY'
+python3 - "${STANDALONE_APP}" "${EXPECTED_APP_VERSION}" <<'PY'
 import os
 import plistlib
 import sys
 
-app_path = sys.argv[1]
+app_path, expected_ver = sys.argv[1:3]
 plist_path = os.path.join(app_path, "Contents", "Info.plist")
 with open(plist_path, "rb") as rf:
     pl = plistlib.load(rf)
@@ -247,7 +248,7 @@ with open(plist_path, "rb") as rf:
 assert pl.get("CFBundleDisplayName") == "Gulugulu Cage", pl.get("CFBundleDisplayName")
 assert pl.get("CFBundleName") == "Gulugulu Cage", pl.get("CFBundleName")
 assert pl.get("CFBundleIdentifier") == "com.gulugulu.cage", pl.get("CFBundleIdentifier")
-assert pl.get("CFBundleShortVersionString") == "1.0.0", pl.get("CFBundleShortVersionString")
+assert pl.get("CFBundleShortVersionString") == expected_ver, pl.get("CFBundleShortVersionString")
 assert pl.get("LSMinimumSystemVersion") == "14.0", pl.get("LSMinimumSystemVersion")
 assert pl.get("LSArchitecturePriority") == ["arm64"], pl.get("LSArchitecturePriority")
 assert pl.get("CFBundleIconFile") == "GuluguluCage", pl.get("CFBundleIconFile")

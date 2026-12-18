@@ -199,6 +199,7 @@ import os
 import plistlib
 import re
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -235,6 +236,8 @@ base_manifest = json.load(open(valid_manifest_path, "r", encoding="utf-8"))
 # Build modified remote manifest fixtures for Assertion 3 (independent engine detection & hot upgrade)
 bump_manifest = json.loads(json.dumps(base_manifest))
 bump_manifest["imageVersion"] = "0.2.1"
+# Ensure manifest.json served after 302 CDN redirect strictly omits archive.downloadUrl (matching GitHub Releases!)
+bump_manifest["archive"].pop("downloadUrl", None)
 
 sha_changed_manifest = json.loads(json.dumps(base_manifest))
 orig_sha = sha_changed_manifest["archive"]["sha256"].lower()
@@ -245,8 +248,20 @@ sha_changed_manifest["archive"]["sha256"] = (
 bump_manifest_bytes = (json.dumps(bump_manifest, indent=2) + "\n").encode("utf-8")
 sha_changed_manifest_bytes = (json.dumps(sha_changed_manifest, indent=2) + "\n").encode("utf-8")
 
+metrics_lock = threading.Lock()
+redirect_metrics = {
+    "manifest_302_hits": 0,
+    "cdn_manifest_blob_hits": 0,
+    "release_archive_hits": 0,
+    "release_archive_range_headers": [],
+    "cdn_archive_206_hits": 0,
+    "forbidden_cdn_archive_requests": [],
+    "dropped_first_archive_attempt": False,
+}
+cdn_base_origin = ""
 
-class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
+
+class BaseAssetHTTPHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -260,7 +275,19 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def _send_file_with_range(self, file_path: str, content_type: str = "application/octet-stream"):
+    def _send_redirect_302(self, target_url: str):
+        self.send_response(302)
+        self.send_header("Location", target_url)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _send_file_with_range(
+        self,
+        file_path: str,
+        content_type: str = "application/octet-stream",
+        simulate_drop_first_non_range: bool = False,
+    ):
         if not os.path.isfile(file_path):
             self.send_error(404, "Not found")
             return
@@ -277,19 +304,32 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
                 if 0 <= s <= e < file_size:
                     start, end, is_partial = s, e, True
 
+        should_drop = False
+        if simulate_drop_first_non_range and not is_partial:
+            with metrics_lock:
+                if not redirect_metrics["dropped_first_archive_attempt"]:
+                    redirect_metrics["dropped_first_archive_attempt"] = True
+                    should_drop = True
+
+        if is_partial and simulate_drop_first_non_range:
+            with metrics_lock:
+                redirect_metrics["cdn_archive_206_hits"] += 1
+
         length = end - start + 1
         self.send_response(206 if is_partial else 200)
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", '"gulu-updater-engine-etag"')
         if is_partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         self.send_header("Content-Length", str(length))
         self.send_header("Connection", "close")
         self.end_headers()
 
+        max_to_send = (file_size // 4) if should_drop else length
         with open(file_path, "rb") as fp:
             fp.seek(start)
-            rem = length
+            rem = max_to_send
             while rem > 0:
                 chunk = fp.read(min(1024 * 1024, rem))
                 if not chunk:
@@ -297,19 +337,69 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 rem -= len(chunk)
 
+        if should_drop:
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.close_connection = True
+
+
+class CdnObjectStorageHandler(BaseAssetHTTPHandler):
+    """Simulates cross-origin GitHub Releases object storage (`release-assets.githubusercontent.com`)."""
+
+    def do_GET(self):
+        p, _, q = self.path.partition("?")
+        if p == "/cdn-blob/random-uuid-12345" and q == "sig=abc":
+            with metrics_lock:
+                redirect_metrics["cdn_manifest_blob_hits"] += 1
+            self._send_json_bytes(bump_manifest_bytes)
+            return
+        if p == "/cdn-blob/dmg-uuid-101" and q == "sig=dmg":
+            self._send_file_with_range(valid_dmg_path, "application/x-apple-diskimage")
+            return
+        if p == "/cdn-blob/sums-uuid-101" and q == "sig=sums":
+            self._send_file_with_range(valid_sums_path, "text/plain; charset=utf-8")
+            return
+        if p == "/cdn-blob/engine-archive-uuid-67890" and q == "sig=def":
+            self._send_file_with_range(
+                valid_engine_archive_path,
+                "application/zstd",
+                simulate_drop_first_non_range=True,
+            )
+            return
+        if p.startswith("/cdn-blob/") and p.endswith(".tar.zst"):
+            with metrics_lock:
+                redirect_metrics["forbidden_cdn_archive_requests"].append(f"cdn:{self.path}")
+            self.send_error(404, "Forbidden sibling archive request on CDN blob path")
+            return
+        self.send_error(404, f"Unknown CDN route: {self.path}")
+
+
+class ReleaseAPIHandler(BaseAssetHTTPHandler):
     def do_GET(self):
         host = self.headers.get("Host", f"127.0.0.1:{self.server.server_address[1]}")
         base = f"http://{host}"
         p = self.path.split("?", 1)[0]
 
+        if p == "/api/test-metrics":
+            with metrics_lock:
+                snap_bytes = json.dumps(redirect_metrics).encode("utf-8")
+            self._send_json_bytes(snap_bytes)
+            return
+
         if p in ("/api/releases/latest", "/api/releases/tampered", "/api/releases/engine-bump", "/api/releases/engine-sha-changed"):
             dmg_route = (
                 f"{base}/assets/tampered/{valid_dmg_name}"
                 if p == "/api/releases/tampered"
-                else f"{base}/assets/valid/{valid_dmg_name}"
+                else f"{base}/releases/download/v1.0.1/{valid_dmg_name}"
             )
             if p == "/api/releases/engine-bump":
-                manifest_route = f"{base}/assets/engine-bump/manifest.json"
+                manifest_route = f"{base}/releases/latest/download/manifest.json"
             elif p == "/api/releases/engine-sha-changed":
                 manifest_route = f"{base}/assets/engine-sha-changed/manifest.json"
             else:
@@ -318,7 +408,7 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
             release_obj = {
                 "tag_name": "v1.0.1",
                 "name": "Gulugulu Cage v1.0.1",
-                "body": "### v1.0.1 更新亮点\n- 新增应用与无头引擎双层一键原子热更新\n- SHA-256 防篡改校验与失败自动回滚",
+                "body": "### v1.0.1 更新亮点\n- 修复 GitHub Releases 跨域名 302 跳转归档解析与支持 macOS 系统代理\n- SHA-256 防篡改校验与失败自动回滚",
                 "published_at": "2026-12-18T10:00:00Z",
                 "html_url": "https://github.com/QiuZekun/gulugulu-cage/releases/tag/v1.0.1",
                 "assets": [
@@ -330,7 +420,7 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
                     {
                         "name": "SHA256SUMS.txt",
                         "size": sums_size,
-                        "browser_download_url": f"{base}/assets/valid/SHA256SUMS.txt",
+                        "browser_download_url": f"{base}/releases/download/v1.0.1/SHA256SUMS.txt",
                     },
                     {
                         "name": "manifest.json",
@@ -340,6 +430,32 @@ class ReleaseAPIHandler(http.server.BaseHTTPRequestHandler):
                 ],
             }
             self._send_json_bytes(json.dumps(release_obj).encode("utf-8"))
+            return
+
+        # Cross-origin 302 redirect routes simulating GitHub Releases -> release-assets.githubusercontent.com
+        if p == f"/releases/download/v1.0.1/{valid_dmg_name}":
+            self._send_redirect_302(f"{cdn_base_origin}/cdn-blob/dmg-uuid-101?sig=dmg")
+            return
+        if p == "/releases/download/v1.0.1/SHA256SUMS.txt":
+            self._send_redirect_302(f"{cdn_base_origin}/cdn-blob/sums-uuid-101?sig=sums")
+            return
+        if p == "/releases/latest/download/manifest.json":
+            with metrics_lock:
+                redirect_metrics["manifest_302_hits"] += 1
+            self._send_redirect_302(f"{cdn_base_origin}/cdn-blob/random-uuid-12345?sig=abc")
+            return
+        if p == "/releases/latest/download/gulugulu-engine-arm64.tar.zst":
+            rng = self.headers.get("Range")
+            with metrics_lock:
+                redirect_metrics["release_archive_hits"] += 1
+                if rng and rng.startswith("bytes="):
+                    redirect_metrics["release_archive_range_headers"].append(rng)
+            self._send_redirect_302(f"{cdn_base_origin}/cdn-blob/engine-archive-uuid-67890?sig=def")
+            return
+        if p.startswith("/cdn-blob/") and p.endswith(".tar.zst"):
+            with metrics_lock:
+                redirect_metrics["forbidden_cdn_archive_requests"].append(f"release:{self.path}")
+            self.send_error(404, "Forbidden sibling archive request on CDN blob path")
             return
 
         if p == f"/assets/valid/{valid_dmg_name}":
@@ -376,6 +492,12 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+cdn_httpd = ThreadedHTTPServer(("127.0.0.1", 0), CdnObjectStorageHandler)
+cdn_port = cdn_httpd.server_address[1]
+cdn_base_origin = f"http://127.0.0.1:{cdn_port}"
+cdn_thread = threading.Thread(target=cdn_httpd.serve_forever, daemon=True)
+cdn_thread.start()
+
 httpd = ThreadedHTTPServer(("127.0.0.1", 0), ReleaseAPIHandler)
 port = httpd.server_address[1]
 srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -388,6 +510,7 @@ try:
     # -------------------------------------------------------------------------
     dev_env = os.environ.copy()
     dev_env["GULUGULU_UPDATE_FEED_URL"] = feed_url
+    dev_env["GULUGULU_VERIFY_APP_VERSION"] = "1.0.0"
     dev_env["GULUGULU_VERIFY_TIMEOUT_MS"] = "90000"
     dev_cmd = [
         electron_bin,
@@ -524,7 +647,13 @@ try:
     assert pa["engineShaChangedDetected"] is True
     assert pa["engineVersionBumpDetected"] is True
     assert pa["engineHotUpgradedTo021"] is True
+    assert pa["allFourSha256VerifiedAfterUpgrade"] is True
     assert pa["vmRunningAfterEngineHotUpgrade"] is True
+    r302 = pa["githubRedirect302Audit"]
+    assert r302["manifest302Hits"] >= 2 and r302["cdnManifestBlobHits"] >= 2
+    assert r302["forbiddenCdnArchiveRequests"] == []
+    assert r302["releaseArchiveHits"] >= 2 and len(r302["releaseArchiveRangeHeaders"]) >= 1
+    assert r302["cdnArchive206Hits"] >= 1 and r302["resumedFromPartBytes"] > 0
 
     # Verify disk Info.plist of '/tmp/gulu-updater-e2e/Gulugulu Cage.app' is genuinely 1.0.1
     info_plist_path = os.path.join(e2e_app_bundle, "Contents", "Info.plist")
@@ -553,12 +682,15 @@ try:
     )
     print(
         f"  Assertion 3 (Engine)  : appOnlySkipsEngine=True | shaChangeDetected=True | "
+        f"302Redirect+Range206=OK (forbiddenCdnReqs=0) | 4/4_SHA256=True | "
         f"hotUpgradedEngine=v0.2.0->v0.2.1 (VM hot-rebooted=True)"
     )
     print("----------------------------------------------------------------------")
 finally:
     httpd.shutdown()
     httpd.server_close()
+    cdn_httpd.shutdown()
+    cdn_httpd.server_close()
 PY
 
 echo "==> [5/6] Verifying upgraded on-disk codesign & embedded com.apple.security.virtualization..."
