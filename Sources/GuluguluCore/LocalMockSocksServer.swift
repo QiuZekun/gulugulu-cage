@@ -143,6 +143,18 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
         org: "AS3320 Deutsche Telekom AG"
     )
 
+    public static let franceProxy = MockProxyIdentity(
+        cageRoute: "proxy-fr",
+        country: "FR",
+        ip: "82.64.18.40",
+        dnsPop: "CDG-France",
+        resolvedTargetIPv4: "198.18.100.95",
+        city: "Paris",
+        timezone: "Europe/Paris",
+        asn: "AS12322",
+        org: "AS12322 Free SAS"
+    )
+
     public static func forRegionCode(_ rawCode: String) -> MockProxyIdentity? {
         switch rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
         case "IN":
@@ -163,6 +175,8 @@ public struct MockProxyIdentity: Sendable, Codable, Equatable {
             return .koreaProxy
         case "DE":
             return .germanyProxy
+        case "FR":
+            return .franceProxy
         default:
             return nil
         }

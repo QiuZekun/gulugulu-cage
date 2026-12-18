@@ -144,7 +144,7 @@
   - 为每个 `CageProfile` 生成并持久化唯一 `fingerprintSeed`（支持开关与手动重置），在主世界 Preload（覆盖主帧与 `iframe` 子帧）中对 **Canvas 2D（`toDataURL` / `toBlob` / `getImageData`）**、**WebGL / WebGL2（`readPixels`）** 与 **AudioContext（`AudioBuffer.getChannelData` / `OfflineAudioContext`）** 施加肉眼/人耳不可感知的确定性微扰（不伪造假显卡名、不碰 `Function.prototype.toString`、零常驻 CDP），确保同一笼子跨刷新跨重启指纹 100% 恒定、不同笼子之间 100% 互异。
   - **验收标准**：同时开启 3 个不同国家笼子在同类指纹检测脚本与 `ip.net.coffee/claude/` 中验证 Canvas / WebGL / Audio 哈希两两互异、同笼跨重启恒定，且 `verify-1.3` / `verify-2.5`（Google 登录与 OAuth v3）/ `verify-4.3` 全部零回归通过。
 
-- [ ] **Step 4.4：全链路红蓝对抗验收、高颜值开源文档与 `.dmg` 签名公证打包**
+- [x] **Step 4.4：全链路红蓝对抗验收、高颜值开源文档与 `.dmg` 签名公证打包**
   - 在非目标国真实宿主机环境（如 `Europe/London` + `en-GB`）下对 4 国并发笼子进行完整防泄漏、跨笼隔离与内存压测（确认 4 笼全功能并发总内存 **≤ 2.8GB**）。
   - 编写完整开源版 `README.md`（精修后的高颜值产品实机截图、v1.3 双核混合架构图、Google 锁区防漂移指南、本地源码构建与引擎包发布说明），打通 Electron `.app` 与内嵌 `gulugulu-engine-host`（含 `com.apple.security.virtualization` Entitlements）的联合 Developer ID 签名、Apple 公证（Notarization）与 `.dmg` 自动化打包流水线，发布 `v1.0.0` Release（附 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 资产）。
   - **验收标准**：在一台干净的 Apple Silicon Mac（macOS 14+）上双击安装 `.dmg` 后，无需安装任何开发工具即可开箱完成多国 Google 账号 120fps 锁区养号与 `agy` CLI 隔离开发全流程。

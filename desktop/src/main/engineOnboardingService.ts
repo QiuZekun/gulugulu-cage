@@ -68,6 +68,8 @@ export interface EngineOnboardingServiceOptions {
   userDataDir: string;
   repoRoot: string;
   engineHostBinaryPath: string;
+  isPackaged?: boolean;
+  hasExplicitRepoRoot?: boolean;
   explicitEngineDir?: string;
   simulateFreshInstall?: boolean;
   forceOnboarding?: boolean;
@@ -1153,8 +1155,17 @@ export class EngineOnboardingService {
       };
     }
 
-    // Priority 3: Local developer repo <repoRoot>/.build/engine/ (skipped under --simulate-fresh-install / --force-onboarding)
-    if (!this.options.simulateFreshInstall && !this.options.forceOnboarding) {
+    // Priority 3: Local developer repo <repoRoot>/.build/engine/
+    // Strictly skipped when running as a standalone packaged .app without explicit --repo-root,
+    // or under --simulate-fresh-install / --force-onboarding.
+    const allowDevRepoEngineFallback =
+      !this.options.isPackaged || Boolean(this.options.hasExplicitRepoRoot);
+    if (
+      allowDevRepoEngineFallback &&
+      this.options.repoRoot &&
+      !this.options.simulateFreshInstall &&
+      !this.options.forceOnboarding
+    ) {
       const repoEngineDir = path.join(this.options.repoRoot, '.build', 'engine');
       const repoCheck = await verifyEngineDirectoryIntegrity(repoEngineDir);
       if (repoCheck.ok && repoCheck.manifest) {

@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Deep Obsidian Architectural Base -->
+    <linearGradient id="obsidianBase" x1="220" y1="100" x2="804" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19202B"/>
+      <stop offset="48%" stop-color="#0E1219"/>
+      <stop offset="100%" stop-color="#07090D"/>
+    </linearGradient>
+
+    <!-- Subtle Top Specular Ambient Glow -->
+    <radialGradient id="topAmbient" cx="512" cy="180" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.18"/>
+      <stop offset="58%" stop-color="#0E151D" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#07090D" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Titanium Squircle Hairline Rim -->
+    <linearGradient id="rimStroke" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E4C5E" stop-opacity="0.85"/>
+      <stop offset="35%" stop-color="#252F3D" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#141A23" stop-opacity="0.7"/>
+    </linearGradient>
+
+    <!-- Emerald Security Shield Primary Crest -->
+    <linearGradient id="emeraldCrest" x1="340" y1="226" x2="692" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="38%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+
+    <!-- Inner Shield Vault Chamber -->
+    <linearGradient id="vaultChamber" x1="512" y1="264" x2="512" y2="758" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111C21"/>
+      <stop offset="100%" stop-color="#090D12"/>
+    </linearGradient>
+
+    <!-- Geometric Cage Lattice Lines -->
+    <linearGradient id="cageLattice" x1="512" y1="292" x2="512" y2="722" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- Core Lock Keystone -->
+    <linearGradient id="keystoneFill" x1="464" y1="448" x2="560" y2="576" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A7F3D0"/>
+      <stop offset="45%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+
+    <!-- Clip inside inner shield chamber for precision cage bars -->
+    <clipPath id="innerShieldClip">
+      <path d="M512 268 L704 338 V498 C704 624 622 716 512 758 C402 716 320 624 320 498 V338 L512 268 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- macOS Sonoma Apple HIG Squircle (824x824 centered at 100..924, continuous curvature) -->
+  <path
+    d="M512 100
+       C696 100 788 100 846 132
+       C874 148 896 170 912 198
+       C924 222 924 316 924 512
+       C924 708 924 802 912 826
+       C896 854 874 876 846 892
+       C788 924 696 924 512 924
+       C328 924 236 924 178 892
+       C150 876 128 854 112 826
+       C100 802 100 708 100 512
+       C100 316 100 222 112 198
+       C128 170 150 148 178 132
+       C236 100 328 100 512 100 Z"
+    fill="url(#obsidianBase)"
+  />
+  <path
+    d="M512 100
+       C696 100 788 100 846 132
+       C874 148 896 170 912 198
+       C924 222 924 316 924 512
+       C924 708 924 802 912 826
+       C896 854 874 876 846 892
+       C788 924 696 924 512 924
+       C328 924 236 924 178 892
+       C150 876 128 854 112 826
+       C100 802 100 708 100 512
+       C100 316 100 222 112 198
+       C128 170 150 148 178 132
+       C236 100 328 100 512 100 Z"
+    fill="url(#topAmbient)"
+  />
+  <path
+    d="M512 103
+       C695 103 786 103 844 135
+       C871 150 893 172 908 200
+       C921 224 921 317 921 512
+       C921 707 921 800 908 824
+       C893 852 871 874 844 889
+       C786 921 695 921 512 921
+       C329 921 238 921 180 889
+       C153 874 131 852 116 824
+       C103 800 103 707 103 512
+       C103 317 103 224 116 200
+       C131 172 153 150 180 135
+       C238 103 329 103 512 103 Z"
+    stroke="url(#rimStroke)"
+    stroke-width="6"
+  />
+
+  <!-- Subtle Outer Meridian Ring -->
+  <circle cx="512" cy="512" r="312" stroke="#1E293B" stroke-width="3" stroke-opacity="0.55"/>
+
+  <!-- Outer Architectural Emerald Shield Frame -->
+  <path
+    d="M512 224 L742 308 V498 C742 648 644 756 512 804 C380 756 282 648 282 498 V308 L512 224 Z"
+    fill="url(#emeraldCrest)"
+  />
+
+  <!-- Inner Vault Chamber -->
+  <path
+    d="M512 266 L706 337 V498 C706 626 623 718 512 760 C401 718 318 626 318 498 V337 L512 266 Z"
+    fill="url(#vaultChamber)"
+  />
+
+  <!-- Geometric Region-Cage Lattice & Meridians (Clipped to Inner Shield) -->
+  <g clip-path="url(#innerShieldClip)">
+    <!-- Vertical Cage Bars -->
+    <line x1="416" y1="260" x2="416" y2="770" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+    <line x1="512" y1="260" x2="512" y2="770" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+    <line x1="608" y1="260" x2="608" y2="770" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+
+    <!-- Horizontal Latitude Lock Bars -->
+    <line x1="308" y1="418" x2="716" y2="418" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+    <line x1="308" y1="512" x2="716" y2="512" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+    <line x1="308" y1="606" x2="716" y2="606" stroke="url(#cageLattice)" stroke-width="14" stroke-linecap="round"/>
+
+    <!-- Region Globe Boundary Circle inside Shield -->
+    <circle cx="512" cy="512" r="154" stroke="#34D399" stroke-width="12" stroke-opacity="0.42"/>
+  </g>
+
+  <!-- Inner Shield Crisp Rim Accent -->
+  <path
+    d="M512 266 L706 337 V498 C706 626 623 718 512 760 C401 718 318 626 318 498 V337 L512 266 Z"
+    stroke="#34D399"
+    stroke-opacity="0.32"
+    stroke-width="4"
+  />
+
+  <!-- Central Region-Lock Keystone Node -->
+  <rect
+    x="446"
+    y="446"
+    width="132"
+    height="132"
+    rx="34"
+    fill="#0B1117"
+    stroke="url(#keystoneFill)"
+    stroke-width="14"
+  />
+  <circle cx="512" cy="500" r="19" fill="#A7F3D0"/>
+  <path
+    d="M501 512 H523 L528 544 C528.6 548 525.5 552 521.4 552 H502.6 C498.5 552 495.4 548 496 544 L501 512 Z"
+    fill="#A7F3D0"
+  />
+</svg>
