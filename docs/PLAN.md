@@ -148,3 +148,9 @@
   - 在非目标国真实宿主机环境（如 `Europe/London` + `en-GB`）下对 4 国并发笼子进行完整防泄漏、跨笼隔离与内存压测（确认 4 笼全功能并发总内存 **≤ 2.8GB**）。
   - 编写完整开源版 `README.md`（精修后的高颜值产品实机截图、v1.3 双核混合架构图、Google 锁区防漂移指南、本地源码构建与引擎包发布说明），打通 Electron `.app` 与内嵌 `gulugulu-engine-host`（含 `com.apple.security.virtualization` Entitlements）的联合 Developer ID 签名、Apple 公证（Notarization）与 `.dmg` 自动化打包流水线，发布 `v1.0.0` Release（附 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 资产）。
   - **验收标准**：在一台干净的 Apple Silicon Mac（macOS 14+）上双击安装 `.dmg` 后，无需安装任何开发工具即可开箱完成多国 Google 账号 120fps 锁区养号与 `agy` CLI 隔离开发全流程。
+
+- [x] **Step 4.5：内置「应用 + 无头引擎」双层一键检查更新、`SHA-256` 强校验、原位原子替换与自动重启（兼容 Ad-hoc 与 Developer ID）**
+  - 新增主进程双层更新引擎 `desktop/src/main/appUpdateService.ts`：弃用在开源 Ad-hoc 自签名下直接报错的 `Squirrel.Mac`，默认对接 GitHub Releases `releases/latest`（同时支持 `GULUGULU_UPDATE_FEED_URL` 与设置面板自定义镜像源），分别对桌面应用 `Semver` 版本与 `<userData>/engine/manifest.json`（`imageVersion` + `archive.sha256`）做独立比对（仅更应用时绝不浪费流量重下 ~232 MiB 引擎；引擎更新时先优雅停机再复用 `EngineOnboardingService` 四重 `SHA-256` 原子替换并热重启 VM）。
+  - 下载 `.dmg` 后强制拉取 `SHA256SUMS.txt` 流式校验摘要（不匹配立即销毁阻断），静默只读挂载 `.dmg` 核验 `CFBundleIdentifier === "com.gulugulu.cage"`、深层 `codesign` 及 `gulugulu-engine-host` `com.apple.security.virtualization` 权限，并在 `finally` 中确保干净卸载；独立打包态通过 `ditto` 同级暂存 + 独立脱离脚本轮询旧 PID 优雅退出后完成 `.backup` 原子 `mv` 切换（失败秒级回滚）与 `open -n` 自动拉起新版，开发态（`!app.isPackaged`）与只读卷提供安全兜底。
+  - 右上角 `⚙️` 全局设置新增「软件更新」区块与菜单栏 `Gulugulu Cage → 检查更新…` 标准入口，后台静默发现新版时仅亮起极简翡翠绿提示圆点（零弹窗打扰）。
+  - **验收标准**：`make verify-updater` 在隔离目录 `/tmp/gulu-updater-e2e/Gulugulu Cage.app` 完成真实独立 `.app` 从 `1.0.0` 到 `1.0.1` 在线校验、篡改 `.dmg` 100% 拦截、原位原子替换自动重启、引擎独立 `0.2.0 -> 0.2.1` 热升级及 `<userData>` / Keychain 100% 无损保留与 `0` 孤儿进程端到端闭环验收。

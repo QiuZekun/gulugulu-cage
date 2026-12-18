@@ -19,9 +19,12 @@ ENGINE_DIR="${REPO_ROOT}/.build/engine"
 ENGINE_HOST_RELEASE_BIN="${REPO_ROOT}/.build/release/gulugulu-engine-host"
 ELECTRON_TEMPLATE_APP="${REPO_ROOT}/desktop/node_modules/electron/dist/Electron.app"
 
-PACKAGE_BUILD_ROOT="${REPO_ROOT}/.build/package"
+PACKAGE_BUILD_ROOT="${PACKAGE_BUILD_ROOT:-${REPO_ROOT}/.build/package}"
 STAGED_APP="${PACKAGE_BUILD_ROOT}/${APP_DISPLAY_NAME}.app"
-RELEASE_DIR="${REPO_ROOT}/dist/release"
+RELEASE_DIR="${RELEASE_DIR:-${REPO_ROOT}/dist/release}"
+DMG_ZLIB_LEVEL="${DMG_ZLIB_LEVEL:-9}"
+PACKAGE_SKIP_REBUILD="${PACKAGE_SKIP_REBUILD:-0}"
+PACKAGE_SKIP_DMG="${PACKAGE_SKIP_DMG:-0}"
 DMG_FILENAME="Gulugulu-Cage-${APP_VERSION}-arm64.dmg"
 DMG_OUTPUT="${RELEASE_DIR}/${DMG_FILENAME}"
 
@@ -60,12 +63,16 @@ else
 fi
 
 # 2. Ensure headless engine distribution artifacts (.tar.zst + manifest.json)
-echo "==> [2/7] Ensuring headless engine distribution package (${ENGINE_DIR})..."
-"${REPO_ROOT}/guest-image/engine/build-engine-image.sh" --ensure "${ENGINE_DIR}"
+if [[ "${PACKAGE_SKIP_REBUILD}" != "1" ]]; then
+    echo "==> [2/7] Ensuring headless engine distribution package (${ENGINE_DIR})..."
+    "${REPO_ROOT}/guest-image/engine/build-engine-image.sh" --ensure "${ENGINE_DIR}"
 
-# 3. Build Release gulugulu-engine-host & production Electron desktop bundles
-echo "==> [3/7] Building Release gulugulu-engine-host & production desktop bundles..."
-make -C "${REPO_ROOT}" build-engine-host build-desktop
+    # 3. Build Release gulugulu-engine-host & production Electron desktop bundles
+    echo "==> [3/7] Building Release gulugulu-engine-host & production desktop bundles..."
+    make -C "${REPO_ROOT}" build-engine-host build-desktop
+else
+    echo "==> [2-3/7] Using pre-verified engine & desktop artifacts (PACKAGE_SKIP_REBUILD=1)..."
+fi
 node --check "${REPO_ROOT}/desktop/dist/main/index.cjs"
 node --check "${REPO_ROOT}/desktop/dist/preload/index.cjs"
 
@@ -247,6 +254,13 @@ if ! grep -q "com.apple.security.virtualization" <<<"${EMBEDDED_ENT_XML}"; then
 fi
 echo "    PASS: Deep codesign verification & com.apple.security.virtualization entitlement confirmed."
 
+if [[ "${PACKAGE_SKIP_DMG}" == "1" ]]; then
+    echo "======================================================================"
+    echo " Standalone Signed App Ready at ${STAGED_APP} (PACKAGE_SKIP_DMG=1)"
+    echo "======================================================================"
+    exit 0
+fi
+
 # 6. Build Compressed macOS Installer DMG via native hdiutil (+ optional Notarization & Stapling)
 echo "==> [6/7] Building installer disk image ${DMG_OUTPUT}..."
 mkdir -p "${RELEASE_DIR}"
@@ -261,7 +275,7 @@ rm -f "${DMG_OUTPUT}"
     -srcfolder "${DMG_ROOT}" \
     -ov \
     -format UDZO \
-    -imagekey zlib-level=9 \
+    -imagekey "zlib-level=${DMG_ZLIB_LEVEL}" \
     "${DMG_OUTPUT}" >/dev/null
 
 if [[ "${IS_DEVELOPER_ID}" -eq 1 ]]; then

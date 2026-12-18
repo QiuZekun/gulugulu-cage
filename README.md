@@ -64,7 +64,7 @@
 | **Google 六维防改区锁** | **无常驻 CDP 主世界 Preload 锁时区 & 8 大 `Intl.*([])`/Worker/iframe + 禁 QUIC/WebRTC/DoH/定位 + 跨区熔断** | 未覆盖 Google 严苛的 QUIC、EDNS、定位与国家熔断信号 | 侧重防电商关联，无 CLI 容器级 `/etc/localtime` 同源对齐 | 默认走宿主机 NAT 网络，代理抖动即暴露真实宽带 IP |
 | **按笼独立硬件指纹隔离** | **内置确定性 Canvas 2D / WebGL / Audio 微扰**（同笼跨重启恒定、跨笼 100% 互异，零 BotGuard 拦截） | 无按笼确定性硬件指纹微扰 | 商业付费核心功能（闭源按席位按月收费） | 无 |
 | **2 跳链式住宅代理** | **原生内置 `Relay → Residential Exit`**（双跳 Keychain 托管 + `ATYP=0x03` 域名还原） | 需外部手工搭前置转发 | 部分支持，账密多存于云端服务器 | 需自行编写透明网关与 `nftables` |
-| **开源与零依赖开箱** | **100% MIT 开源，双击 `.dmg` 零 Docker / 零 Xcode 开箱即用** | 依赖外部 Lima 与大型多 GB 镜像 | 闭源商业 SaaS | 需大量手工网络/容器配置 |
+| **开源与零依赖开箱** | **100% MIT 开源，双击 `.dmg` 零 Docker / 零 Xcode 开箱即用，内置应用+引擎双层 `SHA-256` 一键热更新** | 依赖外部 Lima 与大型多 GB 镜像 | 闭源商业 SaaS | 需大量手工网络/容器配置 |
 
 ---
 
@@ -158,6 +158,14 @@ flowchart TB
    - 首次启动会自动进入 **Onboarding 引导向导**，一键高速下载（支持断点续传与四重 `SHA-256` 强校验）或离线导入 `gulugulu-engine-arm64.tar.zst`，数秒内免重启自动拉起无头微内核底座；
    - 点击 **「新建笼子」**，填入你的目标国代理（或「本机 Clash/Sing-box 中转端口 → 目标国静态住宅 SOCKS5/HTTP 出口」2 跳链式代理），点击 **「⚡ 一键检测出口并自动识区」** 自动锁定国家、城市时区与语言，即可开启 120fps Gemini 网页版养号与 `agy` CLI 隔离开发！
 
+### 内置「应用 + 无头引擎」双层一键安全更新
+
+Gulugulu Cage 内置完全不依赖 `Squirrel.Mac`（同时兼容开源 **Ad-hoc 自签名 `.app`** 与正式 **Developer ID 公证版**）的双层原子热更新引擎：
+
+- **克制不打扰的版本提示**：默认在启动后静默检查一次 GitHub Releases（支持在右上角 **`⚙️ 设置 → 软件更新`** 或环境变量 `GULUGULU_UPDATE_FEED_URL` 配置自定义镜像源，网络离线静默降级绝不弹窗）；发现新版本时仅在右上角 **`⚙️`** 图标亮起极简翡翠绿圆点，亦可随时通过菜单栏 **`Gulugulu Cage → 检查更新…`** 手动触发。
+- **双层独立比对，省流量不重下引擎**：分别比对桌面应用 `Semver` 版本与 `<userData>/engine/manifest.json`（`imageVersion` + `archive.sha256`）——日常仅更新桌面应用时**绝不重复下载 ~232 MiB 无头引擎包**；当无头引擎底座有独立新版时，支持优雅停机、四重 `SHA-256` 校验替换并免重启热拉起新版微内核 VM。
+- **四重防篡改审计与原位原子替换**：应用更新自动拉取同 Release 的 `SHA256SUMS.txt` 进行流式 `SHA-256` 强校验（损坏或篡改立即销毁阻断），静默只读挂载 `.dmg` 核验 `CFBundleIdentifier`、深层代码签名与内嵌 `gulugulu-engine-host` 的 `com.apple.security.virtualization` 虚拟化权限后，通过独立脱离进程在同级目录完成 `.backup` 原子替换（异常秒级自动回滚）并自动重启新版 `.app`，原有笼子配置、浏览器 `persist:cage-*` 登录态、Keychain 密码、引擎镜像与 `agy` 凭证 **100% 无损保留**。
+
 ### 🛡️ Google 账号防改区三原则（必读）
 
 软件已在 Mac 端 100% 物理锁死 Web 与 CLI 的全部网络及环境信号，但日常养号仍请务必遵守以下三条铁律：
@@ -217,6 +225,10 @@ make package-dmg
 # 实测零泄漏、跨笼隔离、/usr/bin/footprint <= 2.8GB 物理内存红线、lsof 零逃逸审计，
 # 并挂载 .dmg 拷贝至 /tmp 脱离源码目录完成零依赖 Onboarding 下载、0.7s 冷启动与首笼激活全闭环验收：
 make verify-4.4
+
+# 真实独立打包 Gulugulu Cage.app 从 1.0.0 一键在线校验升级至 1.0.1 原位原子替换与自动重启端到端验收
+# （含篡改 DMG SHA-256 拦截、开发态防误删保护、引擎独立热升级及 userData / Keychain 100% 无损保留验证）：
+make verify-updater
 ```
 
 ### 仓库目录结构

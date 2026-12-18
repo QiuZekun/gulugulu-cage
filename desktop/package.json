@@ -22,7 +22,8 @@
     "verify:4.1": "electron . --verify-step-4.1",
     "verify:4.2": "electron . --verify-step-4.2",
     "verify:4.3": "electron . --verify-step-4.3",
-    "verify:4.4": "electron . --verify-step-4.4"
+    "verify:4.4": "electron . --verify-step-4.4",
+    "verify:updater": "electron . --verify-updater"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",

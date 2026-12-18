@@ -17,6 +17,8 @@ import {
   PRESET_BOOKMARKS,
   sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type AppUpdaterCheckOptions,
+  type AppUpdaterSettingsPatch,
   type BookmarkPreset,
   type CageContextAction,
   type CageId,
@@ -58,6 +60,7 @@ import {
   HEADLESS_IDLE_BALLOON_TARGET_MB
 } from './engineHostClient';
 import { EngineOnboardingService } from './engineOnboardingService';
+import { AppUpdateService } from './appUpdateService';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { runStep13Verification } from './verifyStep13';
 import { runStep14Verification } from './verifyStep14';
@@ -78,6 +81,7 @@ import { runStep43Verification } from './verifyStep43';
 import { runStep43ChainVerification } from './verifyStep43Chain';
 import { runFingerprintIsolationVerification } from './verifyFingerprintIsolation';
 import { runStep44Verification, type Step44VerifyPhase } from './verifyStep44';
+import { runUpdaterVerification } from './verifyUpdater';
 
 interface CliOptions {
   liveMode: boolean;
@@ -97,6 +101,9 @@ interface CliOptions {
   verifyStep43Chain: boolean;
   verifyFingerprint: boolean;
   verifyStep44: boolean;
+  verifyUpdater: boolean;
+  verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
+  verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
@@ -134,6 +141,9 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep43Chain = false;
   let verifyFingerprint = false;
   let verifyStep44 = false;
+  let verifyUpdater = false;
+  let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
+  let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
@@ -185,6 +195,14 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyFingerprint = true;
     } else if (arg === '--verify-step-4.4' || arg === '--verify-step-4.4-electron') {
       verifyStep44 = true;
+    } else if (arg === '--verify-updater') {
+      verifyUpdater = true;
+    } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
+      verifyPostRelaunchOutput = path.resolve(argv[++i]);
+    } else if (arg.startsWith('--verify-post-relaunch-output=')) {
+      verifyPostRelaunchOutput = path.resolve(
+        arg.slice('--verify-post-relaunch-output='.length)
+      );
     } else if (arg === '--screenshot-dir' && i + 1 < argv.length) {
       screenshotDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--screenshot-dir=')) {
@@ -219,6 +237,9 @@ function parseCliOptions(argv: string[]): CliOptions {
       if (p === 'red-blue' || p === 'standalone-smoke') {
         verifyStep44Phase = p;
       }
+      if (p === 'upgrade' || p === 'post-relaunch' || p === 'dev-mode') {
+        verifyUpdaterPhase = p;
+      }
     } else if (arg.startsWith('--verify-phase=')) {
       const p = arg.slice('--verify-phase='.length);
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
@@ -226,6 +247,9 @@ function parseCliOptions(argv: string[]): CliOptions {
       }
       if (p === 'red-blue' || p === 'standalone-smoke') {
         verifyStep44Phase = p;
+      }
+      if (p === 'upgrade' || p === 'post-relaunch' || p === 'dev-mode') {
+        verifyUpdaterPhase = p;
       }
     } else if (arg === '--verify-expected-layout' && i + 1 < argv.length) {
       verifyExpectedLayout = path.resolve(argv[++i]);
@@ -279,7 +303,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep43 ||
     verifyStep43Chain ||
     verifyFingerprint ||
-    verifyStep44;
+    verifyStep44 ||
+    verifyUpdater;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -328,6 +353,9 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep43Chain,
     verifyFingerprint,
     verifyStep44,
+    verifyUpdater,
+    verifyUpdaterPhase,
+    verifyPostRelaunchOutput,
     screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
@@ -366,7 +394,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep43 ||
   cliOptions.verifyStep43Chain ||
   cliOptions.verifyFingerprint ||
-  cliOptions.verifyStep44;
+  cliOptions.verifyStep44 ||
+  cliOptions.verifyUpdater;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -439,6 +468,7 @@ let keychainStore: KeychainSecretStore | null = null;
 let profileStore: CageProfileStore | null = null;
 let browserManager: CageBrowserManager | null = null;
 let onboardingService: EngineOnboardingService | null = null;
+let appUpdateService: AppUpdateService | null = null;
 let engineRuntimeBootPromise: Promise<void> | null = null;
 let pendingViewportBounds: ViewportBounds | null = null;
 let pendingThemeMode: ThemePreference = 'dark';
@@ -548,6 +578,7 @@ function buildPreEngineWorkbenchSnapshot(): WorkbenchStateSnapshot {
     },
     memoryFootprint: null,
     ...(onboardingService ? { onboarding: onboardingService.getStateSnapshot() } : {}),
+    ...(appUpdateService ? { updater: appUpdateService.getStateSnapshot() } : {}),
     cages: {}
   };
 }
@@ -585,6 +616,18 @@ async function shutdownAllAndExit(exitCode = 0): Promise<void> {
     }
   } catch {
     // Ignore onboarding pause errors on exit
+  }
+
+  // Note: Do NOT cancel appUpdateService during 'restarting' phase, only abort active HTTP streams if quitting mid-download
+  try {
+    if (
+      appUpdateService &&
+      appUpdateService.getStateSnapshot().progress.phase === 'downloading'
+    ) {
+      await appUpdateService.cancelActiveDownload().catch(() => {});
+    }
+  } catch {
+    // Ignore updater cleanup on exit
   }
 
   try {
@@ -657,6 +700,18 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
       label: app.name || 'Gulugulu Cage',
       submenu: [
         { role: 'about' },
+        {
+          label: '检查更新…',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.show();
+              win.focus();
+              win.webContents.focus();
+              win.webContents.send('updater:menu-check-for-updates');
+            }
+            void appUpdateService?.checkForUpdates({ silent: false }).catch(() => {});
+          }
+        },
         { type: 'separator' },
         { role: 'hide' },
         { role: 'hideOthers' },
@@ -909,6 +964,18 @@ function buildOnboardingMacMenu(win: BrowserWindow): void {
       label: app.name || 'Gulugulu Cage',
       submenu: [
         { role: 'about' },
+        {
+          label: '检查更新…',
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.show();
+              win.focus();
+              win.webContents.focus();
+              win.webContents.send('updater:menu-check-for-updates');
+            }
+            void appUpdateService?.checkForUpdates({ silent: false }).catch(() => {});
+          }
+        },
         { type: 'separator' },
         { role: 'hide' },
         { role: 'hideOthers' },
@@ -995,6 +1062,7 @@ async function ensureEngineRuntimeStarted(
       healthCheckIntervalMs: cliOptions.healthCheckIntervalMs,
       initialOnboardingOverlayOpen: Boolean(options?.onboardingOverlayActive),
       getOnboardingSnapshot: () => onboardingService!.getStateSnapshot(),
+      getUpdaterSnapshot: () => appUpdateService!.getStateSnapshot(),
       onStateChanged: (snapshot) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('workbench:state-changed', snapshot);
@@ -2022,6 +2090,61 @@ function registerIpcHandlers(): void {
       return manager.getSnapshot();
     }
   );
+
+  // ===========================================================================
+  // Dual-Layer In-App & Headless Engine Atomic Updater IPCs
+  // ===========================================================================
+  ipcMain.handle('updater:get-state', () => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.getStateSnapshot();
+  });
+
+  ipcMain.handle('updater:check', async (_event, options?: AppUpdaterCheckOptions) => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.checkForUpdates(options);
+  });
+
+  ipcMain.handle(
+    'updater:update-settings',
+    (_event, patch: AppUpdaterSettingsPatch) => {
+      if (!appUpdateService) {
+        throw new Error('更新服务尚未初始化');
+      }
+      return appUpdateService.updateSettings(patch ?? {});
+    }
+  );
+
+  ipcMain.handle('updater:install-app', async () => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.downloadAndInstallAppUpdate();
+  });
+
+  ipcMain.handle('updater:install-engine', async () => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.installEngineUpdate();
+  });
+
+  ipcMain.handle('updater:cancel', async () => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.cancelActiveDownload();
+  });
+
+  ipcMain.handle('updater:open-dmg', async () => {
+    if (!appUpdateService) {
+      throw new Error('更新服务尚未初始化');
+    }
+    return appUpdateService.openVerifiedDmg();
+  });
 }
 
 async function bootstrap(): Promise<void> {
@@ -2072,9 +2195,140 @@ async function bootstrap(): Promise<void> {
       }
     },
     onEngineReadyToBoot: async ({ engineDir }) => {
+      if (browserManager && engineClient) {
+        await browserManager.syncAllPersistedWorkspacesWithEngine().catch(() => {});
+        const rootfsPath = path.join(engineDir, 'rootfs.ext4');
+        if (fs.existsSync(rootfsPath)) {
+          const vmStatus = await engineClient.startHeadlessVM({
+            engine_dir: engineDir,
+            ephemeral_rootfs: true,
+            balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+          });
+          browserManager.recordEngineBootStatus(vmStatus);
+        }
+        return;
+      }
       await ensureEngineRuntimeStarted(engineDir, {
         onboardingOverlayActive: onboardingService?.isOnboardingActive() ?? true
       });
+    }
+  });
+
+  appUpdateService = new AppUpdateService({
+    userDataDir: resolvedUserDataDir,
+    currentAppVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+    backgroundRelaunch: isAnyVerifyCliMode,
+    getRelaunchOpenArguments: () => {
+      if (cliOptions.verifyUpdater && cliOptions.verifyPostRelaunchOutput) {
+        const openArgs: string[] = [];
+        for (const envKey of [
+          'GULUGULU_KEYCHAIN_SERVICE',
+          'GULUGULU_KEYCHAIN_PASSPHRASE',
+          'GULUGULU_UPDATE_FEED_URL',
+          'GULUGULU_VERIFY_TIMEOUT_MS'
+        ]) {
+          const val = process.env[envKey];
+          if (typeof val === 'string' && val.length > 0) {
+            openArgs.push('--env', `${envKey}=${val}`);
+          }
+        }
+        openArgs.push(
+          '--args',
+          '--verify-updater',
+          '--verify-phase',
+          'post-relaunch',
+          '--user-data-dir',
+          resolvedUserDataDir
+        );
+        if (cliOptions.isolatedKeychainPath) {
+          openArgs.push('--keychain-path', cliOptions.isolatedKeychainPath);
+        }
+        openArgs.push('--verify-output', cliOptions.verifyPostRelaunchOutput);
+        return openArgs;
+      }
+
+      const forwarded: string[] = [];
+      if (cliOptions.customUserDataDir) {
+        forwarded.push('--user-data-dir', cliOptions.customUserDataDir);
+      }
+      if (cliOptions.liveMode) {
+        forwarded.push('--live');
+      }
+      return forwarded.length > 0 ? ['--args', ...forwarded] : [];
+    },
+    getLocalEngineManifest: () =>
+      onboardingService?.getInstalledManifestSummary() ?? null,
+    runEngineUpdateInstall: async ({ manifestUrl, onProgress }) => {
+      if (!onboardingService) {
+        throw new Error('引擎部署服务尚未初始化');
+      }
+      let shouldRestoreVmOnFailure = false;
+      const previousEngineDir = onboardingService.getActiveEngineDir();
+      if (engineClient) {
+        try {
+          const st = await engineClient.getStatus(false);
+          shouldRestoreVmOnFailure = Boolean(st.vm_running);
+        } catch {
+          shouldRestoreVmOnFailure = true;
+        }
+        try {
+          const stopped = await engineClient.stopHeadlessVM();
+          browserManager?.recordEngineBootStatus(stopped);
+        } catch {
+          // Ignore if VM was already stopped
+        }
+      }
+
+      const resultSnap = await onboardingService.installEngineUpdateFromManifestUrl(
+        manifestUrl,
+        { onProgress }
+      );
+      if (resultSnap.progress.phase !== 'ready' || !resultSnap.installedManifest) {
+        if (
+          shouldRestoreVmOnFailure &&
+          engineClient &&
+          previousEngineDir &&
+          fs.existsSync(path.join(previousEngineDir, 'rootfs.ext4'))
+        ) {
+          try {
+            const restored = await engineClient.startHeadlessVM({
+              engine_dir: previousEngineDir,
+              ephemeral_rootfs: true,
+              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+            });
+            browserManager?.recordEngineBootStatus(restored);
+          } catch {
+            // Ignore VM recovery fallback error
+          }
+        }
+        throw new Error(
+          resultSnap.progress.error ||
+            resultSnap.progress.message ||
+            '无头引擎底座更新校验未通过'
+        );
+      }
+      return resultSnap.installedManifest;
+    },
+    cancelEngineUpdateDownload: async () => {
+      await onboardingService?.cancelDownload();
+    },
+    onProgress: (progress) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('updater:progress', progress);
+      }
+    },
+    onStateChanged: (updaterSnap) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('updater:state-changed', updaterSnap);
+        mainWindow.webContents.send(
+          'workbench:state-changed',
+          getCurrentWorkbenchSnapshot()
+        );
+      }
+    },
+    onRequestGracefulQuit: async () => {
+      await shutdownAllAndExit(0);
     }
   });
 
@@ -2513,6 +2767,42 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
+  if (cliOptions.verifyUpdater) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const { report, awaitingExternalRelaunch } = await runUpdaterVerification({
+      phase: cliOptions.verifyUpdaterPhase,
+      mainWindow,
+      appUpdateService: appUpdateService!,
+      onboardingService,
+      getEngineClient: () => engineClient,
+      getBrowserManager: () => browserManager,
+      profileStore,
+      keychainStore,
+      userDataDir: resolvedUserDataDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-updater] PASS (phase=${report.phase}, version=${report.appVersion}, awaitingRelaunch=${awaitingExternalRelaunch})`
+      );
+      if (!awaitingExternalRelaunch) {
+        await shutdownAllAndExit(0);
+      }
+      // When awaitingExternalRelaunch is true, appUpdateService's 150ms timer calls shutdownAllAndExit(0)
+    } else {
+      console.error(`[verify-updater] FAIL (phase=${report.phase}):`);
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
   if (cliOptions.verifyStep42) {
     await mainWindow.webContents.executeJavaScript(
       `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
@@ -2673,6 +2963,17 @@ async function bootstrap(): Promise<void> {
         await shutdownAllAndExit(1);
       }
     }
+  }
+
+  // Silent non-blocking startup update check (enabled by default; skipped in automated verify modes
+  // so offline verification suites stay 100% deterministic; network errors degrade silently without modals).
+  if (!isAnyVerifyCliMode && appUpdateService && appUpdateService.shouldAutoCheckOnStartup()) {
+    const startupCheckTimer = setTimeout(() => {
+      if (!shuttingDown && appUpdateService) {
+        void appUpdateService.checkForUpdates({ silent: true }).catch(() => {});
+      }
+    }, 1500);
+    startupCheckTimer.unref();
   }
 }
 

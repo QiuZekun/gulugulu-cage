@@ -963,6 +963,8 @@ export class EngineOnboardingService {
   private activeAbortController: AbortController | null = null;
   private pendingAbortReason: 'pause' | 'cancel' | null = null;
   private activeTaskPromise: Promise<OnboardingStateSnapshot> | null = null;
+  private transientProgressObserver: ((progress: OnboardingProgressPayload) => void) | null =
+    null;
 
   constructor(options: EngineOnboardingServiceOptions) {
     this.options = options;
@@ -1482,6 +1484,7 @@ export class EngineOnboardingService {
     if (forceEmit || phaseChanged || nowMs - this.lastProgressEmitMs >= PROGRESS_THROTTLE_MS) {
       this.lastProgressEmitMs = nowMs;
       this.options.onProgress?.({ ...this.progress });
+      this.transientProgressObserver?.({ ...this.progress });
       if (forceEmit || phaseChanged) {
         this.options.onStateChanged?.(this.getStateSnapshot());
       }
@@ -1558,6 +1561,43 @@ export class EngineOnboardingService {
     }
   }
 
+  public getInstalledManifestSummary(): EngineManifestSummary | null {
+    try {
+      const userManifestPath = path.join(this.userDataEngineDir, 'manifest.json');
+      if (fs.existsSync(userManifestPath) && fs.lstatSync(userManifestPath).isFile()) {
+        const parsed = parseEngineManifest(fs.readFileSync(userManifestPath, 'utf8'));
+        this.installedManifest = parsed;
+        return parsed;
+      }
+    } catch {
+      // Fall back to in-memory resolved manifest
+    }
+    return this.installedManifest;
+  }
+
+  public async installEngineUpdateFromManifestUrl(
+    manifestUrl: string,
+    options?: {
+      onProgress?: (progress: OnboardingProgressPayload) => void;
+    }
+  ): Promise<OnboardingStateSnapshot> {
+    if (this.activeTaskPromise) {
+      return this.activeTaskPromise;
+    }
+    const normalizedUrl = normalizeManifestEndpointUrl(manifestUrl);
+    this.transientProgressObserver = options?.onProgress ?? null;
+    const task = this.runDownloadAndInstallPipeline(normalizedUrl);
+    this.activeTaskPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.activeTaskPromise === task) {
+        this.activeTaskPromise = null;
+      }
+      this.transientProgressObserver = null;
+    }
+  }
+
   public async startDownload(
     input?: OnboardingStartDownloadInput
   ): Promise<OnboardingStateSnapshot> {
@@ -1580,7 +1620,9 @@ export class EngineOnboardingService {
     }
   }
 
-  private async runDownloadAndInstallPipeline(): Promise<OnboardingStateSnapshot> {
+  private async runDownloadAndInstallPipeline(
+    explicitManifestUrl?: string
+  ): Promise<OnboardingStateSnapshot> {
     const abortController = new AbortController();
     this.activeAbortController = abortController;
     this.pendingAbortReason = null;
@@ -1616,7 +1658,9 @@ export class EngineOnboardingService {
         return this.getStateSnapshot();
       }
 
-      const requestedManifestUrl = this.getEffectiveManifestUrl();
+      const requestedManifestUrl = explicitManifestUrl
+        ? normalizeManifestEndpointUrl(explicitManifestUrl)
+        : this.getEffectiveManifestUrl();
       this.emitProgress(
         {
           phase: 'fetching-manifest',
