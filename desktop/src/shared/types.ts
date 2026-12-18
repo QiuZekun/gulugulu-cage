@@ -70,6 +70,8 @@ export interface ProxyNodeSummary {
   name: string;
   type: string;
   serverMasked: string;
+  serverFingerprint?: string;
+  usesVisionFlow?: boolean;
   port: number;
   countryCodeHint: string | null;
   hasImportedChain: boolean;
