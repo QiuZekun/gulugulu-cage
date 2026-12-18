@@ -770,6 +770,7 @@ export class EngineHostClient {
   }
 
   public async startHeadlessVM(params: {
+    engine_dir?: string;
     ephemeral_rootfs?: boolean;
     balloon_target_mb?: number;
     memory_mb?: number;

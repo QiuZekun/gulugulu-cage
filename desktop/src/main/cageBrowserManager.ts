@@ -22,6 +22,7 @@ import {
   PRESET_BOOKMARKS,
   sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type AppUpdaterStateSnapshot,
   type BookmarkPreset,
   type CageCheckHealthResult,
   type CageHealthSnapshot,
@@ -150,6 +151,7 @@ export interface CageBrowserManagerOptions {
   healthCheckIntervalMs?: number;
   initialOnboardingOverlayOpen?: boolean;
   getOnboardingSnapshot?: () => OnboardingStateSnapshot;
+  getUpdaterSnapshot?: () => AppUpdaterStateSnapshot;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
   onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 }
@@ -175,6 +177,7 @@ export class CageBrowserManager {
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
   private readonly getOnboardingSnapshot?: () => OnboardingStateSnapshot;
+  private readonly getUpdaterSnapshot?: () => AppUpdaterStateSnapshot;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
   private onLayoutChanged?: (layout: WorkbenchLayoutState) => void;
 
@@ -254,6 +257,7 @@ export class CageBrowserManager {
     this.verifyMode = Boolean(options.verifyMode);
     this.onboardingOverlayOpen = Boolean(options.initialOnboardingOverlayOpen);
     this.getOnboardingSnapshot = options.getOnboardingSnapshot;
+    this.getUpdaterSnapshot = options.getUpdaterSnapshot;
     this.onStateChanged = options.onStateChanged;
     this.onLayoutChanged = options.onLayoutChanged;
 
@@ -3486,6 +3490,9 @@ export class CageBrowserManager {
       healthMonitorIntervalMs: this.healthMonitor.getIntervalMs(),
       ...(this.getOnboardingSnapshot
         ? { onboarding: this.getOnboardingSnapshot() }
+        : {}),
+      ...(this.getUpdaterSnapshot
+        ? { updater: this.getUpdaterSnapshot() }
         : {}),
       cages: cagesRecord
     };

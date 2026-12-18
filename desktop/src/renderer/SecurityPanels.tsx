@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { countryCodeToFlag } from '../shared/regionPresets';
 import type {
+  AppUpdaterStateSnapshot,
   BookmarkPreset,
   CageStateSnapshot,
   OnboardingVerifyEngineResult,
@@ -529,6 +530,8 @@ export interface WorkbenchSettingsPopoverProps {
   themePreference: ThemePreference;
   layout: WorkbenchLayoutState;
   state: WorkbenchStateSnapshot | null;
+  updater: AppUpdaterStateSnapshot | null;
+  focusUpdaterTick?: number;
   bookmarks: BookmarkPreset[];
   engineBaseMB: number | null;
   memShortText: string;
@@ -539,6 +542,30 @@ export interface WorkbenchSettingsPopoverProps {
   onSaveBookmarks: (next: BookmarkPreset[]) => Promise<void>;
   onResetBookmarks: () => Promise<void>;
   onOpenFullGuideModal: () => void;
+  onUpdaterStateChange: (next: AppUpdaterStateSnapshot) => void;
+}
+
+function formatUpdaterBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '';
+  }
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatUpdaterSpeed(speedBytesPerSec: number): string {
+  if (!Number.isFinite(speedBytesPerSec) || speedBytesPerSec <= 0) {
+    return '';
+  }
+  if (speedBytesPerSec >= 1024 * 1024) {
+    return `${(speedBytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.max(1, Math.round(speedBytesPerSec / 1024))} KB/s`;
 }
 
 function normalizeBookmarkUrlInput(raw: string): string {
@@ -557,6 +584,8 @@ export function WorkbenchSettingsPopover({
   themePreference,
   layout,
   state,
+  updater,
+  focusUpdaterTick = 0,
   bookmarks,
   engineBaseMB,
   memShortText,
@@ -566,7 +595,8 @@ export function WorkbenchSettingsPopover({
   onUpdateLayout,
   onSaveBookmarks,
   onResetBookmarks,
-  onOpenFullGuideModal
+  onOpenFullGuideModal,
+  onUpdaterStateChange
 }: WorkbenchSettingsPopoverProps): React.JSX.Element {
   const [verifyingEngine, setVerifyingEngine] = useState(false);
   const [verifyResult, setVerifyResult] = useState<OnboardingVerifyEngineResult | null>(null);
@@ -578,6 +608,130 @@ export function WorkbenchSettingsPopover({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editUrl, setEditUrl] = useState('');
+
+  const [feedSectionExpanded, setFeedSectionExpanded] = useState(false);
+  const [feedUrlDraft, setFeedUrlDraft] = useState('');
+  const [feedEditError, setFeedEditError] = useState<string | null>(null);
+  const updaterSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setFeedUrlDraft(updater?.customFeedUrl ?? '');
+  }, [updater?.customFeedUrl]);
+
+  useEffect(() => {
+    if (open && focusUpdaterTick > 0) {
+      updaterSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [open, focusUpdaterTick]);
+
+  const updaterPhase = updater?.progress.phase ?? 'idle';
+  const isUpdaterBusy =
+    updaterPhase === 'checking' ||
+    updaterPhase === 'downloading' ||
+    updaterPhase === 'verifying-sha256' ||
+    updaterPhase === 'auditing-dmg' ||
+    updaterPhase === 'installing' ||
+    updaterPhase === 'restarting' ||
+    updaterPhase === 'updating-engine';
+
+  const isUpdaterTransferActive =
+    updaterPhase === 'downloading' ||
+    updaterPhase === 'verifying-sha256' ||
+    updaterPhase === 'auditing-dmg' ||
+    updaterPhase === 'installing' ||
+    updaterPhase === 'restarting' ||
+    updaterPhase === 'updating-engine';
+
+  const isUpdaterCancellable =
+    updaterPhase === 'downloading' ||
+    updaterPhase === 'verifying-sha256' ||
+    updaterPhase === 'updating-engine';
+
+  const handleCheckForUpdates = async () => {
+    if (isUpdaterBusy) {
+      return;
+    }
+    try {
+      const next = await window.gulugulu.updaterCheckForUpdates({ silent: false });
+      onUpdaterStateChange(next);
+    } catch {
+      // Errors are surfaced in updater.progress
+    }
+  };
+
+  const handleToggleAutoCheck = async () => {
+    const currentAuto = updater?.autoCheckOnStartup ?? true;
+    try {
+      const next = await window.gulugulu.updaterUpdateSettings({
+        autoCheckOnStartup: !currentAuto
+      });
+      onUpdaterStateChange(next);
+    } catch {
+      // Ignore transient IPC error
+    }
+  };
+
+  const handleSaveCustomFeedUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedEditError(null);
+    try {
+      const next = await window.gulugulu.updaterUpdateSettings({
+        customFeedUrl: feedUrlDraft.trim()
+      });
+      onUpdaterStateChange(next);
+      setFeedSectionExpanded(false);
+    } catch (err) {
+      setFeedEditError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResetCustomFeedUrl = async () => {
+    setFeedEditError(null);
+    setFeedUrlDraft('');
+    try {
+      const next = await window.gulugulu.updaterUpdateSettings({ customFeedUrl: '' });
+      onUpdaterStateChange(next);
+    } catch (err) {
+      setFeedEditError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInstallAppUpdate = async () => {
+    if (isUpdaterBusy) {
+      return;
+    }
+    try {
+      const next = await window.gulugulu.updaterDownloadAndInstallApp();
+      onUpdaterStateChange(next);
+    } catch {
+      // Surfaced via updater.progress
+    }
+  };
+
+  const handleInstallEngineUpdate = async () => {
+    if (isUpdaterBusy) {
+      return;
+    }
+    try {
+      const next = await window.gulugulu.updaterInstallEngineUpdate();
+      onUpdaterStateChange(next);
+    } catch {
+      // Surfaced via updater.progress
+    }
+  };
+
+  const handleCancelUpdaterDownload = async () => {
+    try {
+      const next = await window.gulugulu.updaterCancelDownload();
+      onUpdaterStateChange(next);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleOpenVerifiedDmg = async () => {
+    await window.gulugulu.updaterOpenVerifiedDmg().catch(() => {});
+  };
 
   const handleQuickVerifySha256 = async () => {
     setVerifyingEngine(true);
@@ -1123,6 +1277,276 @@ export function WorkbenchSettingsPopover({
               {verifyResult.ok
                 ? `✓ SHA-256 校验通过 · vmlinuz / initrd / rootfs 签名完整 (${verifyResult.elapsedMs} ms)`
                 : `✕ 校验异常: ${verifyResult.error ?? '未知错误'}`}
+            </div>
+          )}
+        </div>
+
+        <div className="popover-divider" />
+
+        {/* 6. Dual-Layer Software & Headless Engine In-App Atomic Updater */}
+        <div
+          ref={updaterSectionRef}
+          className="settings-section"
+          data-testid="settings-updater-section"
+        >
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">软件更新</span>
+              <span
+                className="settings-hint mono-text updater-tabular"
+                data-testid="updater-current-versions"
+              >
+                应用 v{updater?.currentAppVersion ?? '1.0.0'} · 引擎底座{' '}
+                {updater?.currentEngineVersion
+                  ? `v${updater.currentEngineVersion}`
+                  : manifest
+                    ? `v${manifest.imageVersion}`
+                    : '未部署'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              data-testid="updater-check-btn"
+              className="popover-chip-btn"
+              disabled={isUpdaterBusy}
+              onClick={() => void handleCheckForUpdates()}
+            >
+              <IconRefresh size={11.5} />
+              <span>{updaterPhase === 'checking' ? '检查中…' : '检查更新'}</span>
+            </button>
+          </div>
+
+          <div className="settings-row compact">
+            <span className="settings-sublabel">启动时自动检查更新</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={updater?.autoCheckOnStartup ?? true}
+              data-testid="updater-auto-check-switch"
+              className={`macos-switch ${(updater?.autoCheckOnStartup ?? true) ? 'on' : 'off'}`}
+              onClick={() => void handleToggleAutoCheck()}
+            >
+              <span className="macos-switch-track">
+                <span className="macos-switch-thumb" />
+              </span>
+              <span className="macos-switch-state mono-text">
+                {(updater?.autoCheckOnStartup ?? true) ? 'ON' : 'OFF'}
+              </span>
+            </button>
+          </div>
+
+          <div className="updater-feed-collapsible">
+            <button
+              type="button"
+              data-testid="updater-feed-toggle-btn"
+              aria-expanded={feedSectionExpanded}
+              className="updater-feed-disclosure"
+              onClick={() => {
+                setFeedEditError(null);
+                setFeedSectionExpanded((prev) => !prev);
+              }}
+            >
+              <span>
+                自定义更新源 / 镜像地址
+                {updater?.customFeedUrl ? '（已启用自定义源）' : ''}
+              </span>
+              <span className="updater-disclosure-chevron">
+                {feedSectionExpanded ? '▾' : '▸'}
+              </span>
+            </button>
+
+            {feedSectionExpanded && (
+              <form
+                className="updater-feed-editor"
+                data-testid="updater-feed-form"
+                onSubmit={(e) => void handleSaveCustomFeedUrl(e)}
+              >
+                <input
+                  type="text"
+                  data-testid="updater-feed-input"
+                  className="bookmark-mini-input url-col mono-text"
+                  placeholder={
+                    updater?.defaultFeedUrl ??
+                    'https://api.github.com/repos/QiuZekun/gulugulu-cage/releases/latest'
+                  }
+                  value={feedUrlDraft}
+                  onChange={(e) => setFeedUrlDraft(e.target.value)}
+                />
+                <div className="updater-feed-actions">
+                  <button
+                    type="submit"
+                    data-testid="updater-feed-save-btn"
+                    className="popover-chip-btn primary"
+                  >
+                    保存
+                  </button>
+                  {updater?.customFeedUrl && (
+                    <button
+                      type="button"
+                      data-testid="updater-feed-reset-btn"
+                      className="popover-chip-btn"
+                      onClick={() => void handleResetCustomFeedUrl()}
+                    >
+                      恢复默认
+                    </button>
+                  )}
+                </div>
+                {feedEditError && (
+                  <div className="settings-verify-toast err mono-text">{feedEditError}</div>
+                )}
+              </form>
+            )}
+          </div>
+
+          {isUpdaterTransferActive && updater && (
+            <div className="updater-surface-panel" data-testid="updater-progress-panel">
+              <div className="updater-progress-meta">
+                <span className="updater-progress-msg">{updater.progress.message}</span>
+                <span className="updater-progress-stats mono-text updater-tabular">
+                  {[
+                    `${Math.min(100, Math.max(0, Math.round(updater.progress.percent)))}%`,
+                    formatUpdaterSpeed(updater.progress.speedBytesPerSec),
+                    updater.progress.etaSeconds !== null && updater.progress.etaSeconds > 0
+                      ? `剩余 ${updater.progress.etaSeconds}s`
+                      : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </div>
+              <div className="updater-progress-track">
+                <div
+                  className="updater-progress-fill"
+                  data-testid="updater-progress-bar"
+                  style={{
+                    width: `${Math.min(100, Math.max(2, updater.progress.percent))}%`
+                  }}
+                />
+              </div>
+              {isUpdaterCancellable && (
+                <div className="updater-inline-actions">
+                  <button
+                    type="button"
+                    data-testid="updater-cancel-btn"
+                    className="popover-chip-btn"
+                    onClick={() => void handleCancelUpdaterDownload()}
+                  >
+                    取消下载
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isUpdaterTransferActive && updaterPhase === 'ready-to-open-dmg' && updater && (
+            <div
+              className="updater-surface-panel ready"
+              data-testid="updater-ready-dmg-panel"
+            >
+              <div className="updater-ready-msg">{updater.progress.message}</div>
+              {updater.canOpenDmg && (
+                <div className="updater-inline-actions">
+                  <button
+                    type="button"
+                    data-testid="updater-open-dmg-btn"
+                    className="updater-primary-cta"
+                    onClick={() => void handleOpenVerifiedDmg()}
+                  >
+                    打开已校验 DMG
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isUpdaterTransferActive &&
+            updaterPhase !== 'ready-to-open-dmg' &&
+            updater?.appUpdateAvailable &&
+            updater.remoteRelease && (
+              <div
+                className="updater-surface-panel available"
+                data-testid="updater-app-available-panel"
+              >
+                <div className="updater-release-header">
+                  <strong className="updater-release-title updater-tabular">
+                    新版本 v{updater.remoteRelease.version}
+                  </strong>
+                  {updater.remoteRelease.dmgSizeBytes > 0 && (
+                    <span className="updater-release-size mono-text updater-tabular">
+                      {formatUpdaterBytes(updater.remoteRelease.dmgSizeBytes)}
+                    </span>
+                  )}
+                </div>
+                {updater.remoteRelease.releaseNotes && (
+                  <div
+                    className="updater-release-notes"
+                    data-testid="updater-release-notes"
+                  >
+                    {updater.remoteRelease.releaseNotes}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  data-testid="updater-install-app-btn"
+                  className="updater-primary-cta"
+                  disabled={isUpdaterBusy}
+                  onClick={() => void handleInstallAppUpdate()}
+                >
+                  一键下载并安装更新
+                </button>
+              </div>
+            )}
+
+          {!isUpdaterTransferActive && updater?.engineUpdateAvailable && (
+            <div
+              className="updater-surface-panel available"
+              data-testid="updater-engine-available-panel"
+            >
+              <div className="updater-release-header">
+                <strong className="updater-release-title updater-tabular">
+                  无头引擎底座新版本 v{updater.remoteEngineVersion ?? 'latest'}
+                </strong>
+                {updater.remoteEngineSizeBytes > 0 && (
+                  <span className="updater-release-size mono-text updater-tabular">
+                    {formatUpdaterBytes(updater.remoteEngineSizeBytes)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="updater-install-engine-btn"
+                className={
+                  updater.appUpdateAvailable
+                    ? 'popover-action-btn updater-secondary-wide'
+                    : 'updater-primary-cta'
+                }
+                disabled={isUpdaterBusy}
+                onClick={() => void handleInstallEngineUpdate()}
+              >
+                一键更新引擎底座
+              </button>
+            </div>
+          )}
+
+          {!isUpdaterTransferActive &&
+            updaterPhase === 'up-to-date' &&
+            !updater?.appUpdateAvailable &&
+            !updater?.engineUpdateAvailable && (
+              <div
+                className="settings-verify-toast ok mono-text"
+                data-testid="updater-status-toast"
+              >
+                ✓ {updater?.progress.message}
+              </div>
+            )}
+
+          {!isUpdaterTransferActive && updaterPhase === 'error' && updater?.progress.error && (
+            <div
+              className="settings-verify-toast err mono-text"
+              data-testid="updater-status-toast"
+            >
+              ✕ {updater.progress.message}
             </div>
           )}
         </div>

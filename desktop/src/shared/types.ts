@@ -1132,7 +1132,92 @@ export interface WorkbenchStateSnapshot {
   powerState?: PowerStateSnapshot;
   healthMonitorIntervalMs?: number;
   onboarding?: OnboardingStateSnapshot;
+  updater?: AppUpdaterStateSnapshot;
   cages: Record<CageId, CageStateSnapshot>;
+}
+
+export type AppUpdaterPhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'verifying-sha256'
+  | 'auditing-dmg'
+  | 'installing'
+  | 'ready-to-open-dmg'
+  | 'restarting'
+  | 'updating-engine'
+  | 'error';
+
+export interface AppUpdateProgressPayload {
+  phase: AppUpdaterPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  message: string;
+  error: string | null;
+  errorCode: string | null;
+  updatedAt: string;
+}
+
+export interface RemoteAppReleaseInfo {
+  tagName: string;
+  version: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  htmlUrl: string | null;
+  dmgFilename: string | null;
+  dmgDownloadUrl: string | null;
+  dmgSizeBytes: number;
+  sha256SumsUrl: string | null;
+  inlineDmgSha256: string | null;
+  engineManifestUrl: string | null;
+}
+
+export interface AppUpdaterStateSnapshot {
+  isPackaged: boolean;
+  appBundlePath: string | null;
+  currentAppVersion: string;
+  currentEngineVersion: string | null;
+  currentEngineSha256: string | null;
+  autoCheckOnStartup: boolean;
+  defaultFeedUrl: string;
+  customFeedUrl: string;
+  effectiveFeedUrl: string;
+  lastCheckedAt: string | null;
+  appUpdateAvailable: boolean;
+  remoteAppVersion: string | null;
+  remoteRelease: RemoteAppReleaseInfo | null;
+  engineUpdateAvailable: boolean;
+  engineUpdateReason: 'none' | 'version-bump' | 'sha256-changed';
+  remoteEngineVersion: string | null;
+  remoteEngineSha256: string | null;
+  remoteEngineSizeBytes: number;
+  remoteEngineManifestUrl: string | null;
+  downloadedDmgPath: string | null;
+  verifiedDmgSha256: string | null;
+  canOpenDmg: boolean;
+  progress: AppUpdateProgressPayload;
+}
+
+export interface AppUpdaterCheckOptions {
+  silent?: boolean;
+  feedUrl?: string;
+}
+
+export interface AppUpdaterSettingsPatch {
+  autoCheckOnStartup?: boolean;
+  customFeedUrl?: string;
+}
+
+export interface AppUpdaterOpenDmgResult {
+  ok: boolean;
+  path: string | null;
+  error?: string;
 }
 
 export interface GuluguluWorkbenchAPI {
@@ -1269,4 +1354,22 @@ export interface GuluguluWorkbenchAPI {
     intervalMs: number
   ) => Promise<{ intervalMs: number; state: WorkbenchStateSnapshot }>;
   simulatePowerEvent: (event: EnginePowerEventKind) => Promise<WorkbenchStateSnapshot>;
+
+  // Dual-Layer In-App & Headless Engine Atomic Updater IPCs
+  updaterGetState: () => Promise<AppUpdaterStateSnapshot>;
+  updaterCheckForUpdates: (
+    options?: AppUpdaterCheckOptions
+  ) => Promise<AppUpdaterStateSnapshot>;
+  updaterUpdateSettings: (
+    patch: AppUpdaterSettingsPatch
+  ) => Promise<AppUpdaterStateSnapshot>;
+  updaterDownloadAndInstallApp: () => Promise<AppUpdaterStateSnapshot>;
+  updaterInstallEngineUpdate: () => Promise<AppUpdaterStateSnapshot>;
+  updaterCancelDownload: () => Promise<AppUpdaterStateSnapshot>;
+  updaterOpenVerifiedDmg: () => Promise<AppUpdaterOpenDmgResult>;
+  onUpdaterProgress: (callback: (progress: AppUpdateProgressPayload) => void) => () => void;
+  onUpdaterStateChanged: (
+    callback: (state: AppUpdaterStateSnapshot) => void
+  ) => () => void;
+  onUpdaterMenuCheck: (callback: () => void) => () => void;
 }

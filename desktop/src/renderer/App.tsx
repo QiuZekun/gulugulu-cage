@@ -26,6 +26,7 @@ import {
   resolveFingerprintHardwareProfile,
   resolveFingerprintHardwareSlotIndex,
   sanitizeWorkbenchLayoutState,
+  type AppUpdaterStateSnapshot,
   type BookmarkPreset,
   type CageContextAction,
   type CageId,
@@ -581,6 +582,8 @@ export function App(): React.JSX.Element {
   const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState<boolean>(false);
   const [settingsPopoverOpen, setSettingsPopoverOpen] = useState<boolean>(false);
+  const [updaterState, setUpdaterState] = useState<AppUpdaterStateSnapshot | null>(null);
+  const [focusUpdaterTick, setFocusUpdaterTick] = useState<number>(0);
   const [visualizerCeremony, setVisualizerCeremony] =
     useState<VisualizerCeremonyState | null>(null);
   const [onboardingProgress, setOnboardingProgress] =
@@ -1219,6 +1222,18 @@ export function App(): React.JSX.Element {
         }
       }
       setState(initial);
+      if (initial.updater) {
+        setUpdaterState(initial.updater);
+      } else {
+        void window.gulugulu
+          .updaterGetState()
+          .then((snap) => {
+            if (mounted) {
+              setUpdaterState(snap);
+            }
+          })
+          .catch(() => {});
+      }
       if (initial.layout) {
         const isMainDefault =
           JSON.stringify(initial.layout) === JSON.stringify(DEFAULT_WORKBENCH_LAYOUT_STATE);
@@ -1242,6 +1257,9 @@ export function App(): React.JSX.Element {
         }
       }
       setState(next);
+      if (next.updater) {
+        setUpdaterState(next.updater);
+      }
     });
 
     const unsubFocusUrl = window.gulugulu.onFocusAddressBar(() => {
@@ -1331,6 +1349,20 @@ export function App(): React.JSX.Element {
       setGuideModalOpen(true);
     });
 
+    const unsubUpdaterState = window.gulugulu.onUpdaterStateChanged((snap) => {
+      setUpdaterState(snap);
+    });
+
+    const unsubUpdaterProgress = window.gulugulu.onUpdaterProgress((progress) => {
+      setUpdaterState((prev) => (prev ? { ...prev, progress } : prev));
+    });
+
+    const unsubUpdaterMenuCheck = window.gulugulu.onUpdaterMenuCheck(() => {
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(true);
+      setFocusUpdaterTick((n) => n + 1);
+    });
+
     return () => {
       mounted = false;
       unsubState();
@@ -1342,6 +1374,9 @@ export function App(): React.JSX.Element {
       unsubLayoutAction();
       unsubOnboardingProgress();
       unsubOpenGuide();
+      unsubUpdaterState();
+      unsubUpdaterProgress();
+      unsubUpdaterMenuCheck();
     };
   }, [
     commitLayoutPatch,
@@ -3098,12 +3133,36 @@ export function App(): React.JSX.Element {
               className={`topbar-icon-toggle ${settingsPopoverOpen ? 'active' : ''}`}
               onClick={() => {
                 setShieldPopoverOpen(false);
-                setSettingsPopoverOpen((prev) => !prev);
+                setSettingsPopoverOpen((prev) => {
+                  const nextOpen = !prev;
+                  if (
+                    nextOpen &&
+                    (updaterState?.appUpdateAvailable ||
+                      updaterState?.engineUpdateAvailable)
+                  ) {
+                    setFocusUpdaterTick((n) => n + 1);
+                  }
+                  return nextOpen;
+                });
               }}
-              title="全局工作台设置（外观主题、分屏布局、快捷书签与引擎详情）"
+              title={
+                updaterState?.appUpdateAvailable && updaterState.remoteAppVersion
+                  ? `发现新版本 v${updaterState.remoteAppVersion}`
+                  : updaterState?.engineUpdateAvailable && updaterState.remoteEngineVersion
+                    ? `发现新版本 v${updaterState.remoteEngineVersion}（无头引擎底座）`
+                    : '全局工作台设置（外观主题、分屏布局、快捷书签、引擎与软件更新）'
+              }
               aria-label="全局工作台设置"
             >
               <IconSettings size={14.5} />
+              {(updaterState?.appUpdateAvailable ||
+                updaterState?.engineUpdateAvailable) && (
+                <span
+                  className="topbar-update-dot"
+                  data-testid="topbar-update-dot"
+                  aria-hidden="true"
+                />
+              )}
             </button>
             <button
               type="button"
@@ -3153,6 +3212,8 @@ export function App(): React.JSX.Element {
           themePreference={themePreference}
           layout={layout}
           state={state}
+          updater={updaterState}
+          focusUpdaterTick={focusUpdaterTick}
           bookmarks={state?.bookmarks ?? PRESET_BOOKMARKS}
           engineBaseMB={engineBaseMB}
           memShortText={memShortText}
@@ -3171,6 +3232,7 @@ export function App(): React.JSX.Element {
             setState(updated);
           }}
           onOpenFullGuideModal={() => setGuideModalOpen(true)}
+          onUpdaterStateChange={(next) => setUpdaterState(next)}
         />
 
         {/* Step 4.2: Non-Blocking Runtime Network Fault & Sleep/Wake Recovery Action Bar */}

@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AppUpdateProgressPayload,
+  AppUpdaterCheckOptions,
+  AppUpdaterOpenDmgResult,
+  AppUpdaterSettingsPatch,
+  AppUpdaterStateSnapshot,
   BookmarkPreset,
   CageCheckHealthResult,
   CageContextAction,
@@ -347,7 +352,60 @@ const api: GuluguluWorkbenchAPI = {
   ): Promise<{ intervalMs: number; state: WorkbenchStateSnapshot }> =>
     ipcRenderer.invoke('cage:set-health-interval', { intervalMs }),
   simulatePowerEvent: (event: EnginePowerEventKind): Promise<WorkbenchStateSnapshot> =>
-    ipcRenderer.invoke('power:simulate-event', { event })
+    ipcRenderer.invoke('power:simulate-event', { event }),
+
+  // Dual-Layer In-App & Headless Engine Atomic Updater IPCs
+  updaterGetState: (): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:get-state'),
+  updaterCheckForUpdates: (
+    options?: AppUpdaterCheckOptions
+  ): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:check', options ?? {}),
+  updaterUpdateSettings: (
+    patch: AppUpdaterSettingsPatch
+  ): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:update-settings', patch),
+  updaterDownloadAndInstallApp: (): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:install-app'),
+  updaterInstallEngineUpdate: (): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:install-engine'),
+  updaterCancelDownload: (): Promise<AppUpdaterStateSnapshot> =>
+    ipcRenderer.invoke('updater:cancel'),
+  updaterOpenVerifiedDmg: (): Promise<AppUpdaterOpenDmgResult> =>
+    ipcRenderer.invoke('updater:open-dmg'),
+  onUpdaterProgress: (callback: (progress: AppUpdateProgressPayload) => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppUpdateProgressPayload
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('updater:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('updater:progress', handler);
+    };
+  },
+  onUpdaterStateChanged: (callback: (state: AppUpdaterStateSnapshot) => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: AppUpdaterStateSnapshot
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('updater:state-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('updater:state-changed', handler);
+    };
+  },
+  onUpdaterMenuCheck: (callback: () => void) => {
+    const handler = () => {
+      callback();
+    };
+    ipcRenderer.on('updater:menu-check-for-updates', handler);
+    return () => {
+      ipcRenderer.removeListener('updater:menu-check-for-updates', handler);
+    };
+  }
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);
