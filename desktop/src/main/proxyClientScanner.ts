@@ -110,6 +110,11 @@ function sanitizeHttpSubscriptionUrl(raw: unknown): string | undefined {
 export class ProxyClientScanner {
   private readonly sessions = new Map<string, Map<string, InternalDiscoveredEntry>>();
   private readonly sessionOrder: string[] = [];
+  private testScanOverrides: ScanProxyClientsOptions | null = null;
+
+  public setTestScanOverrides(overrides: ScanProxyClientsOptions | null): void {
+    this.testScanOverrides = overrides ? { ...overrides } : null;
+  }
 
   public clearSessions(): void {
     this.sessions.clear();
@@ -166,11 +171,15 @@ export class ProxyClientScanner {
    * - Never leaks local file paths, subscription URLs, or node credentials over IPC.
    */
   public scan(options: ScanProxyClientsOptions = {}): ProxyClientScanResult {
-    const homeDir = path.resolve(options.homeDir || os.homedir());
+    const effectiveHome =
+      options.homeDir || this.testScanOverrides?.homeDir || os.homedir();
+    const homeDir = path.resolve(effectiveHome);
     const sessionHandleId = `pscan-${crypto.randomBytes(8).toString('hex')}`;
     const scannedAt = new Date().toISOString();
     const parseOpts: ParseProxyPayloadOptions = {
-      allowLoopbackForTesting: options.allowLoopbackForTesting
+      allowLoopbackForTesting:
+        options.allowLoopbackForTesting ??
+        this.testScanOverrides?.allowLoopbackForTesting
     };
 
     const entriesMap = new Map<string, InternalDiscoveredEntry>();
