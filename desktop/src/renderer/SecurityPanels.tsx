@@ -4,6 +4,8 @@ import type {
   AppUpdaterStateSnapshot,
   BookmarkPreset,
   CageStateSnapshot,
+  EgressNicSnapshot,
+  MihomoEngineStatusSnapshot,
   OnboardingVerifyEngineResult,
   ThemePreference,
   WorkbenchLayoutState,
@@ -533,6 +535,7 @@ export interface WorkbenchSettingsPopoverProps {
   updater: AppUpdaterStateSnapshot | null;
   focusUpdaterTick?: number;
   bookmarks: BookmarkPreset[];
+  poolNodeCount: number;
   engineBaseMB: number | null;
   memShortText: string;
   onClose: () => void;
@@ -541,6 +544,7 @@ export interface WorkbenchSettingsPopoverProps {
   onUpdateLayout: (patch: Partial<WorkbenchLayoutState>) => void;
   onSaveBookmarks: (next: BookmarkPreset[]) => Promise<void>;
   onResetBookmarks: () => Promise<void>;
+  onOpenProxyPoolModal: () => void;
   onOpenFullGuideModal: () => void;
   onUpdaterStateChange: (next: AppUpdaterStateSnapshot) => void;
 }
@@ -587,6 +591,7 @@ export function WorkbenchSettingsPopover({
   updater,
   focusUpdaterTick = 0,
   bookmarks,
+  poolNodeCount,
   engineBaseMB,
   memShortText,
   onClose,
@@ -595,11 +600,18 @@ export function WorkbenchSettingsPopover({
   onUpdateLayout,
   onSaveBookmarks,
   onResetBookmarks,
+  onOpenProxyPoolModal,
   onOpenFullGuideModal,
   onUpdaterStateChange
 }: WorkbenchSettingsPopoverProps): React.JSX.Element {
   const [verifyingEngine, setVerifyingEngine] = useState(false);
   const [verifyResult, setVerifyResult] = useState<OnboardingVerifyEngineResult | null>(null);
+
+  const [mihomoStatus, setMihomoStatus] = useState<MihomoEngineStatusSnapshot | null>(null);
+  const [egressNics, setEgressNics] = useState<EgressNicSnapshot | null>(null);
+  const [livePoolCount, setLivePoolCount] = useState<number>(poolNodeCount);
+  const [switchingNic, setSwitchingNic] = useState<boolean>(false);
+  const [nicError, setNicError] = useState<string | null>(null);
 
   const [addingBookmark, setAddingBookmark] = useState(false);
   const [newLabel, setNewLabel] = useState('');
@@ -613,6 +625,51 @@ export function WorkbenchSettingsPopover({
   const [feedUrlDraft, setFeedUrlDraft] = useState('');
   const [feedEditError, setFeedEditError] = useState<string | null>(null);
   const updaterSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setLivePoolCount(poolNodeCount);
+  }, [poolNodeCount]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    let active = true;
+    setNicError(null);
+    void Promise.all([
+      window.gulugulu.proxyPoolGetEngineStatus(),
+      window.gulugulu.proxyPoolListNics(),
+      window.gulugulu.proxyPoolList()
+    ])
+      .then(([engineSnap, nicSnap, poolSnap]) => {
+        if (!active) {
+          return;
+        }
+        setMihomoStatus(engineSnap);
+        setEgressNics(nicSnap);
+        setLivePoolCount(poolSnap.totalNodes);
+      })
+      .catch(() => {
+        // Ignore transient IPC refresh error while closing
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, state?.activeCageId]);
+
+  const handleSelectEgressNic = async (interfaceName: string) => {
+    setNicError(null);
+    setSwitchingNic(true);
+    try {
+      const res = await window.gulugulu.proxyPoolSetEgressNic(interfaceName);
+      setEgressNics(res.nics);
+      setMihomoStatus(res.engine);
+    } catch (err) {
+      setNicError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingNic(false);
+    }
+  };
 
   useEffect(() => {
     setFeedUrlDraft(updater?.customFeedUrl ?? '');
@@ -816,11 +873,11 @@ export function WorkbenchSettingsPopover({
         data-testid="workbench-settings-popover"
         aria-hidden={!open}
       >
-        <div className="popover-header">
+          <div className="popover-header">
           <div>
             <h3 className="popover-heading">全局工作台设置</h3>
             <div className="popover-submeta">
-              <span>外观主题 · 布局偏好 · 快捷书签 · 引擎底座维护</span>
+              <span>外观主题 · 内置代理核心 · 快捷书签 · 引擎与更新</span>
             </div>
           </div>
           <button
@@ -1060,6 +1117,96 @@ export function WorkbenchSettingsPopover({
 
         <div className="popover-divider" />
 
+        {/* 3B. Built-in Managed mihomo Core & Anti-TUN Egress NIC + Node Pool Entry */}
+        <div className="settings-section" data-testid="settings-mihomo-section">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">
+                <span
+                  className={`cage-dot ${mihomoStatus?.running ? 'online' : 'idle'}`}
+                  data-testid="settings-mihomo-dot"
+                />
+                <span>内置代理与防套娃</span>
+              </span>
+              <span
+                className="settings-hint mono-text"
+                data-testid="settings-mihomo-status-text"
+              >
+                {mihomoStatus?.running
+                  ? `运行中 · 独立端口 ${mihomoStatus.mixedPort ?? '—'} · ${
+                      mihomoStatus.activeRouteCount
+                    } 条活跃路由`
+                  : `mihomo ${mihomoStatus?.version || 'v1.19.35'} · 按需休眠 (0 MB)`}
+              </span>
+            </div>
+          </div>
+
+          <div className="settings-row compact" data-testid="settings-egress-nic-row">
+            <span className="settings-sublabel">物理出口网卡</span>
+            <select
+              className="form-select settings-nic-select mono-text"
+              data-testid="settings-egress-nic-select"
+              disabled={switchingNic}
+              value={egressNics?.configuredInterface ?? ''}
+              onChange={(e) => void handleSelectEgressNic(e.target.value)}
+              aria-label="选择内置 mihomo 绑定的宿主机物理出口网卡"
+            >
+              <option value="">
+                {(() => {
+                  const autoNic =
+                    (egressNics?.configuredInterface
+                      ? egressNics.candidates[0]?.name
+                      : egressNics?.effectiveInterface) ||
+                    egressNics?.candidates[0]?.name ||
+                    mihomoStatus?.effectiveEgressInterface ||
+                    null;
+                  return autoNic
+                    ? `自动绕过宿主机 TUN (${autoNic})`
+                    : '自动绕过宿主机 TUN';
+                })()}
+              </option>
+              {(egressNics?.candidates ?? []).map((nic) => (
+                <option key={nic.name} value={nic.name}>
+                  {nic.displayName}
+                </option>
+              ))}
+              {Boolean(
+                egressNics?.configuredInterface &&
+                  !(egressNics.candidates ?? []).some(
+                    (c) => c.name === egressNics.configuredInterface
+                  )
+              ) && (
+                <option value={egressNics!.configuredInterface}>
+                  {egressNics!.configuredInterface} (当前指定)
+                </option>
+              )}
+            </select>
+          </div>
+
+          {nicError && (
+            <div
+              className="settings-verify-toast err mono-text"
+              data-testid="settings-egress-nic-error"
+            >
+              ✕ {nicError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="popover-action-btn settings-pool-open-btn"
+            data-testid="settings-open-proxy-pool-btn"
+            onClick={() => {
+              onClose();
+              onOpenProxyPoolModal();
+            }}
+          >
+            <span>管理订阅与节点池 (已导入 {livePoolCount} 个节点)</span>
+          </button>
+        </div>
+
+        <div className="popover-divider" />
+
         {/* 4. Quick Bookmarks Customization */}
         <div className="settings-section" data-testid="settings-bookmarks-section">
           <div className="settings-bookmarks-header">
@@ -1296,7 +1443,7 @@ export function WorkbenchSettingsPopover({
                 className="settings-hint mono-text updater-tabular"
                 data-testid="updater-current-versions"
               >
-                应用 v{updater?.currentAppVersion ?? '1.0.0'} · 引擎底座{' '}
+                应用 v{updater?.currentAppVersion ?? '1.1.0'} · 引擎底座{' '}
                 {updater?.currentEngineVersion
                   ? `v${updater.currentEngineVersion}`
                   : manifest

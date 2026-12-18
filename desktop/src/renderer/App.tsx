@@ -36,6 +36,9 @@ import {
   type OnboardingProgressPayload,
   type PreflightResult,
   type ProxyConfigInput,
+  type ProxyHopSource,
+  type ProxyNodeSummary,
+  type ProxyPoolSnapshot,
   type ProxyProtocol,
   type ProxyRoutingMode,
   type RelayProxyProtocol,
@@ -84,6 +87,19 @@ import {
   ShieldPosturePopover,
   WorkbenchSettingsPopover
 } from './SecurityPanels';
+import {
+  formatShortProtocolCode,
+  ProxyPoolManagerModal,
+  type ProxyUiTab
+} from './ProxyNodePoolPanel';
+import {
+  formatSidebarProxyBadge,
+  formatStatusbarTunnelLabel,
+  isKeychainLockedErrorMessage,
+  KeychainLockedGuideCard,
+  ProxyConfigSection,
+  type ProxyFormFields
+} from './ProxyConfigSection';
 
 declare global {
   interface Window {
@@ -136,7 +152,16 @@ interface ProfileFormState {
   startUrl: string;
   fingerprintSeed: string;
   fingerprintIsolationEnabled: boolean;
+  proxyUiTab: ProxyUiTab;
   proxyMode: ProxyRoutingMode;
+  exitSource: ProxyHopSource;
+  exitNodeId: string;
+  exitNodeName: string;
+  exitNodeProtocol: string;
+  relaySource: ProxyHopSource;
+  relayNodeId: string;
+  relayNodeName: string;
+  relayNodeProtocol: string;
   relayProtocol: RelayProxyProtocol;
   relayHost: string;
   relayPort: string;
@@ -406,24 +431,46 @@ function formatFingerprintSummary(seed?: string): string {
 
 function buildCreateFormState(
   _liveMode: boolean,
-  existingSeeds?: Iterable<string>
+  existingSeeds?: Iterable<string>,
+  presetPoolNode?: ProxyNodeSummary
 ): ProfileFormState {
   const defaultPreset = getRegionPreset('US') ?? REGION_PRESETS[0];
+  const hintedCode = (presetPoolNode?.countryCodeHint ?? '').trim().toUpperCase();
+  const hintedInferred =
+    /^[A-Z]{2}$/.test(hintedCode) ? inferRegionDefaultsFromCountry(hintedCode) : null;
+
   return {
     mode: 'create',
-    name: '',
+    name: hintedInferred
+      ? suggestCageNameForRegion(
+          hintedInferred.countryCode,
+          hintedInferred.isBuiltinPreset ? undefined : hintedInferred.countryNameZh
+        )
+      : '',
     nameTouched: false,
-    countryCode: defaultPreset.countryCode,
-    customCountryMode: false,
-    customCountryName: '',
+    countryCode: hintedInferred?.countryCode ?? defaultPreset.countryCode,
+    customCountryMode: hintedInferred ? !hintedInferred.isBuiltinPreset : false,
+    customCountryName:
+      hintedInferred && !hintedInferred.isBuiltinPreset
+        ? hintedInferred.countryNameZh
+        : '',
     regionAutoMatched: false,
-    timezone: defaultPreset.defaultTimezone,
-    locale: defaultPreset.locale,
-    acceptLanguage: defaultPreset.acceptLanguage,
+    timezone: hintedInferred?.timezone ?? defaultPreset.defaultTimezone,
+    locale: hintedInferred?.locale ?? defaultPreset.locale,
+    acceptLanguage: hintedInferred?.acceptLanguage ?? defaultPreset.acceptLanguage,
     startUrl: DEFAULT_NURTURE_START_URL,
     fingerprintSeed: generateBrowserFingerprintSeedHex(existingSeeds),
     fingerprintIsolationEnabled: true,
+    proxyUiTab: 'import',
     proxyMode: 'single',
+    exitSource: presetPoolNode ? 'pool' : 'manual',
+    exitNodeId: presetPoolNode?.id ?? '',
+    exitNodeName: presetPoolNode?.name ?? '',
+    exitNodeProtocol: presetPoolNode?.type ?? '',
+    relaySource: 'manual',
+    relayNodeId: '',
+    relayNodeName: '',
+    relayNodeProtocol: '',
     relayProtocol: 'socks5',
     relayHost: '127.0.0.1',
     relayPort: '7890',
@@ -444,11 +491,21 @@ function buildCreateFormState(
 }
 
 function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
-  const isMock = profile.proxy.protocol === 'mock';
+  const exitSource: ProxyHopSource =
+    profile.proxy.exitSource === 'pool' && Boolean(profile.proxy.exitNodeId)
+      ? 'pool'
+      : 'manual';
+  const hasPoolRelay =
+    profile.proxy.relaySource === 'pool' && Boolean(profile.proxy.relayNodeId);
+  const isChain =
+    profile.proxy.mode === 'chain' &&
+    Boolean(hasPoolRelay || profile.proxy.relay);
+  const relaySource: ProxyHopSource = isChain && hasPoolRelay ? 'pool' : 'manual';
+  const isMock = exitSource === 'manual' && profile.proxy.protocol === 'mock';
   const rawMock = profile.proxy.host.toLowerCase();
   const isBuiltinPreset = Boolean(getRegionPreset(profile.countryCode));
-  const isChain = profile.proxy.mode === 'chain' && Boolean(profile.proxy.relay);
   const relay = profile.proxy.relay;
+
   return {
     mode: 'edit',
     editId: profile.id,
@@ -467,7 +524,16 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
         ? profile.fingerprintSeed.trim().toLowerCase()
         : generateBrowserFingerprintSeedHex(),
     fingerprintIsolationEnabled: profile.fingerprintIsolationEnabled !== false,
+    proxyUiTab: isChain ? 'chain' : 'single',
     proxyMode: isChain ? 'chain' : 'single',
+    exitSource,
+    exitNodeId: profile.proxy.exitNodeId ?? '',
+    exitNodeName: profile.proxy.exitNodeName ?? '',
+    exitNodeProtocol: profile.proxy.exitNodeProtocol ?? '',
+    relaySource,
+    relayNodeId: profile.proxy.relayNodeId ?? '',
+    relayNodeName: profile.proxy.relayNodeName ?? '',
+    relayNodeProtocol: profile.proxy.relayNodeProtocol ?? '',
     relayProtocol: relay?.protocol ?? 'socks5',
     relayHost: relay?.host ?? '127.0.0.1',
     relayPort: relay ? String(relay.port) : '7890',
@@ -477,48 +543,97 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
       profile.hasRelayProxyPassword ?? relay?.hasPassword
     ),
     clearSavedRelayPassword: false,
-    protocol: isChain && isMock ? 'socks5' : profile.proxy.protocol,
+    protocol:
+      (isChain || exitSource === 'pool') && profile.proxy.protocol === 'mock'
+        ? 'socks5'
+        : profile.proxy.protocol,
     mockRegion: isSupportedMockRegion(rawMock)
       ? rawMock
       : toMockRegionForCountry(profile.countryCode),
-    host: isMock ? '127.0.0.1' : profile.proxy.host,
-    port: isMock ? '1080' : String(profile.proxy.port),
-    username: profile.proxy.username ?? '',
+    host: isMock || exitSource === 'pool' ? '127.0.0.1' : profile.proxy.host,
+    port: isMock || exitSource === 'pool' ? '1080' : String(profile.proxy.port),
+    username: exitSource === 'manual' ? profile.proxy.username ?? '' : '',
     password: '',
-    hasSavedKeychainPassword: profile.hasProxyPassword,
+    hasSavedKeychainPassword: exitSource === 'manual' ? profile.hasProxyPassword : false,
     clearSavedPassword: false,
     workspaceMounts: (profile.workspaceMounts ?? []).map((m) => ({ ...m }))
   };
 }
 
 function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
-  if (form.proxyMode === 'single' && form.protocol === 'mock') {
-    return {
+  if (form.proxyMode === 'single') {
+    if (form.exitSource === 'pool') {
+      return {
+        mode: 'single',
+        exitSource: 'pool',
+        exitNodeId: form.exitNodeId.trim(),
+        exitNodeName: form.exitNodeName.trim() || undefined,
+        exitNodeProtocol: form.exitNodeProtocol.trim() || undefined,
+        clearPassword: true
+      };
+    }
+    if (form.protocol === 'mock') {
+      return {
+        mode: 'single',
+        exitSource: 'manual',
+        protocol: 'mock',
+        host: form.mockRegion,
+        port: 0,
+        clearPassword: true
+      };
+    }
+    const parsedPort = Number(form.port.trim());
+    const singleManual: ProxyConfigInput = {
       mode: 'single',
-      protocol: 'mock',
-      host: form.mockRegion,
-      port: 0,
-      clearPassword: true
+      exitSource: 'manual',
+      protocol: form.protocol,
+      host: form.host.trim(),
+      port: parsedPort,
+      username: form.username.trim() || undefined
     };
-  }
-  const exitProtocol: ProxyProtocol = form.protocol === 'mock' ? 'socks5' : form.protocol;
-  const parsedPort = Number(form.port.trim());
-  const out: ProxyConfigInput = {
-    mode: form.proxyMode,
-    protocol: exitProtocol,
-    host: form.host.trim(),
-    port: parsedPort,
-    username: form.username.trim() || undefined
-  };
-  if (form.clearSavedPassword) {
-    out.clearPassword = true;
-  } else if (form.password.length > 0) {
-    out.password = form.password;
+    if (form.clearSavedPassword) {
+      singleManual.clearPassword = true;
+    } else if (form.password.length > 0) {
+      singleManual.password = form.password;
+    }
+    return singleManual;
   }
 
-  if (form.proxyMode === 'chain') {
+  // form.proxyMode === 'chain'
+  const chainOut: ProxyConfigInput = {
+    mode: 'chain',
+    exitSource: form.exitSource,
+    relaySource: form.relaySource
+  };
+
+  if (form.exitSource === 'pool') {
+    chainOut.exitNodeId = form.exitNodeId.trim();
+    chainOut.exitNodeName = form.exitNodeName.trim() || undefined;
+    chainOut.exitNodeProtocol = form.exitNodeProtocol.trim() || undefined;
+    chainOut.clearPassword = true;
+  } else {
+    const exitProtocol: ProxyProtocol =
+      form.protocol === 'mock' ? 'socks5' : form.protocol;
+    const parsedPort = Number(form.port.trim());
+    chainOut.protocol = exitProtocol;
+    chainOut.host = form.host.trim();
+    chainOut.port = parsedPort;
+    chainOut.username = form.username.trim() || undefined;
+    if (form.clearSavedPassword) {
+      chainOut.clearPassword = true;
+    } else if (form.password.length > 0) {
+      chainOut.password = form.password;
+    }
+  }
+
+  if (form.relaySource === 'pool') {
+    chainOut.relayNodeId = form.relayNodeId.trim();
+    chainOut.relayNodeName = form.relayNodeName.trim() || undefined;
+    chainOut.relayNodeProtocol = form.relayNodeProtocol.trim() || undefined;
+    chainOut.relay = null;
+  } else {
     const parsedRelayPort = Number(form.relayPort.trim());
-    out.relay = {
+    chainOut.relay = {
       protocol: form.relayProtocol,
       host: form.relayHost.trim(),
       port: parsedRelayPort,
@@ -530,7 +645,7 @@ function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
           : {})
     };
   }
-  return out;
+  return chainOut;
 }
 
 export function App(): React.JSX.Element {
@@ -579,6 +694,14 @@ export function App(): React.JSX.Element {
   const [modalProbeResult, setModalProbeResult] = useState<PreflightResult | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [modalShowPrinciples, setModalShowPrinciples] = useState<boolean>(false);
+  const [proxyPool, setProxyPool] = useState<ProxyPoolSnapshot>({
+    sources: [],
+    nodes: [],
+    totalNodes: 0,
+    updatedAt: ''
+  });
+  const [proxyPoolLoaded, setProxyPoolLoaded] = useState<boolean>(false);
+  const [proxyPoolModalOpen, setProxyPoolModalOpen] = useState<boolean>(false);
   const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState<boolean>(false);
   const [settingsPopoverOpen, setSettingsPopoverOpen] = useState<boolean>(false);
@@ -1222,6 +1345,19 @@ export function App(): React.JSX.Element {
         }
       }
       setState(initial);
+      void window.gulugulu
+        .proxyPoolList()
+        .then((poolSnap) => {
+          if (mounted) {
+            setProxyPool(poolSnap);
+            setProxyPoolLoaded(true);
+          }
+        })
+        .catch(() => {
+          if (mounted) {
+            setProxyPoolLoaded(true);
+          }
+        });
       if (initial.updater) {
         setUpdaterState(initial.updater);
       } else {
@@ -1395,6 +1531,11 @@ export function App(): React.JSX.Element {
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (proxyPoolModalOpen) {
+          e.preventDefault();
+          setProxyPoolModalOpen(false);
+          return;
+        }
         if (shieldPopoverOpen || settingsPopoverOpen) {
           e.preventDefault();
           setShieldPopoverOpen(false);
@@ -1435,6 +1576,7 @@ export function App(): React.JSX.Element {
     };
   }, [
     isOnboardingActive,
+    proxyPoolModalOpen,
     settingsPopoverOpen,
     shieldPopoverOpen,
     switchLayoutMode,
@@ -1585,6 +1727,7 @@ export function App(): React.JSX.Element {
 
   const isModalOpen =
     modalForm !== null ||
+    proxyPoolModalOpen ||
     guideModalOpen ||
     isOnboardingActive ||
     shieldPopoverOpen ||
@@ -2130,24 +2273,57 @@ export function App(): React.JSX.Element {
     };
   }, [syncViewportBoundsNow, scheduleViewportBoundsSync, isBrowserColumnVisible, isOnboardingActive]);
 
-  const openCreateModal = useCallback(() => {
-    setShieldPopoverOpen(false);
-    setSettingsPopoverOpen(false);
-    setModalError(null);
-    setModalProbeResult(null);
-    const existingSeeds = Object.values(state?.cages ?? {})
-      .map((c) => c.profile.fingerprintSeed)
-      .filter((s): s is string => Boolean(s));
-    setModalForm(buildCreateFormState(Boolean(state?.liveMode), existingSeeds));
-  }, [state?.liveMode, state?.cages]);
-
-  const openEditModal = useCallback((profile: CageProfileDTO) => {
-    setShieldPopoverOpen(false);
-    setSettingsPopoverOpen(false);
-    setModalError(null);
-    setModalProbeResult(null);
-    setModalForm(buildEditFormState(profile));
+  const refreshProxyPoolSnapshot = useCallback(async () => {
+    try {
+      const snap = await window.gulugulu.proxyPoolList();
+      setProxyPool(snap);
+      setProxyPoolLoaded(true);
+    } catch {
+      setProxyPoolLoaded(true);
+    }
   }, []);
+
+  const openCreateModalWithNode = useCallback(
+    (presetPoolNode?: ProxyNodeSummary) => {
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(false);
+      setProxyPoolModalOpen(false);
+      setModalError(null);
+      setModalProbeResult(null);
+      void refreshProxyPoolSnapshot();
+      const existingSeeds = Object.values(state?.cages ?? {})
+        .map((c) => c.profile.fingerprintSeed)
+        .filter((s): s is string => Boolean(s));
+      setModalForm(
+        buildCreateFormState(Boolean(state?.liveMode), existingSeeds, presetPoolNode)
+      );
+    },
+    [refreshProxyPoolSnapshot, state?.liveMode, state?.cages]
+  );
+
+  const openCreateModal = useCallback(() => {
+    openCreateModalWithNode(undefined);
+  }, [openCreateModalWithNode]);
+
+  const openEditModal = useCallback(
+    (profile: CageProfileDTO) => {
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(false);
+      setProxyPoolModalOpen(false);
+      setModalError(null);
+      setModalProbeResult(null);
+      void refreshProxyPoolSnapshot();
+      setModalForm(buildEditFormState(profile));
+    },
+    [refreshProxyPoolSnapshot]
+  );
+
+  const openStandaloneProxyPoolModal = useCallback(() => {
+    setShieldPopoverOpen(false);
+    setSettingsPopoverOpen(false);
+    void refreshProxyPoolSnapshot();
+    setProxyPoolModalOpen(true);
+  }, [refreshProxyPoolSnapshot]);
 
   const closeModal = () => {
     setModalForm(null);
@@ -2249,16 +2425,83 @@ export function App(): React.JSX.Element {
     });
   };
 
-  const handleSwitchModalProxyMode = (nextMode: ProxyRoutingMode) => {
+  const handlePatchProxyForm = useCallback((patch: Partial<ProxyFormFields>) => {
+    setModalProbeResult(null);
+    setModalError(null);
+    setModalForm((prev) => (prev ? { ...prev, ...patch } : prev));
+  }, []);
+
+  const applyCountryHintFromExitNode = useCallback(
+    (prev: ProfileFormState, node: ProxyNodeSummary): Partial<ProfileFormState> => {
+      if (prev.mode !== 'create' || prev.regionAutoMatched) {
+        return {};
+      }
+      const code = (node.countryCodeHint ?? '').trim().toUpperCase();
+      if (!/^[A-Z]{2}$/.test(code)) {
+        return {};
+      }
+      const inferred = inferRegionDefaultsFromCountry(code);
+      const shouldFillName = !prev.nameTouched || prev.name.trim().length === 0;
+      const suggested = suggestCageNameForRegion(
+        inferred.countryCode,
+        inferred.isBuiltinPreset ? undefined : inferred.countryNameZh
+      );
+      return {
+        countryCode: inferred.countryCode,
+        customCountryMode: !inferred.isBuiltinPreset,
+        customCountryName: inferred.isBuiltinPreset ? '' : inferred.countryNameZh,
+        timezone: inferred.timezone,
+        locale: inferred.locale,
+        acceptLanguage: inferred.acceptLanguage,
+        ...(shouldFillName ? { name: suggested } : {})
+      };
+    },
+    []
+  );
+
+  const handleSelectPoolSingleExit = useCallback(
+    (node: ProxyNodeSummary) => {
+      setModalProbeResult(null);
+      setModalError(null);
+      setModalForm((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const regionPatch = applyCountryHintFromExitNode(prev, node);
+        const nextStartUrl = prev.startUrl.toLowerCase().includes('whoami.cage.test')
+          ? DEFAULT_NURTURE_START_URL
+          : prev.startUrl;
+        return {
+          ...prev,
+          ...regionPatch,
+          proxyMode: 'single',
+          exitSource: 'pool',
+          exitNodeId: node.id,
+          exitNodeName: node.name,
+          exitNodeProtocol: node.type,
+          startUrl: nextStartUrl
+        };
+      });
+    },
+    [applyCountryHintFromExitNode]
+  );
+
+  const handleSetPoolChainRelay = useCallback((node: ProxyNodeSummary) => {
     setModalProbeResult(null);
     setModalError(null);
     setModalForm((prev) => {
-      if (!prev || prev.proxyMode === nextMode) {
+      if (!prev) {
         return prev;
+      }
+      let nextExitSource = prev.exitSource;
+      let nextExitNodeId = prev.exitNodeId;
+      if (nextExitSource === 'pool' && nextExitNodeId === node.id) {
+        nextExitSource = 'manual';
+        nextExitNodeId = '';
       }
       let nextProtocol = prev.protocol;
       let nextStartUrl = prev.startUrl;
-      if (nextMode === 'chain' && nextProtocol === 'mock') {
+      if (nextProtocol === 'mock') {
         nextProtocol = 'socks5';
         if (nextStartUrl.toLowerCase().includes('whoami.cage.test')) {
           nextStartUrl = DEFAULT_NURTURE_START_URL;
@@ -2266,12 +2509,66 @@ export function App(): React.JSX.Element {
       }
       return {
         ...prev,
-        proxyMode: nextMode,
+        proxyUiTab: 'chain',
+        proxyMode: 'chain',
+        relaySource: 'pool',
+        relayNodeId: node.id,
+        relayNodeName: node.name,
+        relayNodeProtocol: node.type,
+        exitSource: nextExitSource,
+        exitNodeId: nextExitNodeId,
         protocol: nextProtocol,
         startUrl: nextStartUrl
       };
     });
-  };
+  }, []);
+
+  const handleSetPoolChainExit = useCallback(
+    (node: ProxyNodeSummary) => {
+      setModalProbeResult(null);
+      setModalError(null);
+      setModalForm((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const regionPatch = applyCountryHintFromExitNode(prev, node);
+        let nextRelaySource = prev.relaySource;
+        let nextRelayNodeId = prev.relayNodeId;
+        if (nextRelaySource === 'pool' && nextRelayNodeId === node.id) {
+          const otherRelay = proxyPool.nodes.find((n) => n.id !== node.id);
+          if (otherRelay) {
+            nextRelayNodeId = otherRelay.id;
+          } else {
+            nextRelaySource = 'manual';
+            nextRelayNodeId = '';
+          }
+        }
+        let nextProtocol = prev.protocol;
+        let nextStartUrl = prev.startUrl;
+        if (nextProtocol === 'mock') {
+          nextProtocol = 'socks5';
+          if (nextStartUrl.toLowerCase().includes('whoami.cage.test')) {
+            nextStartUrl = DEFAULT_NURTURE_START_URL;
+          }
+        }
+        return {
+          ...prev,
+          ...regionPatch,
+          proxyUiTab: 'chain',
+          proxyMode: 'chain',
+          exitSource: 'pool',
+          exitNodeId: node.id,
+          exitNodeName: node.name,
+          exitNodeProtocol: node.type,
+          relaySource: nextRelaySource,
+          relayNodeId: nextRelayNodeId,
+          protocol: nextProtocol,
+          startUrl: nextStartUrl
+        };
+      });
+    },
+    [applyCountryHintFromExitNode, proxyPool.nodes]
+  );
 
   const handleAutoDetectProxyNode = async () => {
     if (!modalForm) {
@@ -2442,30 +2739,56 @@ export function App(): React.JSX.Element {
         const existingProfile = existingCage?.profile;
         const existingMode: ProxyRoutingMode =
           existingProfile?.proxy.mode === 'chain' ? 'chain' : 'single';
+        const existingExitSource: ProxyHopSource =
+          existingProfile?.proxy.exitSource === 'pool' &&
+          Boolean(existingProfile.proxy.exitNodeId)
+            ? 'pool'
+            : 'manual';
+        const existingRelaySource: ProxyHopSource =
+          existingMode === 'chain' &&
+          existingProfile?.proxy.relaySource === 'pool' &&
+          Boolean(existingProfile.proxy.relayNodeId)
+            ? 'pool'
+            : 'manual';
+
         const exitUnchanged =
           existingProfile !== undefined &&
           modalForm.proxyMode === existingMode &&
-          modalForm.protocol === existingProfile.proxy.protocol &&
-          (modalForm.proxyMode === 'single' && modalForm.protocol === 'mock'
-            ? modalForm.mockRegion === existingProfile.proxy.host.toLowerCase()
-            : modalForm.host.trim() === existingProfile.proxy.host &&
-              Number(modalForm.port.trim()) === existingProfile.proxy.port &&
-              (modalForm.username.trim() || undefined) === existingProfile.proxy.username &&
-              modalForm.password.length === 0 &&
-              !modalForm.clearSavedPassword);
+          modalForm.exitSource === existingExitSource &&
+          (modalForm.exitSource === 'pool'
+            ? modalForm.exitNodeId.trim() ===
+              (existingProfile.proxy.exitNodeId ?? '').trim()
+            : modalForm.protocol === existingProfile.proxy.protocol &&
+              (modalForm.proxyMode === 'single' && modalForm.protocol === 'mock'
+                ? modalForm.mockRegion === existingProfile.proxy.host.toLowerCase()
+                : modalForm.host.trim() === existingProfile.proxy.host &&
+                  Number(modalForm.port.trim()) === existingProfile.proxy.port &&
+                  (modalForm.username.trim() || undefined) ===
+                    existingProfile.proxy.username &&
+                  modalForm.password.length === 0 &&
+                  !modalForm.clearSavedPassword));
+
         const relayUnchanged =
           modalForm.proxyMode === 'single'
             ? existingMode === 'single'
-            : Boolean(
-                existingProfile?.proxy.relay &&
-                  modalForm.relayProtocol === existingProfile.proxy.relay.protocol &&
-                  modalForm.relayHost.trim() === existingProfile.proxy.relay.host &&
-                  Number(modalForm.relayPort.trim()) === existingProfile.proxy.relay.port &&
-                  (modalForm.relayUsername.trim() || undefined) ===
-                    existingProfile.proxy.relay.username &&
-                  modalForm.relayPassword.length === 0 &&
-                  !modalForm.clearSavedRelayPassword
-              );
+            : existingMode === 'chain' &&
+              modalForm.relaySource === existingRelaySource &&
+              (modalForm.relaySource === 'pool'
+                ? modalForm.relayNodeId.trim() ===
+                  (existingProfile?.proxy.relayNodeId ?? '').trim()
+                : Boolean(
+                    existingProfile?.proxy.relay &&
+                      modalForm.relayProtocol ===
+                        existingProfile.proxy.relay.protocol &&
+                      modalForm.relayHost.trim() ===
+                        existingProfile.proxy.relay.host &&
+                      Number(modalForm.relayPort.trim()) ===
+                        existingProfile.proxy.relay.port &&
+                      (modalForm.relayUsername.trim() || undefined) ===
+                        existingProfile.proxy.relay.username &&
+                      modalForm.relayPassword.length === 0 &&
+                      !modalForm.clearSavedRelayPassword
+                  ));
         const proxyUnchanged = exitUnchanged && relayUnchanged;
 
         await window.gulugulu.updateProfile({
@@ -2700,17 +3023,35 @@ export function App(): React.JSX.Element {
   const activeInferredMeta = modalForm
     ? inferRegionDefaultsFromCountry(modalForm.countryCode, modalForm.timezone)
     : undefined;
+  const poolNodeMap = useMemo(
+    () => new Map(proxyPool.nodes.map((n) => [n.id, n])),
+    [proxyPool.nodes]
+  );
+
   const cageIds = state?.cageOrder ?? [];
   const isBrowserActive =
     activeCage?.preflightStatus === 'passed' && !activeCage.hibernated;
   const isActiveCageMock = activeCage
-    ? typeof activeCage.lastPreflight?.isMock === 'boolean'
-      ? activeCage.lastPreflight.isMock
-      : activeCage.profile.proxy.protocol === 'mock'
+    ? activeCage.profile.proxy.exitSource === 'pool' ||
+      activeCage.profile.proxy.mode === 'chain'
+      ? false
+      : typeof activeCage.lastPreflight?.isMock === 'boolean'
+        ? activeCage.lastPreflight.isMock
+        : activeCage.profile.proxy.protocol === 'mock'
     : !state?.liveMode;
   const activeModeBadgeLabel = !isActiveCageMock
     ? activeCage
-      ? `LIVE PROXY · ${activeCage.profile.proxy.protocol.toUpperCase()}`
+      ? `LIVE PROXY · ${
+          activeCage.profile.proxy.mode === 'chain'
+            ? 'CHAIN'
+            : activeCage.profile.proxy.exitSource === 'pool'
+              ? formatShortProtocolCode(
+                  (activeCage.profile.proxy.exitNodeId
+                    ? poolNodeMap.get(activeCage.profile.proxy.exitNodeId)?.type
+                    : undefined) || activeCage.profile.proxy.exitNodeProtocol
+                )
+              : formatShortProtocolCode(activeCage.profile.proxy.protocol)
+        }`
       : 'LIVE PROXY'
     : 'OFFLINE MOCK';
 
@@ -2875,10 +3216,12 @@ export function App(): React.JSX.Element {
 
                   <div className="cage-card-subline">
                     <span className="cage-status-text">{statusVis.shortLabel}</span>
-                    <span className="cage-proto-quiet mono-text">
-                      {cage.profile.proxy.mode === 'chain'
-                        ? `2跳·${cage.profile.proxy.protocol.toUpperCase()}`
-                        : cage.profile.proxy.protocol.toUpperCase()}
+                    <span
+                      className="cage-proto-quiet mono-text"
+                      data-testid={`cage-proto-badge-${cid}`}
+                      title={cage.profile.redactedProxyUrl}
+                    >
+                      {formatSidebarProxyBadge(cage.profile.proxy, poolNodeMap)}
                     </span>
                   </div>
                 </div>
@@ -3215,6 +3558,7 @@ export function App(): React.JSX.Element {
           updater={updaterState}
           focusUpdaterTick={focusUpdaterTick}
           bookmarks={state?.bookmarks ?? PRESET_BOOKMARKS}
+          poolNodeCount={proxyPool.totalNodes}
           engineBaseMB={engineBaseMB}
           memShortText={memShortText}
           onClose={() => setSettingsPopoverOpen(false)}
@@ -3231,6 +3575,7 @@ export function App(): React.JSX.Element {
             const updated = await window.gulugulu.resetBookmarks();
             setState(updated);
           }}
+          onOpenProxyPoolModal={openStandaloneProxyPoolModal}
           onOpenFullGuideModal={() => setGuideModalOpen(true)}
           onUpdaterStateChange={(next) => setUpdaterState(next)}
         />
@@ -3840,12 +4185,12 @@ export function App(): React.JSX.Element {
                   />
                 )}
 
-              {/* Calm viewport placeholder while a topbar Popover is open and native WebContentsView has yielded */}
+              {/* Calm viewport placeholder while a topbar Popover or Modal is open and native WebContentsView has yielded */}
               {activeCage &&
                 isBrowserActive &&
                 !isVisualizerHoldingWebView &&
                 activeHealthState !== 'sleep_guard_revalidating' &&
-                (shieldPopoverOpen || settingsPopoverOpen) && (
+                (shieldPopoverOpen || settingsPopoverOpen || proxyPoolModalOpen) && (
                   <div className="viewport-yield-surface" data-testid="viewport-yield-surface">
                     <div className="viewport-yield-caption mono-text">
                       <span>
@@ -3948,14 +4293,18 @@ export function App(): React.JSX.Element {
             ) : activeCage.hibernated ? (
               <>
                 <span className="cage-dot hibernated" />
-                <span>视图休眠省内存中 ({activeCage.profile.proxy.protocol.toUpperCase()})</span>
+                <span className="status-tunnel-text">
+                  视图休眠省内存中 (
+                  {formatStatusbarTunnelLabel(activeCage.profile.proxy, poolNodeMap)})
+                </span>
               </>
             ) : activeCage.preflightStatus === 'passed' ? (
               <>
                 <span className="cage-dot online" />
-                <span>
-                  隧道在线 ({activeCage.profile.proxy.protocol.toUpperCase()} · 127.0.0.1:
-                  {activeCage.localProxyPort})
+                <span className="status-tunnel-text">
+                  隧道在线 (
+                  {formatStatusbarTunnelLabel(activeCage.profile.proxy, poolNodeMap)} ·
+                  127.0.0.1:{activeCage.localProxyPort})
                 </span>
               </>
             ) : (
@@ -4103,13 +4452,18 @@ export function App(): React.JSX.Element {
                       className="form-input"
                       data-testid="modal-name-input"
                       value={modalForm.name}
-                      onChange={(e) =>
-                        setModalForm({
-                          ...modalForm,
-                          name: e.target.value,
-                          nameTouched: e.target.value.trim().length > 0
-                        })
-                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setModalForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                name: val,
+                                nameTouched: val.trim().length > 0
+                              }
+                            : prev
+                        );
+                      }}
                       placeholder="如：印度主力号 / 美国-达拉斯号（留空自动生成）"
                     />
                   </div>
@@ -4120,7 +4474,10 @@ export function App(): React.JSX.Element {
                       className="form-input"
                       data-testid="modal-start-url-input"
                       value={modalForm.startUrl}
-                      onChange={(e) => setModalForm({ ...modalForm, startUrl: e.target.value })}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setModalForm((prev) => (prev ? { ...prev, startUrl: val } : prev));
+                      }}
                       placeholder="https://gemini.google.com/app"
                       required
                     />
@@ -4128,437 +4485,25 @@ export function App(): React.JSX.Element {
                 </div>
               </div>
 
-              {/* Step 2: Upstream Proxy (Single Node | 2-Hop Chain Proxy) */}
-              <div className="form-section proxy-box" data-testid="modal-step-proxy">
-                <div className="proxy-box-header">
-                  <div className="wizard-title-stack">
-                    <label className="form-label">2. 上游代理配置</label>
-                    <span className="wizard-section-hint">
-                      密码独立加密托管至 macOS Keychain，磁盘与日志零明文
-                    </span>
-                  </div>
-
-                  <div
-                    className="proxy-mode-segmented"
-                    role="tablist"
-                    aria-label="代理拓扑模式"
-                    data-testid="modal-proxy-mode-toggle"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={modalForm.proxyMode === 'single'}
-                      data-testid="modal-proxy-mode-single"
-                      className={`proxy-mode-seg-item ${
-                        modalForm.proxyMode === 'single' ? 'active' : ''
-                      }`}
-                      onClick={() => handleSwitchModalProxyMode('single')}
-                    >
-                      单节点
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={modalForm.proxyMode === 'chain'}
-                      data-testid="modal-proxy-mode-chain"
-                      className={`proxy-mode-seg-item ${
-                        modalForm.proxyMode === 'chain' ? 'active' : ''
-                      }`}
-                      onClick={() => handleSwitchModalProxyMode('chain')}
-                    >
-                      链式代理
-                    </button>
-                  </div>
-                </div>
-
-                {modalForm.proxyMode === 'chain' && (
-                  <>
-                    <div className="chain-hop-block" data-testid="modal-relay-hop">
-                      <div className="chain-hop-header">
-                        <span className="chain-hop-title">
-                          ① 中转代理（Relay，如本机 Clash / 加速中转节点）
-                        </span>
-                        <span className="chain-hop-meta mono-text">第 1 跳</span>
-                      </div>
-                      <div className="form-row-proxy">
-                        <div className="form-field proto-col">
-                          <label className="form-sublabel">协议</label>
-                          <select
-                            className="form-select"
-                            data-testid="modal-relay-protocol"
-                            value={modalForm.relayProtocol}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({
-                                ...modalForm,
-                                relayProtocol: e.target.value as RelayProxyProtocol
-                              });
-                            }}
-                          >
-                            <option value="socks5">SOCKS5</option>
-                            <option value="http">HTTP</option>
-                          </select>
-                        </div>
-                        <div className="form-field host-col">
-                          <label className="form-sublabel">中转主机 / IP</label>
-                          <input
-                            type="text"
-                            className="form-input"
-                            data-testid="modal-relay-host"
-                            value={modalForm.relayHost}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, relayHost: e.target.value });
-                            }}
-                            placeholder="127.0.0.1 或 relay.example.com"
-                            required
-                          />
-                        </div>
-                        <div className="form-field port-col">
-                          <label className="form-sublabel">端口</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={65535}
-                            className="form-input"
-                            data-testid="modal-relay-port"
-                            value={modalForm.relayPort}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, relayPort: e.target.value });
-                            }}
-                            placeholder="7890"
-                            required
-                          />
-                        </div>
-                      </div>
-
-                      <div className="form-row-2col">
-                        <div className="form-field">
-                          <label className="form-sublabel">中转用户名（可选）</label>
-                          <input
-                            type="text"
-                            className="form-input"
-                            data-testid="modal-relay-username"
-                            value={modalForm.relayUsername}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, relayUsername: e.target.value });
-                            }}
-                            placeholder="本机免密中转留空即可"
-                          />
-                        </div>
-                        <div className="form-field">
-                          <label className="form-sublabel">
-                            中转密码（🔐 独立 Keychain 托管）
-                          </label>
-                          <input
-                            type="password"
-                            className="form-input"
-                            data-testid="modal-relay-password"
-                            value={modalForm.relayPassword}
-                            disabled={modalForm.clearSavedRelayPassword}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, relayPassword: e.target.value });
-                            }}
-                            placeholder={
-                              modalForm.hasSavedRelayKeychainPassword
-                                ? '🔐 已托管于 Keychain（留空保持原密码）'
-                                : '免密留空，有密仅写 Keychain'
-                            }
-                          />
-                          {modalForm.hasSavedRelayKeychainPassword && (
-                            <label className="clear-pw-check">
-                              <input
-                                type="checkbox"
-                                checked={modalForm.clearSavedRelayPassword}
-                                onChange={(e) =>
-                                  setModalForm({
-                                    ...modalForm,
-                                    clearSavedRelayPassword: e.target.checked,
-                                    relayPassword: e.target.checked ? '' : modalForm.relayPassword
-                                  })
-                                }
-                              />
-                              <span>清除已保存的中转密码</span>
-                            </label>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="chain-hop-connector" aria-hidden="true">
-                      <span>↓ 经第 1 跳加密隧道拨号至最终出口</span>
-                    </div>
-                  </>
-                )}
-
-                <div
-                  className={modalForm.proxyMode === 'chain' ? 'chain-hop-block' : 'single-hop-block'}
-                  data-testid="modal-exit-hop"
-                >
-                  {modalForm.proxyMode === 'chain' && (
-                    <div className="chain-hop-header">
-                      <span className="chain-hop-title">
-                        ② 最终出口（住宅 / ISP 出口节点）
-                      </span>
-                      <span className="chain-hop-meta mono-text">第 2 跳 · 锁区落点</span>
-                    </div>
-                  )}
-
-                  <div className="form-row-proxy">
-                    <div className="form-field proto-col">
-                      <label className="form-sublabel">协议</label>
-                      <select
-                        className="form-select"
-                        data-testid="modal-exit-protocol"
-                        value={modalForm.protocol}
-                        onChange={(e) => {
-                          const nextProto = e.target.value as ProxyProtocol;
-                          setModalProbeResult(null);
-                          setModalForm((prev) => {
-                            if (!prev) {
-                              return prev;
-                            }
-                            const presetDefaultUrl =
-                              getRegionPreset(prev.countryCode)?.defaultStartUrl ||
-                              DEFAULT_NURTURE_START_URL;
-                            let nextStartUrl = prev.startUrl;
-                            if (
-                              nextProto !== 'mock' &&
-                              prev.startUrl.toLowerCase().includes('whoami.cage.test')
-                            ) {
-                              nextStartUrl = presetDefaultUrl;
-                            } else if (
-                              nextProto === 'mock' &&
-                              (!prev.startUrl || prev.startUrl === presetDefaultUrl)
-                            ) {
-                              nextStartUrl = MOCK_INSPECT_URL;
-                            }
-                            return {
-                              ...prev,
-                              protocol: nextProto,
-                              startUrl: nextStartUrl
-                            };
-                          });
-                        }}
-                      >
-                        <option value="socks5">SOCKS5</option>
-                        <option value="http">HTTP</option>
-                        {modalForm.proxyMode === 'single' && !state?.liveMode && (
-                          <option value="mock">离线演示 Mock</option>
-                        )}
-                      </select>
-                    </div>
-
-                    {modalForm.proxyMode === 'single' && modalForm.protocol === 'mock' ? (
-                      <div className="form-field host-col">
-                        <label className="form-sublabel">
-                          内置离线演示出口（支持自动探测国家与精确 IANA 时区）
-                        </label>
-                        <select
-                          className="form-select"
-                          data-testid="modal-mock-region"
-                          value={modalForm.mockRegion}
-                          onChange={(e) => {
-                            setModalProbeResult(null);
-                            setModalForm({
-                              ...modalForm,
-                              mockRegion: e.target.value as SupportedMockRegion
-                            });
-                          }}
-                        >
-                          {REGION_PRESETS.map((p) => {
-                            const code = p.countryCode.toLowerCase();
-                            return (
-                              <option key={code} value={code}>
-                                {p.flag} mock://{code} · {p.countryNameZh} ({p.expectedMockIp ?? 'Mock'})
-                              </option>
-                            );
-                          })}
-                        </select>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="form-field host-col">
-                          <label className="form-sublabel">
-                            {modalForm.proxyMode === 'chain' ? '住宅出口主机 / IP' : '代理主机 / IP'}
-                          </label>
-                          <input
-                            type="text"
-                            className="form-input"
-                            data-testid="modal-exit-host"
-                            value={modalForm.host}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, host: e.target.value });
-                            }}
-                            placeholder="如 isp.proxy.example.com 或出口 IP"
-                            required
-                          />
-                        </div>
-                        <div className="form-field port-col">
-                          <label className="form-sublabel">端口</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={65535}
-                            className="form-input"
-                            data-testid="modal-exit-port"
-                            value={modalForm.port}
-                            onChange={(e) => {
-                              setModalProbeResult(null);
-                              setModalForm({ ...modalForm, port: e.target.value });
-                            }}
-                            placeholder="1080"
-                            required
-                          />
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  {(modalForm.proxyMode === 'chain' || modalForm.protocol !== 'mock') && (
-                    <div className="form-row-2col">
-                      <div className="form-field">
-                        <label className="form-sublabel">出口用户名（可选）</label>
-                        <input
-                          type="text"
-                          className="form-input"
-                          data-testid="modal-exit-username"
-                          value={modalForm.username}
-                          onChange={(e) => {
-                            setModalProbeResult(null);
-                            setModalForm({ ...modalForm, username: e.target.value });
-                          }}
-                          placeholder="留空表示免密代理"
-                        />
-                      </div>
-                      <div className="form-field">
-                        <label className="form-sublabel">
-                          出口密码（🔐 macOS Keychain 加密托管）
-                        </label>
-                        <input
-                          type="password"
-                          className="form-input"
-                          data-testid="modal-exit-password"
-                          value={modalForm.password}
-                          disabled={modalForm.clearSavedPassword}
-                          onChange={(e) => {
-                            setModalProbeResult(null);
-                            setModalForm({ ...modalForm, password: e.target.value });
-                          }}
-                          placeholder={
-                            modalForm.hasSavedKeychainPassword
-                              ? '🔐 已托管于 macOS Keychain（留空保持原密码）'
-                              : '输入出口密码（永不写入 profiles.json）'
-                          }
-                        />
-                        {modalForm.hasSavedKeychainPassword && (
-                          <label className="clear-pw-check">
-                            <input
-                              type="checkbox"
-                              checked={modalForm.clearSavedPassword}
-                              onChange={(e) =>
-                                setModalForm({
-                                  ...modalForm,
-                                  clearSavedPassword: e.target.checked,
-                                  password: e.target.checked ? '' : modalForm.password
-                                })
-                              }
-                            />
-                            <span>从 macOS Keychain 清除已保存密码</span>
-                          </label>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Real-time Route Topology Preview & Auto-Match Trigger */}
-                <div className="topology-action-bar">
-                  <div
-                    className="topology-preview mono-text"
-                    data-testid="modal-topology-preview"
-                  >
-                    {modalForm.proxyMode === 'chain' ? (
-                      <>
-                        <span className="topo-node">Cage</span>
-                        <span className="topo-arrow">→</span>
-                        <span className="topo-node">
-                          中转 [{modalForm.relayHost.trim() || 'relay'}:
-                          {modalForm.relayPort.trim() || 'port'}]
-                        </span>
-                        <span className="topo-arrow">→</span>
-                        <span className="topo-node topo-node-exit">
-                          住宅出口 [{modalForm.host.trim() || 'exit'}:
-                          {modalForm.port.trim() || 'port'}]
-                        </span>
-                        <span className="topo-arrow">→</span>
-                        <span className="topo-node">目标网站</span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="topo-node">Cage</span>
-                        <span className="topo-arrow">→</span>
-                        <span className="topo-node topo-node-exit">
-                          [
-                          {modalForm.protocol === 'mock'
-                            ? `mock://${modalForm.mockRegion}`
-                            : `${modalForm.host.trim() || '出口主机'}:${
-                                modalForm.port.trim() || '端口'
-                              }`}
-                          ]
-                        </span>
-                        <span className="topo-arrow">→</span>
-                        <span className="topo-node">目标网站</span>
-                      </>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    className="btn-auto-probe"
-                    data-testid="modal-auto-probe-btn"
-                    disabled={modalTesting || modalSaving}
-                    onClick={() => void handleAutoDetectProxyNode()}
-                  >
-                    {modalTesting
-                      ? '🔄 正在探测节点与时区…'
-                      : '⚡ 检测节点并自动匹配地区与时区'}
-                  </button>
-                </div>
-
-                {modalProbeResult && (
-                  <div
-                    className={`probe-banner ${modalProbeResult.ok ? 'ok' : 'blocked'}`}
-                    data-testid="modal-probe-result"
-                  >
-                    {modalProbeResult.ok ? (
-                      <>
-                        ✅ <strong>节点连通正常：</strong>出口 IP{' '}
-                        <code>{modalProbeResult.exitIp}</code> ·{' '}
-                        {countryCodeToFlag(modalProbeResult.actualCountry)}{' '}
-                        <code>{modalProbeResult.actualCountry}</code>
-                        {modalProbeResult.city ? ` (${modalProbeResult.city})` : ''} · 时区{' '}
-                        <code>
-                          {modalProbeResult.timezone ||
-                            inferRegionDefaultsFromCountry(modalProbeResult.actualCountry ?? 'US')
-                              .timezone}
-                        </code>{' '}
-                        · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
-                        {modalProbeResult.latencyMs?.toFixed(1)} ms
-                      </>
-                    ) : (
-                      <>
-                        🚨 <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
-                        {modalProbeResult.reason}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
+              {/* Step 2: Upstream Proxy (Subscription Import | Single Node | 2-Hop Mixed Chain Proxy) */}
+              <ProxyConfigSection
+                form={modalForm}
+                liveMode={Boolean(state?.liveMode)}
+                pool={proxyPool}
+                poolLoaded={proxyPoolLoaded}
+                modalTesting={modalTesting}
+                modalSaving={modalSaving}
+                modalProbeResult={modalProbeResult}
+                onPoolChange={(nextPool) => {
+                  setProxyPool(nextPool);
+                  setProxyPoolLoaded(true);
+                }}
+                onPatchForm={handlePatchProxyForm}
+                onSelectPoolSingleExit={handleSelectPoolSingleExit}
+                onSetPoolChainRelay={handleSetPoolChainRelay}
+                onSetPoolChainExit={handleSetPoolChainExit}
+                onAutoDetect={() => void handleAutoDetectProxyNode()}
+              />
 
               {/* Step 3: Region Lock Environment (Auto-Matched + Presets + Custom Region) */}
               <div className="form-section proxy-box" data-testid="modal-step-region">
@@ -4902,7 +4847,14 @@ export function App(): React.JSX.Element {
                 )}
               </div>
 
-              {modalError && <div className="modal-error-banner">{modalError}</div>}
+              {modalError &&
+                (isKeychainLockedErrorMessage(modalError) ? (
+                  <KeychainLockedGuideCard errorMessage={modalError} />
+                ) : (
+                  <div className="modal-error-banner" data-testid="modal-error-banner">
+                    {modalError}
+                  </div>
+                ))}
 
               <div className="modal-footer">
                 <div>
@@ -4943,6 +4895,19 @@ export function App(): React.JSX.Element {
             </form>
           </div>
         </div>
+      )}
+
+      {proxyPoolModalOpen && (
+        <ProxyPoolManagerModal
+          open={proxyPoolModalOpen}
+          pool={proxyPool}
+          onPoolChange={(nextPool) => {
+            setProxyPool(nextPool);
+            setProxyPoolLoaded(true);
+          }}
+          onClose={() => setProxyPoolModalOpen(false)}
+          onCreateCageWithNode={(node) => openCreateModalWithNode(node)}
+        />
       )}
 
       {guideModalOpen && (

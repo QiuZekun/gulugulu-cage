@@ -93,6 +93,7 @@ import { runStep44Verification, type Step44VerifyPhase } from './verifyStep44';
 import { runUpdaterVerification } from './verifyUpdater';
 import { runLiveGithubReleaseSmokeTest } from './verifyLiveGithubSmoke';
 import { runStep51Verification } from './verifyStep51';
+import { runStep52Verification } from './verifyStep52';
 
 interface CliOptions {
   liveMode: boolean;
@@ -115,6 +116,7 @@ interface CliOptions {
   verifyUpdater: boolean;
   verifyLiveGithubSmoke: boolean;
   verifyStep51: boolean;
+  verifyStep52: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -157,6 +159,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyUpdater = false;
   let verifyLiveGithubSmoke = false;
   let verifyStep51 = false;
+  let verifyStep52 = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -216,6 +219,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyLiveGithubSmoke = true;
     } else if (arg === '--verify-step-5.1' || arg === '--verify-step-5.1-electron') {
       verifyStep51 = true;
+    } else if (arg === '--verify-step-5.2' || arg === '--verify-step-5.2-electron') {
+      verifyStep52 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -325,7 +330,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep44 ||
     verifyUpdater ||
     verifyLiveGithubSmoke ||
-    verifyStep51;
+    verifyStep51 ||
+    verifyStep52;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -377,6 +383,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyUpdater,
     verifyLiveGithubSmoke,
     verifyStep51,
+    verifyStep52,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -420,7 +427,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep44 ||
   cliOptions.verifyUpdater ||
   cliOptions.verifyLiveGithubSmoke ||
-  cliOptions.verifyStep51;
+  cliOptions.verifyStep51 ||
+  cliOptions.verifyStep52;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -428,7 +436,8 @@ if (isAnyVerifyCliMode) {
   dialog.showErrorBox = (title: string, content: string) => {
     console.error(`[gulugulu-verify-error-box] ${title}: ${content}`);
   };
-  const defaultTimeoutMs = cliOptions.verifyStep51 ? 180000 : 120000;
+  const defaultTimeoutMs =
+    cliOptions.verifyStep51 || cliOptions.verifyStep52 ? 180000 : 120000;
   const hardTimeoutMs = Math.max(
     15000,
     Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || defaultTimeoutMs)
@@ -3145,6 +3154,44 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-5.1] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep52) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep52Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore: profileStore!,
+      keychainStore: keychainStore!,
+      scanner: proxyClientScanner!,
+      poolService: proxyNodePoolService!,
+      mihomoService: managedMihomoService!,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-5.2] PASS (version=${report.appVersion}, imported=${report.modalSegmentedAndScanner.clashVergeImportedCount}, hybridChainOnline=${report.hybridChainCreationAndOnline.activatedOnline}, directBypass=${report.hybridChainCreationAndOnline.directBypassToExitCount}, standaloneNoOcclusion=${report.settingsAndStandalonePoolModal.webViewUnmountedDuringStandaloneModal}, kc25308=${report.keychainMinus25308Polish.copiedCommandExactMatch}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-5.2] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
