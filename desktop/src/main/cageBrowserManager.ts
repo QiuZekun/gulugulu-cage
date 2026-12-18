@@ -732,13 +732,19 @@ export class CageBrowserManager {
         return failedResult;
       }
 
-      const preflight = await this.engineClient.preflightProbe({
+      const rawPreflight = await this.engineClient.preflightProbe({
         cage_id: cageId,
         expected_country: cage.profile.countryCode,
         upstream_proxy: resolvedEndpoints.upstreamUrl,
         ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
         enforce_kill_switch: true
       });
+      const usesPool =
+        cage.profile.proxy.exitSource === 'pool' ||
+        cage.profile.proxy.relaySource === 'pool';
+      const preflight: PreflightResult = usesPool
+        ? { ...rawPreflight, redactedProxy: resolvedEndpoints.redactedUrl }
+        : rawPreflight;
 
       // Guard against concurrent profile deletion while preflight RPC was in-flight.
       if (!this.cages.has(cageId)) {
@@ -870,13 +876,24 @@ export class CageBrowserManager {
       };
     }
 
-    return this.engineClient.preflightProbe({
-      cage_id: input.cageId ?? 'draft-probe',
-      expected_country: expectedCountry,
-      upstream_proxy: resolved.upstreamUrl,
-      ...(resolved.relayUrl ? { relay_proxy: resolved.relayUrl } : {}),
-      enforce_kill_switch: false
-    });
+    try {
+      const probeRes = await this.engineClient.preflightProbe({
+        cage_id: input.cageId ?? 'draft-probe',
+        expected_country: expectedCountry,
+        upstream_proxy: resolved.upstreamUrl,
+        ...(resolved.relayUrl ? { relay_proxy: resolved.relayUrl } : {}),
+        enforce_kill_switch: false
+      });
+      const usesPool =
+        input.proxy.exitSource === 'pool' || input.proxy.relaySource === 'pool';
+      return usesPool
+        ? { ...probeRes, redactedProxy: resolved.redactedUrl }
+        : probeRes;
+    } finally {
+      if (resolved.releaseEphemeral) {
+        await resolved.releaseEphemeral().catch(() => {});
+      }
+    }
   }
 
   /**
@@ -3524,10 +3541,16 @@ export class CageBrowserManager {
       localProxyPort: cage.gateway?.local_proxy_port ?? 0,
       proxyRules: cage.proxyRules,
       upstreamScheme:
-        cage.gateway?.upstream_proxy.split('://')[0] ?? cage.profile.proxy.protocol,
-      upstreamEndpoint: cage.gateway?.relay_proxy
-        ? `${cage.gateway.relay_proxy} → ${cage.gateway.upstream_proxy}`
-        : cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
+        cage.profile.proxy.exitSource === 'pool'
+          ? cage.profile.proxy.exitNodeProtocol ?? 'mihomo'
+          : cage.gateway?.upstream_proxy.split('://')[0] ?? cage.profile.proxy.protocol,
+      upstreamEndpoint:
+        cage.profile.proxy.exitSource === 'pool' ||
+        cage.profile.proxy.relaySource === 'pool'
+          ? cage.profile.redactedProxyUrl
+          : cage.gateway?.relay_proxy
+            ? `${cage.gateway.relay_proxy} → ${cage.gateway.upstream_proxy}`
+            : cage.gateway?.upstream_proxy ?? cage.profile.redactedProxyUrl,
       killSwitchEngaged: cage.killSwitchEngaged,
       manualKillSwitchEngaged: cage.manualKillSwitchEngaged,
       killSwitchReasons: [...cage.killSwitchReasons],

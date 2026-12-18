@@ -19,6 +19,53 @@ export interface KeychainSecretStoreOptions {
 const SECURITY_BIN = '/usr/bin/security';
 const HEX_PAYLOAD_PREFIX = 'guluhex:';
 
+export const KEYCHAIN_INTERACTION_NOT_ALLOWED_CODE = -25308;
+
+export function sanitizeKeychainStderr(stderr: string): string {
+  return (stderr ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(' | ');
+}
+
+export function isKeychainInteractionNotAllowedError(
+  rawMessageOrStderr: string,
+  exitCode?: number | null
+): boolean {
+  const lower = (rawMessageOrStderr ?? '').toLowerCase();
+  return (
+    exitCode === 36 ||
+    lower.includes('-25308') ||
+    lower.includes('user interaction is not allowed') ||
+    lower.includes('errsecinteractionnotallowed') ||
+    lower.includes('interaction is not allowed')
+  );
+}
+
+/**
+ * Translates raw `/usr/bin/security` errors — especially macOS Keychain lock error `-25308`
+ * (`errSecInteractionNotAllowed: User interaction is not allowed`) — into actionable Chinese guidance.
+ */
+export function translateKeychainError(
+  actionLabel: string,
+  rawStderr: string,
+  exitCode?: number | null
+): string {
+  if (isKeychainInteractionNotAllowedError(rawStderr, exitCode)) {
+    return (
+      `macOS 钥匙串当前处于已锁定或禁止交互状态（错误码 -25308：User interaction is not allowed），` +
+      `无法${actionLabel}。请先打开系统「钥匙串访问（Keychain Access）」解锁“登录（login）”钥匙串，` +
+      `或在终端执行 \`security unlock-keychain ~/Library/Keychains/login.keychain-db\` 解锁后重试。`
+    );
+  }
+  const sanitized = sanitizeKeychainStderr(rawStderr);
+  const codePart =
+    exitCode !== undefined && exitCode !== null ? ` (code=${String(exitCode)})` : '';
+  return `macOS Keychain ${actionLabel}失败${codePart}: ${sanitized || '未知钥匙串错误'}`;
+}
+
 function escapeSecurityInteractiveArg(value: string): string {
   // Only safe ASCII tokens (paths, service names, hex strings, account IDs) are formatted here;
   // secrets are pre-encoded to lowercase hex so they never contain quotes, spaces, or newlines.
@@ -139,7 +186,7 @@ export class KeychainSecretStore {
         return null;
       }
       throw new Error(
-        `macOS Keychain read failed for cage '${account}' (code=${res.exitCode}): ${this.sanitizeStderr(res.stderr)}`
+        translateKeychainError(`读取笼子 '${account}' 的代理密钥`, res.stderr, res.exitCode)
       );
     }
 
@@ -195,7 +242,7 @@ export class KeychainSecretStore {
       return false;
     }
     throw new Error(
-      `macOS Keychain delete failed for cage '${account}' (code=${res.exitCode}): ${this.sanitizeStderr(res.stderr)}`
+      translateKeychainError(`删除笼子 '${account}' 的代理密钥`, res.stderr, res.exitCode)
     );
   }
 
@@ -252,12 +299,7 @@ export class KeychainSecretStore {
   }
 
   private sanitizeStderr(stderr: string): string {
-    return stderr
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .slice(0, 3)
-      .join(' | ');
+    return sanitizeKeychainStderr(stderr);
   }
 
   private runSecurityInteractive(stdinCommands: string, actionLabel: string): Promise<void> {
@@ -281,11 +323,7 @@ export class KeychainSecretStore {
         // Note: `security -i` returns 0 on EOF even if a subcommand emitted an error to stderr,
         // so check both exit code and `security:` error prefix on stderr!
         if (code !== 0 || /security:\s+Sec/i.test(stderr)) {
-          reject(
-            new Error(
-              `macOS Keychain failed to ${actionLabel} (code=${code}): ${this.sanitizeStderr(stderr)}`
-            )
-          );
+          reject(new Error(translateKeychainError(actionLabel, stderr, code)));
           return;
         }
         resolve();

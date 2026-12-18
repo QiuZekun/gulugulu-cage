@@ -14,9 +14,11 @@ import type {
   CreateCageProfileInput,
   CreatePtySessionInput,
   DraftProxyProbeInput,
+  EgressNicSnapshot,
   EnginePowerEventKind,
   GuluguluWorkbenchAPI,
   LayoutActionKind,
+  MihomoEngineStatusSnapshot,
   OnboardingCompleteInput,
   OnboardingCompleteResult,
   OnboardingEnvironmentCheck,
@@ -26,6 +28,16 @@ import type {
   OnboardingStartDownloadInput,
   OnboardingStateSnapshot,
   OnboardingVerifyEngineResult,
+  ProxyClientScanResult,
+  ProxyLatencyTestInput,
+  ProxyLatencyTestResult,
+  ProxyPoolDeleteSourceResult,
+  ProxyPoolImportDiscoveredInput,
+  ProxyPoolImportFileInput,
+  ProxyPoolImportLinksInput,
+  ProxyPoolImportResult,
+  ProxyPoolImportUrlInput,
+  ProxyPoolSnapshot,
   PtyDataEvent,
   PtyExitEvent,
   PtySessionSnapshot,
@@ -405,7 +417,45 @@ const api: GuluguluWorkbenchAPI = {
     return () => {
       ipcRenderer.removeListener('updater:menu-check-for-updates', handler);
     };
-  }
+  },
+
+  // Step 5.1: Read-Only Proxy Client Scanner, Multi-Format Node Pool & Managed Single-Instance mihomo IPCs
+  proxyPoolScanClients: (): Promise<ProxyClientScanResult> =>
+    ipcRenderer.invoke('proxy-pool:scan-clients'),
+  proxyPoolImportDiscovered: (
+    input: ProxyPoolImportDiscoveredInput
+  ): Promise<ProxyPoolImportResult> =>
+    ipcRenderer.invoke('proxy-pool:import-discovered', input),
+  proxyPoolImportUrl: (
+    input: ProxyPoolImportUrlInput
+  ): Promise<ProxyPoolImportResult> =>
+    ipcRenderer.invoke('proxy-pool:import-url', input),
+  proxyPoolImportFile: (
+    input?: ProxyPoolImportFileInput
+  ): Promise<ProxyPoolImportResult> =>
+    ipcRenderer.invoke('proxy-pool:import-file', input ?? {}),
+  proxyPoolImportLinks: (
+    input: ProxyPoolImportLinksInput
+  ): Promise<ProxyPoolImportResult> =>
+    ipcRenderer.invoke('proxy-pool:import-links', input),
+  proxyPoolRefreshSource: (sourceId: string): Promise<ProxyPoolImportResult> =>
+    ipcRenderer.invoke('proxy-pool:refresh-source', { sourceId }),
+  proxyPoolDeleteSource: (sourceId: string): Promise<ProxyPoolDeleteSourceResult> =>
+    ipcRenderer.invoke('proxy-pool:delete-source', { sourceId }),
+  proxyPoolList: (): Promise<ProxyPoolSnapshot> =>
+    ipcRenderer.invoke('proxy-pool:list'),
+  proxyPoolTestLatency: (
+    input?: ProxyLatencyTestInput
+  ): Promise<ProxyLatencyTestResult> =>
+    ipcRenderer.invoke('proxy-pool:test-latency', input ?? {}),
+  proxyPoolGetEngineStatus: (): Promise<MihomoEngineStatusSnapshot> =>
+    ipcRenderer.invoke('proxy-pool:engine-status'),
+  proxyPoolListNics: (): Promise<EgressNicSnapshot> =>
+    ipcRenderer.invoke('proxy-pool:list-nics'),
+  proxyPoolSetEgressNic: (
+    interfaceName: string
+  ): Promise<{ nics: EgressNicSnapshot; engine: MihomoEngineStatusSnapshot }> =>
+    ipcRenderer.invoke('proxy-pool:set-egress-nic', { interfaceName })
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

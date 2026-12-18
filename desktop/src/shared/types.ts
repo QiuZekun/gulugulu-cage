@@ -8,6 +8,174 @@ export type RelayProxyProtocol = 'socks5' | 'http';
 
 export type ProxyRoutingMode = 'single' | 'chain';
 
+export type ProxyHopSource = 'manual' | 'pool';
+
+export type ProxySourceKind = 'client' | 'subscription' | 'file' | 'links';
+
+export interface ProxySkippedIssue {
+  nodeName?: string;
+  protocol?: string;
+  reason: string;
+}
+
+/**
+ * Display-only metadata returned by `proxy-pool:scan-clients`.
+ * NEVER contains local filesystem paths, subscription URLs, or proxy credentials/UUIDs/keys.
+ */
+export interface DiscoveredProxyConfig {
+  id: string;
+  sessionHandleId: string;
+  client: string;
+  name: string;
+  current: boolean;
+  nodeCount: number;
+  skippedCount: number;
+  refreshable: boolean;
+  warning?: string;
+  error?: string;
+}
+
+export interface ProxyClientScanResult {
+  sessionHandleId: string;
+  scannedAt: string;
+  configs: DiscoveredProxyConfig[];
+}
+
+export interface ProxySourceSummary {
+  id: string;
+  kind: ProxySourceKind;
+  name: string;
+  clientName?: string;
+  subscriptionHost?: string;
+  refreshable: boolean;
+  nodeCount: number;
+  skippedCount: number;
+  skippedIssues: ProxySkippedIssue[];
+  createdAt: string;
+  updatedAt: string;
+  lastRefreshedAt?: string;
+}
+
+export type ProxySource = ProxySourceSummary;
+
+/**
+ * Redacted node summary exposed to the renderer process.
+ * Strictly zero passwords, UUIDs, PSKs, private keys, or raw subscription URLs.
+ */
+export interface ProxyNodeSummary {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  clientName?: string;
+  name: string;
+  type: string;
+  serverMasked: string;
+  port: number;
+  countryCodeHint: string | null;
+  hasImportedChain: boolean;
+  latencyMs: number | null;
+  lastTestedAt: string | null;
+}
+
+export interface ProxyPoolSnapshot {
+  sources: ProxySourceSummary[];
+  nodes: ProxyNodeSummary[];
+  totalNodes: number;
+  updatedAt: string;
+}
+
+export interface ProxyPoolImportDiscoveredInput {
+  sessionHandleId?: string;
+  configId: string;
+  name?: string;
+}
+
+export interface ProxyPoolImportUrlInput {
+  url: string;
+  name?: string;
+}
+
+export interface ProxyPoolImportFileInput {
+  filePath?: string;
+  name?: string;
+}
+
+export interface ProxyPoolImportLinksInput {
+  content: string;
+  name?: string;
+}
+
+export interface ProxyPoolImportResult {
+  ok: boolean;
+  canceled?: boolean;
+  source: ProxySourceSummary | null;
+  importedNodes: ProxyNodeSummary[];
+  importedCount: number;
+  skippedCount: number;
+  skippedIssues: ProxySkippedIssue[];
+  warning?: string;
+  pool: ProxyPoolSnapshot;
+}
+
+export interface ProxyPoolDeleteSourceResult {
+  ok: boolean;
+  deletedSourceId: string;
+  removedNodeCount: number;
+  pool: ProxyPoolSnapshot;
+}
+
+export interface ProxyLatencyTestInput {
+  nodeIds?: string[];
+  sourceId?: string;
+  url?: string;
+  timeoutMs?: number;
+  concurrency?: number;
+}
+
+export interface ProxyNodeLatencyItem {
+  nodeId: string;
+  ok: boolean;
+  latencyMs: number | null;
+  error?: string;
+  testedAt: string;
+}
+
+export interface ProxyLatencyTestResult {
+  results: ProxyNodeLatencyItem[];
+  pool: ProxyPoolSnapshot;
+}
+
+export interface HostPhysicalNicInfo {
+  name: string;
+  ipv4: string;
+  mac?: string;
+  isDefaultRoute: boolean;
+  displayName: string;
+}
+
+export interface EgressNicSnapshot {
+  configuredInterface: string;
+  effectiveInterface: string | null;
+  nicBindDisabledForTest: boolean;
+  candidates: HostPhysicalNicInfo[];
+}
+
+export interface MihomoEngineStatusSnapshot {
+  running: boolean;
+  pid: number | null;
+  mixedPort: number | null;
+  binaryPath: string;
+  binaryExists: boolean;
+  version: string;
+  activeRouteCount: number;
+  activeCageIds: CageId[];
+  configuredEgressInterface: string;
+  effectiveEgressInterface: string | null;
+  nicBindDisabledForTest: boolean;
+  lastReloadedAt: string | null;
+  lastError: string | null;
+}
+
 export type ResolvedThemeMode = 'dark' | 'light';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -703,7 +871,17 @@ export interface CageProfileProxyDTO {
   port: number;
   username?: string;
   relay?: CageRelayProxyDTO;
+  exitSource?: ProxyHopSource;
+  exitNodeId?: string;
+  exitNodeName?: string;
+  exitNodeProtocol?: string;
+  relaySource?: ProxyHopSource;
+  relayNodeId?: string;
+  relayNodeName?: string;
+  relayNodeProtocol?: string;
 }
+
+export type CageProxyConfig = CageProfileProxyDTO;
 
 export const FINGERPRINT_SEED_HEX_REGEX = /^[0-9a-f]{64}$/i;
 
@@ -889,6 +1067,17 @@ export interface ProxyConfigInput {
    * Optional first-hop relay proxy configuration when `mode === 'chain'` (`Relay -> Exit -> Target`).
    */
   relay?: RelayProxyConfigInput | null;
+  /**
+   * Step 5.1 v1.1 Node Pool & Hybrid Chain hop sources (`'manual'` by default for 100% backward compatibility).
+   */
+  exitSource?: ProxyHopSource;
+  exitNodeId?: string;
+  exitNodeName?: string;
+  exitNodeProtocol?: string;
+  relaySource?: ProxyHopSource;
+  relayNodeId?: string;
+  relayNodeName?: string;
+  relayNodeProtocol?: string;
 }
 
 export interface CreateCageProfileInput {
@@ -1372,4 +1561,23 @@ export interface GuluguluWorkbenchAPI {
     callback: (state: AppUpdaterStateSnapshot) => void
   ) => () => void;
   onUpdaterMenuCheck: (callback: () => void) => () => void;
+
+  // Step 5.1: Read-Only Proxy Client Scanner, Multi-Format Node Pool & Managed Single-Instance mihomo IPCs
+  proxyPoolScanClients: () => Promise<ProxyClientScanResult>;
+  proxyPoolImportDiscovered: (
+    input: ProxyPoolImportDiscoveredInput
+  ) => Promise<ProxyPoolImportResult>;
+  proxyPoolImportUrl: (input: ProxyPoolImportUrlInput) => Promise<ProxyPoolImportResult>;
+  proxyPoolImportFile: (input?: ProxyPoolImportFileInput) => Promise<ProxyPoolImportResult>;
+  proxyPoolImportLinks: (input: ProxyPoolImportLinksInput) => Promise<ProxyPoolImportResult>;
+  proxyPoolRefreshSource: (sourceId: string) => Promise<ProxyPoolImportResult>;
+  proxyPoolDeleteSource: (sourceId: string) => Promise<ProxyPoolDeleteSourceResult>;
+  proxyPoolList: () => Promise<ProxyPoolSnapshot>;
+  proxyPoolTestLatency: (input?: ProxyLatencyTestInput) => Promise<ProxyLatencyTestResult>;
+  proxyPoolGetEngineStatus: () => Promise<MihomoEngineStatusSnapshot>;
+  proxyPoolListNics: () => Promise<EgressNicSnapshot>;
+  proxyPoolSetEgressNic: (interfaceName: string) => Promise<{
+    nics: EgressNicSnapshot;
+    engine: MihomoEngineStatusSnapshot;
+  }>;
 }

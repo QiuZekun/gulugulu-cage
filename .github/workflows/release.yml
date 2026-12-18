@@ -94,6 +94,11 @@ jobs:
           rm -f "${CERT_PATH}"
           echo "CI_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
 
+      - name: Fetch and verify pinned mihomo core (SHA-256)
+        run: |
+          make ensure-mihomo
+          ./scripts/fetch-mihomo.sh --check-cache
+
       - name: Build, Sign, Notarize & Package DMG + Headless Engine Assets
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}

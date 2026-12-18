@@ -19,12 +19,14 @@ GUEST_SOURCES := \
 	guest-image/spike/overlay/etc/chromium/policies/managed/spike_lock.json
 
 ENGINE_DIR := .build/engine
+MIHOMO_DIR := .build/mihomo
+MIHOMO_BIN := $(MIHOMO_DIR)/mihomo
 DESKTOP_DIR := desktop
 ELECTRON_BIN := $(DESKTOP_DIR)/node_modules/.bin/electron
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache build-app build-engine-host build-desktop build-icon package-dmg sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint verify-4.4 verify-updater clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache ensure-mihomo build-app build-engine-host build-desktop build-icon package-dmg sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint verify-4.4 verify-updater verify-5.1 clean clean-all
 
-all: ensure-engine build-engine-host build-desktop
+all: ensure-engine ensure-mihomo build-engine-host build-desktop
 
 build-guest:
 	./guest-image/spike/build-spike-image.sh $(GUEST_DIR)
@@ -42,6 +44,9 @@ check-engine-cache:
 
 ensure-engine:
 	./guest-image/engine/build-engine-image.sh --ensure $(ENGINE_DIR)
+
+ensure-mihomo:
+	./scripts/fetch-mihomo.sh $(MIHOMO_DIR)
 
 build-app:
 	swift build -c release --product $(APP_NAME)
@@ -68,7 +73,7 @@ sign:
 		$(APP_BUNDLE)
 	codesign --verify --strict $(APP_BUNDLE)
 
-build-desktop:
+build-desktop: ensure-mihomo
 	@if [ ! -x "$(DESKTOP_DIR)/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" ]; then \
 		echo "==> Installing Electron desktop dependencies (arm64)..."; \
 		cd $(DESKTOP_DIR) && npm install; \
@@ -81,7 +86,7 @@ build-desktop:
 build-icon:
 	./scripts/generate-app-icon.sh Resources/GuluguluCage.icns
 
-package-dmg:
+package-dmg: ensure-mihomo
 	./scripts/package-dmg.sh
 
 run-desktop: ensure-engine build-engine-host build-desktop
@@ -161,9 +166,12 @@ verify-4.4: ensure-engine build-engine-host build-desktop
 verify-updater: ensure-engine build-engine-host build-desktop
 	./scripts/verify-updater.sh $(VERIFY_ARGS)
 
+verify-5.1: ensure-engine build-engine-host ensure-mihomo build-desktop
+	./scripts/verify-step-5.1.sh $(VERIFY_ARGS)
+
 clean:
 	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) .build/package $(DESKTOP_DIR)/dist dist
 	swift package clean
 
 clean-all: clean
-	rm -rf $(GUEST_DIR) $(ENGINE_DIR)
+	rm -rf $(GUEST_DIR) $(ENGINE_DIR) $(MIHOMO_DIR)
