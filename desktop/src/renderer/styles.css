@@ -974,6 +974,11 @@ select {
   background: var(--bg-surface-hover);
 }
 
+.popover-chip-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
 .popover-chip-tag {
   color: var(--text-muted);
   font-weight: 500;
@@ -1304,16 +1309,22 @@ select {
 
 .settings-engine-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
+}
+
+.settings-engine-header .settings-row-info {
+  flex: 1 1 210px;
 }
 
 .settings-engine-btns {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  gap: 6px;
+  max-width: 100%;
 }
 
 .settings-verify-toast {
@@ -1327,6 +1338,12 @@ select {
   background: var(--shield-ok-bg);
   border: 1px solid var(--shield-ok-border);
   color: var(--shield-ok-text);
+}
+
+.settings-verify-toast.neutral {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
 }
 
 .settings-verify-toast.err {

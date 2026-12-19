@@ -24,7 +24,7 @@ MIHOMO_BIN := $(MIHOMO_DIR)/mihomo
 DESKTOP_DIR := desktop
 ELECTRON_BIN := $(DESKTOP_DIR)/node_modules/.bin/electron
 
-.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache ensure-mihomo build-app build-engine-host build-desktop build-icon package-dmg sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint verify-4.4 verify-updater verify-5.1 verify-5.2 verify-6.1 verify-6.2 clean clean-all
+.PHONY: all build-guest ensure-guest build-engine ensure-engine check-engine-cache ensure-mihomo build-app build-engine-host build-desktop build-icon package-dmg sign run run-spike run-desktop verify-0.1 verify-0.2 verify-0.3 verify-1.1 verify-1.2 verify-1.3 verify-1.4 verify-1.5 verify-2.1 verify-2.2 verify-2.3 verify-2.4 verify-2.5 verify-3.1 verify-3.2 verify-3.3 verify-4.1 verify-4.2 verify-4.3 verify-4.3-chain verify-fingerprint verify-4.4 verify-updater verify-5.1 verify-5.2 verify-6.1 verify-6.2 verify-6.2.5 clean clean-all
 
 all: ensure-engine ensure-mihomo build-engine-host build-desktop
 
@@ -177,6 +177,9 @@ verify-6.1: ensure-engine build-engine-host ensure-mihomo build-desktop
 
 verify-6.2: ensure-engine build-engine-host ensure-mihomo build-desktop
 	./scripts/verify-step-6.2.sh $(VERIFY_ARGS)
+
+verify-6.2.5: ensure-engine build-engine-host ensure-mihomo build-desktop
+	./scripts/verify-step-6.2.5.sh $(VERIFY_ARGS)
 
 clean:
 	rm -rf $(APP_BUNDLE) $(ENGINE_HOST_BIN) .build/$(ENGINE_HOST_NAME) .build/package $(DESKTOP_DIR)/dist dist

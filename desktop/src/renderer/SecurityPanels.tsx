@@ -6,6 +6,7 @@ import type {
   CageStateSnapshot,
   CageSyncStatusSnapshot,
   EgressNicSnapshot,
+  EngineReclaimMemoryResult,
   MihomoEngineStatusSnapshot,
   OnboardingVerifyEngineResult,
   ThemePreference,
@@ -613,6 +614,8 @@ export function WorkbenchSettingsPopover({
 }: WorkbenchSettingsPopoverProps): React.JSX.Element {
   const [verifyingEngine, setVerifyingEngine] = useState(false);
   const [verifyResult, setVerifyResult] = useState<OnboardingVerifyEngineResult | null>(null);
+  const [reclaimingMemory, setReclaimingMemory] = useState(false);
+  const [reclaimResult, setReclaimResult] = useState<EngineReclaimMemoryResult | null>(null);
 
   const [mihomoStatus, setMihomoStatus] = useState<MihomoEngineStatusSnapshot | null>(null);
   const [egressNics, setEgressNics] = useState<EgressNicSnapshot | null>(null);
@@ -825,6 +828,32 @@ export function WorkbenchSettingsPopover({
       });
     } finally {
       setVerifyingEngine(false);
+    }
+  };
+
+  const handleReclaimEngineMemory = async () => {
+    if (reclaimingMemory) {
+      return;
+    }
+    setReclaimingMemory(true);
+    setReclaimResult(null);
+    try {
+      const res = await window.gulugulu.reclaimEngineMemory();
+      setReclaimResult(res);
+    } catch (err) {
+      setReclaimResult({
+        ok: false,
+        vmRunning: Boolean(state?.engineRuntime?.vmRunning),
+        reclaimed: false,
+        beforeMB: engineBaseMB ?? 0,
+        afterMB: engineBaseMB ?? 0,
+        reclaimedMB: 0,
+        reclaimedCachedMB: 0,
+        balloonPulsed: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      setReclaimingMemory(false);
     }
   };
 
@@ -1479,6 +1508,20 @@ export function WorkbenchSettingsPopover({
             <div className="settings-engine-btns">
               <button
                 type="button"
+                data-testid="settings-reclaim-memory-btn"
+                className="popover-chip-btn"
+                disabled={reclaimingMemory}
+                onClick={() => void handleReclaimEngineMemory()}
+                title={
+                  state?.engineRuntime?.vmRunning
+                    ? '立即释放无头微内核 Linux 页缓存并通过 Virtio-Balloon 交还 macOS 物理内存'
+                    : '无头底座当前待命，暂无闲置缓存需要释放'
+                }
+              >
+                {reclaimingMemory ? '释放中…' : '🧹 一键释放闲置缓存'}
+              </button>
+              <button
+                type="button"
                 data-testid="settings-verify-engine-btn"
                 className="popover-chip-btn"
                 disabled={verifyingEngine}
@@ -1499,6 +1542,44 @@ export function WorkbenchSettingsPopover({
               </button>
             </div>
           </div>
+
+          {reclaimResult && (
+            <div
+              className={`settings-verify-toast mono-text ${
+                !reclaimResult.ok || reclaimResult.error
+                  ? 'err'
+                  : !reclaimResult.vmRunning
+                    ? 'neutral'
+                    : 'ok'
+              }`}
+              data-testid="settings-reclaim-result"
+            >
+              {(() => {
+                if (!reclaimResult.ok || reclaimResult.error) {
+                  return `✕ 释放闲置缓存异常: ${reclaimResult.error ?? '未知错误'}`;
+                }
+                if (!reclaimResult.vmRunning) {
+                  return '无头底座当前待命，暂无闲置缓存需要释放';
+                }
+                const beforeRounded = Math.round(reclaimResult.beforeMB);
+                const afterRounded = Math.round(reclaimResult.afterMB);
+                const releasedRounded = Math.max(
+                  Math.round(reclaimResult.reclaimedMB),
+                  beforeRounded - afterRounded
+                );
+                if (reclaimResult.reclaimedMB >= 8 && releasedRounded >= 8) {
+                  return `✓ 已释放 ${releasedRounded} MB 闲置缓存 · 底座 ${beforeRounded} MB → ${afterRounded} MB`;
+                }
+                const currentRounded =
+                  afterRounded > 0
+                    ? afterRounded
+                    : engineBaseMB !== null
+                      ? Math.round(engineBaseMB)
+                      : 0;
+                return `✓ 底座内存已处于紧凑状态（当前 ${currentRounded} MB）`;
+              })()}
+            </div>
+          )}
 
           {verifyResult && (
             <div
