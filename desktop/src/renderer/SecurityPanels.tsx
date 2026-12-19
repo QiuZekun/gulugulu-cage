@@ -4,6 +4,7 @@ import type {
   AppUpdaterStateSnapshot,
   BookmarkPreset,
   CageStateSnapshot,
+  CageSyncStatusSnapshot,
   EgressNicSnapshot,
   MihomoEngineStatusSnapshot,
   OnboardingVerifyEngineResult,
@@ -536,6 +537,7 @@ export interface WorkbenchSettingsPopoverProps {
   focusUpdaterTick?: number;
   bookmarks: BookmarkPreset[];
   poolNodeCount: number;
+  syncStatus: CageSyncStatusSnapshot | null;
   engineBaseMB: number | null;
   memShortText: string;
   onClose: () => void;
@@ -545,6 +547,8 @@ export interface WorkbenchSettingsPopoverProps {
   onSaveBookmarks: (next: BookmarkPreset[]) => Promise<void>;
   onResetBookmarks: () => Promise<void>;
   onOpenProxyPoolModal: () => void;
+  onOpenSyncModal: () => void;
+  onSyncStatusChange?: (next: CageSyncStatusSnapshot) => void;
   onOpenFullGuideModal: () => void;
   onUpdaterStateChange: (next: AppUpdaterStateSnapshot) => void;
 }
@@ -592,6 +596,7 @@ export function WorkbenchSettingsPopover({
   focusUpdaterTick = 0,
   bookmarks,
   poolNodeCount,
+  syncStatus,
   engineBaseMB,
   memShortText,
   onClose,
@@ -601,6 +606,8 @@ export function WorkbenchSettingsPopover({
   onSaveBookmarks,
   onResetBookmarks,
   onOpenProxyPoolModal,
+  onOpenSyncModal,
+  onSyncStatusChange,
   onOpenFullGuideModal,
   onUpdaterStateChange
 }: WorkbenchSettingsPopoverProps): React.JSX.Element {
@@ -610,6 +617,11 @@ export function WorkbenchSettingsPopover({
   const [mihomoStatus, setMihomoStatus] = useState<MihomoEngineStatusSnapshot | null>(null);
   const [egressNics, setEgressNics] = useState<EgressNicSnapshot | null>(null);
   const [livePoolCount, setLivePoolCount] = useState<number>(poolNodeCount);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<CageSyncStatusSnapshot | null>(
+    syncStatus
+  );
+  const onSyncStatusChangeRef = useRef(onSyncStatusChange);
+  onSyncStatusChangeRef.current = onSyncStatusChange;
   const [switchingNic, setSwitchingNic] = useState<boolean>(false);
   const [nicError, setNicError] = useState<string | null>(null);
 
@@ -631,6 +643,10 @@ export function WorkbenchSettingsPopover({
   }, [poolNodeCount]);
 
   useEffect(() => {
+    setLiveSyncStatus(syncStatus);
+  }, [syncStatus]);
+
+  useEffect(() => {
     if (!open) {
       return;
     }
@@ -639,15 +655,18 @@ export function WorkbenchSettingsPopover({
     void Promise.all([
       window.gulugulu.proxyPoolGetEngineStatus(),
       window.gulugulu.proxyPoolListNics(),
-      window.gulugulu.proxyPoolList()
+      window.gulugulu.proxyPoolList(),
+      window.gulugulu.syncGetStatus()
     ])
-      .then(([engineSnap, nicSnap, poolSnap]) => {
+      .then(([engineSnap, nicSnap, poolSnap, syncSnap]) => {
         if (!active) {
           return;
         }
         setMihomoStatus(engineSnap);
         setEgressNics(nicSnap);
         setLivePoolCount(poolSnap.totalNodes);
+        setLiveSyncStatus(syncSnap);
+        onSyncStatusChangeRef.current?.(syncSnap);
       })
       .catch(() => {
         // Ignore transient IPC refresh error while closing
@@ -1202,6 +1221,71 @@ export function WorkbenchSettingsPopover({
             }}
           >
             <span>管理订阅与节点池 (已导入 {livePoolCount} 个节点)</span>
+          </button>
+        </div>
+
+        <div className="popover-divider" />
+
+        {/* 3C. Step 6.2: iCloud Drive Sync & Cross-Mac Encrypted Migration Entry */}
+        <div className="settings-section" data-testid="settings-icloud-sync-section">
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-label">
+                <span
+                  className={`cage-dot ${
+                    liveSyncStatus?.syncMode === 'custom' ||
+                    liveSyncStatus?.iCloudAvailable
+                      ? 'online'
+                      : 'idle'
+                  }`}
+                  data-testid="settings-sync-ready-dot"
+                />
+                <span>iCloud 同步与跨机迁移</span>
+              </span>
+              <span
+                className="settings-hint"
+                data-testid="settings-sync-status-text"
+              >
+                {liveSyncStatus?.syncMode === 'custom'
+                  ? `自定义目录就绪 · AES-256-GCM 零明文`
+                  : liveSyncStatus?.iCloudAvailable
+                    ? `iCloud Drive 就绪 · AES-256-GCM 零明文`
+                    : `支持自选目录与 .gulucage 离线加密迁移`}
+              </span>
+            </div>
+
+            {liveSyncStatus && liveSyncStatus.actionableCount > 0 && (
+              <span
+                className={`settings-sync-badge ${
+                  liveSyncStatus.conflictCount > 0
+                    ? 'conflict'
+                    : liveSyncStatus.cloudOnlyCount + liveSyncStatus.pendingPullCount > 0
+                      ? 'cloud'
+                      : 'pending'
+                }`}
+                data-testid="settings-sync-actionable-badge"
+              >
+                {liveSyncStatus.conflictCount > 0
+                  ? `冲突 ${liveSyncStatus.conflictCount}`
+                  : liveSyncStatus.cloudOnlyCount > 0
+                    ? `云端新增 ${liveSyncStatus.cloudOnlyCount}`
+                    : liveSyncStatus.pendingPullCount > 0
+                      ? `云端较新 ${liveSyncStatus.pendingPullCount}`
+                      : `待同步 ${liveSyncStatus.pendingPushCount}`}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="popover-action-btn settings-pool-open-btn"
+            data-testid="settings-open-sync-modal-btn"
+            onClick={() => {
+              onClose();
+              onOpenSyncModal();
+            }}
+          >
+            <span>打开云端同步与备份迁移面板</span>
           </button>
         </div>
 

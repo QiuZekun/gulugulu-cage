@@ -44,6 +44,12 @@ PTY_FRAME_EXIT = 0x03
 PTY_FRAME_CLOSE = 0x04
 PTY_MAX_FRAME_BYTES = 1024 * 1024
 PTY_MAX_HANDSHAKE_BYTES = 65536
+MAX_CONTROL_RPC_LINE_BYTES = 16 * 1024 * 1024
+CAGE_STATE_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
+CAGE_STATE_MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024
+CAGE_STATE_MAX_CLAUDE_PROJECTS_FILE_BYTES = 1024 * 1024
+CAGE_STATE_MAX_UNCOMPRESSED_BYTES = 24 * 1024 * 1024
+CAGE_STATE_MAX_TAR_ENTRIES = 2048
 VMADDR_CID_ANY = getattr(socket, "VMADDR_CID_ANY", 0xFFFFFFFF)
 VMADDR_CID_HOST = getattr(socket, "VMADDR_CID_HOST", 2)
 AF_VSOCK_NUM = getattr(socket, "AF_VSOCK", 40)
@@ -936,6 +942,661 @@ def ensure_cage_persistent_state(
 
 def ensure_cage_home_dirs(cage_id: str) -> str:
     return ensure_cage_persistent_state(cage_id)["home_dir"]
+
+
+# =============================================================================
+# Step 6.2: Lightweight Per-Cage Credential & `machine-id` State Export / Import
+# =============================================================================
+
+
+def _validate_cage_state_relpath(raw_name: str, *, is_dir: bool) -> tuple[str, int]:
+    """
+    Validates a tar entry path against the strict per-cage CLI credential allowlist.
+    100% rejects absolute paths, backslashes, NUL bytes, `..` traversal, and non-allowlisted home paths.
+    Returns `(normalized_rel_path, max_single_file_bytes)`.
+    """
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("tar firewall blocked empty entry path")
+    if "\x00" in raw_name or "\\" in raw_name:
+        raise ValueError(f"tar firewall blocked illegal character in path {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"tar firewall blocked absolute path {raw_name!r}")
+
+    stripped = raw_name.rstrip("/")
+    if not stripped:
+        raise ValueError(f"tar firewall blocked root entry {raw_name!r}")
+
+    raw_parts = stripped.split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"tar firewall blocked path traversal '..' in {raw_name!r}")
+
+    if raw_parts[0] == "." and len(raw_parts) > 1:
+        parts = raw_parts[1:]
+    else:
+        parts = raw_parts
+
+    if not parts or any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"tar firewall blocked malformed relative path {raw_name!r}")
+
+    norm_rel = "/".join(parts)
+
+    if parts in ([".gitconfig"], [".claude.json"]):
+        if is_dir:
+            raise ValueError(
+                f"tar firewall blocked directory at file-only credential path {norm_rel!r}"
+            )
+        return norm_rel, CAGE_STATE_MAX_SINGLE_FILE_BYTES
+
+    if parts[0] == ".gemini":
+        if len(parts) == 1:
+            if not is_dir:
+                raise ValueError("tar firewall expected '.gemini' to be a directory")
+            return norm_rel, 0
+        if len(parts) == 2 and parts[1] in ("oauth_creds.json", "settings.json"):
+            if is_dir:
+                raise ValueError(
+                    f"tar firewall expected {norm_rel!r} to be a regular file"
+                )
+            return norm_rel, CAGE_STATE_MAX_SINGLE_FILE_BYTES
+        if len(parts) >= 2 and parts[1] in ("antigravity-cli", "config"):
+            return norm_rel, (0 if is_dir else CAGE_STATE_MAX_SINGLE_FILE_BYTES)
+        raise ValueError(f"tar firewall blocked non-allowlisted .gemini path {norm_rel!r}")
+
+    if parts[0] == ".claude":
+        if len(parts) == 1:
+            if not is_dir:
+                raise ValueError("tar firewall expected '.claude' to be a directory")
+            return norm_rel, 0
+        if parts[1] in ("debug", "cache", "todos"):
+            raise ValueError(
+                f"tar firewall blocked excluded .claude cache/log path {norm_rel!r}"
+            )
+        max_b = (
+            CAGE_STATE_MAX_CLAUDE_PROJECTS_FILE_BYTES
+            if parts[1] == "projects"
+            else CAGE_STATE_MAX_SINGLE_FILE_BYTES
+        )
+        return norm_rel, (0 if is_dir else max_b)
+
+    if parts[0] == ".codex":
+        if len(parts) == 1:
+            if not is_dir:
+                raise ValueError("tar firewall expected '.codex' to be a directory")
+            return norm_rel, 0
+        if parts[1] in ("log", "cache", "tmp"):
+            raise ValueError(
+                f"tar firewall blocked excluded .codex cache/log path {norm_rel!r}"
+            )
+        return norm_rel, (0 if is_dir else CAGE_STATE_MAX_SINGLE_FILE_BYTES)
+
+    raise ValueError(f"tar firewall blocked non-allowlisted home path {norm_rel!r}")
+
+
+def export_cage_state(cage_id: str) -> dict[str, Any]:
+    """
+    Lightweight root-side export of `/data/cages/<cage_id>/machine-id` and allowlisted
+    CLI authentication credentials under `/data/cages/<cage_id>/home` as Base64 `tar.gz`.
+    Safe whether the cage container is online, frozen (`cgroup.freeze`), or not started.
+    """
+    import base64
+    import io
+    import stat
+    import tarfile
+
+    cid = validate_cage_id(cage_id)
+    cage_root = f"/data/cages/{cid}"
+    cage_home = f"{cage_root}/home"
+
+    if not os.path.lexists(cage_root):
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "data_exists": False,
+            "machine_id": None,
+            "home_tar_gz_b64": "",
+            "archive_bytes": 0,
+            "uncompressed_bytes": 0,
+            "file_count": 0,
+            "included_files": [],
+            "skipped_files": [],
+        }
+
+    root_st = os.lstat(cage_root)
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise RuntimeError(f"security violation: {cage_root} is not a real directory")
+
+    machine_id: str | None = None
+    machine_id_path = f"{cage_root}/machine-id"
+    if os.path.lexists(machine_id_path):
+        mid_st = os.lstat(machine_id_path)
+        if stat.S_ISREG(mid_st.st_mode):
+            try:
+                raw_mid = open(machine_id_path, "r", encoding="utf-8").read().strip().lower()
+                if MACHINE_ID_HEX_PATTERN.match(raw_mid) and raw_mid != ("0" * 32):
+                    machine_id = raw_mid
+            except OSError:
+                pass
+
+    if not os.path.lexists(cage_home):
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "data_exists": True,
+            "machine_id": machine_id,
+            "home_tar_gz_b64": "",
+            "archive_bytes": 0,
+            "uncompressed_bytes": 0,
+            "file_count": 0,
+            "included_files": [],
+            "skipped_files": [],
+        }
+
+    home_st = os.lstat(cage_home)
+    if not stat.S_ISDIR(home_st.st_mode):
+        raise RuntimeError(f"security violation: {cage_home} is not a real directory")
+
+    included_files: list[str] = []
+    skipped_files: list[dict[str, str]] = []
+    emitted_dirs: set[str] = set()
+    total_uncompressed = 0
+    mtime_now = int(time.time())
+
+    out_buf = io.BytesIO()
+    with tarfile.open(fileobj=out_buf, mode="w:gz", compresslevel=6) as tf:
+
+        def _ensure_parent_dirs(rel_file_or_dir: str, *, include_self: bool = False) -> None:
+            segs = rel_file_or_dir.split("/")
+            limit = len(segs) if include_self else (len(segs) - 1)
+            for idx in range(1, limit + 1):
+                d_rel = "/".join(segs[:idx])
+                if d_rel in emitted_dirs:
+                    continue
+                emitted_dirs.add(d_rel)
+                ti = tarfile.TarInfo(name=d_rel)
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o700
+                ti.uid = CAGE_UID
+                ti.gid = CAGE_GID
+                ti.uname = CAGE_USER
+                ti.gname = CAGE_USER
+                ti.mtime = mtime_now
+                tf.addfile(ti)
+
+        def _try_pack_file(rel_path: str) -> None:
+            nonlocal total_uncompressed
+            full_p = os.path.join(cage_home, rel_path)
+            try:
+                st = os.lstat(full_p)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                skipped_files.append({"path": rel_path, "reason": f"lstat_error:{exc.errno}"})
+                return
+
+            if not stat.S_ISREG(st.st_mode):
+                skipped_files.append({"path": rel_path, "reason": "non_regular_or_symlink"})
+                return
+
+            norm_rel, max_b = _validate_cage_state_relpath(rel_path, is_dir=False)
+            if st.st_size > max_b:
+                skipped_files.append(
+                    {"path": norm_rel, "reason": f"exceeds_single_file_limit_{max_b}"}
+                )
+                return
+
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = -1
+            try:
+                fd = os.open(full_p, open_flags)
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    skipped_files.append({"path": norm_rel, "reason": "non_regular_fd"})
+                    return
+                data = os.read(fd, max_b + 1)
+            except OSError as exc:
+                skipped_files.append({"path": norm_rel, "reason": f"read_error:{exc.errno}"})
+                return
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            if len(data) > max_b:
+                skipped_files.append(
+                    {"path": norm_rel, "reason": f"exceeds_single_file_limit_{max_b}"}
+                )
+                return
+
+            if total_uncompressed + len(data) > CAGE_STATE_MAX_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    f"cage '{cid}' CLI credentials uncompressed size exceeded "
+                    f"{CAGE_STATE_MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit"
+                )
+
+            _ensure_parent_dirs(norm_rel, include_self=False)
+            ti = tarfile.TarInfo(name=norm_rel)
+            ti.type = tarfile.REGTYPE
+            ti.size = len(data)
+            ti.mode = 0o600
+            ti.uid = CAGE_UID
+            ti.gid = CAGE_GID
+            ti.uname = CAGE_USER
+            ti.gname = CAGE_USER
+            ti.mtime = int(st.st_mtime) if st.st_mtime > 0 else mtime_now
+            tf.addfile(ti, io.BytesIO(data))
+            total_uncompressed += len(data)
+            included_files.append(norm_rel)
+
+        def _walk_allowlisted_tree(rel_root: str, excluded_top_subdirs: set[str]) -> None:
+            abs_root = os.path.join(cage_home, rel_root)
+            if not os.path.lexists(abs_root):
+                return
+            try:
+                rst = os.lstat(abs_root)
+            except OSError:
+                return
+            if not stat.S_ISDIR(rst.st_mode):
+                skipped_files.append({"path": rel_root, "reason": "non_directory_or_symlink"})
+                return
+
+            stack: list[tuple[str, int]] = [(rel_root, 0)]
+            while stack:
+                cur_rel, depth = stack.pop()
+                if depth > 24:
+                    skipped_files.append({"path": cur_rel, "reason": "max_depth_exceeded"})
+                    continue
+                cur_abs = os.path.join(cage_home, cur_rel)
+                try:
+                    entries = sorted(os.listdir(cur_abs))
+                except OSError:
+                    continue
+                # Push in reverse sorted order so stack pop visits deterministically in ascending order
+                child_dirs: list[tuple[str, int]] = []
+                for entry in entries:
+                    if entry in (".", ".."):
+                        continue
+                    child_rel = f"{cur_rel}/{entry}"
+                    if depth == 0 and entry in excluded_top_subdirs:
+                        continue
+                    child_abs = os.path.join(cage_home, child_rel)
+                    try:
+                        cst = os.lstat(child_abs)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(cst.st_mode):
+                        _validate_cage_state_relpath(child_rel, is_dir=True)
+                        child_dirs.append((child_rel, depth + 1))
+                    elif stat.S_ISREG(cst.st_mode):
+                        _try_pack_file(child_rel)
+                    else:
+                        skipped_files.append(
+                            {"path": child_rel, "reason": "non_regular_or_symlink"}
+                        )
+                for item in reversed(child_dirs):
+                    stack.append(item)
+
+        # 1. `.gemini` allowlisted items (verify `.gemini` itself is not a symlink!)
+        gemini_abs = os.path.join(cage_home, ".gemini")
+        if os.path.lexists(gemini_abs):
+            gst = os.lstat(gemini_abs)
+            if stat.S_ISDIR(gst.st_mode):
+                _walk_allowlisted_tree(".gemini/antigravity-cli", set())
+                _walk_allowlisted_tree(".gemini/config", set())
+                _try_pack_file(".gemini/oauth_creds.json")
+                _try_pack_file(".gemini/settings.json")
+            else:
+                skipped_files.append({"path": ".gemini", "reason": "non_directory_or_symlink"})
+
+        # 2. `.claude` (excluding debug/, cache/, todos/, and > 1 MiB files in projects/) + `.claude.json`
+        _walk_allowlisted_tree(".claude", {"debug", "cache", "todos"})
+        _try_pack_file(".claude.json")
+
+        # 3. `.codex` (excluding log/, cache/, tmp/)
+        _walk_allowlisted_tree(".codex", {"log", "cache", "tmp"})
+
+        # 4. `.gitconfig`
+        _try_pack_file(".gitconfig")
+
+    gz_bytes = out_buf.getvalue()
+    if len(gz_bytes) > CAGE_STATE_MAX_COMPRESSED_BYTES:
+        raise ValueError(
+            f"cage '{cid}' exported credential archive ({len(gz_bytes)} bytes) exceeds "
+            f"8 MiB ({CAGE_STATE_MAX_COMPRESSED_BYTES} bytes) safety limit; "
+            "clean up large non-credential files under ~/.claude or ~/.codex and retry"
+        )
+
+    b64_str = base64.b64encode(gz_bytes).decode("ascii") if included_files else ""
+    return {
+        "ok": True,
+        "cage_id": cid,
+        "data_exists": True,
+        "machine_id": machine_id,
+        "home_tar_gz_b64": b64_str,
+        "archive_bytes": len(gz_bytes) if included_files else 0,
+        "uncompressed_bytes": total_uncompressed,
+        "file_count": len(included_files),
+        "included_files": included_files,
+        "skipped_files": skipped_files,
+    }
+
+
+def _enforce_cage_owner_and_modes_no_symlinks(target_path: str) -> None:
+    import stat
+
+    if not os.path.lexists(target_path):
+        return
+    st = os.lstat(target_path)
+    if stat.S_ISLNK(st.st_mode):
+        os.unlink(target_path)
+        return
+    if stat.S_ISREG(st.st_mode):
+        os.chown(target_path, CAGE_UID, CAGE_GID)
+        os.chmod(target_path, 0o600)
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(target_path)
+        return
+
+    os.chown(target_path, CAGE_UID, CAGE_GID)
+    os.chmod(target_path, 0o700)
+    for entry in os.listdir(target_path):
+        if entry in (".", ".."):
+            continue
+        _enforce_cage_owner_and_modes_no_symlinks(os.path.join(target_path, entry))
+
+
+def _remove_lexists_entry(path: str) -> None:
+    import stat
+
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def import_cage_state(
+    cage_id: str,
+    machine_id: str | None = None,
+    home_tar_gz_b64: str | None = None,
+    *,
+    stop_if_running: bool = False,
+) -> dict[str, Any]:
+    """
+    Atomically restores `/data/cages/<cage_id>/machine-id` and allowlisted CLI credentials
+    under `/data/cages/<cage_id>/home` after strict pure-Python `tarfile` per-entry firewall
+    validation (`uid=1000:gid=1000`, dirs `0700`, files `0600`, zero symlinks/traversal).
+    """
+    import base64
+    import io
+    import stat
+    import tarfile
+
+    cid = validate_cage_id(cage_id)
+
+    # 1. Validate container is not actively running (unless stop_if_running=True)
+    with _cage_lock:
+        active_rec = _cage_containers.get(cid)
+        was_running = bool(active_rec is not None and _is_anchor_alive(active_rec))
+
+    if was_running and not stop_if_running:
+        raise RuntimeError(
+            f"cannot import state while cage container '{cid}' is running; "
+            "pause/stop the cage PTY & container first"
+        )
+
+    # 2. Validate optional 32-hex `machine_id` BEFORE touching disk or stopping container
+    cleaned_machine_id: str | None = None
+    if machine_id is not None and str(machine_id).strip() != "":
+        candidate_mid = str(machine_id).strip().lower()
+        if not MACHINE_ID_HEX_PATTERN.match(candidate_mid) or candidate_mid == ("0" * 32):
+            raise ValueError(
+                f"invalid machine_id {machine_id!r} (expected 32 non-zero lowercase hex characters)"
+            )
+        cleaned_machine_id = candidate_mid
+
+    # 3. Decode & firewall-audit `home_tar_gz_b64` in memory BEFORE touching `/data/cages/<cid>`
+    raw_b64 = (home_tar_gz_b64 or "").strip()
+    validated_entries: list[tuple[tarfile.TarInfo, str, bool, int]] = []
+    gz_bytes = b""
+
+    if raw_b64:
+        # Base64 of 8 MiB is ~10.67 MiB ASCII
+        if len(raw_b64) > ((CAGE_STATE_MAX_COMPRESSED_BYTES * 4) // 3) + 64:
+            raise ValueError(
+                f"home_tar_gz_b64 exceeds 8 MiB compressed archive limit ({len(raw_b64)} base64 chars)"
+            )
+        try:
+            gz_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"invalid base64 in home_tar_gz_b64: {exc}") from exc
+
+        if len(gz_bytes) > CAGE_STATE_MAX_COMPRESSED_BYTES:
+            raise ValueError(
+                f"compressed tar.gz ({len(gz_bytes)} bytes) exceeds 8 MiB safety limit"
+            )
+
+        try:
+            with tarfile.open(fileobj=io.BytesIO(gz_bytes), mode="r:gz") as tf:
+                members = tf.getmembers()
+                if len(members) > CAGE_STATE_MAX_TAR_ENTRIES:
+                    raise ValueError(
+                        f"tar firewall blocked archive with {len(members)} entries "
+                        f"(max {CAGE_STATE_MAX_TAR_ENTRIES})"
+                    )
+                seen_paths: set[str] = set()
+                cumulative_size = 0
+                for member in members:
+                    if member.issym() or member.islnk():
+                        raise ValueError(
+                            f"tar firewall blocked symlink/hardlink entry {member.name!r}"
+                        )
+                    if (
+                        member.ischr()
+                        or member.isblk()
+                        or member.isfifo()
+                        or not (member.isfile() or member.isdir())
+                    ):
+                        raise ValueError(
+                            f"tar firewall blocked special/device/FIFO entry {member.name!r} "
+                            f"(type={member.type!r})"
+                        )
+                    is_dir = member.isdir()
+                    norm_rel, max_b = _validate_cage_state_relpath(member.name, is_dir=is_dir)
+                    if norm_rel in seen_paths:
+                        raise ValueError(
+                            f"tar firewall blocked duplicate archive entry {norm_rel!r}"
+                        )
+                    seen_paths.add(norm_rel)
+
+                    if not is_dir:
+                        if member.size < 0 or member.size > max_b:
+                            raise ValueError(
+                                f"tar firewall blocked oversized file {norm_rel!r} "
+                                f"({member.size} bytes > {max_b} limit)"
+                            )
+                        cumulative_size += member.size
+                        if cumulative_size > CAGE_STATE_MAX_UNCOMPRESSED_BYTES:
+                            raise ValueError(
+                                "tar firewall blocked archive exceeding 24 MiB uncompressed limit"
+                            )
+                    validated_entries.append((member, norm_rel, is_dir, max_b))
+        except tarfile.TarError as exc:
+            raise ValueError(f"corrupt or invalid tar.gz payload: {exc}") from exc
+
+    # 4. If container was running and caller requested `stop_if_running`, stop it cleanly now
+    container_stopped = False
+    if was_running and stop_if_running:
+        destroy_cage_container(cid, purge_data=False)
+        container_stopped = True
+
+    os.makedirs("/data/cages", exist_ok=True)
+    os.chown("/data/cages", 0, 0)
+    os.chmod("/data/cages", 0o755)
+
+    stage_dir = f"/data/cages/.import-stage-{cid}-{os.getpid()}-{os.urandom(4).hex()}"
+    restored_files: list[str] = []
+    total_restored_bytes = 0
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+
+    try:
+        if raw_b64:
+            os.makedirs(stage_dir, mode=0o700, exist_ok=False)
+            os.chown(stage_dir, CAGE_UID, CAGE_GID)
+            os.chmod(stage_dir, 0o700)
+
+            with tarfile.open(fileobj=io.BytesIO(gz_bytes), mode="r:gz") as tf:
+                for member, norm_rel, is_dir, max_b in validated_entries:
+                    dst_in_stage = os.path.join(stage_dir, norm_rel)
+                    if is_dir:
+                        os.makedirs(dst_in_stage, mode=0o700, exist_ok=True)
+                        os.chown(dst_in_stage, CAGE_UID, CAGE_GID)
+                        os.chmod(dst_in_stage, 0o700)
+                        continue
+
+                    parent_dir = os.path.dirname(dst_in_stage)
+                    os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        raise ValueError(f"tar firewall failed reading regular file {norm_rel!r}")
+                    try:
+                        payload = fobj.read(max_b + 1)
+                    finally:
+                        fobj.close()
+
+                    if len(payload) > max_b:
+                        raise ValueError(
+                            f"tar firewall blocked truncated/lying size header on {norm_rel!r}"
+                        )
+                    total_restored_bytes += len(payload)
+                    if total_restored_bytes > CAGE_STATE_MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            "tar firewall blocked archive stream exceeding 24 MiB uncompressed limit"
+                        )
+
+                    fd = os.open(
+                        dst_in_stage,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow_flag,
+                        0o600,
+                    )
+                    try:
+                        written = 0
+                        while written < len(payload):
+                            n = os.write(fd, payload[written:])
+                            if n <= 0:
+                                raise OSError(errno.EIO, f"short write on {dst_in_stage}")
+                            written += n
+                        os.fsync(fd)
+                        os.fchown(fd, CAGE_UID, CAGE_GID)
+                        os.fchmod(fd, 0o600)
+                    finally:
+                        os.close(fd)
+                    restored_files.append(norm_rel)
+
+            _enforce_cage_owner_and_modes_no_symlinks(stage_dir)
+
+        # 5. Ensure `/data/cages/<cid>` persistent structure exists
+        pstate = ensure_cage_persistent_state(cid)
+        cage_root = pstate["cage_root"]
+        cage_home = pstate["home_dir"]
+
+        if not stat.S_ISDIR(os.lstat(cage_root).st_mode) or not stat.S_ISDIR(
+            os.lstat(cage_home).st_mode
+        ):
+            raise RuntimeError(f"security violation: {cage_home} is not a real directory")
+
+        # 6. Atomically swap staged allowlisted credentials into `/data/cages/<cid>/home`
+        if home_tar_gz_b64 is not None:
+            gemini_dst = os.path.join(cage_home, ".gemini")
+            if os.path.lexists(gemini_dst) and (
+                stat.S_ISLNK(os.lstat(gemini_dst).st_mode)
+                or not stat.S_ISDIR(os.lstat(gemini_dst).st_mode)
+            ):
+                os.unlink(gemini_dst)
+            os.makedirs(gemini_dst, mode=0o700, exist_ok=True)
+            os.chown(gemini_dst, CAGE_UID, CAGE_GID)
+            os.chmod(gemini_dst, 0o700)
+
+            for single_rel in (
+                ".gitconfig",
+                ".claude.json",
+                ".gemini/oauth_creds.json",
+                ".gemini/settings.json",
+            ):
+                staged_p = os.path.join(stage_dir, single_rel) if raw_b64 else ""
+                dst_p = os.path.join(cage_home, single_rel)
+                if raw_b64 and os.path.lexists(staged_p):
+                    if os.path.lexists(dst_p) and stat.S_ISDIR(os.lstat(dst_p).st_mode):
+                        shutil.rmtree(dst_p)
+                    os.replace(staged_p, dst_p)
+                    os.chown(dst_p, CAGE_UID, CAGE_GID)
+                    os.chmod(dst_p, 0o600)
+                else:
+                    _remove_lexists_entry(dst_p)
+
+            for gemini_subdir in (".gemini/antigravity-cli", ".gemini/config"):
+                staged_sub = os.path.join(stage_dir, gemini_subdir) if raw_b64 else ""
+                dst_sub = os.path.join(cage_home, gemini_subdir)
+                _remove_lexists_entry(dst_sub)
+                if raw_b64 and os.path.lexists(staged_sub):
+                    os.replace(staged_sub, dst_sub)
+                else:
+                    os.makedirs(dst_sub, mode=0o700, exist_ok=True)
+                _enforce_cage_owner_and_modes_no_symlinks(dst_sub)
+
+            for managed_dir, preserved_caches in (
+                (".claude", {"debug", "cache", "todos"}),
+                (".codex", {"log", "cache", "tmp"}),
+            ):
+                staged_m = os.path.join(stage_dir, managed_dir) if raw_b64 else ""
+                dst_m = os.path.join(cage_home, managed_dir)
+                if os.path.lexists(dst_m):
+                    mst = os.lstat(dst_m)
+                    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
+                        os.unlink(dst_m)
+                    else:
+                        for existing_entry in os.listdir(dst_m):
+                            if existing_entry in preserved_caches:
+                                continue
+                            _remove_lexists_entry(os.path.join(dst_m, existing_entry))
+
+                if raw_b64 and os.path.lexists(staged_m):
+                    os.makedirs(dst_m, mode=0o700, exist_ok=True)
+                    os.chown(dst_m, CAGE_UID, CAGE_GID)
+                    os.chmod(dst_m, 0o700)
+                    for staged_entry in os.listdir(staged_m):
+                        if staged_entry in preserved_caches:
+                            continue
+                        src_e = os.path.join(staged_m, staged_entry)
+                        dst_e = os.path.join(dst_m, staged_entry)
+                        _remove_lexists_entry(dst_e)
+                        os.replace(src_e, dst_e)
+                    _enforce_cage_owner_and_modes_no_symlinks(dst_m)
+
+        # 7. Atomically write persistent 32-hex `machine-id` if provided
+        machine_id_path = pstate["machine_id_path"]
+        if cleaned_machine_id is not None:
+            _atomic_write_root_file(machine_id_path, f"{cleaned_machine_id}\n", mode=0o644)
+            effective_machine_id = cleaned_machine_id
+        else:
+            effective_machine_id = _read_or_create_persistent_machine_id(machine_id_path)
+
+        return {
+            "ok": True,
+            "cage_id": cid,
+            "machine_id": effective_machine_id,
+            "container_stopped": container_stopped,
+            "restored_file_count": len(restored_files),
+            "restored_files": sorted(restored_files),
+            "restored_bytes": total_restored_bytes,
+        }
+    finally:
+        if os.path.lexists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 # =============================================================================
@@ -3810,6 +4471,26 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             cage_id = str(req["cage_id"])
             return reply(list_cage_workspaces(cage_id))
 
+        if cmd in ("export_cage_state", "cage_export_state"):
+            cage_id = str(req["cage_id"])
+            return reply(export_cage_state(cage_id))
+
+        if cmd in ("import_cage_state", "cage_import_state"):
+            cage_id = str(req["cage_id"])
+            raw_mid = req.get("machine_id")
+            machine_id = str(raw_mid) if raw_mid is not None else None
+            raw_b64 = req.get("home_tar_gz_b64")
+            home_tar_gz_b64 = str(raw_b64) if raw_b64 is not None else None
+            stop_if_running = bool(req.get("stop_if_running", False))
+            return reply(
+                import_cage_state(
+                    cage_id,
+                    machine_id=machine_id,
+                    home_tar_gz_b64=home_tar_gz_b64,
+                    stop_if_running=stop_if_running,
+                )
+            )
+
         if cmd == "setup_cages":
             raw_specs = req.get("cages")
             specs = list(raw_specs) if isinstance(raw_specs, list) and raw_specs else None
@@ -3942,10 +4623,41 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
 def serve_client(conn: socket.socket) -> None:
     should_shutdown = False
+    rx_buf = bytearray()
     try:
-        reader = conn.makefile("r", encoding="utf-8", errors="replace")
-        for line in reader:
-            line = line.strip()
+        while True:
+            nl_idx = rx_buf.find(b"\n")
+            while nl_idx < 0:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                rx_buf.extend(chunk)
+                if len(rx_buf) > MAX_CONTROL_RPC_LINE_BYTES:
+                    err_resp = {
+                        "ok": False,
+                        "error": f"rpc_line_too_large:exceeded_{MAX_CONTROL_RPC_LINE_BYTES}_bytes",
+                    }
+                    conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
+                    return
+                nl_idx = rx_buf.find(b"\n")
+
+            if nl_idx < 0:
+                if not rx_buf:
+                    break
+                raw_line_bytes = bytes(rx_buf)
+                rx_buf.clear()
+            else:
+                if nl_idx > MAX_CONTROL_RPC_LINE_BYTES:
+                    err_resp = {
+                        "ok": False,
+                        "error": f"rpc_line_too_large:exceeded_{MAX_CONTROL_RPC_LINE_BYTES}_bytes",
+                    }
+                    conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
+                    return
+                raw_line_bytes = bytes(rx_buf[:nl_idx])
+                del rx_buf[: nl_idx + 1]
+
+            line = raw_line_bytes.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:

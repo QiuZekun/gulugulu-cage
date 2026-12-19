@@ -343,6 +343,7 @@ export type CageContextAction =
   | 'launch-agy'
   | 'launch-claude'
   | 'launch-codex'
+  | 'sync-backup'
   | 'edit'
   | 'retry-preflight'
   | 'hibernate'
@@ -1115,6 +1116,7 @@ export interface CageProfileDTO {
   startUrl: string;
   fingerprintSeed?: string;
   fingerprintIsolationEnabled?: boolean;
+  bookmarks?: BookmarkPreset[];
   proxy: CageProfileProxyDTO;
   hasProxyPassword: boolean;
   hasRelayProxyPassword?: boolean;
@@ -1688,4 +1690,248 @@ export interface GuluguluWorkbenchAPI {
     before_phys_footprint_mb?: number;
     after_phys_footprint_mb?: number;
   }>;
+
+  // Step 6.2: AES-256-GCM End-to-End Encrypted `.gulucage` Backup, Cross-Mac Cookie Re-Encryption & iCloud Drive Sync IPCs
+  syncGetStatus: () => Promise<CageSyncStatusSnapshot>;
+  syncUpdateSettings: (patch: CageSyncSettingsPatch) => Promise<CageSyncStatusSnapshot>;
+  syncPickDirectory: () => Promise<{ directoryPath: string; status: CageSyncStatusSnapshot } | null>;
+  syncPushCage: (input: CageSyncPushInput) => Promise<CageSyncPushResult>;
+  syncPullCage: (input: CageSyncPullInput) => Promise<CageSyncPullResult>;
+  syncDeleteCloudCage: (cageId: CageId) => Promise<CageSyncDeleteCloudResult>;
+  syncExportFile: (input: CageSyncExportFileInput) => Promise<CageSyncExportFileResult>;
+  syncImportFile: (input?: CageSyncImportFileInput) => Promise<CageSyncImportFileResult>;
+}
+
+// =============================================================================
+// Step 6.2: AES-256-GCM `.gulucage` Snapshot Envelope & iCloud Drive Sync Types
+// =============================================================================
+
+export type CageSyncStatusKind =
+  | 'synced'
+  | 'local_newer'
+  | 'cloud_newer'
+  | 'cloud_only'
+  | 'conflict';
+
+export type CageSyncDirectoryMode = 'icloud' | 'custom';
+
+export interface GulucageKdfSpec {
+  alg: 'scrypt';
+  N: number;
+  r: number;
+  p: number;
+  saltB64: string;
+  keyLen: number;
+}
+
+/**
+ * Redacted plaintext JSON header of a `.gulucage` v1 snapshot file.
+ * Contains ZERO sensitive credentials, cookies, tokens, or raw proxy servers;
+ * bound as AES-256-GCM AAD so any tampering of header metadata fails authentication.
+ */
+export interface GulucageEnvelopeHeader {
+  magic: 'GULUCAGE_V1';
+  schemaVersion: 1;
+  cageId: CageId;
+  cageName: string;
+  countryCode: string;
+  flag: string;
+  updatedAt: string;
+  sourceDeviceName: string;
+  sourceDeviceId?: string;
+  hasProxySecrets?: boolean;
+  cookieCount?: number;
+  cliFileCount?: number;
+  kdf: GulucageKdfSpec;
+  cipher: 'aes-256-gcm';
+  ivB64: string;
+  authTagB64: string;
+  ciphertextSha256: string;
+}
+
+export interface CageSyncManifestEntry {
+  cageId: CageId;
+  cageName: string;
+  countryCode: string;
+  flag: string;
+  updatedAt: string;
+  sourceDeviceName: string;
+  sourceDeviceId?: string;
+  ciphertextSha256: string;
+  sizeBytes: number;
+  hasProxySecrets: boolean;
+  cookieCount: number;
+  cliFileCount: number;
+}
+
+export interface CageSyncManifestFile {
+  schemaVersion: 1;
+  updatedAt: string;
+  cages: Record<CageId, CageSyncManifestEntry>;
+}
+
+export interface CageSyncItemSummary {
+  cageId: CageId;
+  cageName: string;
+  countryCode: string;
+  countryName: string;
+  flag: string;
+  status: CageSyncStatusKind;
+  hasLocal: boolean;
+  hasCloud: boolean;
+  neverSyncedToCloud: boolean;
+  localUpdatedAt: string | null;
+  localCageName: string | null;
+  localRedactedProxy: string | null;
+  localFingerprintPrefix: string | null;
+  cloudUpdatedAt: string | null;
+  cloudCageName: string | null;
+  cloudSourceDeviceName: string | null;
+  cloudSourceDeviceId: string | null;
+  cloudCiphertextSha256: string | null;
+  cloudSizeBytes: number | null;
+  cloudHasProxySecrets: boolean | null;
+  cloudCookieCount: number | null;
+  cloudCliFileCount: number | null;
+  cloudPlaceholderOnly?: boolean;
+  lastSyncedAt: string | null;
+  conflictReason: string | null;
+}
+
+export interface CageSyncStatusSnapshot {
+  iCloudAvailable: boolean;
+  defaultICloudSyncDir: string;
+  syncMode: CageSyncDirectoryMode;
+  customSyncDir: string | null;
+  activeSyncDir: string;
+  activeSyncDirExists: boolean;
+  deviceName: string;
+  deviceId: string;
+  hasSavedPassphrase: boolean;
+  rememberPassphraseInKeychain: boolean;
+  includeProxySecretsDefault: boolean;
+  pendingPushCount: number;
+  pendingPullCount: number;
+  cloudOnlyCount: number;
+  conflictCount: number;
+  actionableCount: number;
+  items: CageSyncItemSummary[];
+  checkedAt: string;
+}
+
+export interface CageSyncSettingsPatch {
+  syncMode?: CageSyncDirectoryMode;
+  customSyncDir?: string | null;
+  passphrase?: string;
+  clearSavedPassphrase?: boolean;
+  rememberPassphraseInKeychain?: boolean;
+  includeProxySecretsDefault?: boolean;
+}
+
+export interface CageSyncPushInput {
+  cageId: CageId;
+  passphrase?: string;
+  rememberPassphrase?: boolean;
+  includeProxySecrets?: boolean;
+  forceOverwriteConflict?: boolean;
+}
+
+export interface CageSyncPushResult {
+  ok: boolean;
+  conflict?: boolean;
+  conflictItem?: CageSyncItemSummary;
+  cageId: CageId;
+  filePath?: string;
+  ciphertextSha256?: string;
+  sizeBytes?: number;
+  cookieCount?: number;
+  cliFileCount?: number;
+  hasProxySecrets?: boolean;
+  status: CageSyncStatusSnapshot;
+  error?: string;
+}
+
+export interface CageSyncPullInput {
+  cageId: CageId;
+  passphrase?: string;
+  rememberPassphrase?: boolean;
+  forceOverwriteConflict?: boolean;
+}
+
+export interface CageSyncPullResult {
+  ok: boolean;
+  conflict?: boolean;
+  conflictItem?: CageSyncItemSummary;
+  cageId: CageId;
+  restoredCookieCount?: number;
+  restoredCliFileCount?: number;
+  restoredMachineId?: string | null;
+  syncedPoolNodeCount?: number;
+  skippedWorkspaceMounts?: string[];
+  status: CageSyncStatusSnapshot;
+  workbenchState?: WorkbenchStateSnapshot;
+  error?: string;
+}
+
+export interface CageSyncDeleteCloudResult {
+  ok: boolean;
+  deleted: boolean;
+  cageId: CageId;
+  status: CageSyncStatusSnapshot;
+}
+
+export interface CageSyncExportFileInput {
+  cageId: CageId;
+  filePath?: string;
+  passphrase?: string;
+  rememberPassphrase?: boolean;
+  includeProxySecrets?: boolean;
+}
+
+export interface CageSyncExportFileResult {
+  ok: boolean;
+  canceled?: boolean;
+  cageId: CageId;
+  filePath: string | null;
+  ciphertextSha256?: string;
+  sizeBytes?: number;
+  cookieCount?: number;
+  cliFileCount?: number;
+  hasProxySecrets?: boolean;
+  status: CageSyncStatusSnapshot;
+}
+
+export interface CageSyncImportFilePreview {
+  filePath: string;
+  sizeBytes: number;
+  header: GulucageEnvelopeHeader;
+  localExists: boolean;
+  localUpdatedAt: string | null;
+  localCageName: string | null;
+  localRedactedProxy: string | null;
+}
+
+export interface CageSyncImportFileInput {
+  filePath?: string;
+  previewOnly?: boolean;
+  passphrase?: string;
+  rememberPassphrase?: boolean;
+  forceOverwriteExisting?: boolean;
+}
+
+export interface CageSyncImportFileResult {
+  ok: boolean;
+  canceled?: boolean;
+  previewOnly?: boolean;
+  preview?: CageSyncImportFilePreview;
+  conflict?: boolean;
+  cageId?: CageId;
+  restoredCookieCount?: number;
+  restoredCliFileCount?: number;
+  restoredMachineId?: string | null;
+  syncedPoolNodeCount?: number;
+  skippedWorkspaceMounts?: string[];
+  status: CageSyncStatusSnapshot;
+  workbenchState?: WorkbenchStateSnapshot;
+  error?: string;
 }

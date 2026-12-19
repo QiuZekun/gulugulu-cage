@@ -191,7 +191,7 @@
   - **终端面板多 CLI 快捷入口与状态管理**：在 `TerminalSplitPanel.tsx` 终端栏提供清爽的多 CLI 快捷新建菜单/按钮（`✦ agy` / `Claude Code` / `Gemini CLI` / `Codex CLI` / `bash`）与安装状态检测（未安装时点击一键在实时 PTY 中执行安装并自动启动，支持升级与卸载），同步扩展 `CagePtyManager` 与 `gulugulu-engined` 轻量 CLI 探测接口。
   - **验收标准**：`make verify-6.1` 在离线可控模拟 npm/包源下验证 4 类 CLI 工具注册表、按笼隔离安装路径与 `PATH` 生效、跨笼安装与凭证 0 串扰（笼 A 安装的 CLI 与凭证在笼 B 不可见）、非预装 CLI 一键触发安装流与 `OAuth` 多域（Google/Anthropic/OpenAI）同笼回调闭环，以及历史 `verify-2.4` / `verify-2.5` / `verify-5.2` 零回归。
 
-- [ ] **Step 6.2：账号笼子 `AES-256-GCM` 端到端加密备份、跨 Mac Cookie 无损重加密与 iCloud Drive 同步**
+- [x] **Step 6.2：账号笼子 `AES-256-GCM` 端到端加密备份、跨 Mac Cookie 无损重加密与 iCloud Drive 同步**
   - **端到端加密 `.gulucage` 快照引擎（`cageSyncService.ts`）**：
     - 导出单个笼子时：通过 Electron 主进程 `ses.cookies.get({})` 内存读取当前笼子解码后的全部 Cookie（**彻底解决 macOS Chromium `Safe Storage` 密钥因机器不同导致直接拷 `Cookies` SQLite 文件失效的致命坑**），联合 `CageProfile` 配置（含持久化 `fingerprintSeed`、自定义书签、代理节点引用/脱敏信息，及用户可选勾选包含的 Keychain 代理密码）与通过 `gulugulu-engine-host` 安全导出的该笼 Linux Home CLI 凭证快照（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex`、`~/.gitconfig` 等，排除大体积缓存 `node_modules`/`.cache`），使用用户同步口令经 **`scrypt` (高成本参数) + `AES-256-GCM`** 加密封装为带版本头与 `SHA-256` 校验的 `.gulucage` 文件（`0600` 权限，支持口令可选托管至 macOS Keychain 免每次重输）。
     - 导入/恢复时：校验口令与 GCM 认证标签（错密码/篡改 100% 明确拒绝），以原子步骤恢复 `CageProfile`（含原 `fingerprintSeed` 保持指纹跨机一致）、Keychain 密码、通过 `ses.cookies.set(...)` 自动以本机 Keychain 重加密写回浏览器分区、并经 `vsock` 安全恢复该笼 Linux Home 凭证目录（恢复前强制校验路径穿越/符号链接拦截并确保目标笼处于安全静止态）。

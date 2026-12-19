@@ -552,6 +552,12 @@ final class EngineHostController {
         case "cage.list_workspaces":
             return (try await handleListWorkspaces(params: params), false)
 
+        case "cage.export_state":
+            return (try await handleCageExportState(params: params), false)
+
+        case "cage.import_state":
+            return (try await handleCageImportState(params: params), false)
+
         case "cage.ensure_pty_ready":
             return (try await handleEnsurePtyReady(params: params), false)
 
@@ -1921,6 +1927,138 @@ final class EngineHostController {
         var dict = (try Self.encodeToJSONObject(resp) as? [String: Any]) ?? [:]
         dict["gateway_unbound"] = unbindGateway
         dict["workspaces_cleared"] = clearWorkspaces
+        return dict
+    }
+
+    // MARK: - Step 6.2: Per-Cage CLI Credential & `machine-id` State Export / Import Handlers
+
+    private func handleCageExportState(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        if let inflightBoot = activeEngineStartTask {
+            _ = try await inflightBoot.value
+        }
+
+        let autoBootVM = (params["auto_boot_vm"] as? Bool) ?? false
+        let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
+        if autoBootVM && (vmManager == nil || vmManager?.stateDescription != "running" || vmManager?.virtualMachine == nil) {
+            _ = try await handleEngineStart(params: [
+                "ephemeral_rootfs": useEphemeral,
+                "balloon_target_mb": 448
+            ])
+        }
+
+        guard let manager = vmManager,
+              let vm = manager.virtualMachine,
+              manager.stateDescription == "running"
+        else {
+            return [
+                "ok": true,
+                "cage_id": cageID,
+                "vm_running": false,
+                "data_exists": false,
+                "machine_id": NSNull(),
+                "home_tar_gz_b64": "",
+                "archive_bytes": 0,
+                "uncompressed_bytes": 0,
+                "file_count": 0,
+                "included_files": [] as [String],
+                "skipped_files": [] as [[String: String]]
+            ]
+        }
+
+        let exported = try await vsockClient.exportCageState(cageID: cageID, on: vm)
+        var dict = (try Self.encodeToJSONObject(exported) as? [String: Any]) ?? [:]
+        dict["vm_running"] = true
+        if dict["machine_id"] == nil {
+            dict["machine_id"] = NSNull()
+        }
+        return dict
+    }
+
+    private func handleCageImportState(params: [String: Any]) async throws -> [String: Any] {
+        guard let rawCageID = params["cage_id"] as? String else {
+            throw EngineHostRPCError.invalidParams("Missing non-empty string 'cage_id'")
+        }
+        let cageID: String
+        do {
+            cageID = try WorkspacePathGuard.validateCageID(rawCageID)
+        } catch let guardErr as WorkspacePathGuardError {
+            throw EngineHostRPCError.invalidParams(guardErr.localizedDescription)
+        }
+
+        let machineID: String?
+        if let rawMid = params["machine_id"] as? String {
+            let trimmed = rawMid.trimmingCharacters(in: .whitespacesAndNewlines)
+            machineID = trimmed.isEmpty ? nil : trimmed
+        } else {
+            machineID = nil
+        }
+
+        let homeTarGzB64: String?
+        if let rawB64 = params["home_tar_gz_b64"] as? String {
+            homeTarGzB64 = rawB64
+        } else {
+            homeTarGzB64 = nil
+        }
+
+        let stopIfRunning = (params["stop_if_running"] as? Bool) ?? false
+        let autoBootVM = (params["auto_boot_vm"] as? Bool) ?? true
+        let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
+
+        if let inflightBoot = activeEngineStartTask {
+            _ = try await inflightBoot.value
+        }
+
+        if autoBootVM && (vmManager == nil || vmManager?.stateDescription != "running" || vmManager?.virtualMachine == nil) {
+            _ = try await handleEngineStart(params: [
+                "ephemeral_rootfs": useEphemeral,
+                "balloon_target_mb": 448
+            ])
+        }
+
+        let vm = try requireRunningVM()
+
+        let imported = try await vsockClient.importCageState(
+            cageID: cageID,
+            machineID: machineID,
+            homeTarGzBase64: homeTarGzB64,
+            stopIfRunning: stopIfRunning,
+            on: vm
+        )
+
+        if imported.container_stopped {
+            proxyMux.revokeOAuthLoopbackCallbacks(forCage: cageID)
+            activeContainerCages.remove(cageID)
+            guestContainerStatuses.removeValue(forKey: cageID)
+            initializedNetnsCages.remove(cageID)
+            guestNetStatuses.removeValue(forKey: cageID)
+            if var existingMounts = workspaceMountsByCage[cageID], !existingMounts.isEmpty {
+                let shareKeys = Set(existingMounts.values.map(\.share_key))
+                if let manager = vmManager {
+                    try? manager.removeSharedDirectories(matching: shareKeys)
+                }
+                for (mName, var item) in existingMounts {
+                    item.guest_mounted = false
+                    existingMounts[mName] = item
+                }
+                workspaceMountsByCage[cageID] = existingMounts
+            }
+        }
+
+        var dict = (try Self.encodeToJSONObject(imported) as? [String: Any]) ?? [:]
+        dict["vm_running"] = true
+        if dict["machine_id"] == nil {
+            dict["machine_id"] = NSNull()
+        }
         return dict
     }
 

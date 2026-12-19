@@ -278,8 +278,8 @@ final class UnixSocketRPCServer: @unchecked Sendable {
         let inflightGroup = DispatchGroup()
         var lineBuffer = Data()
         lineBuffer.reserveCapacity(4096)
-        var readChunk = [UInt8](repeating: 0, count: 8192)
-        let maxLineBytes = 2 * 1024 * 1024
+        var readChunk = [UInt8](repeating: 0, count: 65536)
+        let maxLineBytes = 16 * 1024 * 1024
 
         readLoop: while true {
             let n = readChunk.withUnsafeMutableBytes { rawBuf in
@@ -294,11 +294,11 @@ final class UnixSocketRPCServer: @unchecked Sendable {
             }
 
             lineBuffer.append(contentsOf: readChunk[0..<n])
-            if lineBuffer.count > maxLineBytes {
-                break
-            }
 
             while let newlineIdx = lineBuffer.firstIndex(of: 0x0A) {
+                if lineBuffer.distance(from: lineBuffer.startIndex, to: newlineIdx) > maxLineBytes {
+                    break readLoop
+                }
                 let rawLine = Data(lineBuffer[lineBuffer.startIndex..<newlineIdx])
                 lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIdx)
 
@@ -319,6 +319,10 @@ final class UnixSocketRPCServer: @unchecked Sendable {
                         shutdownCallback()
                     }
                 }
+            }
+
+            if lineBuffer.count > maxLineBytes {
+                break
             }
         }
 

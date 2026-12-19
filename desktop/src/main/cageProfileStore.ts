@@ -1554,6 +1554,290 @@ export class CageProfileStore {
     return true;
   }
 
+  /**
+   * Step 6.2: Atomically creates or updates a `CageProfile` from a verified `.gulucage` snapshot,
+   * preserving its exact `id`, `fingerprintSeed`, `fingerprintIsolationEnabled`, `createdAt`, and `updatedAt`,
+   * writing manual proxy/relay secrets into this Mac's Keychain, and skipping any workspace mounts
+   * whose `hostPath` does not exist on the target Mac.
+   */
+  public async upsertSyncedProfile(params: {
+    profile: CageProfileDTO;
+    includeProxySecrets: boolean;
+    exitPassword?: string | null;
+    relayPassword?: string | null;
+  }): Promise<{ profile: CageProfileDTO; skippedWorkspaceMounts: string[] }> {
+    this.ensureLoaded();
+
+    const incoming = params.profile;
+    const id = (incoming.id ?? '').trim();
+    if (!/^[a-zA-Z0-9_-]{2,48}$/.test(id)) {
+      throw new Error(`Invalid synced cage profile id '${id}'`);
+    }
+
+    const countryCode = (incoming.countryCode ?? '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(countryCode)) {
+      throw new Error(`Invalid synced ISO-2 countryCode '${incoming.countryCode}'`);
+    }
+
+    const name = (incoming.name ?? '').trim();
+    if (!name) {
+      throw new Error('Synced cage profile name must not be empty');
+    }
+
+    const regionPreset = getRegionPreset(countryCode);
+    const inferredRegion = inferRegionDefaultsFromCountry(countryCode, incoming.timezone);
+    const countryName = (incoming.countryName?.trim() || inferredRegion.countryName).trim();
+
+    const timezone = (incoming.timezone?.trim() || inferredRegion.timezone || 'UTC').trim();
+    if (!isValidIanaTimezone(timezone)) {
+      throw new Error(`Invalid synced IANA timezone '${timezone}'`);
+    }
+
+    const locale = (incoming.locale?.trim() || inferredRegion.locale || 'en-US').trim();
+    const cdpLocale =
+      regionPreset && regionPreset.locale === locale
+        ? regionPreset.cdpLocale
+        : toCdpLocale(locale);
+    const acceptLanguage = (
+      incoming.acceptLanguage?.trim() ||
+      (regionPreset && regionPreset.locale === locale
+        ? regionPreset.acceptLanguage
+        : buildAcceptLanguage(locale))
+    ).trim();
+    const startUrl = (
+      incoming.startUrl?.trim() ||
+      regionPreset?.defaultStartUrl ||
+      DEFAULT_NURTURE_START_URL
+    ).trim();
+
+    // Preserve exact 64-hex fingerprintSeed across Macs so Canvas/WebGL/Audio & Apple Silicon slot stay 100% identical!
+    const existingIdx = this.profiles.findIndex((p) => p.id === id);
+    const existingStored = existingIdx >= 0 ? this.profiles[existingIdx] : null;
+
+    let fingerprintSeed: string;
+    if (incoming.fingerprintSeed && incoming.fingerprintSeed.trim().length > 0) {
+      if (!isValidFingerprintSeed(incoming.fingerprintSeed)) {
+        throw new Error(
+          `Invalid synced fingerprintSeed '${incoming.fingerprintSeed}' (expected 64-character hex string)`
+        );
+      }
+      fingerprintSeed = incoming.fingerprintSeed.trim().toLowerCase();
+    } else if (existingStored?.fingerprintSeed) {
+      fingerprintSeed = existingStored.fingerprintSeed;
+    } else {
+      fingerprintSeed = deriveLegacyFingerprintSeed(
+        id,
+        this.profiles.map((p) => p.fingerprintSeed)
+      );
+    }
+
+    const fingerprintIsolationEnabled =
+      typeof incoming.fingerprintIsolationEnabled === 'boolean'
+        ? incoming.fingerprintIsolationEnabled
+        : true;
+
+    const validWorkspaceInputs: WorkspaceMountInput[] = [];
+    const skippedWorkspaceMounts: string[] = [];
+    for (const m of incoming.workspaceMounts ?? []) {
+      if (!m || typeof m.hostPath !== 'string' || !m.hostPath.trim()) {
+        continue;
+      }
+      try {
+        const canonical = validateAndCanonicalizeWorkspaceHostPath(m.hostPath);
+        validWorkspaceInputs.push({
+          id: m.id,
+          name: m.name,
+          hostPath: canonical,
+          readOnly: Boolean(m.readOnly)
+        });
+      } catch {
+        skippedWorkspaceMounts.push(m.hostPath);
+      }
+    }
+    const normalizedWorkspaces = normalizeWorkspaceMountsInput(validWorkspaceInputs);
+
+    const rawProxy = incoming.proxy;
+    if (!rawProxy || typeof rawProxy !== 'object') {
+      throw new Error(`Synced cage '${id}' is missing proxy configuration`);
+    }
+
+    const proxyInput: ProxyConfigInput = {
+      mode: rawProxy.mode === 'chain' ? 'chain' : 'single',
+      protocol: rawProxy.protocol,
+      host: rawProxy.host,
+      port: rawProxy.port,
+      ...(rawProxy.username ? { username: rawProxy.username } : {}),
+      exitSource: rawProxy.exitSource === 'pool' ? 'pool' : 'manual',
+      ...(rawProxy.exitNodeId ? { exitNodeId: rawProxy.exitNodeId } : {}),
+      ...(rawProxy.exitNodeName ? { exitNodeName: rawProxy.exitNodeName } : {}),
+      ...(rawProxy.exitNodeProtocol ? { exitNodeProtocol: rawProxy.exitNodeProtocol } : {}),
+      ...(rawProxy.mode === 'chain'
+        ? {
+            relaySource: rawProxy.relaySource === 'pool' ? 'pool' : 'manual',
+            ...(rawProxy.relayNodeId ? { relayNodeId: rawProxy.relayNodeId } : {}),
+            ...(rawProxy.relayNodeName ? { relayNodeName: rawProxy.relayNodeName } : {}),
+            ...(rawProxy.relayNodeProtocol
+              ? { relayNodeProtocol: rawProxy.relayNodeProtocol }
+              : {}),
+            ...(rawProxy.relay
+              ? {
+                  relay: {
+                    protocol: rawProxy.relay.protocol,
+                    host: rawProxy.relay.host,
+                    port: rawProxy.relay.port,
+                    ...(rawProxy.relay.username ? { username: rawProxy.relay.username } : {})
+                  }
+                }
+              : {})
+          }
+        : {})
+    };
+
+    const parsedProxy = parseProxyConfigInput(proxyInput);
+    // Allow non-strict pool presence only when `includeProxySecrets` was explicitly unchecked by user
+    const resolvedSnapshots = this.resolvePoolNodeDisplaySnapshots(
+      parsedProxy,
+      params.includeProxySecrets
+    );
+
+    let hasPassword = false;
+    if (parsedProxy.exitSource === 'manual' && parsedProxy.protocol !== 'mock') {
+      if (params.includeProxySecrets) {
+        if (params.exitPassword && params.exitPassword.length > 0) {
+          await this.keychainStore.setProxyPassword(id, params.exitPassword);
+          hasPassword = true;
+        } else {
+          await this.keychainStore.deleteProxyPassword(id);
+          hasPassword = false;
+        }
+      } else if (existingStored) {
+        hasPassword = Boolean(existingStored.proxy.hasPassword);
+      } else {
+        await this.keychainStore.deleteProxyPassword(id);
+        hasPassword = false;
+      }
+    } else {
+      await this.keychainStore.deleteProxyPassword(id);
+      hasPassword = false;
+    }
+
+    const isChainMode =
+      parsedProxy.mode === 'chain' &&
+      Boolean(
+        (parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId) ||
+          parsedProxy.relay
+      );
+
+    let storedRelay: StoredCageRelayProxy | undefined;
+    if (isChainMode && parsedProxy.relaySource === 'manual' && parsedProxy.relay) {
+      let hasRelayPassword = false;
+      if (params.includeProxySecrets) {
+        if (params.relayPassword && params.relayPassword.length > 0) {
+          await this.keychainStore.setRelayProxyPassword(id, params.relayPassword);
+          hasRelayPassword = true;
+        } else {
+          await this.keychainStore.deleteRelayProxyPassword(id);
+          hasRelayPassword = false;
+        }
+      } else if (existingStored?.proxy.relay) {
+        hasRelayPassword = Boolean(existingStored.proxy.relay.hasPassword);
+      } else {
+        await this.keychainStore.deleteRelayProxyPassword(id);
+        hasRelayPassword = false;
+      }
+      storedRelay = {
+        protocol: parsedProxy.relay.protocol,
+        host: parsedProxy.relay.host,
+        port: parsedProxy.relay.port,
+        ...(parsedProxy.relay.username ? { username: parsedProxy.relay.username } : {}),
+        hasPassword: hasRelayPassword
+      };
+    } else {
+      await this.keychainStore.deleteRelayProxyPassword(id);
+    }
+
+    await this.mihomoService?.releaseCageRoute(id);
+
+    const nowIso = new Date().toISOString();
+    const createdAt =
+      typeof incoming.createdAt === 'string' && !Number.isNaN(Date.parse(incoming.createdAt))
+        ? incoming.createdAt
+        : existingStored?.createdAt ?? nowIso;
+    const updatedAt =
+      typeof incoming.updatedAt === 'string' && !Number.isNaN(Date.parse(incoming.updatedAt))
+        ? incoming.updatedAt
+        : nowIso;
+
+    const stored: StoredCageProfile = {
+      id,
+      name,
+      countryCode,
+      countryName,
+      flag: inferredRegion.flag || countryCodeToFlag(countryCode),
+      timezone,
+      locale,
+      cdpLocale,
+      acceptLanguage,
+      startUrl,
+      fingerprintSeed,
+      fingerprintIsolationEnabled,
+      proxy: {
+        mode: isChainMode ? 'chain' : 'single',
+        protocol: parsedProxy.protocol,
+        host: resolvedSnapshots.exitHost ?? parsedProxy.host,
+        port: resolvedSnapshots.exitPort ?? parsedProxy.port,
+        ...(parsedProxy.exitSource === 'manual' && parsedProxy.username
+          ? { username: parsedProxy.username }
+          : {}),
+        hasPassword,
+        exitSource: parsedProxy.exitSource,
+        ...(parsedProxy.exitSource === 'pool' && parsedProxy.exitNodeId
+          ? {
+              exitNodeId: parsedProxy.exitNodeId,
+              ...(resolvedSnapshots.exitNodeName
+                ? { exitNodeName: resolvedSnapshots.exitNodeName }
+                : {}),
+              ...(resolvedSnapshots.exitNodeProtocol
+                ? { exitNodeProtocol: resolvedSnapshots.exitNodeProtocol }
+                : {})
+            }
+          : {}),
+        ...(isChainMode
+          ? {
+              relaySource: parsedProxy.relaySource,
+              ...(parsedProxy.relaySource === 'pool' && parsedProxy.relayNodeId
+                ? {
+                    relayNodeId: parsedProxy.relayNodeId,
+                    ...(resolvedSnapshots.relayNodeName
+                      ? { relayNodeName: resolvedSnapshots.relayNodeName }
+                      : {}),
+                    ...(resolvedSnapshots.relayNodeProtocol
+                      ? { relayNodeProtocol: resolvedSnapshots.relayNodeProtocol }
+                      : {})
+                  }
+                : {}),
+              ...(storedRelay ? { relay: storedRelay } : {})
+            }
+          : {})
+      },
+      workspaceMounts: normalizedWorkspaces,
+      createdAt,
+      updatedAt
+    };
+
+    if (existingIdx >= 0) {
+      this.profiles[existingIdx] = stored;
+    } else {
+      this.profiles.push(stored);
+    }
+    this.persistToDisk();
+
+    return {
+      profile: this.toDTO(stored),
+      skippedWorkspaceMounts
+    };
+  }
+
   private resolvePoolNodeDisplaySnapshots(
     parsed: ParsedProxyInput,
     strictRequirePresent: boolean

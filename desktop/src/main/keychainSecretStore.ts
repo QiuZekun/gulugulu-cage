@@ -266,6 +266,26 @@ export class KeychainSecretStore {
     return this.deleteProxyPassword(this.relayAccountForCage(cageId));
   }
 
+  public syncPassphraseAccount(): string {
+    return '__gulugulu_cage_sync_passphrase__';
+  }
+
+  public async setSyncPassphrase(passphrase: string): Promise<void> {
+    await this.setProxyPassword(this.syncPassphraseAccount(), passphrase);
+  }
+
+  public async getSyncPassphrase(): Promise<string | null> {
+    return this.getProxyPassword(this.syncPassphraseAccount());
+  }
+
+  public async hasSyncPassphrase(): Promise<boolean> {
+    return this.hasProxyPassword(this.syncPassphraseAccount());
+  }
+
+  public async deleteSyncPassphrase(): Promise<boolean> {
+    return this.deleteProxyPassword(this.syncPassphraseAccount());
+  }
+
   /**
    * Removes an isolated test `.keychain-db` if one was created for ephemeral verification.
    */

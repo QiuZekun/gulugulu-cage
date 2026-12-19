@@ -1409,6 +1409,122 @@ export class CageBrowserManager {
     return deleted;
   }
 
+  /**
+   * Step 6.2: Gracefully pauses & releases open WebContentsView tabs, PTY sessions,
+   * active 5-NS Guest container (preserving `/data/cages/<id>` persistent volume), and proxy gateway
+   * BEFORE atomic `.gulucage` state restoration writes cookies & Linux home credentials.
+   */
+  public async quiesceCageForStateRestore(cageId: CageId): Promise<void> {
+    const cage = this.cages.get(cageId);
+    if (!cage) {
+      return;
+    }
+
+    this.ptyManager.closeAllForCage(cageId);
+    this.teardownCageTabs(cage);
+    if (this.activeCageId === cageId) {
+      this.unmountCurrentView();
+    }
+
+    cage.hibernated = false;
+    cage.hibernatedTabUrls = [];
+    cage.hibernatedActiveIndex = 0;
+    cage.preflightStatus = 'idle';
+    cage.lastPreflight = null;
+    cage.sessionLocked = false;
+    cage.containerRunning = false;
+    cage.containerFrozen = false;
+    cage.containerAnchorPid = null;
+
+    if (cage.session) {
+      await cage.session.closeAllConnections().catch(() => {});
+    }
+
+    for (const ws of cage.profile.workspaceMounts) {
+      await this.engineClient.unmountWorkspace(cageId, ws.name).catch(() => {});
+    }
+    await this.engineClient
+      .destroyContainer(cageId, {
+        purgeData: false,
+        unbindGateway: false,
+        clearWorkspaces: false
+      })
+      .catch(() => {});
+
+    if (cage.gateway) {
+      await this.engineClient.unbindGateway(cageId).catch(() => {});
+      cage.gateway = null;
+      cage.proxyRules = '';
+    }
+
+    this.emitState();
+  }
+
+  /**
+   * Step 6.2: Registers or refreshes a restored `CageProfileDTO` in `CageBrowserManager`
+   * after atomic profile, Keychain, cookie, and Guest state restoration succeeds.
+   */
+  public async applyRestoredSyncedCageProfile(
+    profile: CageProfileDTO,
+    syncedBookmarks?: BookmarkPreset[]
+  ): Promise<WorkbenchStateSnapshot> {
+    const existing = this.cages.get(profile.id);
+    if (existing) {
+      const prevMounts = existing.profile.workspaceMounts;
+      existing.profile = profile;
+      existing.preset = profileToRegionPreset(profile);
+      if (existing.session) {
+        this.applyCageSessionLocaleLock(existing.session, existing);
+        this.syncCageSessionPreload(existing, existing.session);
+        existing.preloadLockedAtMs = performance.now();
+      }
+      await this.reconcileCageWorkspaceMountsWithEngine(
+        profile.id,
+        prevMounts,
+        profile.workspaceMounts
+      );
+    } else {
+      const managed = this.createManagedCageEntry(profile);
+      this.cages.set(profile.id, managed);
+      if (!this.cageOrder.includes(profile.id)) {
+        this.cageOrder.push(profile.id);
+      }
+      if (!this.activeCageId) {
+        this.activeCageId = profile.id;
+      }
+      await this.reconcileCageWorkspaceMountsWithEngine(
+        profile.id,
+        [],
+        profile.workspaceMounts
+      );
+    }
+
+    if (Array.isArray(syncedBookmarks) && syncedBookmarks.length > 0) {
+      const sanitizedIncoming = sanitizeBookmarksList(syncedBookmarks);
+      if (sanitizedIncoming.length > 0) {
+        const current = this.getBookmarks();
+        const seenUrls = new Set(current.map((b) => b.url.trim().toLowerCase()));
+        let added = false;
+        const merged = [...current];
+        for (const item of sanitizedIncoming) {
+          const key = item.url.trim().toLowerCase();
+          if (!seenUrls.has(key)) {
+            seenUrls.add(key);
+            merged.push(item);
+            added = true;
+          }
+        }
+        if (added) {
+          this.saveBookmarks(merged);
+        }
+      }
+    }
+
+    this.workspaceFileService.syncWatchersForActiveCage(this.activeCageId);
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   private teardownCageTabs(cage: ManagedCage): void {
     for (const tab of [...cage.tabs]) {
       this.destroyTabView(tab);

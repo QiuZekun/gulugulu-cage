@@ -133,6 +133,19 @@ export interface ResolvedPoolNodeChain {
   orderedHops: StoredProxyNodeRecord[];
 }
 
+export interface SyncedPoolNodeSnapshot {
+  id: string;
+  name: string;
+  type: string;
+  server: string;
+  port: number;
+  countryCodeHint: string | null;
+  importedDialerProxyName?: string;
+  mihomoConfig: Record<string, unknown>;
+}
+
+export const CLOUD_SYNC_PROXY_SOURCE_NAME = '云端同步节点';
+
 export function detectEncryptedConfigFormat(rawBuf: Buffer): EncryptedConfigDetection {
   if (rawBuf.length === 0) {
     return { encrypted: false };
@@ -2424,5 +2437,158 @@ export class ProxyNodePoolService {
       this.persistToDisk();
     }
     return this.getSnapshot();
+  }
+
+  /**
+   * Step 6.2: Exports the ordered `mihomoConfig` snapshot chain for a bound pool node
+   * so it can be encrypted inside `<cageId>.gulucage` (`proxySecrets.poolNodes`).
+   */
+  public exportSyncedNodeChainForBackup(nodeId: string): SyncedPoolNodeSnapshot[] {
+    const cleanId = (nodeId ?? '').trim();
+    if (!cleanId) {
+      return [];
+    }
+    const found = this.nodes.find((n) => n.id === cleanId);
+    if (!found) {
+      return [];
+    }
+    const chain = this.resolveNodeWithImportedChain(cleanId);
+    return chain.orderedHops.map((hop) => ({
+      id: hop.id,
+      name: hop.name,
+      type: hop.type,
+      server: hop.server,
+      port: hop.port,
+      countryCodeHint: hop.countryCodeHint,
+      ...(hop.importedDialerProxyName
+        ? { importedDialerProxyName: hop.importedDialerProxyName }
+        : {}),
+      mihomoConfig: structuredClone(hop.mihomoConfig)
+    }));
+  }
+
+  /**
+   * Step 6.2: Ensures all encrypted pool node snapshots referenced by a restored `.gulucage`
+   * exist in this Mac's `ProxyNodePoolService`. If a node is missing on this Mac (e.g., another Mac
+   * without Clash Verge imported), creates/reuses a `"云端同步节点"` source and inserts the sanitized
+   * node preserving its exact `id` so the restored CageProfile connects immediately out-of-the-box.
+   */
+  public restoreSyncedNodesFromBackup(
+    snapshots: SyncedPoolNodeSnapshot[],
+    options?: {
+      sourceDeviceName?: string;
+      allowLoopbackForTesting?: boolean;
+    }
+  ): { restoredNodeCount: number; sourceId: string | null } {
+    if (!Array.isArray(snapshots) || snapshots.length === 0) {
+      return { restoredNodeCount: 0, sourceId: null };
+    }
+
+    const allowLoopback =
+      Boolean(options?.allowLoopbackForTesting) ||
+      process.env.GULUGULU_ALLOW_LOOPBACK_POOL_NODE === '1' ||
+      process.env.GULUGULU_ALLOW_TEST_LOOPBACK_UPSTREAM === '1';
+
+    let syncSource =
+      this.sources.find(
+        (s) =>
+          s.name === CLOUD_SYNC_PROXY_SOURCE_NAME ||
+          s.clientName === 'iCloud 加密同步'
+      ) ?? null;
+
+    let restoredNodeCount = 0;
+    const now = new Date().toISOString();
+
+    for (const snap of snapshots) {
+      if (!snap || typeof snap !== 'object') {
+        continue;
+      }
+      const nodeId = typeof snap.id === 'string' ? snap.id.trim() : '';
+      const name = typeof snap.name === 'string' ? snap.name.trim() : '';
+      const type = typeof snap.type === 'string' ? snap.type.trim().toLowerCase() : '';
+      const server = typeof snap.server === 'string' ? snap.server.trim() : '';
+      const port = Number(snap.port);
+
+      if (
+        !nodeId ||
+        !/^[A-Za-z0-9_-]{3,64}$/.test(nodeId) ||
+        !name ||
+        !SUPPORTED_MIHOMO_PROTOCOLS.has(type) ||
+        !server ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535
+      ) {
+        throw new Error(`云端同步节点配置无效或协议不受支持（${name || nodeId || 'unknown'}）`);
+      }
+
+      if (!allowLoopback && isLoopbackOrUnspecifiedUpstreamServer(server)) {
+        throw new Error(`云端同步节点安全校验拦截：${LOOPBACK_UPSTREAM_REJECT_REASON}`);
+      }
+
+      if (!snap.mihomoConfig || typeof snap.mihomoConfig !== 'object') {
+        throw new Error(`云端同步节点「${name}」缺少 mihomoConfig 数据`);
+      }
+
+      // If this Mac already has the exact pool node ID, keep existing local node intact.
+      if (this.nodes.some((existing) => existing.id === nodeId)) {
+        continue;
+      }
+
+      const { cleaned } = sanitizeMihomoProxyObject(snap.mihomoConfig);
+      delete cleaned['dialer-proxy'];
+      cleaned.name = name;
+      cleaned.type = type;
+      cleaned.server = server;
+      cleaned.port = port;
+
+      if (!syncSource) {
+        syncSource = {
+          id: `psrc-cloud-${crypto.randomBytes(4).toString('hex')}`,
+          kind: 'links',
+          name: CLOUD_SYNC_PROXY_SOURCE_NAME,
+          clientName: 'iCloud 加密同步',
+          skippedCount: 0,
+          skippedIssues: [],
+          createdAt: now,
+          updatedAt: now
+        };
+        this.sources.push(syncSource);
+      } else {
+        syncSource.updatedAt = now;
+      }
+
+      const record: StoredProxyNodeRecord = {
+        id: nodeId,
+        sourceId: syncSource.id,
+        name,
+        type,
+        server,
+        port,
+        countryCodeHint:
+          typeof snap.countryCodeHint === 'string' &&
+          /^[A-Z]{2}$/i.test(snap.countryCodeHint.trim())
+            ? snap.countryCodeHint.trim().toUpperCase()
+            : null,
+        ...(typeof snap.importedDialerProxyName === 'string' &&
+        snap.importedDialerProxyName.trim()
+          ? { importedDialerProxyName: snap.importedDialerProxyName.trim() }
+          : {}),
+        latencyMs: null,
+        lastTestedAt: null,
+        mihomoConfig: JSON.parse(JSON.stringify(cleaned)) as Record<string, unknown>
+      };
+      this.nodes.push(record);
+      restoredNodeCount += 1;
+    }
+
+    if (restoredNodeCount > 0) {
+      this.persistToDisk();
+    }
+
+    return {
+      restoredNodeCount,
+      sourceId: syncSource?.id ?? null
+    };
   }
 }

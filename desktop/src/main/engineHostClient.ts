@@ -271,6 +271,47 @@ export interface ListCageWorkspacesRpcResult {
   workspaces: CageWorkspaceMountRpcInfo[];
 }
 
+export const MAX_ENGINE_RPC_LINE_BYTES = 16 * 1024 * 1024;
+
+export interface CageExportStateSkippedFile {
+  path: string;
+  reason: string;
+}
+
+export interface CageExportStateRpcResult {
+  ok: boolean;
+  cage_id: string;
+  vm_running?: boolean;
+  data_exists: boolean;
+  machine_id: string | null;
+  home_tar_gz_b64: string;
+  archive_bytes: number;
+  uncompressed_bytes: number;
+  file_count: number;
+  included_files: string[];
+  skipped_files: CageExportStateSkippedFile[];
+}
+
+export interface CageImportStateRpcParams {
+  cage_id: string;
+  machine_id?: string | null;
+  home_tar_gz_b64?: string | null;
+  stop_if_running?: boolean;
+  auto_boot_vm?: boolean;
+  ephemeral_rootfs?: boolean;
+}
+
+export interface CageImportStateRpcResult {
+  ok: boolean;
+  cage_id: string;
+  vm_running?: boolean;
+  machine_id: string | null;
+  container_stopped: boolean;
+  restored_file_count: number;
+  restored_files: string[];
+  restored_bytes: number;
+}
+
 export interface EnsureCagePtyReadyWorkspaceItem {
   mount_name: string;
   host_path: string;
@@ -589,12 +630,27 @@ export class EngineHostClient {
       this.readBuffer += chunk;
       let newlineIdx: number;
       while ((newlineIdx = this.readBuffer.indexOf('\n')) !== -1) {
+        if (newlineIdx > MAX_ENGINE_RPC_LINE_BYTES) {
+          this.readBuffer = '';
+          this.rejectAllPending(
+            new Error(`Unix socket RPC response exceeded ${MAX_ENGINE_RPC_LINE_BYTES} bytes`)
+          );
+          sock.destroy();
+          return;
+        }
         const rawLine = this.readBuffer.slice(0, newlineIdx).trim();
         this.readBuffer = this.readBuffer.slice(newlineIdx + 1);
         if (!rawLine) {
           continue;
         }
         this.handleResponseLine(rawLine);
+      }
+      if (this.readBuffer.length > MAX_ENGINE_RPC_LINE_BYTES) {
+        this.readBuffer = '';
+        this.rejectAllPending(
+          new Error(`Unix socket RPC read buffer exceeded ${MAX_ENGINE_RPC_LINE_BYTES} bytes`)
+        );
+        sock.destroy();
       }
     });
 
@@ -1195,6 +1251,46 @@ export class EngineHostClient {
       'cage.list_workspaces',
       { cage_id: cageId },
       10000
+    );
+  }
+
+  public async exportCageState(
+    cageId: string,
+    options?: { autoBootVm?: boolean; ephemeralRootfs?: boolean }
+  ): Promise<CageExportStateRpcResult> {
+    return this.call<CageExportStateRpcResult>(
+      'cage.export_state',
+      {
+        cage_id: cageId,
+        ephemeral_rootfs: options?.ephemeralRootfs ?? true,
+        ...(options?.autoBootVm !== undefined
+          ? { auto_boot_vm: Boolean(options.autoBootVm) }
+          : {})
+      },
+      30000
+    );
+  }
+
+  public async importCageState(
+    params: CageImportStateRpcParams
+  ): Promise<CageImportStateRpcResult> {
+    return this.call<CageImportStateRpcResult>(
+      'cage.import_state',
+      {
+        cage_id: params.cage_id,
+        ephemeral_rootfs: params.ephemeral_rootfs ?? true,
+        ...(params.machine_id !== undefined ? { machine_id: params.machine_id } : {}),
+        ...(params.home_tar_gz_b64 !== undefined
+          ? { home_tar_gz_b64: params.home_tar_gz_b64 }
+          : {}),
+        ...(params.stop_if_running !== undefined
+          ? { stop_if_running: Boolean(params.stop_if_running) }
+          : {}),
+        ...(params.auto_boot_vm !== undefined
+          ? { auto_boot_vm: Boolean(params.auto_boot_vm) }
+          : {})
+      },
+      30000
     );
   }
 

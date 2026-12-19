@@ -32,6 +32,7 @@ import {
   type CageId,
   type CageProfileDTO,
   type CageStateSnapshot,
+  type CageSyncStatusSnapshot,
   type HostMemoryFootprintSnapshot,
   type OnboardingProgressPayload,
   type PreflightResult,
@@ -87,6 +88,7 @@ import {
   ShieldPosturePopover,
   WorkbenchSettingsPopover
 } from './SecurityPanels';
+import { CageSyncModal } from './CageSyncModal';
 import {
   formatShortProtocolCode,
   ProxyPoolManagerModal,
@@ -702,6 +704,10 @@ export function App(): React.JSX.Element {
   });
   const [proxyPoolLoaded, setProxyPoolLoaded] = useState<boolean>(false);
   const [proxyPoolModalOpen, setProxyPoolModalOpen] = useState<boolean>(false);
+  const [syncModalOpen, setSyncModalOpen] = useState<boolean>(false);
+  const [syncModalFocusCageId, setSyncModalFocusCageId] = useState<CageId | null>(null);
+  const [syncStatusSnapshot, setSyncStatusSnapshot] =
+    useState<CageSyncStatusSnapshot | null>(null);
   const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState<boolean>(false);
   const [settingsPopoverOpen, setSettingsPopoverOpen] = useState<boolean>(false);
@@ -1728,6 +1734,7 @@ export function App(): React.JSX.Element {
   const isModalOpen =
     modalForm !== null ||
     proxyPoolModalOpen ||
+    syncModalOpen ||
     guideModalOpen ||
     isOnboardingActive ||
     shieldPopoverOpen ||
@@ -2959,6 +2966,11 @@ export function App(): React.JSX.Element {
           setState(switched.state);
         }
         openTerminalWithAction(cage.id, 'new-tab', cliPreset);
+      } else if (action === 'sync-backup') {
+        setSettingsPopoverOpen(false);
+        setShieldPopoverOpen(false);
+        setSyncModalFocusCageId(cage.id);
+        setSyncModalOpen(true);
       } else if (action === 'edit') {
         openEditModal(cage.profile);
       } else if (action === 'retry-preflight') {
@@ -3569,6 +3581,7 @@ export function App(): React.JSX.Element {
           focusUpdaterTick={focusUpdaterTick}
           bookmarks={state?.bookmarks ?? PRESET_BOOKMARKS}
           poolNodeCount={proxyPool.totalNodes}
+          syncStatus={syncStatusSnapshot}
           engineBaseMB={engineBaseMB}
           memShortText={memShortText}
           onClose={() => setSettingsPopoverOpen(false)}
@@ -3586,6 +3599,11 @@ export function App(): React.JSX.Element {
             setState(updated);
           }}
           onOpenProxyPoolModal={openStandaloneProxyPoolModal}
+          onOpenSyncModal={() => {
+            setSyncModalFocusCageId(null);
+            setSyncModalOpen(true);
+          }}
+          onSyncStatusChange={(nextSync) => setSyncStatusSnapshot(nextSync)}
           onOpenFullGuideModal={() => setGuideModalOpen(true)}
           onUpdaterStateChange={(next) => setUpdaterState(next)}
         />
@@ -4914,6 +4932,29 @@ export function App(): React.JSX.Element {
           }}
           onClose={() => setProxyPoolModalOpen(false)}
           onCreateCageWithNode={(node) => openCreateModalWithNode(node)}
+        />
+      )}
+
+      {syncModalOpen && (
+        <CageSyncModal
+          open={syncModalOpen}
+          focusCageId={syncModalFocusCageId}
+          initialStatus={syncStatusSnapshot}
+          onClose={() => {
+            setSyncModalOpen(false);
+            setSyncModalFocusCageId(null);
+          }}
+          onSyncStatusChange={(nextSync) => setSyncStatusSnapshot(nextSync)}
+          onWorkbenchStateRestored={(nextWorkbench) => {
+            setState(nextWorkbench);
+            void window.gulugulu
+              .proxyPoolList()
+              .then((p) => {
+                setProxyPool(p);
+                setProxyPoolLoaded(true);
+              })
+              .catch(() => {});
+          }}
         />
       )}
 

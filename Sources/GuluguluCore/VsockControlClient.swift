@@ -184,6 +184,63 @@ public struct GuestCageListWorkspacesResponse: Sendable, Codable, Equatable {
     }
 }
 
+public struct GuestCageSkippedStateFile: Sendable, Codable, Equatable {
+    public let path: String
+    public let reason: String
+}
+
+public struct GuestCageExportStateResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let data_exists: Bool
+    public let machine_id: String?
+    public let home_tar_gz_b64: String
+    public let archive_bytes: Int
+    public let uncompressed_bytes: Int
+    public let file_count: Int
+    public let included_files: [String]
+    public let skipped_files: [GuestCageSkippedStateFile]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.data_exists = (try c.decodeIfPresent(Bool.self, forKey: .data_exists)) ?? false
+        self.machine_id = try c.decodeIfPresent(String.self, forKey: .machine_id)
+        self.home_tar_gz_b64 = (try c.decodeIfPresent(String.self, forKey: .home_tar_gz_b64)) ?? ""
+        self.archive_bytes = (try c.decodeIfPresent(Int.self, forKey: .archive_bytes)) ?? 0
+        self.uncompressed_bytes = (try c.decodeIfPresent(Int.self, forKey: .uncompressed_bytes)) ?? 0
+        self.file_count = (try c.decodeIfPresent(Int.self, forKey: .file_count)) ?? 0
+        self.included_files = (try c.decodeIfPresent([String].self, forKey: .included_files)) ?? []
+        self.skipped_files = (try c.decodeIfPresent([GuestCageSkippedStateFile].self, forKey: .skipped_files)) ?? []
+    }
+}
+
+public struct GuestCageImportStateResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let error: String?
+    public let cage_id: String
+    public let machine_id: String?
+    public let container_stopped: Bool
+    public let restored_file_count: Int
+    public let restored_files: [String]
+    public let restored_bytes: Int
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.cage_id = (try c.decodeIfPresent(String.self, forKey: .cage_id)) ?? ""
+        self.machine_id = try c.decodeIfPresent(String.self, forKey: .machine_id)
+        self.container_stopped = (try c.decodeIfPresent(Bool.self, forKey: .container_stopped)) ?? false
+        self.restored_file_count = (try c.decodeIfPresent(Int.self, forKey: .restored_file_count)) ?? 0
+        self.restored_files = (try c.decodeIfPresent([String].self, forKey: .restored_files)) ?? []
+        self.restored_bytes = (try c.decodeIfPresent(Int.self, forKey: .restored_bytes)) ?? 0
+    }
+}
+
 public struct GuestCageStartContainerSpec: Sendable, Codable, Equatable {
     public let cage_id: String
     public let netns: String
@@ -693,10 +750,11 @@ private final class VsockConnectionBox: @unchecked Sendable {
 /// Host <-> Guest JSON-RPC client over `VZVirtioSocketDevice` (default control port 5000).
 @MainActor
 public final class VsockControlClient {
-    public static let defaultControlPort: UInt32 = 5000
-    public static let defaultPtyPort: UInt32 = 5001
-    public static let defaultGuestEventPort: UInt32 = 5002
-    public static let defaultOAuthLoopbackPort: UInt32 = 5003
+    public nonisolated static let defaultControlPort: UInt32 = 5000
+    public nonisolated static let defaultPtyPort: UInt32 = 5001
+    public nonisolated static let defaultGuestEventPort: UInt32 = 5002
+    public nonisolated static let defaultOAuthLoopbackPort: UInt32 = 5003
+    public nonisolated static let maxControlLineBytes: Int = 16 * 1024 * 1024
 
     private let port: UInt32
     private var persistentVMID: ObjectIdentifier?
@@ -1091,6 +1149,53 @@ public final class VsockControlClient {
         return res
     }
 
+    public func exportCageState(
+        cageID: String,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageExportStateResponse {
+        let res = try await request(
+            [
+                "cmd": "export_cage_state",
+                "cage_id": cageID
+            ],
+            on: vm,
+            as: GuestCageExportStateResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "export_cage_state failed")
+        }
+        return res
+    }
+
+    public func importCageState(
+        cageID: String,
+        machineID: String? = nil,
+        homeTarGzBase64: String? = nil,
+        stopIfRunning: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestCageImportStateResponse {
+        var payload: [String: Any] = [
+            "cmd": "import_cage_state",
+            "cage_id": cageID,
+            "stop_if_running": stopIfRunning
+        ]
+        if let machineID {
+            payload["machine_id"] = machineID
+        }
+        if let homeTarGzBase64 {
+            payload["home_tar_gz_b64"] = homeTarGzBase64
+        }
+        let res = try await request(
+            payload,
+            on: vm,
+            as: GuestCageImportStateResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "import_cage_state failed")
+        }
+        return res
+    }
+
     public func setupCages(
         specs: [GuestCageSetupSpec]? = nil,
         on vm: VZVirtualMachine
@@ -1298,11 +1403,17 @@ public final class VsockControlClient {
         }
     }
 
-    private nonisolated static func readLine(fd: Int32, maxBytes: Int = 256 * 1024) throws -> Data {
+    private nonisolated static func readLine(
+        fd: Int32,
+        maxBytes: Int = VsockControlClient.maxControlLineBytes
+    ) throws -> Data {
         var buffer = Data()
-        var byte: UInt8 = 0
-        while buffer.count < maxBytes {
-            let n = Darwin.read(fd, &byte, 1)
+        buffer.reserveCapacity(4096)
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while buffer.count <= maxBytes {
+            let n = chunk.withUnsafeMutableBytes { rawBuf in
+                Darwin.read(fd, rawBuf.baseAddress!, rawBuf.count)
+            }
             if n < 0 {
                 if errno == EINTR { continue }
                 throw VsockControlError.ioFailure("read() errno=\(errno)")
@@ -1313,10 +1424,19 @@ public final class VsockControlClient {
                 }
                 throw VsockControlError.closedConnection
             }
-            if byte == 0x0A {
+            if let relNewline = chunk[0..<n].firstIndex(of: 0x0A) {
+                if buffer.count + relNewline > maxBytes {
+                    throw VsockControlError.ioFailure("response exceeded \(maxBytes) bytes")
+                }
+                if relNewline > 0 {
+                    buffer.append(contentsOf: chunk[0..<relNewline])
+                }
                 return buffer
             }
-            buffer.append(byte)
+            if buffer.count + n > maxBytes {
+                throw VsockControlError.ioFailure("response exceeded \(maxBytes) bytes")
+            }
+            buffer.append(contentsOf: chunk[0..<n])
         }
         throw VsockControlError.ioFailure("response exceeded \(maxBytes) bytes")
     }

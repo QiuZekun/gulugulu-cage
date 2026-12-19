@@ -26,7 +26,8 @@
     "verify:updater": "electron . --verify-updater",
     "verify:5.1": "electron . --verify-step-5.1",
     "verify:5.2": "electron . --verify-step-5.2",
-    "verify:6.1": "electron . --verify-step-6.1"
+    "verify:6.1": "electron . --verify-step-6.1",
+    "verify:6.2": "electron . --verify-step-6.2"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
