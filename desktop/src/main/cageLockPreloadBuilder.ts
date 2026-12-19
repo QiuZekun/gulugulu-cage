@@ -1900,14 +1900,29 @@ export function extractOAuthLoopbackCallbackPort(rawUrl: string, depth = 0): num
   if (depth > 3 || !rawUrl) {
     return null;
   }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed =
+      trimmed.startsWith('/') || trimmed.startsWith('?')
+        ? new URL(trimmed, 'https://oauth.placeholder.local')
+        : new URL(trimmed);
   } catch {
     return null;
   }
 
-  const redirectKeys = ['redirect_uri', 'redirect_url', 'callback_url', 'callback'];
+  const redirectKeys = [
+    'redirect_uri',
+    'redirect_url',
+    'callback_url',
+    'callback',
+    'redirecturi',
+    'callback_uri',
+    'callbackuri'
+  ];
   for (const [key, val] of parsed.searchParams.entries()) {
     if (!redirectKeys.includes(key.toLowerCase()) || !val) {
       continue;
@@ -1941,7 +1956,18 @@ export function extractOAuthLoopbackCallbackPort(rawUrl: string, depth = 0): num
     }
   }
 
-  const nestedKeys = ['continue', 'next', 'return_to', 'authurl'];
+  const nestedKeys = [
+    'continue',
+    'next',
+    'return_to',
+    'returnto',
+    'return_url',
+    'returnurl',
+    'authurl',
+    'redirect_to',
+    'goto',
+    'target'
+  ];
   for (const [key, val] of parsed.searchParams.entries()) {
     if (!nestedKeys.includes(key.toLowerCase()) || !val) {
       continue;
@@ -2116,6 +2142,36 @@ export function isGoogleAuthHostUrl(rawUrl: string): boolean {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
     return host === 'myaccount.google.com' || host === 'gds.google.com';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Matches OAuth / account authentication origins across all supported AI CLIs
+ * (`agy`, `gemini` -> Google; `claude` -> Anthropic; `codex` -> OpenAI) so CDP debugger
+ * attachment is strictly prevented/detached across every provider's sign-in & consent flow.
+ */
+export function isProtectedOAuthHostUrl(rawUrl: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  if (isGoogleAuthHostUrl(rawUrl)) {
+    return true;
+  }
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === 'claude.ai' ||
+      host.endsWith('.claude.ai') ||
+      host === 'anthropic.com' ||
+      host.endsWith('.anthropic.com') ||
+      host === 'auth.openai.com' ||
+      host === 'openai.com' ||
+      host.endsWith('.openai.com') ||
+      host === 'chatgpt.com' ||
+      host.endsWith('.chatgpt.com')
+    );
   } catch {
     return false;
   }

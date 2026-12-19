@@ -3368,6 +3368,7 @@ select {
 
 /* 4C. Unified 33px Terminal Panel (Zed-Style Tabbar + Seamless xterm.js) */
 .terminal-split-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -3469,6 +3470,18 @@ select {
 
 .terminal-tab-icon.agy {
   color: var(--accent-blue);
+}
+
+.terminal-tab-icon.claude {
+  color: var(--accent-amber);
+}
+
+.terminal-tab-icon.gemini {
+  color: var(--accent-blue);
+}
+
+.terminal-tab-icon.codex {
+  color: var(--accent-green);
 }
 
 .terminal-tab-label {
@@ -6329,6 +6342,327 @@ button:disabled {
   color: var(--text-muted);
   line-height: 1.4;
   word-break: break-word;
+}
+
+/* Step 6.1: Compact Connected [+ AI CLI ▾ | >_] Control & Bounded In-Pane CLI Manager Menu */
+.terminal-cli-split-control {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 140ms var(--ease-mac), background-color 140ms var(--ease-mac);
+}
+
+.terminal-cli-split-control:hover {
+  border-color: var(--border-default);
+}
+
+.terminal-cli-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-mac), color 140ms var(--ease-mac);
+}
+
+.terminal-cli-menu-btn:hover:not(:disabled),
+.terminal-cli-menu-btn.open {
+  background: var(--bg-surface-hover);
+}
+
+.terminal-cli-menu-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.terminal-cli-chevron {
+  color: var(--text-muted);
+  transition: transform 160ms var(--ease-mac), color 140ms var(--ease-mac);
+}
+
+.terminal-cli-chevron.open {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+.terminal-bash-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-mac), color 140ms var(--ease-mac);
+}
+
+.terminal-bash-quick-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.terminal-bash-quick-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.terminal-ai-cli-menu {
+  position: absolute;
+  top: 36px;
+  right: 8px;
+  z-index: 30;
+  width: min(296px, calc(100% - 16px));
+  max-height: calc(100% - 42px);
+  overflow-y: auto;
+  border-radius: 9px;
+  background: var(--bg-modal);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-cli-menu-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+}
+
+.ai-cli-note-shield {
+  flex-shrink: 0;
+  color: var(--accent-green);
+}
+
+.ai-cli-note-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-xs);
+  line-height: 1.38;
+  color: var(--text-secondary);
+}
+
+.ai-cli-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms var(--ease-mac), color 140ms var(--ease-mac);
+}
+
+.ai-cli-refresh-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.ai-cli-refresh-btn.spinning svg {
+  animation: gulu-spin 900ms linear infinite;
+}
+
+@keyframes gulu-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ai-cli-menu-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 2px;
+}
+
+.ai-cli-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-radius: 6px;
+  transition: background-color 130ms var(--ease-mac);
+}
+
+.ai-cli-menu-row:hover {
+  background: var(--bg-surface-hover);
+}
+
+.ai-cli-menu-main-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-cli-menu-main-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ai-cli-tool-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.ai-cli-tool-glyph.claude {
+  color: var(--accent-amber);
+}
+
+.ai-cli-tool-glyph.gemini {
+  color: var(--accent-blue);
+}
+
+.ai-cli-tool-glyph.codex {
+  color: var(--accent-green);
+}
+
+.ai-cli-tool-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ai-cli-tool-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-cli-tool-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-cli-tool-status.installed {
+  color: var(--shield-ok-text);
+  font-weight: 500;
+}
+
+.ai-cli-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+
+.ai-cli-status-dot.installed {
+  background: var(--accent-green);
+  opacity: 1;
+}
+
+.ai-cli-status-dot.pending {
+  background: var(--accent-amber);
+  opacity: 1;
+}
+
+.ai-cli-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 5px;
+  flex-shrink: 0;
+}
+
+.ai-cli-icon-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 130ms var(--ease-mac), color 130ms var(--ease-mac);
+}
+
+.ai-cli-icon-action:hover:not(:disabled) {
+  background: var(--bg-surface-active);
+  color: var(--text-primary);
+}
+
+.ai-cli-icon-action.danger:hover:not(:disabled) {
+  background: var(--shield-danger-bg);
+  color: var(--shield-danger-text);
+}
+
+.ai-cli-icon-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ai-cli-menu-divider {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border-subtle);
 }
 
 /* =============================================================================

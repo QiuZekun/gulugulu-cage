@@ -1,14 +1,22 @@
 import type { BrowserWindow } from 'electron';
 import net from 'node:net';
 import path from 'node:path';
-import type {
-  CageId,
-  CreatePtySessionInput,
-  PtyDataEvent,
-  PtyExitEvent,
-  PtySessionSnapshot,
-  TerminalTabPreset
+import {
+  AI_CLI_TOOLS_BY_ID,
+  isAiCliToolId,
+  type AiCliToolDefinition,
+  type CageId,
+  type CreatePtySessionInput,
+  type PtyCliAction,
+  type PtyDataEvent,
+  type PtyExitEvent,
+  type PtySessionSnapshot,
+  type TerminalTabPreset
 } from '../shared/types';
+import {
+  buildIdempotentCageCliPreludeSh,
+  resolveConfiguredCliNpmRegistry
+} from './cageCliToolService';
 import type { EnsureCagePtyReadyRpcResult } from './engineHostClient';
 
 export const PTY_FRAME_DATA = 0x01;
@@ -127,8 +135,8 @@ export class CagePtyManager {
 
   private nextTabTitle(cageId: CageId, preset: TerminalTabPreset, argv: string[]): string {
     let baseTitle: string;
-    if (preset === 'agy') {
-      baseTitle = '✦ agy';
+    if (isAiCliToolId(preset)) {
+      baseTitle = AI_CLI_TOOLS_BY_ID[preset].tabTitle;
     } else if (preset === 'bash') {
       baseTitle = 'bash';
     } else {
@@ -162,6 +170,60 @@ export class CagePtyManager {
     return `${baseTitle} #${seq}`;
   }
 
+  private static buildOnDemandCliLaunchScript(
+    tool: AiCliToolDefinition,
+    cliAction: PtyCliAction
+  ): string {
+    const prelude = buildIdempotentCageCliPreludeSh();
+    if (tool.preinstalled || !tool.npmPackage) {
+      const targetBin = tool.preinstalledBinaryPath || `/usr/local/bin/${tool.binaryName}`;
+      return `${prelude}\nexec ${JSON.stringify(targetBin)}`;
+    }
+
+    const cleanAction: PtyCliAction =
+      cliAction === 'install' || cliAction === 'upgrade' ? cliAction : 'launch';
+
+    return [
+      prelude,
+      `_gulu_bin="$HOME/.gulugulu-cli/bin/${tool.binaryName}"`,
+      `_gulu_pkg=${JSON.stringify(tool.npmPackage)}`,
+      `_gulu_name=${JSON.stringify(tool.name)}`,
+      `_gulu_action=${JSON.stringify(cleanAction)}`,
+      'if [ "$_gulu_action" = "launch" ] && [ -x "$_gulu_bin" ]; then',
+      '  exec "$_gulu_bin"',
+      'fi',
+      'mkdir -p "$HOME/.gulugulu-cli" "$HOME/.npm-cache"',
+      'if [ "$_gulu_action" = "upgrade" ] && [ -x "$_gulu_bin" ]; then',
+      '  printf "\\033[1;36m✦ 正在升级 %s (%s)\\033[0m\\r\\n" "$_gulu_name" "$_gulu_pkg"',
+      'else',
+      '  printf "\\033[1;36m✦ 正在按需安装 %s (%s)\\033[0m\\r\\n" "$_gulu_name" "$_gulu_pkg"',
+      'fi',
+      'printf "\\033[90m  隔离路径: %s/.gulugulu-cli · 网络出口: 当前笼子锁区代理网关 (零宿主机直连)\\033[0m\\r\\n\\r\\n" "$HOME"',
+      'if [ -n "${GULUGULU_CLI_NPM_REGISTRY:-}" ]; then',
+      '  /usr/local/bin/npm install -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --registry "$GULUGULU_CLI_NPM_REGISTRY" --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 "$_gulu_pkg"',
+      'else',
+      '  /usr/local/bin/npm install -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 "$_gulu_pkg"',
+      'fi',
+      '_gulu_rc=$?',
+      'if [ "$_gulu_rc" -eq 0 ] && [ -x "$_gulu_bin" ]; then',
+      '  _gulu_pkg_json="$HOME/.gulugulu-cli/lib/node_modules/$_gulu_pkg/package.json"',
+      '  _gulu_ver=""',
+      '  if [ -f "$_gulu_pkg_json" ] && command -v jq >/dev/null 2>&1; then',
+      '    _gulu_ver="$(jq -r \'.version // empty\' "$_gulu_pkg_json" 2>/dev/null | tr -d \'\\r\')"',
+      '  fi',
+      '  if [ -n "$_gulu_ver" ]; then',
+      '    printf "\\r\\n\\033[1;32m✓ %s 已安装就绪 (v%s)，正在启动…\\033[0m\\r\\n\\r\\n" "$_gulu_name" "$_gulu_ver"',
+      '  else',
+      '    printf "\\r\\n\\033[1;32m✓ %s 已安装就绪，正在启动…\\033[0m\\r\\n\\r\\n" "$_gulu_name"',
+      '  fi',
+      '  exec "$_gulu_bin"',
+      'else',
+      '  printf "\\r\\n\\033[1;31m✗ %s 安装失败 (退出码 %s)。请检查当前笼子锁区代理或包源连通性，已停留在交互终端供排查。\\033[0m\\r\\n" "$_gulu_name" "$_gulu_rc"',
+      '  exec /bin/bash -l',
+      'fi'
+    ].join('\n');
+  }
+
   public async createSession(input: CreatePtySessionInput = {}): Promise<PtySessionSnapshot> {
     if (this.disposed) {
       throw new Error('CagePtyManager has been disposed');
@@ -172,17 +234,25 @@ export class CagePtyManager {
       throw new Error('No active account cage selected for PTY session');
     }
 
+    const cliAction: PtyCliAction = input.cliAction ?? input.action ?? 'launch';
+    const prelude = buildIdempotentCageCliPreludeSh();
+
     let preset: TerminalTabPreset;
     let argv: string[];
     if (Array.isArray(input.argv) && input.argv.length > 0) {
       preset = input.preset ?? 'custom';
       argv = input.argv.map((x) => String(x));
-    } else if (input.preset === 'agy') {
-      preset = 'agy';
-      argv = ['/bin/bash', '-lc', 'exec /usr/local/bin/agy'];
+    } else if (isAiCliToolId(input.preset)) {
+      preset = input.preset;
+      const tool = AI_CLI_TOOLS_BY_ID[preset];
+      argv = [
+        '/bin/bash',
+        '-lc',
+        CagePtyManager.buildOnDemandCliLaunchScript(tool, cliAction)
+      ];
     } else {
       preset = 'bash';
-      argv = ['/bin/bash', '-l'];
+      argv = ['/bin/bash', '-lc', `${prelude}\nexec /bin/bash -l`];
     }
 
     const title = input.title?.trim() || this.nextTabTitle(cageId, preset, argv);
@@ -215,6 +285,24 @@ export class CagePtyManager {
 
       const cols = Math.max(2, Math.min(1000, Math.round(input.cols ?? 100)));
       const rows = Math.max(1, Math.min(500, Math.round(input.rows ?? 30)));
+      const guestHome = (ready.home_dir || `/data/cages/${cageId}/home`).trim();
+      const cliPrefix = `${guestHome}/.gulugulu-cli`;
+      const configuredRegistry = resolveConfiguredCliNpmRegistry(input.env);
+      const mergedEnv: Record<string, string> = {
+        GULUGULU_CLI_PREFIX: cliPrefix,
+        NPM_CONFIG_PREFIX: cliPrefix,
+        npm_config_prefix: cliPrefix,
+        npm_config_cache: `${guestHome}/.npm-cache`,
+        PATH: `${cliPrefix}/bin:/usr/local/bin:/usr/bin:/bin`,
+        ...(configuredRegistry
+          ? {
+              GULUGULU_CLI_NPM_REGISTRY: configuredRegistry,
+              npm_config_registry: configuredRegistry,
+              NPM_CONFIG_REGISTRY: configuredRegistry
+            }
+          : {}),
+        ...(input.env ?? {})
+      };
       const handshakePayload =
         JSON.stringify({
           cage_id: cageId,
@@ -223,7 +311,7 @@ export class CagePtyManager {
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
           argv,
           term: 'xterm-256color',
-          ...(input.env ? { env: input.env } : {})
+          env: mergedEnv
         }) + '\n';
 
       return await new Promise<PtySessionSnapshot>((resolve, reject) => {

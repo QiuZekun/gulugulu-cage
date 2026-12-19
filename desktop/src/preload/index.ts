@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AiCliToolId,
   AppUpdateProgressPayload,
   AppUpdaterCheckOptions,
   AppUpdaterOpenDmgResult,
@@ -7,6 +8,7 @@ import type {
   AppUpdaterStateSnapshot,
   BookmarkPreset,
   CageCheckHealthResult,
+  CageCliToolStatus,
   CageContextAction,
   CageId,
   CageReconnectInput,
@@ -455,7 +457,16 @@ const api: GuluguluWorkbenchAPI = {
   proxyPoolSetEgressNic: (
     interfaceName: string
   ): Promise<{ nics: EgressNicSnapshot; engine: MihomoEngineStatusSnapshot }> =>
-    ipcRenderer.invoke('proxy-pool:set-egress-nic', { interfaceName })
+    ipcRenderer.invoke('proxy-pool:set-egress-nic', { interfaceName }),
+
+  // Step 6.1: Per-Cage Isolated Multi-AI CLI Registry, Probe & Lifecycle Management IPCs
+  cliToolsList: (cageId: CageId): Promise<CageCliToolStatus[]> =>
+    ipcRenderer.invoke('cli-tools:list', { cageId }),
+  cliToolsUninstall: (
+    cageId: CageId,
+    toolId: AiCliToolId
+  ): Promise<CageCliToolStatus[]> =>
+    ipcRenderer.invoke('cli-tools:uninstall', { cageId, toolId })
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

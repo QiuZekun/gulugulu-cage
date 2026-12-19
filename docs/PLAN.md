@@ -185,7 +185,7 @@
 
 > **交付价值**：一台 Gulugulu Cage 彻底通吃 **`agy` + Claude Code + Gemini CLI + Codex CLI** 四大主流 AI 编程助手（全走同笼锁区代理与同笼 OAuth 浏览器），同时打通 **Mac mini ↔ MacBook Pro 跨机端到端加密 iCloud Drive 同步与 `.gulucage` 离线备份迁移**，换机不用重新登录养号！
 
-- [ ] **Step 6.1：多 AI CLI（Claude Code / Gemini CLI / Codex CLI）按需一键启用、笼内隔离安装与终端快捷启动**
+- [x] **Step 6.1：多 AI CLI（Claude Code / Gemini CLI / Codex CLI）按需一键启用、笼内隔离安装与终端快捷启动**
   - **零镜像膨胀按需启用架构**：保持基础无头引擎压缩包 ~232 MiB 不膨胀（`agy` 继续预装只读层）；新增统一 CLI 工具注册表（`agy`、`claude` `@anthropic-ai/claude-code`、`gemini` `@google/gemini-cli`、`codex` `@openai/codex`），在笼内自动配置独立用户级 npm 全局前缀（`$HOME/.gulugulu-cli`）与 `PATH`（`$HOME/.gulugulu-cli/bin:/usr/local/bin:/usr/bin:/bin`），确保每个笼子的 CLI 安装包与认证凭证（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex`）100% 独立持久化于 `/data/cages/<id>/home` 且绝不污染其他笼子。
   - **强制走本笼锁区代理安装 + 同笼 OAuth 全兼容**：安装/升级命令在目标笼 5-NS 容器内部执行，100% 经由该笼 `tun0` → `CageProxyMultiplexer`（及 `mihomo`）出网（0 宿主机直连漏包）；核查并完善笼内 `$BROWSER` / `xdg-open` 与 `localhost` OAuth 回调桥，确保 Google (`accounts.google.com`)、Anthropic (`claude.ai`)、OpenAI (`auth.openai.com`) 的 OAuth 登录链接与 `127.0.0.1` 回调在同笼 `WebContentsView` 全链路闭环。
   - **终端面板多 CLI 快捷入口与状态管理**：在 `TerminalSplitPanel.tsx` 终端栏提供清爽的多 CLI 快捷新建菜单/按钮（`✦ agy` / `Claude Code` / `Gemini CLI` / `Codex CLI` / `bash`）与安装状态检测（未安装时点击一键在实时 PTY 中执行安装并自动启动，支持升级与卸载），同步扩展 `CagePtyManager` 与 `gulugulu-engined` 轻量 CLI 探测接口。

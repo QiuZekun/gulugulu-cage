@@ -2943,12 +2943,25 @@ export function App(): React.JSX.Element {
           setState(switched.state);
         }
         openTerminalWithAction(cage.id, 'ensure-bash', 'bash');
-      } else if (action === 'launch-agy') {
+      } else if (
+        action === 'launch-agy' ||
+        action === 'launch-claude' ||
+        action === 'launch-gemini' ||
+        action === 'launch-codex'
+      ) {
+        const cliPreset: TerminalTabPreset =
+          action === 'launch-claude'
+            ? 'claude'
+            : action === 'launch-gemini'
+              ? 'gemini'
+              : action === 'launch-codex'
+                ? 'codex'
+                : 'agy';
         if (state?.activeCageId !== cage.id) {
           const switched = await window.gulugulu.switchCage(cage.id);
           setState(switched.state);
         }
-        openTerminalWithAction(cage.id, 'new-tab', 'agy');
+        openTerminalWithAction(cage.id, 'new-tab', cliPreset);
       } else if (action === 'edit') {
         openEditModal(cage.profile);
       } else if (action === 'retry-preflight') {
