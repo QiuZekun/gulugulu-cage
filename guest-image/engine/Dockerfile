@@ -11,7 +11,7 @@
 #   `jq`/`less`/`file`, per-cage `/data/cages/<id>/home` skeleton, and `/etc/profile` `/usr/local/bin` PATH —
 #   with ZERO graphical, Wayland, browser, font, DBus, IME, or compiler packages.
 # - Stage 3 (`packager`): strips `/boot`, bare-metal DTBs, apt caches, docs/manpages/locales, and emits
-#   deterministic `vmlinuz`, `initrd.img`, sparse `rootfs.ext4` (2048M), and package/component metadata.
+#   deterministic `vmlinuz`, `initrd.img`, sparse `rootfs.ext4` (8192M), and package/component metadata.
 
 # Stage 1: Fetch & checksum-verify reproducible arm64 binaries (`agy`, Node.js LTS, `hev-socks5-tunnel`)
 FROM debian:trixie-slim AS toolchain
@@ -228,7 +228,7 @@ RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined /usr/local/bin/
 
 # Build-time validation of mandatory headless kernel modules, zoneinfo presets, agy + developer toolchain,
 # zero GUI/IME/compiler bloat, and export build metadata
-ARG ENGINE_IMAGE_VERSION=0.2.0
+ARG ENGINE_IMAGE_VERSION=0.2.1
 RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && for mod in \
         virtio_balloon \
@@ -343,7 +343,7 @@ with open("/tmp/engine-meta.json", "w", encoding="utf-8") as out:
     json.dump(meta, out, indent=2)
 PY
 
-# Stage 3: Prune non-runtime files & assemble deterministic sparse rootfs.ext4 (2048M)
+# Stage 3: Prune non-runtime files & assemble deterministic sparse rootfs.ext4 (8192M)
 FROM debian:trixie-slim AS packager
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -406,4 +406,4 @@ RUN mkdir -p /artifacts \
         -E lazy_itable_init=0,lazy_journal_init=0 \
         -d /target-rootfs \
         /artifacts/rootfs.ext4 \
-        2048M
+        8192M

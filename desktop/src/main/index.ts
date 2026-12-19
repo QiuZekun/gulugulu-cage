@@ -1440,7 +1440,7 @@ function registerIpcHandlers(): void {
           },
           { type: 'separator' },
           {
-            label: '✦ 在此笼启动 Antigravity CLI (agy)',
+            label: '✦ 在此笼启动 Antigravity (内置 agy CLI)',
             click: () => {
               chosen = 'launch-agy';
             }
@@ -1452,12 +1452,6 @@ function registerIpcHandlers(): void {
                 label: 'Claude Code (@anthropic-ai/claude-code)',
                 click: () => {
                   chosen = 'launch-claude';
-                }
-              },
-              {
-                label: 'Gemini CLI (@google/gemini-cli)',
-                click: () => {
-                  chosen = 'launch-gemini';
                 }
               },
               {
@@ -2420,6 +2414,11 @@ function registerIpcHandlers(): void {
       return manager.cliToolService.uninstallTool(targetCageId, payload?.toolId);
     }
   );
+
+  ipcMain.handle('cli-tools:reclaim-memory', async () => {
+    const client = requireEngineClient();
+    return client.reclaimMemory();
+  });
 }
 
 async function bootstrap(): Promise<void> {

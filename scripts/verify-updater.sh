@@ -168,7 +168,7 @@ with open(p, "r+b") as fp:
     fp.write(bytes((b ^ 0xFF) for b in orig))
 PY
 
-# Seed <E2E_USERDATA>/engine using instant APFS CoW clone (`cp -c` fallback `cp -f`) so v1.0.0 boots with engine v0.2.0 deployed
+# Seed <E2E_USERDATA>/engine using instant APFS CoW clone (`cp -c` fallback `cp -f`) so v1.0.0 boots with current engine deployed
 mkdir -p "${E2E_USERDATA}/engine"
 for artifact in manifest.json vmlinuz initrd.img rootfs.ext4; do
     cp -c "${ENGINE_DIR}/${artifact}" "${E2E_USERDATA}/engine/${artifact}" 2>/dev/null || \
@@ -176,7 +176,7 @@ for artifact in manifest.json vmlinuz initrd.img rootfs.ext4; do
 done
 echo "    PASS: Signed v1.0.1 DMG, SHA256SUMS.txt, tampered DMG & APFS CoW engine seeded."
 
-echo "==> [4/6] Running E2E Updater Suite (Dev-Mode Guard + Tamper Defense + 1.0.0 -> 1.0.1 Atomic Swap & Auto-Relaunch + Engine 0.2.0 -> 0.2.1 Hot Upgrade)..."
+echo "==> [4/6] Running E2E Updater Suite (Dev-Mode Guard + Tamper Defense + 1.0.0 -> 1.0.1 Atomic Swap & Auto-Relaunch + Dynamic Engine Patch Hot Upgrade)..."
 python3 - \
     "${ELECTRON_NATIVE_BIN}" \
     "${DESKTOP_DIR}" \
@@ -233,9 +233,19 @@ sums_size = os.path.getsize(valid_sums_path)
 
 base_manifest = json.load(open(valid_manifest_path, "r", encoding="utf-8"))
 
+def bump_patch_version(ver: str) -> str:
+    clean = (ver or "0.2.1").strip().lstrip("v")
+    parts = clean.split(".")
+    if len(parts) >= 3 and parts[2].isdigit():
+        return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}"
+    return f"{clean}.1"
+
+base_engine_version = str(base_manifest.get("imageVersion") or "0.2.1").strip()
+bumped_engine_version = bump_patch_version(base_engine_version)
+
 # Build modified remote manifest fixtures for Assertion 3 (independent engine detection & hot upgrade)
 bump_manifest = json.loads(json.dumps(base_manifest))
-bump_manifest["imageVersion"] = "0.2.1"
+bump_manifest["imageVersion"] = bumped_engine_version
 # Ensure manifest.json served after 302 CDN redirect strictly omits archive.downloadUrl (matching GitHub Releases!)
 bump_manifest["archive"].pop("downloadUrl", None)
 
@@ -683,7 +693,7 @@ try:
     print(
         f"  Assertion 3 (Engine)  : appOnlySkipsEngine=True | shaChangeDetected=True | "
         f"302Redirect+Range206=OK (forbiddenCdnReqs=0) | 4/4_SHA256=True | "
-        f"hotUpgradedEngine=v0.2.0->v0.2.1 (VM hot-rebooted=True)"
+        f"hotUpgradedEngine=v{base_engine_version}->v{bumped_engine_version} (VM hot-rebooted=True)"
     )
     print("----------------------------------------------------------------------")
 finally:

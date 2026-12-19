@@ -51,7 +51,7 @@ const DEFAULT_CLI_TOOLS_SNAPSHOT: CageCliToolStatus[] = AI_CLI_TOOLS.map((def) =
   pathConfigured: false
 }));
 
-const ON_DEMAND_MENU_TOOL_IDS: readonly AiCliToolId[] = ['claude', 'gemini', 'codex'] as const;
+const MENU_CLI_TOOL_IDS: readonly AiCliToolId[] = ['agy', 'claude', 'codex'] as const;
 
 function resolveTabPresetGlyph(preset: TerminalTabPreset): string {
   if (isAiCliToolId(preset)) {
@@ -919,10 +919,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         }
 
         // Detect completion of in-PTY isolated `npm install -g` right before `exec` enters interactive CLI TUI
-        if (evt.data && evt.data.byteLength > 0 && evt.data.byteLength <= 16384) {
+        if (evt.data && evt.data.byteLength > 0 && evt.data.byteLength <= 32768) {
           try {
             const snippet = ptyUtf8DecoderRef.current.decode(evt.data);
             if (snippet.includes('已安装就绪')) {
+              void window.gulugulu.cliToolsReclaimMemory().catch(() => {});
               scheduleCliToolsRefresh(evt.cageId, 80);
             }
           } catch {
@@ -1402,10 +1403,10 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   void openTabForCage(activeCage.id, 'agy');
                 }
               }}
-              title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity CLI (agy)"
+              title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity (内置 agy CLI)"
             >
               <span>✦</span>
-              <span>agy</span>
+              <span>Antigravity</span>
             </button>
 
             <div className="terminal-cli-split-control">
@@ -1429,7 +1430,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     void refreshCliToolsForCage(activeCage.id);
                   }
                 }}
-                title="按需启用或启动 Claude Code / Gemini CLI / Codex CLI / bash"
+                title="启动 Antigravity 或按需启用 Claude Code / Codex CLI / bash"
               >
                 <span>+ AI CLI</span>
                 <IconChevronDown
@@ -1498,7 +1499,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             </div>
 
             <div className="ai-cli-menu-list">
-              {ON_DEMAND_MENU_TOOL_IDS.map((toolId) => {
+              {MENU_CLI_TOOL_IDS.map((toolId) => {
                 const tool =
                   activeCliById.get(toolId) ??
                   DEFAULT_CLI_TOOLS_SNAPSHOT.find((x) => x.id === toolId)!;
@@ -1522,13 +1523,15 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                       onClick={() => {
                         setCliMenuOpen(false);
                         void openTabForCage(activeCage.id, tool.id, {
-                          cliAction: tool.installed ? 'launch' : 'install'
+                          cliAction: tool.installed || tool.preinstalled ? 'launch' : 'install'
                         });
                       }}
                       title={
-                        tool.installed
-                          ? `在当前笼子启动 ${tool.name} (${tool.binaryPath || tool.binaryName})`
-                          : `经当前笼子锁区代理一键安装并自动启动 ${tool.name} (${tool.npmPackage})`
+                        tool.preinstalled
+                          ? `在当前笼子启动 ${tool.name} (内置 ${tool.binaryName} CLI · ${tool.binaryPath || '/usr/local/bin/agy'})`
+                          : tool.installed
+                            ? `在当前笼子启动 ${tool.name} (${tool.binaryPath || tool.binaryName})`
+                            : `经当前笼子锁区代理一键安装并自动启动 ${tool.name} (${tool.npmPackage})`
                       }
                     >
                       <span className={`ai-cli-tool-glyph ${tool.id}`} aria-hidden="true">
@@ -1559,9 +1562,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                           <span>
                             {isUninstalling
                               ? '正在卸载…'
-                              : tool.installed
-                                ? `已安装${tool.version ? ` v${tool.version}` : ''}`
-                                : '未安装 · 点击一键启用'}
+                              : tool.preinstalled
+                                ? `内置 agy CLI${tool.version ? ` · v${tool.version}` : ''}`
+                                : tool.installed
+                                  ? `已安装${tool.version ? ` v${tool.version}` : ''}`
+                                  : '未安装 · 点击一键启用'}
                           </span>
                         </span>
                       </span>
@@ -1688,7 +1693,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     className="btn-primary small"
                     onClick={() => void openTabForCage(activeCage.id, 'agy')}
                   >
-                    ✦ 启动 agy
+                    ✦ 启动 Antigravity
                   </button>
                   <button
                     type="button"

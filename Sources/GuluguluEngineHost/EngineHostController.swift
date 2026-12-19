@@ -478,6 +478,9 @@ final class EngineHostController {
         case "engine.set_balloon":
             return (try await handleSetBalloon(params: params), false)
 
+        case "engine.reclaim_memory", "engine.drop_caches":
+            return (try await handleReclaimMemory(params: params), false)
+
         case "engine.audit_components":
             let vm = try requireRunningVM()
             let audit = try await vsockClient.auditEngineComponents(on: vm)
@@ -766,6 +769,36 @@ final class EngineHostController {
         }
         if let guestStatus {
             result["guest_meminfo_kb"] = try Self.encodeToJSONObject(guestStatus.meminfo_kb)
+        }
+        return result
+    }
+
+    private func handleReclaimMemory(params: [String: Any]) async throws -> [String: Any] {
+        _ = params
+        guard let manager = vmManager, let vm = manager.virtualMachine, manager.stateDescription == "running" else {
+            return [
+                "ok": true,
+                "vm_running": false,
+                "reclaimed": false,
+                "reclaimed_cached_kb": 0
+            ]
+        }
+
+        let res = try await vsockClient.reclaimGuestMemory(on: vm)
+        let memSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+
+        var result: [String: Any] = [
+            "ok": res.ok,
+            "vm_running": true,
+            "reclaimed": res.ok,
+            "reclaimed_cached_kb": res.reclaimed_cached_kb ?? 0,
+            "guest_meminfo_kb": try Self.encodeToJSONObject(res.meminfo_kb)
+        ]
+        if let before = res.before_meminfo_kb {
+            result["before_meminfo_kb"] = try Self.encodeToJSONObject(before)
+        }
+        if let memSample {
+            result["phys_footprint"] = Self.formatFootprintDict(memSample)
         }
         return result
     }

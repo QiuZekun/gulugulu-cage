@@ -14,7 +14,7 @@ mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data/cages /var/lib/cages /
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
 mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=64m
-mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=64m
+mountpoint -q /tmp     || mount -t tmpfs tmpfs /tmp -o mode=1777,size=256m
 
 # Mount unified cgroup v2 hierarchy & pre-create gulugulu.slice
 # (cpu/memory/pids subtree controllers are enabled on demand when cage containers start so idle kernel slab stays minimal; io is omitted)

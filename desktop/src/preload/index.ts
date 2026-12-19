@@ -466,7 +466,13 @@ const api: GuluguluWorkbenchAPI = {
     cageId: CageId,
     toolId: AiCliToolId
   ): Promise<CageCliToolStatus[]> =>
-    ipcRenderer.invoke('cli-tools:uninstall', { cageId, toolId })
+    ipcRenderer.invoke('cli-tools:uninstall', { cageId, toolId }),
+  cliToolsReclaimMemory: (): Promise<{
+    ok: boolean;
+    vm_running: boolean;
+    reclaimed: boolean;
+    reclaimed_cached_kb?: number;
+  }> => ipcRenderer.invoke('cli-tools:reclaim-memory')
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

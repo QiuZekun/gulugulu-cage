@@ -180,7 +180,7 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
   return {
     schemaVersion,
     name: String(rec.name ?? 'gulugulu-engine').trim() || 'gulugulu-engine',
-    imageVersion: String(rec.imageVersion ?? '0.2.0').trim() || '0.2.0',
+    imageVersion: String(rec.imageVersion ?? '0.2.1').trim() || '0.2.1',
     headless: true,
     architecture,
     kernelVersion: String(rec.kernelVersion ?? 'linux-arm64-16k').trim(),
@@ -485,6 +485,8 @@ export class TarHeaderSecurityTransform extends Transform {
 
   private remainingDataBytes = 0;
   private pendingPaxPath: string | null = null;
+  private pendingPaxSparseName: string | null = null;
+  private pendingPaxSize: number | null = null;
   private pendingGnuLongName: string | null = null;
   public readonly validatedFiles = new Set<string>();
 
@@ -535,6 +537,16 @@ export class TarHeaderSecurityTransform extends Transform {
                 if (rec.key === 'path' && this.metaTypeflag === 0x78 /* local 'x' */) {
                   this.pendingPaxPath = rec.value;
                 }
+                if (rec.key === 'GNU.sparse.name' && this.metaTypeflag === 0x78 /* local 'x' */) {
+                  this.pendingPaxSparseName = rec.value;
+                }
+                if (rec.key === 'size' && this.metaTypeflag === 0x78 /* local 'x' */) {
+                  const parsedPaxSize = Number(rec.value);
+                  if (!Number.isSafeInteger(parsedPaxSize) || parsedPaxSize < 0) {
+                    throw new Error(`TAR_SECURITY_VIOLATION: PAX size 字段非法 '${rec.value}'`);
+                  }
+                  this.pendingPaxSize = parsedPaxSize;
+                }
               }
             }
             this.push(this.savedMetaHeaderBlock!);
@@ -575,9 +587,14 @@ export class TarHeaderSecurityTransform extends Transform {
       throw new Error('TAR_SECURITY_VIOLATION: tar 归档头校验和无效（归档已损坏或格式非法）');
     }
 
-    const entrySize = parseTarOctalOrBase256Size(block.subarray(124, 136));
-    const paddedSize = Math.ceil(entrySize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+    const rawEntrySize = parseTarOctalOrBase256Size(block.subarray(124, 136));
     const typeflag = block[156];
+    const isMetaHeader = typeflag === 0x78 || typeflag === 0x67 || typeflag === 0x4c;
+    const entrySize = !isMetaHeader && this.pendingPaxSize !== null ? this.pendingPaxSize : rawEntrySize;
+    if (!isMetaHeader) {
+      this.pendingPaxSize = null;
+    }
+    const paddedSize = Math.ceil(entrySize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
     const linkname = readNullTerminatedTarField(block.subarray(157, 257)).trim();
     if (linkname.length > 0) {
       throw new Error(`TAR_SECURITY_VIOLATION: 拦截 tar 软硬链接目标 '${linkname}'`);
@@ -617,8 +634,13 @@ export class TarHeaderSecurityTransform extends Transform {
     const namePart = readNullTerminatedTarField(block.subarray(0, 100));
     const prefixPart = readNullTerminatedTarField(block.subarray(345, 500));
     const ustarPath = prefixPart ? `${prefixPart}/${namePart}` : namePart;
-    const effectiveRawPath = this.pendingPaxPath ?? this.pendingGnuLongName ?? ustarPath;
+    const effectiveRawPath =
+      this.pendingPaxPath ??
+      this.pendingPaxSparseName ??
+      this.pendingGnuLongName ??
+      ustarPath;
     this.pendingPaxPath = null;
+    this.pendingPaxSparseName = null;
     this.pendingGnuLongName = null;
 
     const normalizedName = validateSafeTarEntryPath(
@@ -675,7 +697,7 @@ export async function extractEngineTarZstZeroDep(params: {
   // Strictly strip Homebrew /usr/local/bin & /opt/homebrew/bin so extraction is 100% proven zero-dep!
   const tarProc: ChildProcess = spawn(
     systemTarBin,
-    ['--no-same-owner', '--no-same-permissions', '-xf', '-', '-C', params.destDir],
+    ['-S', '--no-same-owner', '--no-same-permissions', '-xf', '-', '-C', params.destDir],
     {
       env: {
         PATH: '/usr/bin:/bin',

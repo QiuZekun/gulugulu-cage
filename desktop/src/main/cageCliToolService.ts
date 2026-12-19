@@ -30,7 +30,7 @@ export function buildCageCliProfileSnippet(): string {
 /**
  * POSIX `/bin/bash` prelude injected at PTY session start:
  * - Idempotently persists `$HOME/.gulugulu-cli/bin` & `NPM_CONFIG_PREFIX` into `~/.bashrc` and `~/.profile`
- *   so interactive login/non-login `bash` tabs find `claude` / `gemini` / `codex` immediately;
+ *   so interactive login/non-login `bash` tabs find `claude` / `codex` immediately;
  * - Exports isolated per-cage CLI prefix, npm cache, and `PATH` in the current process without touching
  *   shared read-only `/usr/local/bin` or sibling cages' `/data/cages/<other>/home`.
  */
@@ -104,7 +104,6 @@ SNIPPET = ${JSON.stringify(buildCageCliProfileSnippet())}
 TOOLS = [
     {"id": "agy", "preinstalled": True, "bin": "agy", "fixed_path": "/usr/local/bin/agy", "pkg": None},
     {"id": "claude", "preinstalled": False, "bin": "claude", "fixed_path": None, "pkg": "@anthropic-ai/claude-code"},
-    {"id": "gemini", "preinstalled": False, "bin": "gemini", "fixed_path": None, "pkg": "@google/gemini-cli"},
     {"id": "codex", "preinstalled": False, "bin": "codex", "fixed_path": None, "pkg": "@openai/codex"},
 ]
 
@@ -423,7 +422,8 @@ export class CageCliToolService {
           'if [ -d "$HOME/.gulugulu-cli/lib/node_modules" ]; then',
           '  /usr/local/bin/npm uninstall -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --no-audit --no-fund "$1"',
           'fi',
-          'rm -f "$HOME/.gulugulu-cli/bin/$2"'
+          'rm -f "$HOME/.gulugulu-cli/bin/$2"',
+          'rm -rf "$HOME/.npm-cache" "$HOME/.gulugulu-cli/.tmp" 2>/dev/null || true'
         ].join('\n');
 
         const execRes = await this.engineClient.execInCage({
@@ -440,6 +440,8 @@ export class CageCliToolService {
             }`
           );
         }
+
+        await this.engineClient.reclaimMemory().catch(() => {});
       });
 
     this.mutationChainByCage.set(cleanCageId, task);

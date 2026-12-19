@@ -3517,7 +3517,7 @@ select {
   align-items: center;
   gap: 4px;
   height: 24px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 5px;
   border: 1px solid var(--accent-primary);
   background: var(--accent-primary);
@@ -6554,12 +6554,12 @@ button:disabled {
   flex-shrink: 0;
 }
 
-.ai-cli-tool-glyph.claude {
-  color: var(--accent-amber);
+.ai-cli-tool-glyph.agy {
+  color: var(--accent-blue);
 }
 
-.ai-cli-tool-glyph.gemini {
-  color: var(--accent-blue);
+.ai-cli-tool-glyph.claude {
+  color: var(--accent-amber);
 }
 
 .ai-cli-tool-glyph.codex {

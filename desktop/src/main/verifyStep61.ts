@@ -83,12 +83,27 @@ export interface Step61VerifyReport {
   screenshots: string[];
   registryAndInitialProbe: {
     registeredToolIds: AiCliToolId[];
+    agyDisplayName: string;
+    agyTabTitle: string;
+    agyButtonText: string;
+    agyMenuItemRenderedNoGemini: boolean;
     agyInitialInstalled: boolean;
     agyInitialPreinstalled: boolean;
     agyInitialVersion: string | null;
     agyInitialBinaryPath: string | null;
     nonPreinstalledInitiallyUninstalled: boolean;
     pathPersistedInShellRc: boolean;
+  };
+  diskCacheAndStatusbarAudit: {
+    rootfsTotalMB: number;
+    rootfsAvailMB: number;
+    tmpfsTotalMB: number;
+    zeroNpmCacheResidueAfterInstall: boolean;
+    zeroNpmCacheResidueAfterUpgrade: boolean;
+    zeroNpmCacheResidueAfterUninstall: boolean;
+    reclaimMemoryRpcOk: boolean;
+    statusbarMemoryText: string;
+    statusbarMemoryCleanNo25Gb: boolean;
   };
   offlineProxyRegistryRouting: {
     registryUrl: string;
@@ -207,7 +222,7 @@ function buildTgzArchive(entries: TarFileEntry[]): {
 }
 
 function buildMockCliJsSource(params: {
-  toolId: 'claude' | 'gemini' | 'codex';
+  toolId: 'claude' | 'codex';
   displayName: string;
   version: string;
   credDirName: string;
@@ -288,7 +303,7 @@ interface MockNpmPackageRelease {
 
 function createMockNpmRelease(params: {
   pkgName: string;
-  binName: 'claude' | 'gemini' | 'codex';
+  binName: 'claude' | 'codex';
   displayName: string;
   version: string;
   credDirName: string;
@@ -847,7 +862,7 @@ export async function runStep61Verification(
   const keepAliveContent = 'export const KEEP_ALIVE_CAGE_A = "DO_NOT_DELETE_ON_CLI_UNINSTALL";\n';
   fs.writeFileSync(keepAliveFilePath, keepAliveContent, 'utf8');
 
-  // 1. Build deterministic offline npm tarballs (v1.0.24 & v1.0.25 for claude, v0.4.2 for gemini, v0.1.9 for codex)
+  // 1. Build deterministic offline npm tarballs (v1.0.24 & v1.0.25 for claude, v0.1.9 for codex)
   const claudeV1024 = createMockNpmRelease({
     pkgName: '@anthropic-ai/claude-code',
     binName: 'claude',
@@ -864,13 +879,6 @@ export async function runStep61Verification(
     credDirName: '.claude',
     extraHomeDotFile: '.claude.json'
   });
-  const geminiV042 = createMockNpmRelease({
-    pkgName: '@google/gemini-cli',
-    binName: 'gemini',
-    displayName: 'Gemini CLI',
-    version: '0.4.2',
-    credDirName: '.gemini'
-  });
   const codexV019 = createMockNpmRelease({
     pkgName: '@openai/codex',
     binName: 'codex',
@@ -883,7 +891,6 @@ export async function runStep61Verification(
   const allReleases: MockNpmPackageRelease[] = [
     claudeV1024,
     claudeV1025,
-    geminiV042,
     codexV019
   ];
 
@@ -1075,12 +1082,26 @@ export async function runStep61Verification(
 
   // Report fields initialization
   const registeredToolIds = AI_CLI_TOOLS.map((t) => t.id);
+  let agyDisplayName = '';
+  let agyTabTitle = '';
+  let agyButtonText = '';
+  let agyMenuItemRenderedNoGemini = false;
   let agyInitialInstalled = false;
   let agyInitialPreinstalled = false;
   let agyInitialVersion: string | null = null;
   let agyInitialBinaryPath: string | null = null;
   let nonPreinstalledInitiallyUninstalled = false;
   let pathPersistedInShellRc = false;
+
+  let rootfsTotalMB = 0;
+  let rootfsAvailMB = 0;
+  let tmpfsTotalMB = 0;
+  let zeroNpmCacheResidueAfterInstall = false;
+  let zeroNpmCacheResidueAfterUpgrade = false;
+  let zeroNpmCacheResidueAfterUninstall = false;
+  let reclaimMemoryRpcOk = false;
+  let statusbarMemoryText = '';
+  let statusbarMemoryCleanNo25Gb = false;
 
   let claudeInstalledViaUiClick = false;
   let claudeAutoLaunchedTui = false;
@@ -1337,10 +1358,10 @@ export async function runStep61Verification(
     manager.switchCage('cage-a');
 
     // -------------------------------------------------------------------------
-    // 1. Initial CLI Registry & `cli-tools:list` Probe Assertions
+    // 1. Initial CLI Registry, 8 GB Sparse Rootfs / 256 MB /tmp & `cli-tools:list` Probe Assertions
     // -------------------------------------------------------------------------
-    if (JSON.stringify(registeredToolIds) !== JSON.stringify(['agy', 'claude', 'gemini', 'codex'])) {
-      errors.push(`Unexpected AI_CLI_TOOLS ids: ${JSON.stringify(registeredToolIds)}`);
+    if (JSON.stringify(registeredToolIds) !== JSON.stringify(['agy', 'claude', 'codex'])) {
+      errors.push(`Unexpected AI_CLI_TOOLS ids (expected ['agy','claude','codex']): ${JSON.stringify(registeredToolIds)}`);
     }
 
     const initialToolsA = (await mainWindow.webContents.executeJavaScript(
@@ -1349,6 +1370,8 @@ export async function runStep61Verification(
     )) as CageCliToolStatus[];
 
     const agyInit = initialToolsA.find((t) => t.id === 'agy');
+    agyDisplayName = agyInit?.name ?? '';
+    agyTabTitle = agyInit?.tabTitle ?? '';
     agyInitialInstalled = Boolean(agyInit?.installed);
     agyInitialPreinstalled = Boolean(agyInit?.preinstalled);
     agyInitialVersion = agyInit?.version ?? null;
@@ -1359,20 +1382,53 @@ export async function runStep61Verification(
       .every((t) => t.installed === false && t.version === null && t.binaryPath === null);
 
     if (
+      agyDisplayName !== 'Antigravity' ||
+      agyTabTitle !== '✦ Antigravity' ||
       !agyInitialInstalled ||
       !agyInitialPreinstalled ||
       agyInitialBinaryPath !== '/usr/local/bin/agy' ||
       !agyInitialVersion
     ) {
-      errors.push(`Unexpected initial agy status in Cage A: ${JSON.stringify(agyInit)}`);
+      errors.push(`Unexpected initial Antigravity (agy) status in Cage A: ${JSON.stringify(agyInit)}`);
     }
     if (!nonPreinstalledInitiallyUninstalled) {
       errors.push(
-        `Expected claude/gemini/codex to be initially uninstalled in Cage A: ${JSON.stringify(initialToolsA)}`
+        `Expected claude/codex to be initially uninstalled in Cage A: ${JSON.stringify(initialToolsA)}`
       );
     }
     if (!pathPersistedInShellRc) {
       errors.push('Expected listTools(cage-a) to idempotently configure ~/.bashrc & ~/.profile PATH');
+    }
+
+    // Verify 8 GB sparse rootfs.ext4 (>= 7500 MB) and 256 MB /tmp tmpfs (>= 250 MB) inside headless VM
+    const fsCapacityCheckA = await engineClient.execInCage({
+      cage_id: 'cage-a',
+      argv: [
+        '/usr/bin/python3',
+        '-c',
+        `import json, os
+st_root = os.statvfs("/")
+st_tmp = os.statvfs("/tmp")
+print(json.dumps({
+  "rootfs_total_mb": int((st_root.f_blocks * st_root.f_frsize) // (1024 * 1024)),
+  "rootfs_avail_mb": int((st_root.f_bavail * st_root.f_frsize) // (1024 * 1024)),
+  "tmpfs_total_mb": int((st_tmp.f_blocks * st_tmp.f_frsize) // (1024 * 1024)),
+}))`
+      ]
+    });
+    const fsCap = JSON.parse(fsCapacityCheckA.stdout.trim() || '{}') as {
+      rootfs_total_mb?: number;
+      rootfs_avail_mb?: number;
+      tmpfs_total_mb?: number;
+    };
+    rootfsTotalMB = Number(fsCap.rootfs_total_mb ?? 0);
+    rootfsAvailMB = Number(fsCap.rootfs_avail_mb ?? 0);
+    tmpfsTotalMB = Number(fsCap.tmpfs_total_mb ?? 0);
+    if (rootfsTotalMB < 7500) {
+      errors.push(`Expected headless VM rootfs.ext4 total capacity >= 7500 MB, got ${rootfsTotalMB} MB`);
+    }
+    if (tmpfsTotalMB < 250) {
+      errors.push(`Expected headless VM /tmp tmpfs capacity >= 250 MB, got ${tmpfsTotalMB} MB`);
     }
 
     // -------------------------------------------------------------------------
@@ -1387,6 +1443,35 @@ export async function runStep61Verification(
     );
     await settleFrames(mainWindow, 220);
 
+    // Verify toolbar button displays `✦ Antigravity` and bottom-right statusbar has NO `/ 2.5 GB`
+    const uiChromeCheck = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const agyBtn = document.querySelector('[data-testid="launch-agy-btn"]');
+        const memEl = document.querySelector('[data-testid="status-total-memory"]');
+        return {
+          agyBtnText: (agyBtn?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+          memText: (memEl?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+          memHasDangerClass: Boolean(memEl?.classList.contains('danger-text'))
+        };
+      })()`,
+      true
+    )) as { agyBtnText: string; memText: string; memHasDangerClass: boolean };
+    agyButtonText = uiChromeCheck.agyBtnText;
+    statusbarMemoryText = uiChromeCheck.memText;
+    statusbarMemoryCleanNo25Gb =
+      statusbarMemoryText.includes('内存') &&
+      !statusbarMemoryText.includes('/ 2.5 GB') &&
+      !statusbarMemoryText.includes('2.5 GB') &&
+      !uiChromeCheck.memHasDangerClass;
+    if (!agyButtonText.includes('✦') || !agyButtonText.includes('Antigravity')) {
+      errors.push(`Expected launch-agy-btn to display '✦ Antigravity', got '${agyButtonText}'`);
+    }
+    if (!statusbarMemoryCleanNo25Gb) {
+      errors.push(
+        `Expected statusbar memory to omit '/ 2.5 GB' and danger-text, got text='${statusbarMemoryText}', danger=${uiChromeCheck.memHasDangerClass}`
+      );
+    }
+
     // Open `+ AI CLI ▾` menu in Cage A before installation
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="ai-cli-menu-btn"]')?.click(); true;`,
@@ -1398,9 +1483,15 @@ export async function runStep61Verification(
           `(() => {
             const m = document.querySelector('[data-testid="ai-cli-dropdown-menu"]');
             const note = document.querySelector('[data-testid="ai-cli-menu-note"]')?.textContent ?? '';
+            const agyItem = document.querySelector('[data-testid="ai-cli-item-agy"]')?.textContent ?? '';
+            const agyStatus = document.querySelector('[data-testid="ai-cli-status-agy"]')?.textContent ?? '';
+            const geminiItem = document.querySelector('[data-testid="ai-cli-item-gemini"]');
             const cStatus = document.querySelector('[data-testid="ai-cli-status-claude"]')?.textContent ?? '';
             return Boolean(
               m &&
+                !geminiItem &&
+                agyItem.includes('Antigravity') &&
+                agyStatus.includes('内置 agy CLI') &&
                 note.includes('按笼独立安装并强制走本笼锁区代理，凭证跨笼 100% 隔离') &&
                 cStatus.includes('未安装 · 点击一键启用')
             );
@@ -1409,8 +1500,9 @@ export async function runStep61Verification(
         ),
       5000
     );
+    agyMenuItemRenderedNoGemini = Boolean(menuOpenedInitial);
     if (!menuOpenedInitial) {
-      errors.push('Failed opening `+ AI CLI ▾` dropdown menu or rendering initial uninstalled badges');
+      errors.push('Failed opening `+ AI CLI ▾` dropdown menu or verifying Antigravity / no-Gemini / uninstalled badges');
     }
 
     await auditOpenMenuGeometry('01-dark-1440-split-menu-initial', 'dark');
@@ -1445,15 +1537,18 @@ export async function runStep61Verification(
       }
     }
 
-    // Also launch `✦ agy` tab so multiple AI CLI tabs coexist cleanly in the terminal tabstrip
+    // Also launch `✦ Antigravity` (`agy`) tab so multiple AI CLI tabs coexist cleanly in the terminal tabstrip
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="launch-agy-btn"]')?.click(); true;`,
       true
     );
-    await waitForCondition(() => {
+    const agySessA = await waitForCondition(() => {
       const list = manager.ptyManager.listSessions('cage-a');
       return list.find((s) => s.preset === 'agy') ?? null;
     }, 10000);
+    if (!agySessA || agySessA.title !== '✦ Antigravity') {
+      errors.push(`Expected Antigravity tab title '✦ Antigravity', got '${agySessA?.title ?? 'null'}'`);
+    }
 
     // Re-open `+ AI CLI ▾` -> verify Claude badge automatically refreshed to `已安装 v1.0.24`, then click `Codex CLI`!
     await mainWindow.webContents.executeJavaScript(
@@ -1502,7 +1597,7 @@ export async function runStep61Verification(
       }
     }
 
-    // Verify on-disk binaries & credentials inside Cage A (`/data/cages/cage-a/home/.gulugulu-cli/bin/{claude,codex}`)
+    // Verify on-disk binaries, credentials & ZERO `.npm-cache` / `.gulugulu-cli/.tmp` residue inside Cage A
     const diskCheckA = await engineClient.execInCage({
       cage_id: 'cage-a',
       argv: [
@@ -1512,6 +1607,8 @@ export async function runStep61Verification(
 home = os.environ.get("HOME", "")
 c_bin = "/data/cages/cage-a/home/.gulugulu-cli/bin/claude"
 x_bin = "/data/cages/cage-a/home/.gulugulu-cli/bin/codex"
+npm_cache = "/data/cages/cage-a/home/.npm-cache"
+cli_tmp = "/data/cages/cage-a/home/.gulugulu-cli/.tmp"
 print(json.dumps({
   "home": home,
   "claude_exists": os.path.exists(c_bin) and os.access(c_bin, os.X_OK),
@@ -1519,6 +1616,8 @@ print(json.dumps({
   "claude_cred": os.path.isfile("/data/cages/cage-a/home/.claude/session-auth.json"),
   "claude_dot_json": os.path.isfile("/data/cages/cage-a/home/.claude.json"),
   "codex_cred": os.path.isfile("/data/cages/cage-a/home/.codex/session-auth.json"),
+  "npm_cache_exists": os.path.exists(npm_cache),
+  "cli_tmp_exists": os.path.exists(cli_tmp),
 }))`
       ]
     });
@@ -1529,13 +1628,29 @@ print(json.dumps({
       claude_cred: boolean;
       claude_dot_json: boolean;
       codex_cred: boolean;
+      npm_cache_exists: boolean;
+      cli_tmp_exists: boolean;
     };
 
+    zeroNpmCacheResidueAfterInstall = !diskMetaA.npm_cache_exists && !diskMetaA.cli_tmp_exists;
     if (!diskMetaA.claude_exists || !diskMetaA.codex_exists) {
       errors.push(`Expected claude & codex binaries under /data/cages/cage-a/home/.gulugulu-cli/bin: ${JSON.stringify(diskMetaA)}`);
     }
     if (!diskMetaA.claude_cred || !diskMetaA.claude_dot_json || !diskMetaA.codex_cred) {
       errors.push(`Expected isolated ~/.claude, ~/.claude.json, ~/.codex credentials in Cage A: ${JSON.stringify(diskMetaA)}`);
+    }
+    if (!zeroNpmCacheResidueAfterInstall) {
+      errors.push(`Expected zero ~/.npm-cache and ~/.gulugulu-cli/.tmp residue after install: ${JSON.stringify(diskMetaA)}`);
+    }
+
+    // Verify `engine.reclaim_memory` (`drop_caches`) RPC & preload IPC work cleanly
+    const reclaimRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.cliToolsReclaimMemory()`,
+      true
+    )) as { ok?: boolean; vm_running?: boolean; reclaimed?: boolean };
+    reclaimMemoryRpcOk = Boolean(reclaimRes?.ok && reclaimRes?.vm_running && reclaimRes?.reclaimed);
+    if (!reclaimMemoryRpcOk) {
+      errors.push(`engine.reclaim_memory RPC failed: ${JSON.stringify(reclaimRes)}`);
     }
 
     const postInstallToolsA = (await mainWindow.webContents.executeJavaScript(
@@ -1681,6 +1796,18 @@ print(json.dumps({
       claudeUpgradedVersion = toolsAfterUpgrade.find((t) => t.id === 'claude')?.version ?? null;
       if (claudeUpgradedVersion !== '1.0.25') {
         errors.push(`Expected upgraded claude version '1.0.25', got '${claudeUpgradedVersion}'`);
+      }
+      const upgradeCacheProbe = await engineClient.execInCage({
+        cage_id: 'cage-a',
+        argv: [
+          '/bin/bash',
+          '-c',
+          'test ! -e /data/cages/cage-a/home/.npm-cache && test ! -e /data/cages/cage-a/home/.gulugulu-cli/.tmp && echo CLEAN || echo DIRTY'
+        ]
+      });
+      zeroNpmCacheResidueAfterUpgrade = upgradeCacheProbe.stdout.trim() === 'CLEAN';
+      if (!zeroNpmCacheResidueAfterUpgrade) {
+        errors.push('Leftover ~/.npm-cache or ~/.gulugulu-cli/.tmp detected after CLI upgrade');
       }
     }
 
@@ -2074,9 +2201,14 @@ for _ in range(2):
 
     const codexFileCheckA = await engineClient.execInCage({
       cage_id: 'cage-a',
-      argv: ['/bin/bash', '-c', 'test ! -e /data/cages/cage-a/home/.gulugulu-cli/bin/codex && echo REMOVED || echo STILL_EXISTS']
+      argv: [
+        '/bin/bash',
+        '-c',
+        'test ! -e /data/cages/cage-a/home/.gulugulu-cli/bin/codex && test ! -e /data/cages/cage-a/home/.npm-cache && test ! -e /data/cages/cage-a/home/.gulugulu-cli/.tmp && echo REMOVED_AND_CLEAN || echo STILL_EXISTS'
+      ]
     });
-    codexBinaryRemovedFromCageA = codexFileCheckA.stdout.trim() === 'REMOVED';
+    codexBinaryRemovedFromCageA = codexFileCheckA.stdout.trim() === 'REMOVED_AND_CLEAN';
+    zeroNpmCacheResidueAfterUninstall = codexBinaryRemovedFromCageA;
     workspaceProjectFilePreserved =
       fs.existsSync(keepAliveFilePath) && fs.readFileSync(keepAliveFilePath, 'utf8') === keepAliveContent;
 
@@ -2140,12 +2272,27 @@ for _ in range(2):
     screenshots,
     registryAndInitialProbe: {
       registeredToolIds,
+      agyDisplayName,
+      agyTabTitle,
+      agyButtonText,
+      agyMenuItemRenderedNoGemini,
       agyInitialInstalled,
       agyInitialPreinstalled,
       agyInitialVersion,
       agyInitialBinaryPath,
       nonPreinstalledInitiallyUninstalled,
       pathPersistedInShellRc
+    },
+    diskCacheAndStatusbarAudit: {
+      rootfsTotalMB,
+      rootfsAvailMB,
+      tmpfsTotalMB,
+      zeroNpmCacheResidueAfterInstall,
+      zeroNpmCacheResidueAfterUpgrade,
+      zeroNpmCacheResidueAfterUninstall,
+      reclaimMemoryRpcOk,
+      statusbarMemoryText,
+      statusbarMemoryCleanNo25Gb
     },
     offlineProxyRegistryRouting: {
       registryUrl: REGISTRY_BASE_URL,

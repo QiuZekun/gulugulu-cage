@@ -154,6 +154,7 @@ if not rep.get("ok"):
     sys.exit(1)
 
 reg = rep["registryAndInitialProbe"]
+dsk = rep["diskCacheAndStatusbarAudit"]
 px = rep["offlineProxyRegistryRouting"]
 inst = rep["cageAInstallLaunchAndUpgrade"]
 iso = rep["crossCageIsolationRedline"]
@@ -161,12 +162,25 @@ oauth = rep["multiProviderSameCageOAuth"]
 uninst = rep["uninstallAndWorkspaceSafety"]
 geo = rep["dualThemeAndGeometryAudit"]
 
-assert reg["registeredToolIds"] == ["agy", "claude", "gemini", "codex"]
+assert reg["registeredToolIds"] == ["agy", "claude", "codex"]
+assert reg["agyDisplayName"] == "Antigravity"
+assert reg["agyTabTitle"] == "✦ Antigravity"
+assert "Antigravity" in reg["agyButtonText"]
+assert reg["agyMenuItemRenderedNoGemini"] is True
 assert reg["agyInitialInstalled"] is True
 assert reg["agyInitialPreinstalled"] is True
 assert reg["agyInitialBinaryPath"] == "/usr/local/bin/agy"
 assert reg["nonPreinstalledInitiallyUninstalled"] is True
 assert reg["pathPersistedInShellRc"] is True
+
+assert dsk["rootfsTotalMB"] >= 7500, dsk
+assert dsk["tmpfsTotalMB"] >= 250, dsk
+assert dsk["zeroNpmCacheResidueAfterInstall"] is True
+assert dsk["zeroNpmCacheResidueAfterUpgrade"] is True
+assert dsk["zeroNpmCacheResidueAfterUninstall"] is True
+assert dsk["reclaimMemoryRpcOk"] is True
+assert dsk["statusbarMemoryCleanNo25Gb"] is True
+assert "/ 2.5 GB" not in dsk["statusbarMemoryText"]
 
 assert px["totalRegistryHttpRequests"] >= 6
 assert px["requestsViaCageAProxy"] == px["totalRegistryHttpRequests"]
@@ -218,8 +232,12 @@ for shot in shots:
 
 print("----------------------------------------------------------------------")
 print(
-    f"  CLI Registry & Init      : tools={reg['registeredToolIds']} | agy={reg['agyInitialVersion']} "
+    f"  CLI Registry & Init      : tools={reg['registeredToolIds']} | Antigravity(agy)={reg['agyInitialVersion']} "
     f"({reg['agyInitialBinaryPath']}) | pathConfigured={reg['pathPersistedInShellRc']}"
+)
+print(
+    f"  Engine v0.2.1 & Cache    : rootfs={dsk['rootfsTotalMB']}MB (avail={dsk['rootfsAvailMB']}MB) | "
+    f"/tmp={dsk['tmpfsTotalMB']}MB | zeroCacheResidue=True | reclaimMemory=True | statusbar='{dsk['statusbarMemoryText']}'"
 )
 print(
     f"  100% Proxy npm Install   : registryReqs={px['requestsViaCageAProxy']}/{px['totalRegistryHttpRequests']} "

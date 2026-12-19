@@ -342,7 +342,6 @@ export type CageContextAction =
   | 'open-terminal'
   | 'launch-agy'
   | 'launch-claude'
-  | 'launch-gemini'
   | 'launch-codex'
   | 'edit'
   | 'retry-preflight'
@@ -351,17 +350,16 @@ export type CageContextAction =
   | 'toggle-kill-switch'
   | 'delete';
 
-export type AiCliToolId = 'agy' | 'claude' | 'gemini' | 'codex';
+export type AiCliToolId = 'agy' | 'claude' | 'codex';
 
 export const AI_CLI_TOOL_IDS: readonly AiCliToolId[] = [
   'agy',
   'claude',
-  'gemini',
   'codex'
 ] as const;
 
 export function isAiCliToolId(value: unknown): value is AiCliToolId {
-  return value === 'agy' || value === 'claude' || value === 'gemini' || value === 'codex';
+  return value === 'agy' || value === 'claude' || value === 'codex';
 }
 
 export interface AiCliToolDefinition {
@@ -380,8 +378,8 @@ export interface AiCliToolDefinition {
 export const AI_CLI_TOOLS: readonly AiCliToolDefinition[] = [
   {
     id: 'agy',
-    name: 'Antigravity CLI',
-    tabTitle: '✦ agy',
+    name: 'Antigravity',
+    tabTitle: '✦ Antigravity',
     icon: '✦',
     preinstalled: true,
     binaryName: 'agy',
@@ -403,18 +401,6 @@ export const AI_CLI_TOOLS: readonly AiCliToolDefinition[] = [
     loginDomain: 'claude.ai'
   },
   {
-    id: 'gemini',
-    name: 'Gemini CLI',
-    tabTitle: 'Gemini',
-    icon: '◇',
-    preinstalled: false,
-    binaryName: 'gemini',
-    preinstalledBinaryPath: null,
-    npmPackage: '@google/gemini-cli',
-    credentialPaths: ['~/.gemini'],
-    loginDomain: 'accounts.google.com'
-  },
-  {
     id: 'codex',
     name: 'Codex CLI',
     tabTitle: 'Codex',
@@ -431,8 +417,7 @@ export const AI_CLI_TOOLS: readonly AiCliToolDefinition[] = [
 export const AI_CLI_TOOLS_BY_ID: Readonly<Record<AiCliToolId, AiCliToolDefinition>> = {
   agy: AI_CLI_TOOLS[0],
   claude: AI_CLI_TOOLS[1],
-  gemini: AI_CLI_TOOLS[2],
-  codex: AI_CLI_TOOLS[3]
+  codex: AI_CLI_TOOLS[2]
 };
 
 export interface CageCliToolStatus {
@@ -453,7 +438,7 @@ export interface CageCliToolStatus {
 
 export type PtyCliAction = 'launch' | 'install' | 'upgrade';
 
-export type TerminalTabPreset = 'agy' | 'claude' | 'gemini' | 'codex' | 'bash' | 'custom';
+export type TerminalTabPreset = 'agy' | 'claude' | 'codex' | 'bash' | 'custom';
 
 export interface PtySessionSnapshot {
   sessionId: string;
@@ -1693,4 +1678,10 @@ export interface GuluguluWorkbenchAPI {
   // Step 6.1: Per-Cage Isolated Multi-AI CLI Registry, Probe & Lifecycle Management IPCs
   cliToolsList: (cageId: CageId) => Promise<CageCliToolStatus[]>;
   cliToolsUninstall: (cageId: CageId, toolId: AiCliToolId) => Promise<CageCliToolStatus[]>;
+  cliToolsReclaimMemory: () => Promise<{
+    ok: boolean;
+    vm_running: boolean;
+    reclaimed: boolean;
+    reclaimed_cached_kb?: number;
+  }>;
 }
