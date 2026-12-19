@@ -472,6 +472,10 @@ const api: GuluguluWorkbenchAPI = {
     vm_running: boolean;
     reclaimed: boolean;
     reclaimed_cached_kb?: number;
+    balloon_pulsed?: boolean;
+    balloon_pulse_target_mb?: number;
+    before_phys_footprint_mb?: number;
+    after_phys_footprint_mb?: number;
   }> => ipcRenderer.invoke('cli-tools:reclaim-memory')
 };
 

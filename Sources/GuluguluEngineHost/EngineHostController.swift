@@ -287,6 +287,9 @@ final class EngineHostController {
     private var vmManager: EngineVMManager?
     private var vmTransitionInProgress: Bool = false
     private var activeEngineStartTask: Task<SendableJSONDictBox, any Error>?
+    private var activeReclaimMemoryTask: Task<SendableJSONDictBox, any Error>?
+    private var desiredBalloonTargetMB: UInt64?
+    private var cachedVmReusableBytes: UInt64 = 0
     private var activeCageEnsureTasks: [String: Task<SendableJSONDictBox, any Error>] = [:]
     private var activeEngineDir: URL
     private var activeRootfsURL: URL?
@@ -429,6 +432,8 @@ final class EngineHostController {
         }
         vmManager = nil
         activeRootfsURL = nil
+        desiredBalloonTargetMB = nil
+        cachedVmReusableBytes = 0
         cleanupEphemeralRootfs()
         initializedNetnsCages.removeAll()
         guestNetStatuses.removeAll()
@@ -688,8 +693,12 @@ final class EngineHostController {
             self.lastColdBootSeconds = ready.coldBootSeconds
             self.lastPingRttMs = ready.handshakeRttMs
 
+            self.cachedVmReusableBytes = 0
             if let initialBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"]) {
+                self.desiredBalloonTargetMB = initialBalloonMB
                 try manager.setBalloonTargetMemory(megabytes: initialBalloonMB)
+            } else {
+                self.desiredBalloonTargetMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
             }
 
             var snapshot = try await buildStatusSnapshot(
@@ -730,6 +739,8 @@ final class EngineHostController {
         }
         vmManager = nil
         activeRootfsURL = nil
+        desiredBalloonTargetMB = nil
+        cachedVmReusableBytes = 0
         cleanupEphemeralRootfs()
         initializedNetnsCages.removeAll()
         guestNetStatuses.removeAll()
@@ -755,17 +766,32 @@ final class EngineHostController {
             throw EngineHostRPCError.invalidParams("Missing numeric 'target_memory_mb' parameter")
         }
 
+        let previousAppliedMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+        self.desiredBalloonTargetMB = targetMB
         try manager.setBalloonTargetMemory(megabytes: targetMB)
         let appliedMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+        self.desiredBalloonTargetMB = appliedMB
+        if appliedMB > previousAppliedMB {
+            self.cachedVmReusableBytes = 0
+        }
         let guestStatus = try? await vsockClient.ping(on: vm).value
         let memSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+        if appliedMB < previousAppliedMB, let vzPid = memSample?.vmServicePID {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard let self, self.vmManager?.stateDescription == "running" else { return }
+                if let tag1 = await Self.sampleVmmapGuestTag1(vzPid: vzPid) {
+                    self.cachedVmReusableBytes = tag1.reusableBytes
+                }
+            }
+        }
 
         var result: [String: Any] = [
             "balloon_target_mb": appliedMB,
             "configured_memory_mb": manager.configuredMemorySizeMB
         ]
         if let memSample {
-            result["phys_footprint"] = Self.formatFootprintDict(memSample)
+            result["phys_footprint"] = Self.formatFootprintDict(memSample, reusableBytes: self.cachedVmReusableBytes)
         }
         if let guestStatus {
             result["guest_meminfo_kb"] = try Self.encodeToJSONObject(guestStatus.meminfo_kb)
@@ -774,31 +800,152 @@ final class EngineHostController {
     }
 
     private func handleReclaimMemory(params: [String: Any]) async throws -> [String: Any] {
-        _ = params
+        if let inflight = activeReclaimMemoryTask {
+            _ = try? await inflight.value
+        }
         guard let manager = vmManager, let vm = manager.virtualMachine, manager.stateDescription == "running" else {
             return [
                 "ok": true,
                 "vm_running": false,
                 "reclaimed": false,
-                "reclaimed_cached_kb": 0
+                "reclaimed_cached_kb": 0,
+                "balloon_pulsed": false
             ]
         }
 
+        let paramsBox = SendableJSONDictBox(dict: params)
+        let task = Task<SendableJSONDictBox, any Error> { @MainActor in
+            defer { self.activeReclaimMemoryTask = nil }
+            let dict = try await self.performReclaimMemoryWithBalloonPulse(
+                manager: manager,
+                vm: vm,
+                params: paramsBox.dict
+            )
+            return SendableJSONDictBox(dict: dict)
+        }
+        self.activeReclaimMemoryTask = task
+        return try await task.value.dict
+    }
+
+    private func performReclaimMemoryWithBalloonPulse(
+        manager: EngineVMManager,
+        vm: VZVirtualMachine,
+        params: [String: Any]
+    ) async throws -> [String: Any] {
+        let beforeSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+        let beforeTag1 = await Self.sampleVmmapGuestTag1(vzPid: beforeSample?.vmServicePID)
+        let beforeReusableBytes = beforeTag1?.reusableBytes ?? 0
+        let beforeRawVmBytes = beforeSample?.vmServicePhysFootprintBytes ?? beforeSample?.totalPhysFootprintBytes ?? 0
+        let beforeEffectiveVmBytes = beforeRawVmBytes > beforeReusableBytes
+            ? (beforeRawVmBytes - beforeReusableBytes)
+            : beforeRawVmBytes
+
+        // 1. Flush dirty buffers (`sync`) & drop Linux page cache (`echo 3 > /proc/sys/vm/drop_caches`) inside Guest
         let res = try await vsockClient.reclaimGuestMemory(on: vm)
-        let memSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+
+        // 2. Controlled Virtio-Balloon pulse reclamation (`MADV_FREE_REUSABLE` idle pages back to macOS Hypervisor)
+        let reclaimBalloon = (params["reclaim_balloon"] as? Bool) ?? true
+        let pulseHoldMs = max(500, min(3000, Self.extractInt(from: params["pulse_hold_ms"]) ?? 1350))
+        let currentAppliedMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+        let previousTargetMB = max(currentAppliedMB, self.desiredBalloonTargetMB ?? currentAppliedMB)
+        let configuredMB = manager.configuredMemorySizeMB
+
+        let memTotalKB = max(0, res.meminfo_kb.MemTotal)
+        let memAvailableKB = max(0, res.meminfo_kb.MemAvailable)
+        let balloonIndependentKB: Int
+        if let anon = res.meminfo_kb.AnonPages,
+           let cached = res.meminfo_kb.Cached,
+           let slab = res.meminfo_kb.Slab {
+            let buffers = res.meminfo_kb.Buffers ?? 0
+            // Balloon pages do not appear in AnonPages/Cached/Slab/Buffers; +48 MB covers kernel stacks & page tables
+            balloonIndependentKB = max(0, anon + cached + slab + buffers + 49152)
+        } else {
+            let rawUsedKB = max(0, memTotalKB - memAvailableKB)
+            let currentBalloonInflatedKB = configuredMB > currentAppliedMB
+                ? Int(configuredMB - currentAppliedMB) * 1024
+                : 0
+            balloonIndependentKB = max(0, rawUsedKB - currentBalloonInflatedKB)
+        }
+        let usedMB = UInt64(balloonIndependentKB / 1024)
+        let pulseTargetMB = min(previousTargetMB, max(UInt64(384), usedMB + 192))
+
+        var balloonPulsed = false
+        var restoredTargetMB = previousTargetMB
+        if reclaimBalloon && pulseTargetMB + 64 < previousTargetMB {
+            do {
+                try manager.setBalloonTargetMemory(megabytes: pulseTargetMB)
+                balloonPulsed = true
+                let targetBalloonInflatedMB = configuredMB > pulseTargetMB ? Double(configuredMB - pulseTargetMB) : 0.0
+                let expectedGuestUsedMB = Double(usedMB) + targetBalloonInflatedMB * 0.94
+                let initialSleepMs = min(900, pulseHoldMs)
+                try? await Task.sleep(for: .milliseconds(initialSleepMs))
+                var elapsedMs = initialSleepMs
+                let maxWaitMs = max(pulseHoldMs, 2000)
+                while elapsedMs < maxWaitMs {
+                    if let cur = try? await vsockClient.ping(on: vm).value,
+                       cur.meminfo_kb.memUsedMB >= expectedGuestUsedMB {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(150))
+                    elapsedMs += 150
+                }
+            } catch {
+                balloonPulsed = false
+            }
+
+            // Restore to an elastic post-reclaim ceiling (`max(768, pulseTargetMB + 320)`, capped at `desiredTarget`)
+            // so Linux retains ~550+ MB free MemAvailable without forcing Apple VZ `deflate_vq` (`MADV_FREE_REUSE`)
+            // to immediately re-dirty just-reclaimed page-cache pages (pass `restore_full_target: true` to force full ceiling).
+            let desiredCeiling = self.desiredBalloonTargetMB ?? previousTargetMB
+            let restoreFullTarget = (params["restore_full_target"] as? Bool) ?? false
+            let targetToRestore: UInt64
+            if restoreFullTarget {
+                targetToRestore = desiredCeiling
+            } else if desiredCeiling > pulseTargetMB + 256 {
+                targetToRestore = min(desiredCeiling, max(UInt64(768), pulseTargetMB + 320))
+            } else {
+                targetToRestore = desiredCeiling
+            }
+            restoredTargetMB = targetToRestore
+            if self.vmManager === manager && manager.stateDescription == "running" {
+                try? manager.setBalloonTargetMemory(megabytes: targetToRestore)
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+        }
+
+        let afterSample = try? MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: activeRootfsURL)
+        let afterTag1 = await Self.sampleVmmapGuestTag1(vzPid: afterSample?.vmServicePID)
+        let afterReusableBytes = afterTag1?.reusableBytes ?? 0
+        self.cachedVmReusableBytes = afterReusableBytes
+        let afterRawVmBytes = afterSample?.vmServicePhysFootprintBytes ?? afterSample?.totalPhysFootprintBytes ?? 0
+        let afterEffectiveVmBytes = afterRawVmBytes > afterReusableBytes
+            ? (afterRawVmBytes - afterReusableBytes)
+            : afterRawVmBytes
+
+        let beforeVmMB = ((Double(beforeEffectiveVmBytes) / (1024.0 * 1024.0)) * 100.0).rounded() / 100.0
+        let afterVmMB = ((Double(afterEffectiveVmBytes) / (1024.0 * 1024.0)) * 100.0).rounded() / 100.0
 
         var result: [String: Any] = [
             "ok": res.ok,
             "vm_running": true,
             "reclaimed": res.ok,
             "reclaimed_cached_kb": res.reclaimed_cached_kb ?? 0,
+            "balloon_pulsed": balloonPulsed,
+            "balloon_previous_target_mb": previousTargetMB,
+            "balloon_pulse_target_mb": pulseTargetMB,
+            "balloon_restored_target_mb": restoredTargetMB,
+            "before_phys_footprint_mb": beforeVmMB,
+            "after_phys_footprint_mb": afterVmMB,
             "guest_meminfo_kb": try Self.encodeToJSONObject(res.meminfo_kb)
         ]
         if let before = res.before_meminfo_kb {
             result["before_meminfo_kb"] = try Self.encodeToJSONObject(before)
         }
-        if let memSample {
-            result["phys_footprint"] = Self.formatFootprintDict(memSample)
+        if let beforeSample {
+            result["before_phys_footprint"] = Self.formatFootprintDict(beforeSample, reusableBytes: beforeReusableBytes)
+        }
+        if let afterSample {
+            result["phys_footprint"] = Self.formatFootprintDict(afterSample, reusableBytes: afterReusableBytes)
         }
         return result
     }
@@ -2109,9 +2256,15 @@ final class EngineHostController {
             vmColdBooted = !((bootSnap["already_running"] as? Bool) ?? false)
         }
         if let balloonMB = requestedBalloonMB, let manager = vmManager, manager.stateDescription == "running" {
-            let currentMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
-            if currentMB != balloonMB {
-                try? manager.setBalloonTargetMemory(megabytes: balloonMB)
+            self.desiredBalloonTargetMB = balloonMB
+            if activeReclaimMemoryTask == nil {
+                let currentMB = manager.currentBalloonTargetMemoryMB() ?? manager.targetBalloonMemoryMB
+                if currentMB != balloonMB {
+                    if balloonMB > currentMB {
+                        self.cachedVmReusableBytes = 0
+                    }
+                    try? manager.setBalloonTargetMemory(megabytes: balloonMB)
+                }
             }
         }
 
@@ -2608,6 +2761,12 @@ final class EngineHostController {
             vmRunning: isRunning
         )
 
+        let reusableDeduct = isRunning ? min(sample.vmServicePhysFootprintBytes, cachedVmReusableBytes) : 0
+        let effectiveVmBytes = sample.vmServicePhysFootprintBytes - reusableDeduct
+        let effectiveTotalBytes = sample.electronPhysFootprintBytes + sample.daemonPhysFootprintBytes + effectiveVmBytes
+        let effectiveVmMB = Double(effectiveVmBytes) / (1024.0 * 1024.0)
+        let effectiveTotalMB = Double(effectiveTotalBytes) / (1024.0 * 1024.0)
+
         return [
             "electron_pids": sample.electronPIDs.map(Int.init),
             "electron_process_count": sample.electronProcessCount,
@@ -2619,12 +2778,12 @@ final class EngineHostController {
             "daemon_phys_footprint_bytes": sample.daemonPhysFootprintBytes,
             "daemon_phys_footprint_mb": sample.daemonPhysFootprintMB,
             "vm_service_pid": sample.vmServicePID.map { Int($0) as Any } ?? NSNull(),
-            "vm_service_phys_footprint_bytes": sample.vmServicePhysFootprintBytes,
-            "vm_service_phys_footprint_mb": sample.vmServicePhysFootprintMB,
+            "vm_service_phys_footprint_bytes": effectiveVmBytes,
+            "vm_service_phys_footprint_mb": effectiveVmMB,
             "vm_running": sample.vmRunning,
             "vm_state": stateDesc,
-            "total_phys_footprint_bytes": sample.totalPhysFootprintBytes,
-            "total_phys_footprint_mb": sample.totalPhysFootprintMB,
+            "total_phys_footprint_bytes": effectiveTotalBytes,
+            "total_phys_footprint_mb": effectiveTotalMB,
             "total_resident_bytes": sample.totalResidentSizeBytes,
             "total_resident_mb": sample.totalResidentSizeMB,
             "sampled_at": ISO8601DateFormatter().string(from: Date())
@@ -2715,7 +2874,9 @@ final class EngineHostController {
             "virtiofs_tag": EngineVMManager.workspaceVirtioFSTag,
             "active_virtiofs_share_keys": vmManager?.activeSharedDirectoryKeys() ?? [],
             "balloon_target_mb": balloonMB,
-            "phys_footprint": footprintSample.map(Self.formatFootprintDict) ?? NSNull(),
+            "phys_footprint": footprintSample.map {
+                Self.formatFootprintDict($0, reusableBytes: isRunning ? self.cachedVmReusableBytes : 0)
+            } ?? NSNull(),
             "guest_status": try guestStatus.map { try Self.encodeToJSONObject($0) } ?? NSNull(),
             "power_state": [
                 "seq": powerEventSeq,
@@ -2737,15 +2898,94 @@ final class EngineHostController {
         }
     }
 
-    private static func formatFootprintDict(_ sample: HostMemorySample) -> [String: Any] {
-        [
+    private struct VmmapGuestTag1Sample: Sendable {
+        let residentBytes: UInt64
+        let dirtyBytes: UInt64
+        let reusableBytes: UInt64
+    }
+
+    nonisolated private static func sampleVmmapGuestTag1(vzPid: Int32?) async -> VmmapGuestTag1Sample? {
+        guard let pid = vzPid, pid > 0 else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/vmmap")
+                proc.arguments = ["-pages", "-summary", String(pid)]
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = FileHandle.nullDevice
+                proc.standardInput = FileHandle.nullDevice
+
+                do {
+                    try proc.run()
+                } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                let killItem = DispatchWorkItem {
+                    if proc.isRunning {
+                        proc.terminate()
+                    }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6.0, execute: killItem)
+
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                killItem.cancel()
+
+                guard proc.terminationStatus == 0,
+                      let text = String(data: data, encoding: .utf8)
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                let pageSize = UInt64(max(4096, Int(Darwin.getpagesize())))
+                for rawLine in text.split(whereSeparator: \.isNewline) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    guard trimmed.hasPrefix("App-Specific Tag 1") else { continue }
+                    let rest = trimmed.dropFirst("App-Specific Tag 1".count)
+                    let cols = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    guard cols.count >= 3,
+                          let residentPages = UInt64(cols[1]),
+                          let dirtyPages = UInt64(cols[2])
+                    else {
+                        continue
+                    }
+                    let residentBytes = residentPages * pageSize
+                    let dirtyBytes = dirtyPages * pageSize
+                    let reusableBytes = residentPages > dirtyPages
+                        ? (residentPages - dirtyPages) * pageSize
+                        : 0
+                    continuation.resume(
+                        returning: VmmapGuestTag1Sample(
+                            residentBytes: residentBytes,
+                            dirtyBytes: dirtyBytes,
+                            reusableBytes: reusableBytes
+                        )
+                    )
+                    return
+                }
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    nonisolated private static func formatFootprintDict(_ sample: HostMemorySample, reusableBytes: UInt64 = 0) -> [String: Any] {
+        let deducted = min(sample.vmServicePhysFootprintBytes, reusableBytes)
+        let effectiveVmBytes = sample.vmServicePhysFootprintBytes - deducted
+        let effectiveTotalBytes = sample.appPhysFootprintBytes + effectiveVmBytes
+        return [
             "daemon_phys_footprint_bytes": sample.appPhysFootprintBytes,
             "daemon_phys_footprint_mb": sample.appPhysFootprintMB,
             "vm_service_pid": sample.vmServicePID.map { Int($0) as Any } ?? NSNull(),
-            "vm_service_phys_footprint_bytes": sample.vmServicePhysFootprintBytes,
-            "vm_service_phys_footprint_mb": sample.vmServicePhysFootprintMB,
-            "total_phys_footprint_bytes": sample.totalPhysFootprintBytes,
-            "total_phys_footprint_mb": sample.totalPhysFootprintMB,
+            "vm_service_phys_footprint_bytes": effectiveVmBytes,
+            "vm_service_phys_footprint_mb": Double(effectiveVmBytes) / (1024.0 * 1024.0),
+            "vm_service_reusable_bytes": deducted,
+            "vm_service_reusable_mb": Double(deducted) / (1024.0 * 1024.0),
+            "total_phys_footprint_bytes": effectiveTotalBytes,
+            "total_phys_footprint_mb": Double(effectiveTotalBytes) / (1024.0 * 1024.0),
             "total_resident_mb": sample.totalResidentSizeMB
         ]
     }

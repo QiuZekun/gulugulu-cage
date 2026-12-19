@@ -175,10 +175,17 @@ assert reg["pathPersistedInShellRc"] is True
 
 assert dsk["rootfsTotalMB"] >= 7500, dsk
 assert dsk["tmpfsTotalMB"] >= 250, dsk
+assert dsk["resolvConfHasTimeout10Attempts3"] is True, dsk
+assert dsk["resolvConfOnlyCageGatewayNameserver"] is True, dsk
+assert dsk["brokenOptionalDepSmokeIntercepted"] is True, dsk
+assert dsk["brokenOptionalDepListToolsStayedFalse"] is True, dsk
 assert dsk["zeroNpmCacheResidueAfterInstall"] is True
 assert dsk["zeroNpmCacheResidueAfterUpgrade"] is True
 assert dsk["zeroNpmCacheResidueAfterUninstall"] is True
 assert dsk["reclaimMemoryRpcOk"] is True
+assert dsk["balloonPulsed"] is True, dsk
+assert dsk["reclaimedVmPhysFootprintDeltaMB"] >= 300, dsk
+assert dsk["reclaimedGuestRamDirtyDeltaMB"] >= 300, dsk
 assert dsk["statusbarMemoryCleanNo25Gb"] is True
 assert "/ 2.5 GB" not in dsk["statusbarMemoryText"]
 
@@ -237,7 +244,14 @@ print(
 )
 print(
     f"  Engine v0.2.1 & Cache    : rootfs={dsk['rootfsTotalMB']}MB (avail={dsk['rootfsAvailMB']}MB) | "
-    f"/tmp={dsk['tmpfsTotalMB']}MB | zeroCacheResidue=True | reclaimMemory=True | statusbar='{dsk['statusbarMemoryText']}'"
+    f"/tmp={dsk['tmpfsTotalMB']}MB | resolv='options timeout:10 attempts:3' | zeroCacheResidue=True | statusbar='{dsk['statusbarMemoryText']}'"
+)
+print(
+    f"  Smoke & Balloon Reclaim  : brokenOptionalIntercepted={dsk['brokenOptionalDepSmokeIntercepted']} "
+    f"(listToolsFalse={dsk['brokenOptionalDepListToolsStayedFalse']}) | balloonPulsed={dsk['balloonPulsed']} "
+    f"(target={dsk['balloonPulseTargetMB']}MB, Guest-RAM DIRTY {dsk['beforeGuestRamDirtyMB']}MB -> "
+    f"{dsk['afterGuestRamDirtyMB']}MB [-{dsk['reclaimedGuestRamDirtyDeltaMB']}MB], "
+    f"phys_footprint {dsk['beforeReclaimVmPhysFootprintMB']}MB -> {dsk['afterReclaimVmPhysFootprintMB']}MB)"
 )
 print(
     f"  100% Proxy npm Install   : registryReqs={px['requestsViaCageAProxy']}/{px['totalRegistryHttpRequests']} "

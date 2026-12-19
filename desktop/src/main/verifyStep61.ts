@@ -98,10 +98,23 @@ export interface Step61VerifyReport {
     rootfsTotalMB: number;
     rootfsAvailMB: number;
     tmpfsTotalMB: number;
+    resolvConfHasTimeout10Attempts3: boolean;
+    resolvConfOnlyCageGatewayNameserver: boolean;
+    resolvConfRaw: string;
+    brokenOptionalDepSmokeIntercepted: boolean;
+    brokenOptionalDepListToolsStayedFalse: boolean;
     zeroNpmCacheResidueAfterInstall: boolean;
     zeroNpmCacheResidueAfterUpgrade: boolean;
     zeroNpmCacheResidueAfterUninstall: boolean;
     reclaimMemoryRpcOk: boolean;
+    balloonPulsed: boolean;
+    balloonPulseTargetMB: number;
+    beforeReclaimVmPhysFootprintMB: number;
+    afterReclaimVmPhysFootprintMB: number;
+    reclaimedVmPhysFootprintDeltaMB: number;
+    beforeGuestRamDirtyMB: number;
+    afterGuestRamDirtyMB: number;
+    reclaimedGuestRamDirtyDeltaMB: number;
     statusbarMemoryText: string;
     statusbarMemoryCleanNo25Gb: boolean;
   };
@@ -227,6 +240,7 @@ function buildMockCliJsSource(params: {
   version: string;
   credDirName: string;
   extraHomeDotFile?: string;
+  requireOptionalNativePkg?: string;
 }): string {
   return `#!/usr/bin/env node
 'use strict';
@@ -240,6 +254,16 @@ const DISPLAY_NAME = ${JSON.stringify(params.displayName)};
 const TOOL_ID = ${JSON.stringify(params.toolId)};
 const CRED_DIR = ${JSON.stringify(params.credDirName)};
 const EXTRA_DOT_FILE = ${JSON.stringify(params.extraHomeDotFile ?? '')};
+const REQUIRED_NATIVE_PKG = ${JSON.stringify(params.requireOptionalNativePkg ?? '')};
+
+if (REQUIRED_NATIVE_PKG) {
+  try {
+    require.resolve(REQUIRED_NATIVE_PKG + '/package.json');
+  } catch (_) {
+    process.stderr.write('Error: Missing optional dependency ' + REQUIRED_NATIVE_PKG + '\\n');
+    process.exit(1);
+  }
+}
 
 const args = process.argv.slice(2);
 if (args.includes('--version') || args.includes('-v') || args.includes('-V')) {
@@ -293,8 +317,11 @@ rl.on('close', () => process.exit(0));
 
 interface MockNpmPackageRelease {
   pkgName: string;
-  binName: string;
+  binName?: string;
   version: string;
+  optionalDependencies?: Record<string, string>;
+  os?: string[];
+  cpu?: string[];
   tarballUrlPath: string;
   tgz: Buffer;
   shasumHex: string;
@@ -308,22 +335,26 @@ function createMockNpmRelease(params: {
   version: string;
   credDirName: string;
   extraHomeDotFile?: string;
+  optionalDependencies?: Record<string, string>;
+  requireOptionalNativePkg?: string;
 }): MockNpmPackageRelease {
   const shortPkg = params.pkgName.split('/').pop()!;
-  const pkgJsonObj = {
+  const pkgJsonObj: Record<string, unknown> = {
     name: params.pkgName,
     version: params.version,
     description: `Offline deterministic verification package for ${params.displayName}`,
     bin: {
       [params.binName]: `bin/${params.binName}.js`
-    }
+    },
+    ...(params.optionalDependencies ? { optionalDependencies: params.optionalDependencies } : {})
   };
   const cliJs = buildMockCliJsSource({
     toolId: params.binName,
     displayName: params.displayName,
     version: params.version,
     credDirName: params.credDirName,
-    extraHomeDotFile: params.extraHomeDotFile
+    extraHomeDotFile: params.extraHomeDotFile,
+    requireOptionalNativePkg: params.requireOptionalNativePkg
   });
 
   const built = buildTgzArchive([
@@ -343,6 +374,45 @@ function createMockNpmRelease(params: {
     pkgName: params.pkgName,
     binName: params.binName,
     version: params.version,
+    optionalDependencies: params.optionalDependencies,
+    tarballUrlPath: `/${params.pkgName}/-/${shortPkg}-${params.version}.tgz`,
+    tgz: built.tgz,
+    shasumHex: built.shasumHex,
+    integritySha512: built.integritySha512
+  };
+}
+
+function createMockNativeBinaryAddonRelease(params: {
+  pkgName: string;
+  version: string;
+  osList: string[];
+  cpuList: string[];
+}): MockNpmPackageRelease {
+  const shortPkg = params.pkgName.split('/').pop()!;
+  const pkgJsonObj = {
+    name: params.pkgName,
+    version: params.version,
+    os: params.osList,
+    cpu: params.cpuList,
+    main: 'index.js'
+  };
+  const built = buildTgzArchive([
+    {
+      name: 'package/package.json',
+      mode: 0o644,
+      content: Buffer.from(JSON.stringify(pkgJsonObj, null, 2) + '\n', 'utf8')
+    },
+    {
+      name: 'package/index.js',
+      mode: 0o644,
+      content: Buffer.from(`module.exports = { nativeReady: true, version: ${JSON.stringify(params.version)} };\n`, 'utf8')
+    }
+  ]);
+  return {
+    pkgName: params.pkgName,
+    version: params.version,
+    os: params.osList,
+    cpu: params.cpuList,
     tarballUrlPath: `/${params.pkgName}/-/${shortPkg}-${params.version}.tgz`,
     tgz: built.tgz,
     shasumHex: built.shasumHex,
@@ -862,7 +932,7 @@ export async function runStep61Verification(
   const keepAliveContent = 'export const KEEP_ALIVE_CAGE_A = "DO_NOT_DELETE_ON_CLI_UNINSTALL";\n';
   fs.writeFileSync(keepAliveFilePath, keepAliveContent, 'utf8');
 
-  // 1. Build deterministic offline npm tarballs (v1.0.24 & v1.0.25 for claude, v0.1.9 for codex)
+  // 1. Build deterministic offline npm tarballs (v1.0.24 & v1.0.25 for claude; broken 0.1.8 & healthy 0.1.9 + native @openai/codex-linux-arm64@0.1.9 for codex)
   const claudeV1024 = createMockNpmRelease({
     pkgName: '@anthropic-ai/claude-code',
     binName: 'claude',
@@ -879,19 +949,45 @@ export async function runStep61Verification(
     credDirName: '.claude',
     extraHomeDotFile: '.claude.json'
   });
+  // Broken codex 0.1.8: requires `@openai/codex-linux-arm64@0.1.8` in optionalDependencies, which is NOT present in registry (simulating npm silently skipping optional native binary on timeout)
+  const codexBrokenV018 = createMockNpmRelease({
+    pkgName: '@openai/codex',
+    binName: 'codex',
+    displayName: 'Codex CLI',
+    version: '0.1.8',
+    credDirName: '.codex',
+    optionalDependencies: {
+      '@openai/codex-linux-arm64': '0.1.8'
+    },
+    requireOptionalNativePkg: '@openai/codex-linux-arm64'
+  });
+  // Healthy codex 0.1.9 + matching platform native package `@openai/codex-linux-arm64@0.1.9`
   const codexV019 = createMockNpmRelease({
     pkgName: '@openai/codex',
     binName: 'codex',
     displayName: 'Codex CLI',
     version: '0.1.9',
-    credDirName: '.codex'
+    credDirName: '.codex',
+    optionalDependencies: {
+      '@openai/codex-linux-arm64': '0.1.9'
+    },
+    requireOptionalNativePkg: '@openai/codex-linux-arm64'
+  });
+  const codexNativeArm64V019 = createMockNativeBinaryAddonRelease({
+    pkgName: '@openai/codex-linux-arm64',
+    version: '0.1.9',
+    osList: ['linux'],
+    cpuList: ['arm64']
   });
 
   let activeClaudeLatestVersion: '1.0.24' | '1.0.25' = '1.0.24';
+  let activeCodexLatestVersion: '0.1.8' | '0.1.9' = '0.1.8';
   const allReleases: MockNpmPackageRelease[] = [
     claudeV1024,
     claudeV1025,
-    codexV019
+    codexBrokenV018,
+    codexV019,
+    codexNativeArm64V019
   ];
 
   // 2. Start Local Mock npm Registry HTTP Server (tracks proxy vs direct origin ports)
@@ -936,15 +1032,24 @@ export async function runStep61Verification(
       const latestVer =
         pkgKey === '@anthropic-ai/claude-code'
           ? activeClaudeLatestVersion
-          : pkgVersions[pkgVersions.length - 1].version;
+          : pkgKey === '@openai/codex'
+            ? activeCodexLatestVersion
+            : pkgVersions[pkgVersions.length - 1].version;
       const versionsObj: Record<string, unknown> = {};
       for (const rel of pkgVersions) {
         versionsObj[rel.version] = {
           name: rel.pkgName,
           version: rel.version,
-          bin: {
-            [rel.binName]: `bin/${rel.binName}.js`
-          },
+          ...(rel.binName
+            ? {
+                bin: {
+                  [rel.binName]: `bin/${rel.binName}.js`
+                }
+              }
+            : {}),
+          ...(rel.optionalDependencies ? { optionalDependencies: rel.optionalDependencies } : {}),
+          ...(rel.os ? { os: rel.os } : {}),
+          ...(rel.cpu ? { cpu: rel.cpu } : {}),
           dist: {
             tarball: `${REGISTRY_BASE_URL}${rel.tarballUrlPath}`,
             shasum: rel.shasumHex,
@@ -1096,10 +1201,23 @@ export async function runStep61Verification(
   let rootfsTotalMB = 0;
   let rootfsAvailMB = 0;
   let tmpfsTotalMB = 0;
+  let resolvConfHasTimeout10Attempts3 = false;
+  let resolvConfOnlyCageGatewayNameserver = false;
+  let resolvConfRaw = '';
+  let brokenOptionalDepSmokeIntercepted = false;
+  let brokenOptionalDepListToolsStayedFalse = false;
   let zeroNpmCacheResidueAfterInstall = false;
   let zeroNpmCacheResidueAfterUpgrade = false;
   let zeroNpmCacheResidueAfterUninstall = false;
   let reclaimMemoryRpcOk = false;
+  let balloonPulsed = false;
+  let balloonPulseTargetMB = 0;
+  let beforeReclaimVmPhysFootprintMB = 0;
+  let afterReclaimVmPhysFootprintMB = 0;
+  let reclaimedVmPhysFootprintDeltaMB = 0;
+  let beforeGuestRamDirtyMB = 0;
+  let afterGuestRamDirtyMB = 0;
+  let reclaimedGuestRamDirtyDeltaMB = 0;
   let statusbarMemoryText = '';
   let statusbarMemoryCleanNo25Gb = false;
 
@@ -1400,7 +1518,9 @@ export async function runStep61Verification(
       errors.push('Expected listTools(cage-a) to idempotently configure ~/.bashrc & ~/.profile PATH');
     }
 
-    // Verify 8 GB sparse rootfs.ext4 (>= 7500 MB) and 256 MB /tmp tmpfs (>= 250 MB) inside headless VM
+    // Verify 8 GB sparse rootfs.ext4 (>= 7500 MB), 256 MB /tmp tmpfs (>= 250 MB), and in-cage `/etc/resolv.conf` (`options timeout:10 attempts:3` + sole cage gateway nameserver)
+    const cageAContainerStatus = await engineClient.getContainerStatus('cage-a');
+    const expectedCageAGatewayDns = cageAContainerStatus.gateway_ipv4 || '198.18.0.1';
     const fsCapacityCheckA = await engineClient.execInCage({
       cage_id: 'cage-a',
       argv: [
@@ -1409,10 +1529,16 @@ export async function runStep61Verification(
         `import json, os
 st_root = os.statvfs("/")
 st_tmp = os.statvfs("/tmp")
+resolv_txt = open("/etc/resolv.conf", "r", encoding="utf-8").read()
+ns_lines = [ln.strip().split()[1] for ln in resolv_txt.splitlines() if ln.strip().startswith("nameserver") and len(ln.strip().split()) >= 2]
+opt_lines = [ln.strip() for ln in resolv_txt.splitlines() if ln.strip().startswith("options")]
 print(json.dumps({
   "rootfs_total_mb": int((st_root.f_blocks * st_root.f_frsize) // (1024 * 1024)),
   "rootfs_avail_mb": int((st_root.f_bavail * st_root.f_frsize) // (1024 * 1024)),
   "tmpfs_total_mb": int((st_tmp.f_blocks * st_tmp.f_frsize) // (1024 * 1024)),
+  "resolv_raw": resolv_txt.strip(),
+  "nameservers": ns_lines,
+  "options": opt_lines,
 }))`
       ]
     });
@@ -1420,15 +1546,32 @@ print(json.dumps({
       rootfs_total_mb?: number;
       rootfs_avail_mb?: number;
       tmpfs_total_mb?: number;
+      resolv_raw?: string;
+      nameservers?: string[];
+      options?: string[];
     };
     rootfsTotalMB = Number(fsCap.rootfs_total_mb ?? 0);
     rootfsAvailMB = Number(fsCap.rootfs_avail_mb ?? 0);
     tmpfsTotalMB = Number(fsCap.tmpfs_total_mb ?? 0);
+    resolvConfRaw = String(fsCap.resolv_raw ?? '');
+    resolvConfHasTimeout10Attempts3 = (fsCap.options ?? []).some(
+      (opt) => opt.includes('timeout:10') && opt.includes('attempts:3')
+    );
+    resolvConfOnlyCageGatewayNameserver =
+      Array.isArray(fsCap.nameservers) &&
+      fsCap.nameservers.length === 1 &&
+      fsCap.nameservers[0] === expectedCageAGatewayDns;
+
     if (rootfsTotalMB < 7500) {
       errors.push(`Expected headless VM rootfs.ext4 total capacity >= 7500 MB, got ${rootfsTotalMB} MB`);
     }
     if (tmpfsTotalMB < 250) {
       errors.push(`Expected headless VM /tmp tmpfs capacity >= 250 MB, got ${tmpfsTotalMB} MB`);
+    }
+    if (!resolvConfHasTimeout10Attempts3 || !resolvConfOnlyCageGatewayNameserver) {
+      errors.push(
+        `Unexpected Cage A /etc/resolv.conf (expected sole nameserver ${expectedCageAGatewayDns} + 'options timeout:10 attempts:3'): ${JSON.stringify(fsCap)}`
+      );
     }
 
     // -------------------------------------------------------------------------
@@ -1568,7 +1711,98 @@ print(json.dumps({
       errors.push('`+ AI CLI ▾` badge did not auto-refresh to `已安装 v1.0.24` after Claude PTY installation');
     }
 
-    // Click `Codex CLI` row to install & auto-launch `@openai/codex` in Cage A
+    // 2B. Broken Optional Native Dependency Guard (`@openai/codex@0.1.8` missing `@openai/codex-linux-arm64`):
+    //     First verify `listTools('cage-a')` NEVER falsely reports `installed: true` even when a half-installed
+    //     `bin/codex` shim sits on disk without `@openai/codex-linux-arm64`; then verify PTY install smoke-check
+    //     catches `Missing optional dependency`, refuses false-ready / fake TUI launch, and cleans up residue!
+    await engineClient.execInCage({
+      cage_id: 'cage-a',
+      argv: [
+        '/bin/bash',
+        '-c',
+        '/usr/local/bin/npm install -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --registry "$1" --omit=optional --no-audit --no-fund @openai/codex@0.1.8 >/dev/null 2>&1 && rm -rf "$HOME/.npm-cache"',
+        '_',
+        REGISTRY_BASE_URL
+      ],
+      timeout_s: 30
+    });
+    const halfInstalledProbe = await engineClient.execInCage({
+      cage_id: 'cage-a',
+      argv: ['/bin/bash', '-c', 'test -x "$HOME/.gulugulu-cli/bin/codex" && echo EXISTS || echo MISSING']
+    });
+    const toolsDuringBrokenResidue = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.cliToolsList('cage-a')`,
+      true
+    )) as CageCliToolStatus[];
+    const codexStatusWhenBrokenOnDisk = toolsDuringBrokenResidue.find((t) => t.id === 'codex');
+    const listToolsRejectedHalfInstalledOnDisk =
+      halfInstalledProbe.stdout.trim() === 'EXISTS' &&
+      codexStatusWhenBrokenOnDisk?.installed === false;
+    if (!listToolsRejectedHalfInstalledOnDisk) {
+      errors.push(
+        `Expected cliToolsList('cage-a') to report installed=false for half-installed codex missing @openai/codex-linux-arm64 (bin=${halfInstalledProbe.stdout.trim()}, status=${JSON.stringify(codexStatusWhenBrokenOnDisk)})`
+      );
+    }
+
+    // Now click `Codex CLI` in `+ AI CLI ▾` while `activeCodexLatestVersion === '0.1.8'` (missing optional native binary):
+    // PTY installer MUST run `--include=optional`, catch `--version` smoke failure (`Missing optional dependency`),
+    // print Chinese proxy timeout guidance, NOT print `已安装就绪`, and keep `installed === false`!
+    activeCodexLatestVersion = '0.1.8';
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="ai-cli-launch-codex"]')?.click(); true;`,
+      true
+    );
+    const brokenCodexSess = await waitForCondition(() => {
+      const list = manager.ptyManager.listSessions('cage-a');
+      return list.find((s) => s.preset === 'codex') ?? null;
+    }, 10000);
+    if (!brokenCodexSess) {
+      errors.push('Clicking Codex CLI for broken optional-dep test did not spawn PTY session');
+    } else {
+      const smokeInterceptBuf = await waitForCondition(async () => {
+        const buf = await getXtermBuffer(brokenCodexSess.sessionId);
+        return buf.includes('原生平台二进制依赖在代理下载时超时被 npm 跳过') ? buf : null;
+      }, 25000);
+      const finalBrokenBuf = smokeInterceptBuf ?? (await getXtermBuffer(brokenCodexSess.sessionId));
+      brokenOptionalDepSmokeIntercepted =
+        Boolean(smokeInterceptBuf) &&
+        !finalBrokenBuf.includes('已安装就绪') &&
+        !finalBrokenBuf.includes('[CAGE_TUI_READY:codex]');
+      if (!brokenOptionalDepSmokeIntercepted) {
+        errors.push(
+          `Broken @openai/codex optional-dep smoke check failed to intercept cleanly. Buffer:\n${finalBrokenBuf.slice(-900)}`
+        );
+      }
+      const toolsAfterBrokenAttempt = (await mainWindow.webContents.executeJavaScript(
+        `window.gulugulu.cliToolsList('cage-a')`,
+        true
+      )) as CageCliToolStatus[];
+      brokenOptionalDepListToolsStayedFalse =
+        listToolsRejectedHalfInstalledOnDisk &&
+        toolsAfterBrokenAttempt.find((t) => t.id === 'codex')?.installed === false;
+      if (!brokenOptionalDepListToolsStayedFalse) {
+        errors.push(
+          `Expected codex installed=false after broken optional-dep install attempt: ${JSON.stringify(toolsAfterBrokenAttempt)}`
+        );
+      }
+      await manager.ptyManager.closeSessionAsync(brokenCodexSess.sessionId);
+    }
+
+    // Switch mock registry `@openai/codex` latest to healthy `0.1.9` (which serves `@openai/codex-linux-arm64@0.1.9`),
+    // re-open `+ AI CLI ▾`, and click `Codex CLI` to verify `--include=optional` installs both & auto-launches TUI!
+    activeCodexLatestVersion = '0.1.9';
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="ai-cli-menu-btn"]')?.click(); true;`,
+      true
+    );
+    await waitForCondition(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="ai-cli-launch-codex"]'))`,
+          true
+        ),
+      4000
+    );
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="ai-cli-launch-codex"]')?.click(); true;`,
       true
@@ -1643,14 +1877,100 @@ print(json.dumps({
       errors.push(`Expected zero ~/.npm-cache and ~/.gulugulu-cli/.tmp residue after install: ${JSON.stringify(diskMetaA)}`);
     }
 
-    // Verify `engine.reclaim_memory` (`drop_caches`) RPC & preload IPC work cleanly
+    // Verify large file write / Linux Page Cache bloat -> `engine.reclaim_memory` Virtio-Balloon pulse genuinely drops host VM memory!
+    // Wait briefly for Codex's automatic post-install reclaim pulse to settle first, then restore 1792 MB active-PTY ceiling
+    // before writing a 1.1 GB page-cache burst so we measure reclamation from a genuine >1.3 GB high-water baseline.
+    await sleep(2200);
+    await engineClient.setBalloonTarget(1792);
+    await sleep(300);
+
+    const sampleVmmapGuestDirtyMB = (vzPid: number | null): number => {
+      if (!vzPid || vzPid <= 0) return 0;
+      try {
+        const out = execFileSync('/usr/bin/vmmap', ['-pages', '-summary', String(vzPid)], {
+          encoding: 'utf8',
+          timeout: 8000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        });
+        for (const line of out.split(/\r?\n/)) {
+          const m = /^App-Specific Tag 1\s+(\d+)\s+(\d+)\s+(\d+)\b/.exec(line.trim());
+          if (m) {
+            const dirtyPages16K = Number(m[3]);
+            return Number(((dirtyPages16K * 16384) / (1024 * 1024)).toFixed(2));
+          }
+        }
+      } catch {
+        // Ignore vmmap fallback error
+      }
+      return 0;
+    };
+
+    await engineClient.execInCage({
+      cage_id: 'cage-a',
+      argv: [
+        '/usr/bin/python3',
+        '-c',
+        `import os
+home = os.environ["HOME"]
+keep_p = os.path.join(home, ".gulu-pagecache-burst-keep.bin")
+chunk = (b"GULUGULU_PAGECACHE_TEST_9F3A_" * 144508)[:4194304]
+with open(keep_p, "wb") as fk:
+    for i in range(275):
+        fk.write(bytes([i & 0xFF]) + chunk[1:])
+    fk.flush()
+    os.fsync(fk.fileno())
+with open(keep_p, "rb") as fr:
+    while fr.read(4194304):
+        pass`
+      ],
+      timeout_s: 45
+    });
+
+    const preReclaimFootprint = await engineClient.sampleMemoryFootprint({ electronPids: [process.pid] });
+    beforeGuestRamDirtyMB = sampleVmmapGuestDirtyMB(preReclaimFootprint.vmServicePid);
+
     const reclaimRes = (await mainWindow.webContents.executeJavaScript(
       `window.gulugulu.cliToolsReclaimMemory()`,
       true
-    )) as { ok?: boolean; vm_running?: boolean; reclaimed?: boolean };
-    reclaimMemoryRpcOk = Boolean(reclaimRes?.ok && reclaimRes?.vm_running && reclaimRes?.reclaimed);
+    )) as {
+      ok?: boolean;
+      vm_running?: boolean;
+      reclaimed?: boolean;
+      reclaimed_cached_kb?: number;
+      balloon_pulsed?: boolean;
+      balloon_pulse_target_mb?: number;
+      before_phys_footprint_mb?: number;
+      after_phys_footprint_mb?: number;
+    };
+
+    afterGuestRamDirtyMB = sampleVmmapGuestDirtyMB(preReclaimFootprint.vmServicePid);
+    reclaimedGuestRamDirtyDeltaMB = Number((beforeGuestRamDirtyMB - afterGuestRamDirtyMB).toFixed(2));
+
+    await engineClient.execInCage({
+      cage_id: 'cage-a',
+      argv: ['/bin/rm', '-f', '/data/cages/cage-a/home/.gulu-pagecache-burst-keep.bin']
+    });
+
+    balloonPulsed = Boolean(reclaimRes?.balloon_pulsed);
+    balloonPulseTargetMB = Number(reclaimRes?.balloon_pulse_target_mb ?? 0);
+    beforeReclaimVmPhysFootprintMB = Number(reclaimRes?.before_phys_footprint_mb ?? 0);
+    afterReclaimVmPhysFootprintMB = Number(reclaimRes?.after_phys_footprint_mb ?? 0);
+    reclaimedVmPhysFootprintDeltaMB = Number(
+      (beforeReclaimVmPhysFootprintMB - afterReclaimVmPhysFootprintMB).toFixed(2)
+    );
+    reclaimMemoryRpcOk = Boolean(
+      reclaimRes?.ok &&
+        reclaimRes?.vm_running &&
+        reclaimRes?.reclaimed &&
+        balloonPulsed &&
+        Number(reclaimRes?.reclaimed_cached_kb ?? 0) >= 800000 &&
+        reclaimedVmPhysFootprintDeltaMB >= 300 &&
+        reclaimedGuestRamDirtyDeltaMB >= 300
+    );
     if (!reclaimMemoryRpcOk) {
-      errors.push(`engine.reclaim_memory RPC failed: ${JSON.stringify(reclaimRes)}`);
+      errors.push(
+        `engine.reclaim_memory + Virtio-Balloon pulse failed to reclaim host VM memory (physDelta=${reclaimedVmPhysFootprintDeltaMB}MB, guestDirty=${beforeGuestRamDirtyMB}MB->${afterGuestRamDirtyMB}MB [delta=${reclaimedGuestRamDirtyDeltaMB}MB]): ${JSON.stringify(reclaimRes)}`
+      );
     }
 
     const postInstallToolsA = (await mainWindow.webContents.executeJavaScript(
@@ -2287,10 +2607,23 @@ for _ in range(2):
       rootfsTotalMB,
       rootfsAvailMB,
       tmpfsTotalMB,
+      resolvConfHasTimeout10Attempts3,
+      resolvConfOnlyCageGatewayNameserver,
+      resolvConfRaw,
+      brokenOptionalDepSmokeIntercepted,
+      brokenOptionalDepListToolsStayedFalse,
       zeroNpmCacheResidueAfterInstall,
       zeroNpmCacheResidueAfterUpgrade,
       zeroNpmCacheResidueAfterUninstall,
       reclaimMemoryRpcOk,
+      balloonPulsed,
+      balloonPulseTargetMB,
+      beforeReclaimVmPhysFootprintMB,
+      afterReclaimVmPhysFootprintMB,
+      reclaimedVmPhysFootprintDeltaMB,
+      beforeGuestRamDirtyMB,
+      afterGuestRamDirtyMB,
+      reclaimedGuestRamDirtyDeltaMB,
       statusbarMemoryText,
       statusbarMemoryCleanNo25Gb
     },

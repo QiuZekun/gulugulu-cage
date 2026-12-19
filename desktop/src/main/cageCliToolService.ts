@@ -163,56 +163,76 @@ def parse_version_text(raw: str) -> str | None:
 def probe_one(item: dict, home: str, cli_prefix: str, cli_bin_dir: str) -> dict:
     tid = item["id"]
     pre = bool(item["preinstalled"])
+    uninstalled_res = {
+        "id": tid,
+        "installed": False,
+        "version": None,
+        "binaryPath": None,
+        "preinstalled": pre,
+    }
     if pre:
         bpath = item["fixed_path"]
     else:
         bpath = os.path.join(cli_bin_dir, item["bin"])
 
     if not bpath or not os.path.exists(bpath) or not os.access(bpath, os.X_OK):
-        return {
-            "id": tid,
-            "installed": False,
-            "version": None,
-            "binaryPath": None,
-            "preinstalled": pre,
-        }
+        return uninstalled_res
 
-    version = None
+    pkg_version = None
     pkg = item.get("pkg")
     if pkg:
         pkg_json_path = os.path.join(cli_prefix, "lib", "node_modules", *pkg.split("/"), "package.json")
-        if os.path.isfile(pkg_json_path):
-            try:
-                with open(pkg_json_path, "r", encoding="utf-8") as pf:
-                    pdata = json.load(pf)
-                raw_v = str(pdata.get("version") or "").strip()
-                if raw_v:
-                    version = raw_v.lstrip("v")
-            except Exception:
-                version = None
-
-    if not version:
-        env = os.environ.copy()
-        env["PATH"] = f"{cli_bin_dir}:/usr/local/bin:/usr/bin:/bin"
-        env["NPM_CONFIG_PREFIX"] = cli_prefix
-        env["GULUGULU_CLI_PREFIX"] = cli_prefix
+        if not os.path.isfile(pkg_json_path):
+            return uninstalled_res
         try:
-            proc = subprocess.run(
-                [bpath, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=4.0,
-                env=env,
-            )
-            combined = (proc.stdout or "") + "\\n" + (proc.stderr or "")
-            version = parse_version_text(combined)
+            with open(pkg_json_path, "r", encoding="utf-8") as pf:
+                pdata = json.load(pf)
+            raw_v = str(pdata.get("version") or "").strip()
+            if raw_v:
+                pkg_version = raw_v.lstrip("v")
         except Exception:
-            version = None
+            return uninstalled_res
+
+        # Guard against npm silently skipping platform-native optionalDependencies (e.g. @openai/codex-linux-arm64)
+        if tid == "codex" and os.uname().machine in ("aarch64", "arm64"):
+            opt_deps = pdata.get("optionalDependencies") if isinstance(pdata.get("optionalDependencies"), dict) else {}
+            hard_deps = pdata.get("dependencies") if isinstance(pdata.get("dependencies"), dict) else {}
+            if "@openai/codex-linux-arm64" in opt_deps or "@openai/codex-linux-arm64" in hard_deps:
+                hoisted_native = os.path.join(
+                    cli_prefix, "lib", "node_modules", "@openai", "codex-linux-arm64", "package.json"
+                )
+                nested_native = os.path.join(
+                    cli_prefix, "lib", "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-linux-arm64", "package.json"
+                )
+                if not (os.path.isfile(hoisted_native) or os.path.isfile(nested_native)):
+                    return uninstalled_res
+
+    env = os.environ.copy()
+    env["PATH"] = f"{cli_bin_dir}:/usr/local/bin:/usr/bin:/bin"
+    env["NPM_CONFIG_PREFIX"] = cli_prefix
+    env["GULUGULU_CLI_PREFIX"] = cli_prefix
+    probed_version = None
+    try:
+        proc = subprocess.run(
+            [bpath, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=env,
+        )
+        if not pre and proc.returncode != 0:
+            return uninstalled_res
+        combined = (proc.stdout or "") + "\\n" + (proc.stderr or "")
+        probed_version = parse_version_text(combined)
+    except Exception:
+        if not pre:
+            return uninstalled_res
+        probed_version = None
 
     return {
         "id": tid,
         "installed": True,
-        "version": version,
+        "version": pkg_version or probed_version,
         "binaryPath": bpath,
         "preinstalled": pre,
     }

@@ -345,7 +345,12 @@ export class CageBrowserManager {
         this.syncDynamicBalloonTarget();
       },
       onCliInstallCompleted: () => {
-        void this.engineClient.reclaimMemory().catch(() => {});
+        void this.engineClient
+          .reclaimMemory()
+          .then(() => {
+            this.scheduleMemoryRefresh(120);
+          })
+          .catch(() => {});
       }
     });
 

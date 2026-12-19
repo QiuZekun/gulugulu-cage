@@ -881,13 +881,13 @@ def ensure_cage_persistent_state(
     if gateway_ipv4 is not None:
         _atomic_write_root_file(
             resolv_path,
-            f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n",
+            f"nameserver {gateway_ipv4}\noptions timeout:10 attempts:3\n",
             mode=0o644,
         )
     elif not os.path.isfile(resolv_path):
         _atomic_write_root_file(
             resolv_path,
-            "nameserver 198.18.0.1\noptions timeout:1 attempts:1\n",
+            "nameserver 198.18.0.1\noptions timeout:10 attempts:3\n",
             mode=0o644,
         )
 
@@ -1883,9 +1883,9 @@ socks5:
 
 misc:
   task-stack-size: 86016
-  connect-timeout: 5000
-  tcp-read-write-timeout: 120000
-  udp-new-timeout: 5000
+  connect-timeout: 12000
+  tcp-read-write-timeout: 180000
+  udp-new-timeout: 12000
   udp-read-write-timeout: 30000
   log-file: {log_path}
   log-level: warn

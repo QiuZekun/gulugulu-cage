@@ -923,7 +923,6 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           try {
             const snippet = ptyUtf8DecoderRef.current.decode(evt.data);
             if (snippet.includes('已安装就绪')) {
-              void window.gulugulu.cliToolsReclaimMemory().catch(() => {});
               scheduleCliToolsRefresh(evt.cageId, 80);
             }
           } catch {
