@@ -876,7 +876,7 @@ export function OnboardingWizard({
               <div>
                 <strong>
                   内置无头隔离引擎已部署并自动启动就绪（v
-                  {onboarding.installedManifest?.imageVersion ?? '0.2.0'}，无需重启软件）！
+                  {onboarding.installedManifest?.imageVersion ?? '0.2.1'}，无需重启软件）！
                 </strong>
                 <span>
                   下面先花 15 秒了解防改区铁律，随后一键创建你的第一个专属锁区笼子。

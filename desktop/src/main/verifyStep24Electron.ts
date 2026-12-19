@@ -521,8 +521,8 @@ export async function runStep24ElectronVerification(params: {
     if (!agyInSession1) {
       errors.push('[✦ 启动 agy] button did not create an agy PTY session in cage-in-1');
     } else {
-      if (agyInSession1.title !== '✦ agy') {
-        errors.push(`Expected first agy tab title '✦ agy', got '${agyInSession1.title}'`);
+      if (agyInSession1.title !== '✦ Antigravity') {
+        errors.push(`Expected first agy tab title '✦ Antigravity', got '${agyInSession1.title}'`);
       }
 
       const realTuiDiag = await waitForCondition(async () => {
@@ -599,10 +599,10 @@ export async function runStep24ElectronVerification(params: {
         return list.find((s) => s.preset === 'agy' && s.sessionId !== agyInSession1.sessionId) ?? null;
       }, 10000);
 
-      const secondTitleWasHash2 = agyInSession2?.title === '✦ agy #2';
+      const secondTitleWasHash2 = agyInSession2?.title === '✦ Antigravity #2';
       if (!secondTitleWasHash2) {
         errors.push(
-          `Expected 2nd concurrent agy tab title '✦ agy #2', got '${agyInSession2?.title ?? 'null'}'`
+          `Expected 2nd concurrent agy tab title '✦ Antigravity #2', got '${agyInSession2?.title ?? 'null'}'`
         );
       }
 
@@ -650,10 +650,10 @@ export async function runStep24ElectronVerification(params: {
         : null;
 
       agyTabTitleReusedAfterClose =
-        secondTitleWasHash2 && agyReopened?.title === '✦ agy' && Boolean(reopenedTuiOk);
+        secondTitleWasHash2 && agyReopened?.title === '✦ Antigravity' && Boolean(reopenedTuiOk);
       if (!agyTabTitleReusedAfterClose) {
         errors.push(
-          `Expected reopened agy tab to reuse title '✦ agy' and render real TUI, got title='${agyReopened?.title ?? 'null'}', tuiOk=${Boolean(reopenedTuiOk)}`
+          `Expected reopened agy tab to reuse title '✦ Antigravity' and render real TUI, got title='${agyReopened?.title ?? 'null'}', tuiOk=${Boolean(reopenedTuiOk)}`
         );
       }
     }

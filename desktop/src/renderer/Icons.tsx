@@ -600,3 +600,46 @@ export function IconTrash({ size = 12, className }: IconProps): React.JSX.Elemen
     </svg>
   );
 }
+
+export function IconUpgradeArrow({ size = 12.5, className }: IconProps): React.JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.3" />
+      <path
+        d="M8 10.9V5.4M5.6 7.5L8 5.1L10.4 7.5"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconChevronDown({ size = 10, className }: IconProps): React.JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M2.6 4.4L6 7.8L9.4 4.4"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

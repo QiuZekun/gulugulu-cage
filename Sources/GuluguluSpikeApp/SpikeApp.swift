@@ -1239,7 +1239,7 @@ enum HeadlessStep11Verifier {
             // 7. Shrink Virtio-Balloon target to reclaim idle Guest 16KB pages back to macOS XNU
             let balloonTargetMB = min(
                 manager.configuredMemorySizeMB,
-                max(options.shrinkTargetMB, UInt64(ceil(preBalloonStatus.meminfo_kb.memUsedMB)) + 128)
+                max(options.shrinkTargetMB, UInt64(ceil(preBalloonStatus.meminfo_kb.memUsedMB)) + 80)
             )
             let expectedBalloonReserveMB = Double(
                 manager.configuredMemorySizeMB > balloonTargetMB
@@ -1250,11 +1250,12 @@ enum HeadlessStep11Verifier {
 
             var postBalloonHostMem = preBalloonHostMem
             var postBalloonStatus = preBalloonStatus
+            let targetGuestUsedMB = preBalloonStatus.meminfo_kb.memUsedMB + expectedBalloonReserveMB * 0.96
             for _ in 0..<25 {
                 try await Task.sleep(for: .milliseconds(100))
                 postBalloonStatus = try await vsock.ping(on: vm).value
                 postBalloonHostMem = try MemoryFootprintProbe.sampleEngineFootprint(rootfsURL: vmConfig.rootfsURL)
-                if postBalloonStatus.meminfo_kb.memUsedMB >= expectedBalloonReserveMB * 0.85 + 30.0 {
+                if postBalloonStatus.meminfo_kb.memUsedMB >= targetGuestUsedMB {
                     break
                 }
             }

@@ -39,9 +39,12 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
 
 public struct GuestMemoryActionResponse: Sendable, Codable, Equatable {
     public let ok: Bool
+    public let dropped: Bool?
     public let touched_mb: Int?
     public let held_mb: Int?
     public let released_mb: Int?
+    public let reclaimed_cached_kb: Int?
+    public let before_meminfo_kb: GuestMemInfoKB?
     public let meminfo_kb: GuestMemInfoKB
 }
 
@@ -846,6 +849,10 @@ public final class VsockControlClient {
 
     public func dropGuestCaches(on vm: VZVirtualMachine) async throws -> GuestMemoryActionResponse {
         try await request(["cmd": "drop_caches"], on: vm, as: GuestMemoryActionResponse.self).value
+    }
+
+    public func reclaimGuestMemory(on vm: VZVirtualMachine) async throws -> GuestMemoryActionResponse {
+        try await dropGuestCaches(on: vm)
     }
 
     public func requestGuestShutdown(on vm: VZVirtualMachine) async {

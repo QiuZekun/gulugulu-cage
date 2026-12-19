@@ -789,6 +789,32 @@ export class EngineHostClient {
     );
   }
 
+  public async reclaimMemory(params?: {
+    reclaim_balloon?: boolean;
+    pulse_hold_ms?: number;
+  }): Promise<{
+    ok: boolean;
+    vm_running: boolean;
+    reclaimed: boolean;
+    reclaimed_cached_kb?: number;
+    balloon_pulsed?: boolean;
+    balloon_previous_target_mb?: number;
+    balloon_pulse_target_mb?: number;
+    balloon_restored_target_mb?: number;
+    before_phys_footprint_mb?: number;
+    after_phys_footprint_mb?: number;
+    before_meminfo_kb?: Record<string, number>;
+    guest_meminfo_kb?: Record<string, number>;
+    before_phys_footprint?: Record<string, unknown>;
+    phys_footprint?: Record<string, unknown>;
+  }> {
+    return this.call(
+      'engine.reclaim_memory',
+      (params ?? {}) as Record<string, unknown>,
+      15000
+    );
+  }
+
   public async stopHeadlessVM(): Promise<{
     vm_state: string;
     vm_running: boolean;

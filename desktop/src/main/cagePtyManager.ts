@@ -1,14 +1,22 @@
 import type { BrowserWindow } from 'electron';
 import net from 'node:net';
 import path from 'node:path';
-import type {
-  CageId,
-  CreatePtySessionInput,
-  PtyDataEvent,
-  PtyExitEvent,
-  PtySessionSnapshot,
-  TerminalTabPreset
+import {
+  AI_CLI_TOOLS_BY_ID,
+  isAiCliToolId,
+  type AiCliToolDefinition,
+  type CageId,
+  type CreatePtySessionInput,
+  type PtyCliAction,
+  type PtyDataEvent,
+  type PtyExitEvent,
+  type PtySessionSnapshot,
+  type TerminalTabPreset
 } from '../shared/types';
+import {
+  buildIdempotentCageCliPreludeSh,
+  resolveConfiguredCliNpmRegistry
+} from './cageCliToolService';
 import type { EnsureCagePtyReadyRpcResult } from './engineHostClient';
 
 export const PTY_FRAME_DATA = 0x01;
@@ -45,6 +53,8 @@ interface ManagedPtySession {
   rxBuffer: Buffer;
   closing: boolean;
   closePromise: Promise<void> | null;
+  installDetectTail: string;
+  reclaimedAfterInstall: boolean;
 }
 
 export interface CagePtyManagerOptions {
@@ -52,6 +62,7 @@ export interface CagePtyManagerOptions {
   ensureCageReadyForPty: (cageId: CageId) => Promise<EnsureCagePtyReadyRpcResult>;
   getActiveCageId: () => CageId;
   onSessionsChanged: () => void;
+  onCliInstallCompleted?: (cageId: CageId) => void;
 }
 
 export class CagePtyManager {
@@ -61,6 +72,7 @@ export class CagePtyManager {
   ) => Promise<EnsureCagePtyReadyRpcResult>;
   private readonly getActiveCageId: () => CageId;
   private readonly onSessionsChanged: () => void;
+  private readonly onCliInstallCompleted?: (cageId: CageId) => void;
 
   private readonly sessions = new Map<string, ManagedPtySession>();
   private readonly sessionsByCage = new Map<CageId, Set<string>>();
@@ -74,6 +86,7 @@ export class CagePtyManager {
     this.ensureCageReadyForPty = options.ensureCageReadyForPty;
     this.getActiveCageId = options.getActiveCageId;
     this.onSessionsChanged = options.onSessionsChanged;
+    this.onCliInstallCompleted = options.onCliInstallCompleted;
   }
 
   public getActiveLiveSessionCount(): number {
@@ -127,8 +140,8 @@ export class CagePtyManager {
 
   private nextTabTitle(cageId: CageId, preset: TerminalTabPreset, argv: string[]): string {
     let baseTitle: string;
-    if (preset === 'agy') {
-      baseTitle = '✦ agy';
+    if (isAiCliToolId(preset)) {
+      baseTitle = AI_CLI_TOOLS_BY_ID[preset].tabTitle;
     } else if (preset === 'bash') {
       baseTitle = 'bash';
     } else {
@@ -162,6 +175,94 @@ export class CagePtyManager {
     return `${baseTitle} #${seq}`;
   }
 
+  private static buildOnDemandCliLaunchScript(
+    tool: AiCliToolDefinition,
+    cliAction: PtyCliAction
+  ): string {
+    const prelude = buildIdempotentCageCliPreludeSh();
+    if (tool.preinstalled || !tool.npmPackage) {
+      const targetBin = tool.preinstalledBinaryPath || `/usr/local/bin/${tool.binaryName}`;
+      return `${prelude}\nexec ${JSON.stringify(targetBin)}`;
+    }
+
+    const cleanAction: PtyCliAction =
+      cliAction === 'install' || cliAction === 'upgrade' ? cliAction : 'launch';
+
+    return [
+      prelude,
+      `_gulu_bin="$HOME/.gulugulu-cli/bin/${tool.binaryName}"`,
+      `_gulu_pkg=${JSON.stringify(tool.npmPackage)}`,
+      `_gulu_name=${JSON.stringify(tool.name)}`,
+      `_gulu_action=${JSON.stringify(cleanAction)}`,
+      'if [ "$_gulu_action" = "launch" ] && [ -x "$_gulu_bin" ] && /usr/bin/timeout 15 "$_gulu_bin" --version >/dev/null 2>&1; then',
+      '  exec "$_gulu_bin"',
+      'fi',
+      '_gulu_free_mb="$(df -Pm "$HOME" 2>/dev/null | awk \'NR==2 {print $4}\')"',
+      'if [ -n "$_gulu_free_mb" ] && [ "$_gulu_free_mb" -lt 300 ] 2>/dev/null; then',
+      '  printf "\\r\\n\\033[1;31m✗ 当前笼子磁盘剩余空间不足 (%s MB < 300 MB)，已中止安装 %s 以防爆盘。\\033[0m\\r\\n" "$_gulu_free_mb" "$_gulu_name"',
+      '  printf "\\033[90m  请清理多余文件或在设置中升级无头引擎至 v0.2.1+ (8 GB 稀疏盘)。\\033[0m\\r\\n"',
+      '  exec /bin/bash -l',
+      'fi',
+      '_gulu_cleanup_cli_cache() {',
+      '  rm -rf "$HOME/.npm-cache" "$HOME/.gulugulu-cli/.tmp" 2>/dev/null || true',
+      '}',
+      'trap \'_gulu_cleanup_cli_cache; printf "\\r\\n\\033[1;33m⚠ 已中断安装并清理全部临时下载缓存。\\033[0m\\r\\n"; trap - EXIT INT TERM HUP; exec /bin/bash -l\' INT',
+      'trap \'_gulu_cleanup_cli_cache\' EXIT TERM HUP',
+      'mkdir -p "$HOME/.gulugulu-cli" "$HOME/.gulugulu-cli/.tmp" "$HOME/.npm-cache"',
+      'export TMPDIR="$HOME/.gulugulu-cli/.tmp"',
+      'if [ "$_gulu_action" = "upgrade" ] && [ -x "$_gulu_bin" ]; then',
+      '  printf "\\033[1;36m✦ 正在升级 %s (%s)\\033[0m\\r\\n" "$_gulu_name" "$_gulu_pkg"',
+      'else',
+      '  printf "\\033[1;36m✦ 正在按需安装 %s (%s)\\033[0m\\r\\n" "$_gulu_name" "$_gulu_pkg"',
+      'fi',
+      'printf "\\033[90m  隔离路径: %s/.gulugulu-cli · 网络出口: 当前笼子锁区代理网关 (零宿主机直连)\\033[0m\\r\\n" "$HOME"',
+      'printf "\\033[90m  正在通过本笼锁区代理拉取安装包；若当前住宅代理延迟较高，下载大包耗时较长属正常现象…\\033[0m\\r\\n\\r\\n"',
+      'if [ -n "${GULUGULU_CLI_NPM_REGISTRY:-}" ]; then',
+      '  /usr/local/bin/npm install -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --registry "$GULUGULU_CLI_NPM_REGISTRY" --include=optional --loglevel=http --no-audit --no-fund --fetch-retries=2 --fetch-timeout=180000 "$_gulu_pkg"',
+      'else',
+      '  /usr/local/bin/npm install -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --include=optional --loglevel=http --no-audit --no-fund --fetch-retries=2 --fetch-timeout=180000 "$_gulu_pkg"',
+      'fi',
+      '_gulu_rc=$?',
+      '_gulu_cleanup_cli_cache',
+      'trap - EXIT INT TERM HUP',
+      '_gulu_smoke_rc=1',
+      '_gulu_smoke_err=""',
+      'if [ "$_gulu_rc" -eq 0 ] && [ -x "$_gulu_bin" ]; then',
+      '  _gulu_smoke_err="$(/usr/bin/timeout 15 "$_gulu_bin" --version 2>&1)"',
+      '  _gulu_smoke_rc=$?',
+      'fi',
+      'if [ "$_gulu_rc" -eq 0 ] && [ -x "$_gulu_bin" ] && [ "$_gulu_smoke_rc" -eq 0 ]; then',
+      '  _gulu_pkg_json="$HOME/.gulugulu-cli/lib/node_modules/$_gulu_pkg/package.json"',
+      '  _gulu_ver=""',
+      '  if [ -f "$_gulu_pkg_json" ] && command -v jq >/dev/null 2>&1; then',
+      '    _gulu_ver="$(jq -r \'.version // empty\' "$_gulu_pkg_json" 2>/dev/null | tr -d \'\\r\')"',
+      '  fi',
+      '  if [ -n "$_gulu_ver" ]; then',
+      '    printf "\\r\\n\\033[1;32m✓ %s 已安装就绪 (v%s)，可执行验活通过并已清理临时缓存，正在启动…\\033[0m\\r\\n\\r\\n" "$_gulu_name" "$_gulu_ver"',
+      '  else',
+      '    printf "\\r\\n\\033[1;32m✓ %s 已安装就绪，可执行验活通过并已清理临时缓存，正在启动…\\033[0m\\r\\n\\r\\n" "$_gulu_name"',
+      '  fi',
+      '  exec "$_gulu_bin"',
+      'elif [ "$_gulu_rc" -eq 0 ] && [ "$_gulu_smoke_rc" -ne 0 ]; then',
+      '  /usr/local/bin/npm uninstall -g --prefix "$HOME/.gulugulu-cli" --cache "$HOME/.npm-cache" --no-audit --no-fund "$_gulu_pkg" >/dev/null 2>&1 || true',
+      '  rm -f "$_gulu_bin" 2>/dev/null || true',
+      '  _gulu_cleanup_cli_cache',
+      '  if printf "%s" "$_gulu_smoke_err" | grep -qi "Missing optional dependency"; then',
+      '    printf "\\r\\n\\033[1;31m✗ %s 安装未完整成功：原生平台二进制依赖在代理下载时超时被 npm 跳过，建议切换延迟较低的代理节点后重新点击安装。\\033[0m\\r\\n" "$_gulu_name"',
+      '  else',
+      '    printf "\\r\\n\\033[1;31m✗ %s 安装未完整成功：安装后可执行验活 (--version) 失败 (退出码 %s)，已自动清理残缺文件以防假启动。\\033[0m\\r\\n" "$_gulu_name" "$_gulu_smoke_rc"',
+      '  fi',
+      '  if [ -n "$_gulu_smoke_err" ]; then',
+      '    printf "\\033[90m  验活错误详情: %s\\033[0m\\r\\n" "$(printf "%s" "$_gulu_smoke_err" | head -n 4 | tr \'\\n\' \' \')"',
+      '  fi',
+      '  exec /bin/bash -l',
+      'else',
+      '  printf "\\r\\n\\033[1;31m✗ %s 安装失败 (退出码 %s)，已清理临时缓存。请检查当前笼子锁区代理或包源连通性，已停留在交互终端供排查。\\033[0m\\r\\n" "$_gulu_name" "$_gulu_rc"',
+      '  exec /bin/bash -l',
+      'fi'
+    ].join('\n');
+  }
+
   public async createSession(input: CreatePtySessionInput = {}): Promise<PtySessionSnapshot> {
     if (this.disposed) {
       throw new Error('CagePtyManager has been disposed');
@@ -172,17 +273,25 @@ export class CagePtyManager {
       throw new Error('No active account cage selected for PTY session');
     }
 
+    const cliAction: PtyCliAction = input.cliAction ?? input.action ?? 'launch';
+    const prelude = buildIdempotentCageCliPreludeSh();
+
     let preset: TerminalTabPreset;
     let argv: string[];
     if (Array.isArray(input.argv) && input.argv.length > 0) {
       preset = input.preset ?? 'custom';
       argv = input.argv.map((x) => String(x));
-    } else if (input.preset === 'agy') {
-      preset = 'agy';
-      argv = ['/bin/bash', '-lc', 'exec /usr/local/bin/agy'];
+    } else if (isAiCliToolId(input.preset)) {
+      preset = input.preset;
+      const tool = AI_CLI_TOOLS_BY_ID[preset];
+      argv = [
+        '/bin/bash',
+        '-lc',
+        CagePtyManager.buildOnDemandCliLaunchScript(tool, cliAction)
+      ];
     } else {
       preset = 'bash';
-      argv = ['/bin/bash', '-l'];
+      argv = ['/bin/bash', '-lc', `${prelude}\nexec /bin/bash -l`];
     }
 
     const title = input.title?.trim() || this.nextTabTitle(cageId, preset, argv);
@@ -215,6 +324,24 @@ export class CagePtyManager {
 
       const cols = Math.max(2, Math.min(1000, Math.round(input.cols ?? 100)));
       const rows = Math.max(1, Math.min(500, Math.round(input.rows ?? 30)));
+      const guestHome = (ready.home_dir || `/data/cages/${cageId}/home`).trim();
+      const cliPrefix = `${guestHome}/.gulugulu-cli`;
+      const configuredRegistry = resolveConfiguredCliNpmRegistry(input.env);
+      const mergedEnv: Record<string, string> = {
+        GULUGULU_CLI_PREFIX: cliPrefix,
+        NPM_CONFIG_PREFIX: cliPrefix,
+        npm_config_prefix: cliPrefix,
+        npm_config_cache: `${guestHome}/.npm-cache`,
+        PATH: `${cliPrefix}/bin:/usr/local/bin:/usr/bin:/bin`,
+        ...(configuredRegistry
+          ? {
+              GULUGULU_CLI_NPM_REGISTRY: configuredRegistry,
+              npm_config_registry: configuredRegistry,
+              NPM_CONFIG_REGISTRY: configuredRegistry
+            }
+          : {}),
+        ...(input.env ?? {})
+      };
       const handshakePayload =
         JSON.stringify({
           cage_id: cageId,
@@ -223,7 +350,7 @@ export class CagePtyManager {
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
           argv,
           term: 'xterm-256color',
-          ...(input.env ? { env: input.env } : {})
+          env: mergedEnv
         }) + '\n';
 
       return await new Promise<PtySessionSnapshot>((resolve, reject) => {
@@ -332,7 +459,9 @@ export class CagePtyManager {
               socket: sock,
               rxBuffer: Buffer.alloc(0),
               closing: false,
-              closePromise: null
+              closePromise: null,
+              installDetectTail: '',
+              reclaimedAfterInstall: false
             };
             managedSession = session;
             this.sessions.set(session.sessionId, session);
@@ -422,13 +551,31 @@ export class CagePtyManager {
           : session.rxBuffer.subarray(5 + frameLen);
 
       if (frameType === PTY_FRAME_DATA) {
-        if (payload.length > 0 && !this.mainWindow.isDestroyed()) {
-          const event: PtyDataEvent = {
-            sessionId: session.sessionId,
-            cageId: session.cageId,
-            data: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength).slice()
-          };
-          this.mainWindow.webContents.send('pty:data', event);
+        if (payload.length > 0) {
+          if (
+            !session.reclaimedAfterInstall &&
+            isAiCliToolId(session.preset) &&
+            !AI_CLI_TOOLS_BY_ID[session.preset].preinstalled &&
+            payload.length <= 32768
+          ) {
+            const textChunk = payload.toString('utf8');
+            const combined = session.installDetectTail + textChunk;
+            if (combined.includes('已安装就绪')) {
+              session.reclaimedAfterInstall = true;
+              session.installDetectTail = '';
+              this.onCliInstallCompleted?.(session.cageId);
+            } else {
+              session.installDetectTail = combined.slice(-96);
+            }
+          }
+          if (!this.mainWindow.isDestroyed()) {
+            const event: PtyDataEvent = {
+              sessionId: session.sessionId,
+              cageId: session.cageId,
+              data: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength).slice()
+            };
+            this.mainWindow.webContents.send('pty:data', event);
+          }
         }
       } else if (frameType === PTY_FRAME_EXIT) {
         const code = payload.length >= 4 ? payload.readInt32BE(0) : 0;

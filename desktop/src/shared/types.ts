@@ -341,6 +341,8 @@ export function sanitizeWorkbenchLayoutState(
 export type CageContextAction =
   | 'open-terminal'
   | 'launch-agy'
+  | 'launch-claude'
+  | 'launch-codex'
   | 'edit'
   | 'retry-preflight'
   | 'hibernate'
@@ -348,7 +350,95 @@ export type CageContextAction =
   | 'toggle-kill-switch'
   | 'delete';
 
-export type TerminalTabPreset = 'agy' | 'bash' | 'custom';
+export type AiCliToolId = 'agy' | 'claude' | 'codex';
+
+export const AI_CLI_TOOL_IDS: readonly AiCliToolId[] = [
+  'agy',
+  'claude',
+  'codex'
+] as const;
+
+export function isAiCliToolId(value: unknown): value is AiCliToolId {
+  return value === 'agy' || value === 'claude' || value === 'codex';
+}
+
+export interface AiCliToolDefinition {
+  readonly id: AiCliToolId;
+  readonly name: string;
+  readonly tabTitle: string;
+  readonly icon: string;
+  readonly preinstalled: boolean;
+  readonly binaryName: string;
+  readonly preinstalledBinaryPath: string | null;
+  readonly npmPackage: string | null;
+  readonly credentialPaths: readonly string[];
+  readonly loginDomain: string;
+}
+
+export const AI_CLI_TOOLS: readonly AiCliToolDefinition[] = [
+  {
+    id: 'agy',
+    name: 'Antigravity',
+    tabTitle: '✦ Antigravity',
+    icon: '✦',
+    preinstalled: true,
+    binaryName: 'agy',
+    preinstalledBinaryPath: '/usr/local/bin/agy',
+    npmPackage: null,
+    credentialPaths: ['~/.gemini/antigravity-cli'],
+    loginDomain: 'accounts.google.com'
+  },
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    tabTitle: 'Claude',
+    icon: '◈',
+    preinstalled: false,
+    binaryName: 'claude',
+    preinstalledBinaryPath: null,
+    npmPackage: '@anthropic-ai/claude-code',
+    credentialPaths: ['~/.claude', '~/.claude.json'],
+    loginDomain: 'claude.ai'
+  },
+  {
+    id: 'codex',
+    name: 'Codex CLI',
+    tabTitle: 'Codex',
+    icon: '⌘',
+    preinstalled: false,
+    binaryName: 'codex',
+    preinstalledBinaryPath: null,
+    npmPackage: '@openai/codex',
+    credentialPaths: ['~/.codex'],
+    loginDomain: 'auth.openai.com'
+  }
+] as const;
+
+export const AI_CLI_TOOLS_BY_ID: Readonly<Record<AiCliToolId, AiCliToolDefinition>> = {
+  agy: AI_CLI_TOOLS[0],
+  claude: AI_CLI_TOOLS[1],
+  codex: AI_CLI_TOOLS[2]
+};
+
+export interface CageCliToolStatus {
+  id: AiCliToolId;
+  name: string;
+  tabTitle: string;
+  icon: string;
+  preinstalled: boolean;
+  binaryName: string;
+  npmPackage: string | null;
+  credentialPaths: string[];
+  loginDomain: string;
+  installed: boolean;
+  version: string | null;
+  binaryPath: string | null;
+  pathConfigured: boolean;
+}
+
+export type PtyCliAction = 'launch' | 'install' | 'upgrade';
+
+export type TerminalTabPreset = 'agy' | 'claude' | 'codex' | 'bash' | 'custom';
 
 export interface PtySessionSnapshot {
   sessionId: string;
@@ -367,6 +457,8 @@ export interface PtySessionSnapshot {
 export interface CreatePtySessionInput {
   cageId?: CageId;
   preset?: TerminalTabPreset;
+  cliAction?: PtyCliAction;
+  action?: PtyCliAction;
   title?: string;
   cols?: number;
   rows?: number;
@@ -1581,5 +1673,19 @@ export interface GuluguluWorkbenchAPI {
   proxyPoolSetEgressNic: (interfaceName: string) => Promise<{
     nics: EgressNicSnapshot;
     engine: MihomoEngineStatusSnapshot;
+  }>;
+
+  // Step 6.1: Per-Cage Isolated Multi-AI CLI Registry, Probe & Lifecycle Management IPCs
+  cliToolsList: (cageId: CageId) => Promise<CageCliToolStatus[]>;
+  cliToolsUninstall: (cageId: CageId, toolId: AiCliToolId) => Promise<CageCliToolStatus[]>;
+  cliToolsReclaimMemory: () => Promise<{
+    ok: boolean;
+    vm_running: boolean;
+    reclaimed: boolean;
+    reclaimed_cached_kb?: number;
+    balloon_pulsed?: boolean;
+    balloon_pulse_target_mb?: number;
+    before_phys_footprint_mb?: number;
+    after_phys_footprint_mb?: number;
   }>;
 }

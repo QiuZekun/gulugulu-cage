@@ -66,10 +66,11 @@ import {
 import {
   buildLanguageListFromPreset,
   extractOAuthLoopbackCallbackPort,
-  isGoogleAuthHostUrl,
+  isProtectedOAuthHostUrl,
   shouldUseGoogleSignInCompatUa,
   writeCageSessionPreloadFile
 } from './cageLockPreloadBuilder';
+import { CageCliToolService } from './cageCliToolService';
 import {
   profileToRegionPreset,
   type CageProfileStore,
@@ -159,7 +160,7 @@ export interface CageBrowserManagerOptions {
 const ISOLATED_SHORTCUT_WORLD_ID = 999;
 
 function guardDetachBeforeGoogleAuth(wc: Electron.WebContents, targetUrl: string): void {
-  if (!wc.isDestroyed() && wc.debugger.isAttached() && isGoogleAuthHostUrl(targetUrl)) {
+  if (!wc.isDestroyed() && wc.debugger.isAttached() && isProtectedOAuthHostUrl(targetUrl)) {
     try {
       wc.debugger.detach();
     } catch {
@@ -173,6 +174,7 @@ export class CageBrowserManager {
   private readonly engineClient: EngineHostClient;
   public readonly profileStore: CageProfileStore;
   public readonly ptyManager: CagePtyManager;
+  public readonly cliToolService: CageCliToolService;
   public readonly workspaceFileService: WorkspaceFileService;
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
@@ -341,7 +343,20 @@ export class CageBrowserManager {
       onSessionsChanged: () => {
         this.emitState();
         this.syncDynamicBalloonTarget();
+      },
+      onCliInstallCompleted: () => {
+        void this.engineClient
+          .reclaimMemory()
+          .then(() => {
+            this.scheduleMemoryRefresh(120);
+          })
+          .catch(() => {});
       }
+    });
+
+    this.cliToolService = new CageCliToolService({
+      engineClient: this.engineClient,
+      ensureCageContainerReady: (cageId) => this.ensureCageContainerForCli(cageId)
     });
 
     this.workspaceFileService = new WorkspaceFileService({
@@ -1641,7 +1656,7 @@ export class CageBrowserManager {
     });
 
     const guardNoDebuggerOnGoogleAuth = (targetNavUrl: string) => {
-      if (wc.debugger.isAttached() && isGoogleAuthHostUrl(targetNavUrl)) {
+      if (wc.debugger.isAttached() && isProtectedOAuthHostUrl(targetNavUrl)) {
         try {
           wc.debugger.detach();
         } catch {
@@ -1657,11 +1672,13 @@ export class CageBrowserManager {
 
     wc.on('will-redirect', (_event, url) => {
       guardNoDebuggerOnGoogleAuth(url);
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
     });
 
     wc.on('did-navigate', (_event, url) => {
       tab.url = url;
       guardNoDebuggerOnGoogleAuth(url);
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
       this.emitState();
     });
 
@@ -1845,6 +1862,76 @@ export class CageBrowserManager {
     this.emitState();
     this.scheduleMemoryRefresh();
     return status;
+  }
+
+  /**
+   * Ensures `cageId` has passed Pre-flight Region Guard and its isolated 5-NS Linux container
+   * is running and thawed for lightweight CLI status probes / uninstall operations, keeping
+   * Virtio-Balloon at `HEADLESS_IDLE_BALLOON_TARGET_MB` whenever 0 PTY sessions are open.
+   */
+  public async ensureCageContainerForCli(cageId: CageId): Promise<void> {
+    const cage = this.requireCage(cageId);
+    if (cage.hibernated) {
+      await this.wakeCage(cageId);
+    }
+    await this.ensureCageSessionLocked(cageId);
+
+    if (this.vmRunning && cage.containerRunning && !cage.containerFrozen) {
+      return;
+    }
+
+    // When the headless micro-VM is already running and this cage's proxy gateway is already bound,
+    // start or thaw the 5-NS container directly without re-binding `upstream_proxy` on the gateway.
+    if (this.vmRunning && cage.gateway) {
+      if (cage.containerRunning && cage.containerFrozen) {
+        const thawed = await this.engineClient.thawContainer(cage.id);
+        this.applyContainerStatusToCage(cage, thawed);
+      } else {
+        await this.syncAllProfileWorkspaceMountsToEngine(cage.id);
+        const started = await this.engineClient.startContainer({
+          cage_id: cage.id,
+          timezone: cage.profile.timezone,
+          locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale)
+        });
+        this.applyContainerStatusToCage(cage, started);
+      }
+      this.emitState();
+      this.syncDynamicBalloonTarget();
+      return;
+    }
+
+    const desiredBalloonMB = this.ptyManager.hasActiveOrPendingSessions()
+      ? HEADLESS_ACTIVE_PTY_BALLOON_TARGET_MB
+      : HEADLESS_IDLE_BALLOON_TARGET_MB;
+    const resolvedEndpoints = await this.profileStore.resolveUpstreamProxyEndpoints(cageId);
+
+    const ready = await this.engineClient.ensurePtyReady({
+      cage_id: cage.id,
+      upstream_proxy: resolvedEndpoints.upstreamUrl,
+      ...(resolvedEndpoints.relayUrl ? { relay_proxy: resolvedEndpoints.relayUrl } : {}),
+      timezone: cage.profile.timezone,
+      locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale),
+      ephemeral_rootfs: true,
+      balloon_target_mb: desiredBalloonMB,
+      workspace_mounts: cage.profile.workspaceMounts.map((ws) => ({
+        mount_name: ws.name,
+        host_path: ws.hostPath,
+        read_only: ws.readOnly
+      }))
+    });
+
+    this.vmRunning = true;
+    this.vmState = 'running';
+    this.lastAppliedBalloonTargetMB =
+      typeof ready.balloon_target_mb === 'number' && ready.balloon_target_mb > 0
+        ? ready.balloon_target_mb
+        : desiredBalloonMB;
+    if (typeof ready.cold_boot_seconds === 'number') {
+      this.coldBootSeconds = ready.cold_boot_seconds;
+    }
+    this.applyContainerStatusToCage(cage, ready.container);
+    this.emitState();
+    this.syncDynamicBalloonTarget();
   }
 
   /**

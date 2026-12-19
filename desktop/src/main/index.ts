@@ -17,6 +17,7 @@ import {
   PRESET_BOOKMARKS,
   sanitizeBookmarksList,
   sanitizeWorkbenchLayoutState,
+  type AiCliToolId,
   type AppUpdaterCheckOptions,
   type AppUpdaterSettingsPatch,
   type BookmarkPreset,
@@ -94,6 +95,7 @@ import { runUpdaterVerification } from './verifyUpdater';
 import { runLiveGithubReleaseSmokeTest } from './verifyLiveGithubSmoke';
 import { runStep51Verification } from './verifyStep51';
 import { runStep52Verification } from './verifyStep52';
+import { runStep61Verification } from './verifyStep61';
 
 interface CliOptions {
   liveMode: boolean;
@@ -117,6 +119,7 @@ interface CliOptions {
   verifyLiveGithubSmoke: boolean;
   verifyStep51: boolean;
   verifyStep52: boolean;
+  verifyStep61: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -160,6 +163,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyLiveGithubSmoke = false;
   let verifyStep51 = false;
   let verifyStep52 = false;
+  let verifyStep61 = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -221,6 +225,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep51 = true;
     } else if (arg === '--verify-step-5.2' || arg === '--verify-step-5.2-electron') {
       verifyStep52 = true;
+    } else if (arg === '--verify-step-6.1' || arg === '--verify-step-6.1-electron') {
+      verifyStep61 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -331,7 +337,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyUpdater ||
     verifyLiveGithubSmoke ||
     verifyStep51 ||
-    verifyStep52;
+    verifyStep52 ||
+    verifyStep61;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -384,6 +391,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyLiveGithubSmoke,
     verifyStep51,
     verifyStep52,
+    verifyStep61,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -428,7 +436,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyUpdater ||
   cliOptions.verifyLiveGithubSmoke ||
   cliOptions.verifyStep51 ||
-  cliOptions.verifyStep52;
+  cliOptions.verifyStep52 ||
+  cliOptions.verifyStep61;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -437,7 +446,9 @@ if (isAnyVerifyCliMode) {
     console.error(`[gulugulu-verify-error-box] ${title}: ${content}`);
   };
   const defaultTimeoutMs =
-    cliOptions.verifyStep51 || cliOptions.verifyStep52 ? 180000 : 120000;
+    cliOptions.verifyStep51 || cliOptions.verifyStep52 || cliOptions.verifyStep61
+      ? 180000
+      : 120000;
   const hardTimeoutMs = Math.max(
     15000,
     Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || defaultTimeoutMs)
@@ -1167,7 +1178,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep42 ||
             cliOptions.verifyStep43 ||
             cliOptions.verifyStep44 ||
-            cliOptions.verifyStep51
+            cliOptions.verifyStep51 ||
+            cliOptions.verifyStep61
           ) {
             throw err;
           }
@@ -1428,10 +1440,27 @@ function registerIpcHandlers(): void {
           },
           { type: 'separator' },
           {
-            label: '✦ 在此笼启动 Antigravity CLI (agy)',
+            label: '✦ 在此笼启动 Antigravity (内置 agy CLI)',
             click: () => {
               chosen = 'launch-agy';
             }
+          },
+          {
+            label: '在此笼启动其他 AI CLI',
+            submenu: [
+              {
+                label: 'Claude Code (@anthropic-ai/claude-code)',
+                click: () => {
+                  chosen = 'launch-claude';
+                }
+              },
+              {
+                label: 'Codex CLI (@openai/codex)',
+                click: () => {
+                  chosen = 'launch-codex';
+                }
+              }
+            ]
           },
           {
             label: '💻 打开此笼隔离终端 (bash)',
@@ -2352,15 +2381,44 @@ function registerIpcHandlers(): void {
     return mihomo.listEgressNics();
   });
 
+    ipcMain.handle(
+      'proxy-pool:set-egress-nic',
+      async (_event, payload: string | { interfaceName?: string }) => {
+        const { mihomo } = requireProxyPoolServices();
+        const interfaceName =
+          typeof payload === 'string' ? payload : (payload?.interfaceName ?? '');
+        return mihomo.setEgressInterface(interfaceName);
+      }
+    );
+
+  // ===========================================================================
+  // Step 6.1: Per-Cage Isolated Multi-AI CLI Registry, Probe & Lifecycle Management IPCs
+  // ===========================================================================
   ipcMain.handle(
-    'proxy-pool:set-egress-nic',
-    async (_event, payload: string | { interfaceName?: string }) => {
-      const { mihomo } = requireProxyPoolServices();
-      const interfaceName =
-        typeof payload === 'string' ? payload : (payload?.interfaceName ?? '');
-      return mihomo.setEgressInterface(interfaceName);
+    'cli-tools:list',
+    async (_event, payload?: CageId | { cageId?: CageId }) => {
+      const manager = requireBrowserManager();
+      const rawCageId =
+        typeof payload === 'string' ? payload : payload?.cageId;
+      const targetCageId = (rawCageId ?? '').trim() || manager.getActiveCageId();
+      return manager.cliToolService.listTools(targetCageId);
     }
   );
+
+  ipcMain.handle(
+    'cli-tools:uninstall',
+    async (_event, payload: { cageId?: CageId; toolId: AiCliToolId }) => {
+      const manager = requireBrowserManager();
+      const targetCageId =
+        (payload?.cageId ?? '').trim() || manager.getActiveCageId();
+      return manager.cliToolService.uninstallTool(targetCageId, payload?.toolId);
+    }
+  );
+
+  ipcMain.handle('cli-tools:reclaim-memory', async () => {
+    const client = requireEngineClient();
+    return client.reclaimMemory();
+  });
 }
 
 async function bootstrap(): Promise<void> {
@@ -3192,6 +3250,37 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-5.2] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep61) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep61Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore: profileStore!,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-6.1] PASS (tools=${report.registryAndInitialProbe.registeredToolIds.join(',')}, proxyReqs=${report.offlineProxyRegistryRouting.requestsViaCageAProxy}/${report.offlineProxyRegistryRouting.totalRegistryHttpRequests} [direct=${report.offlineProxyRegistryRouting.directHostBypassRequests}], claude=${report.cageAInstallLaunchAndUpgrade.claudeInitialVersion}->${report.cageAInstallLaunchAndUpgrade.claudeUpgradedVersion}, codex=${report.cageAInstallLaunchAndUpgrade.codexInstalledVersion}, cageBIsolated=${report.crossCageIsolationRedline.cageBListAllNonPreinstalledFalse}, oauth3Providers=${report.multiProviderSameCageOAuth.allThreeClosedLoopOk}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-6.1] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

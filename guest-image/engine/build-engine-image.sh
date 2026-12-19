@@ -14,7 +14,7 @@ elif [[ "${1:-}" == "--ensure" ]]; then
 fi
 
 OUT_DIR="${1:-${REPO_ROOT}/.build/engine}"
-ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.2.0}"
+ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.2.1}"
 IMAGE_TAG="gulugulu-cage/engine-image-builder:${ENGINE_IMAGE_VERSION}"
 ARCHIVE_NAME="gulugulu-engine-arm64.tar.zst"
 ZSTD_LEVEL="${ZSTD_LEVEL:-19}"
@@ -166,18 +166,47 @@ CID="$(docker create --platform linux/arm64 "${IMAGE_TAG}" /bin/true)"
 echo "==> [engine-image] Exporting bootable artifacts (vmlinuz, initrd.img, rootfs.ext4)..."
 docker cp "${CID}:/artifacts/vmlinuz" "${OUT_DIR}/vmlinuz"
 docker cp "${CID}:/artifacts/initrd.img" "${OUT_DIR}/initrd.img"
-docker cp "${CID}:/artifacts/rootfs.ext4" "${OUT_DIR}/rootfs.ext4"
+docker cp "${CID}:/artifacts/rootfs.ext4" "${WORK_TMP}/rootfs.raw.ext4"
 docker cp "${CID}:/artifacts/engine-meta.json" "${WORK_TMP}/engine-meta.json"
 docker cp "${CID}:/artifacts/top-packages.txt" "${WORK_TMP}/top-packages.txt"
+
+# Materialize rootfs.ext4 as a true APFS sparse file (punching holes over 1 MiB zero runs while preserving 100% identical logical size & SHA-256)
+python3 - "${WORK_TMP}/rootfs.raw.ext4" "${OUT_DIR}/rootfs.ext4" <<'PY'
+import os, sys
+
+src_path, dst_path = sys.argv[1:3]
+chunk_size = 1024 * 1024
+zero_chunk = b"\x00" * chunk_size
+logical_size = os.path.getsize(src_path)
+
+with open(src_path, "rb") as rf, open(dst_path, "wb") as wf:
+    offset = 0
+    while True:
+        buf = rf.read(chunk_size)
+        if not buf:
+            break
+        if buf == zero_chunk:
+            offset += len(buf)
+            wf.seek(offset, os.SEEK_SET)
+        else:
+            wf.write(buf)
+            offset += len(buf)
+    wf.truncate(logical_size)
+os.unlink(src_path)
+st = os.stat(dst_path)
+print(
+    f"    Sparse rootfs.ext4 : logical={st.st_size / (1024*1024):.0f} MiB, APFS allocated={st.st_blocks * 512 / (1024*1024):.1f} MiB"
+)
+PY
 
 chmod 0644 "${OUT_DIR}/vmlinuz" "${OUT_DIR}/initrd.img" "${OUT_DIR}/rootfs.ext4"
 
 echo "==> [engine-image] Packing standard distribution archive ${ARCHIVE_NAME} (zstd -T0 -${ZSTD_LEVEL})..."
 TAR_EXTRA_ARGS=()
 if COPYFILE_DISABLE=1 /usr/bin/tar --version 2>/dev/null | grep -qi "bsdtar"; then
-    TAR_EXTRA_ARGS+=(--no-mac-metadata --uid 0 --gid 0 --uname root --gname root)
+    TAR_EXTRA_ARGS+=(--format gnutar --no-mac-metadata --uid 0 --gid 0 --uname root --gname root)
 else
-    TAR_EXTRA_ARGS+=(--owner=0 --group=0 --numeric-owner)
+    TAR_EXTRA_ARGS+=(--format=gnu --owner=0 --group=0 --numeric-owner)
 fi
 
 if command -v zstd >/dev/null 2>&1; then
@@ -192,7 +221,7 @@ else
         -v "${WORK_TMP}:/work" \
         debian:trixie-slim sh -c "
             apt-get update -qq && apt-get install -y -qq --no-install-recommends zstd >/dev/null &&
-            tar --owner=0 --group=0 --numeric-owner -C /out -cf - vmlinuz initrd.img rootfs.ext4 \
+            tar --format=gnu --owner=0 --group=0 --numeric-owner -C /out -cf - vmlinuz initrd.img rootfs.ext4 \
                 | zstd -T0 -${ZSTD_LEVEL} -f -o /work/${ARCHIVE_NAME}
         "
 fi

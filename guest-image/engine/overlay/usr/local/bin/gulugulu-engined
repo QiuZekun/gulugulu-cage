@@ -881,13 +881,13 @@ def ensure_cage_persistent_state(
     if gateway_ipv4 is not None:
         _atomic_write_root_file(
             resolv_path,
-            f"nameserver {gateway_ipv4}\noptions timeout:1 attempts:1\n",
+            f"nameserver {gateway_ipv4}\noptions timeout:10 attempts:3\n",
             mode=0o644,
         )
     elif not os.path.isfile(resolv_path):
         _atomic_write_root_file(
             resolv_path,
-            "nameserver 198.18.0.1\noptions timeout:1 attempts:1\n",
+            "nameserver 198.18.0.1\noptions timeout:10 attempts:3\n",
             mode=0o644,
         )
 
@@ -1365,13 +1365,13 @@ def run_cage_bootstrap_entrypoint(raw_cfg: str) -> None:
                 _checked_mount(b"none", priv_tree, MS_REC | MS_PRIVATE)
         _checked_mount(b"proc", b"/proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, fstype=b"proc")
 
-        # 2. Isolated tmpfs /tmp and /dev/shm
+        # 2. Isolated tmpfs /tmp (256m, demand-paged) and /dev/shm (128m)
         _checked_mount(
             b"tmpfs",
             b"/tmp",
             MS_NOSUID | MS_NODEV,
             fstype=b"tmpfs",
-            data=b"mode=1777,size=128m",
+            data=b"mode=1777,size=256m",
         )
         _checked_mount(
             b"tmpfs",
@@ -1883,9 +1883,9 @@ socks5:
 
 misc:
   task-stack-size: 86016
-  connect-timeout: 5000
-  tcp-read-write-timeout: 120000
-  udp-new-timeout: 5000
+  connect-timeout: 12000
+  tcp-read-write-timeout: 180000
+  udp-new-timeout: 12000
   udp-read-write-timeout: 30000
   log-file: {log_path}
   log-level: warn
@@ -3907,9 +3907,23 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 }
             )
 
-        if cmd == "drop_caches":
+        if cmd in ("drop_caches", "reclaim_memory"):
+            before_mem = read_meminfo_kb()
             drop_caches()
-            return reply({"ok": True, "meminfo_kb": read_meminfo_kb()})
+            after_mem = read_meminfo_kb()
+            reclaimed_cached_kb = max(
+                0,
+                int(before_mem.get("Cached", 0)) - int(after_mem.get("Cached", 0)),
+            )
+            return reply(
+                {
+                    "ok": True,
+                    "dropped": True,
+                    "reclaimed_cached_kb": reclaimed_cached_kb,
+                    "before_meminfo_kb": before_mem,
+                    "meminfo_kb": after_mem,
+                }
+            )
 
         if cmd == "sync_clock":
             raw_sec = req.get("unix_seconds")

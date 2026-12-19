@@ -541,10 +541,19 @@ export async function runUpdaterVerification(params: {
       );
     }
 
-    // Assertion 3c: Independent Engine Version Bump (0.2.0 -> 0.2.1),
+    // Assertion 3c: Independent Engine Version Bump (dynamic patch increment from manifest.json, e.g. 0.2.1 -> 0.2.2),
     // Cross-Origin / Signed-Blob 302 Redirect (/releases/latest/download/manifest.json -> /cdn-blob/random-uuid-12345?sig=abc),
     // HTTP 206 Range Resume on /releases/latest/download/gulugulu-engine-arm64.tar.zst,
     // 4/4 SHA-256 Verification & Live Headless VM Hot Reboot!
+    const baseEngineVersion = (engineCheck.manifest?.imageVersion || '0.2.1').trim().replace(/^v/i, '');
+    const expectedBumpedEngineVersion = (() => {
+      const segs = baseEngineVersion.split('.');
+      if (segs.length >= 3 && /^\d+$/.test(segs[2])) {
+        return `${segs[0]}.${segs[1]}.${Number(segs[2]) + 1}`;
+      }
+      return `${baseEngineVersion}.1`;
+    })();
+
     appUpdateService.updateSettings({
       customFeedUrl: `${baseOrigin}/api/releases/engine-bump`
     });
@@ -554,11 +563,11 @@ export async function runUpdaterVerification(params: {
       !engBumpSnap.appUpdateAvailable &&
       engBumpSnap.engineUpdateAvailable &&
       engBumpSnap.engineUpdateReason === 'version-bump' &&
-      engBumpSnap.remoteEngineVersion === '0.2.1' &&
+      engBumpSnap.remoteEngineVersion === expectedBumpedEngineVersion &&
       engBumpSnap.remoteEngineManifestUrl === expectedRedirectManifestUrl;
     if (!engineVersionBumpDetected) {
       errors.push(
-        `Engine version bump detection failed: ${JSON.stringify({
+        `Engine version bump detection failed (expected ${baseEngineVersion} -> ${expectedBumpedEngineVersion}): ${JSON.stringify({
           appAvail: engBumpSnap.appUpdateAvailable,
           engAvail: engBumpSnap.engineUpdateAvailable,
           reason: engBumpSnap.engineUpdateReason,
@@ -590,10 +599,11 @@ export async function runUpdaterVerification(params: {
     const afterEngineInstall = await appUpdateService.installEngineUpdate();
     const upgradedEngineCheck = await verifyEngineDirectoryIntegrity(userEngineDir);
     const allFourSha256VerifiedAfterUpgrade =
-      upgradedEngineCheck.ok && upgradedEngineCheck.manifest?.imageVersion === '0.2.1';
+      upgradedEngineCheck.ok &&
+      upgradedEngineCheck.manifest?.imageVersion === expectedBumpedEngineVersion;
     const engineHotUpgradedTo021 =
       !afterEngineInstall.engineUpdateAvailable &&
-      afterEngineInstall.currentEngineVersion === '0.2.1' &&
+      afterEngineInstall.currentEngineVersion === expectedBumpedEngineVersion &&
       allFourSha256VerifiedAfterUpgrade;
     const vmStatusAfterHotUpgrade = engineClient
       ? await engineClient.getStatus(true)
@@ -602,7 +612,7 @@ export async function runUpdaterVerification(params: {
 
     if (!engineHotUpgradedTo021 || !vmRunningAfterEngineHotUpgrade) {
       errors.push(
-        `Engine hot upgrade to 0.2.1 failed: curVer=${afterEngineInstall.currentEngineVersion}, engAvail=${afterEngineInstall.engineUpdateAvailable}, sha4of4=${allFourSha256VerifiedAfterUpgrade}, vmRunning=${vmRunningAfterEngineHotUpgrade}, progress=${JSON.stringify(
+        `Engine hot upgrade to ${expectedBumpedEngineVersion} failed: curVer=${afterEngineInstall.currentEngineVersion}, engAvail=${afterEngineInstall.engineUpdateAvailable}, sha4of4=${allFourSha256VerifiedAfterUpgrade}, vmRunning=${vmRunningAfterEngineHotUpgrade}, progress=${JSON.stringify(
           afterEngineInstall.progress
         )}`
       );

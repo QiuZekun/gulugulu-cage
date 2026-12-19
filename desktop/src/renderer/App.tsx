@@ -240,7 +240,7 @@ function formatMemoryTooltip(mem: HostMemoryFootprintSnapshot | null | undefined
     ? `无头 Linux 微内核 VM: ${mem.vmServicePhysFootprintMB.toFixed(1)} MB`
     : '无头 Linux 微内核 VM: 待命 (0 MB)';
   return [
-    `整机总物理内存 (phys_footprint): ${mem.totalPhysFootprintMB.toFixed(1)} MB (${mem.totalPhysFootprintGB.toFixed(2)} GB / 2.50 GB 红线)`,
+    `整机总物理内存 (phys_footprint): ${mem.totalPhysFootprintMB.toFixed(1)} MB (${mem.totalPhysFootprintGB.toFixed(2)} GB)`,
     `Electron 进程树 (${mem.electronProcessCount} 进程): ${mem.electronPhysFootprintMB.toFixed(1)} MB`,
     `gulugulu-engine-host 守护进程: ${mem.daemonPhysFootprintMB.toFixed(1)} MB`,
     vmPart
@@ -2943,12 +2943,22 @@ export function App(): React.JSX.Element {
           setState(switched.state);
         }
         openTerminalWithAction(cage.id, 'ensure-bash', 'bash');
-      } else if (action === 'launch-agy') {
+      } else if (
+        action === 'launch-agy' ||
+        action === 'launch-claude' ||
+        action === 'launch-codex'
+      ) {
+        const cliPreset: TerminalTabPreset =
+          action === 'launch-claude'
+            ? 'claude'
+            : action === 'launch-codex'
+              ? 'codex'
+              : 'agy';
         if (state?.activeCageId !== cage.id) {
           const switched = await window.gulugulu.switchCage(cage.id);
           setState(switched.state);
         }
-        openTerminalWithAction(cage.id, 'new-tab', 'agy');
+        openTerminalWithAction(cage.id, 'new-tab', cliPreset);
       } else if (action === 'edit') {
         openEditModal(cage.profile);
       } else if (action === 'retry-preflight') {
@@ -4385,15 +4395,12 @@ export function App(): React.JSX.Element {
           <span className="status-divider" />
 
           <span
-            className={`status-segment status-fixed ${
-              mem && !mem.withinBudget ? 'danger-text' : ''
-            }`}
+            className="status-segment status-fixed"
             data-testid="status-total-memory"
             title={memTooltip}
           >
             <span>内存</span>
             <span className="mono-text">{memShortText}</span>
-            <span className="status-muted">/ 2.5 GB</span>
           </span>
         </div>
       </footer>

@@ -304,7 +304,8 @@ export async function runStep43Verification(params: {
             Boolean(memEl) &&
             memEl.scrollWidth <= memEl.clientWidth + 1 &&
             memRect.right <= window.innerWidth + 1 &&
-            memText.includes('/ 2.5 GB')
+            memText.includes('内存') &&
+            !memText.includes('/ 2.5 GB')
         };
       })()`,
       true

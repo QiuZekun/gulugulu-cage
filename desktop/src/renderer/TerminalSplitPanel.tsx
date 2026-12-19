@@ -12,16 +12,53 @@ import React, {
   useRef,
   useState
 } from 'react';
-import type {
-  CageId,
-  CageStateSnapshot,
-  CodeModeOrientation,
-  CreatePtySessionInput,
-  PtySessionSnapshot,
-  TerminalTabPreset,
-  ThemeMode,
-  WorkspaceLayoutMode
+import {
+  AI_CLI_TOOLS,
+  AI_CLI_TOOLS_BY_ID,
+  isAiCliToolId,
+  type AiCliToolId,
+  type CageCliToolStatus,
+  type CageId,
+  type CageStateSnapshot,
+  type CodeModeOrientation,
+  type CreatePtySessionInput,
+  type PtySessionSnapshot,
+  type TerminalTabPreset,
+  type ThemeMode,
+  type WorkspaceLayoutMode
 } from '../shared/types';
+import {
+  IconChevronDown,
+  IconRefresh,
+  IconShield,
+  IconTrash,
+  IconUpgradeArrow
+} from './Icons';
+
+const DEFAULT_CLI_TOOLS_SNAPSHOT: CageCliToolStatus[] = AI_CLI_TOOLS.map((def) => ({
+  id: def.id,
+  name: def.name,
+  tabTitle: def.tabTitle,
+  icon: def.icon,
+  preinstalled: def.preinstalled,
+  binaryName: def.binaryName,
+  npmPackage: def.npmPackage,
+  credentialPaths: [...def.credentialPaths],
+  loginDomain: def.loginDomain,
+  installed: def.preinstalled,
+  version: null,
+  binaryPath: def.preinstalledBinaryPath,
+  pathConfigured: false
+}));
+
+const MENU_CLI_TOOL_IDS: readonly AiCliToolId[] = ['agy', 'claude', 'codex'] as const;
+
+function resolveTabPresetGlyph(preset: TerminalTabPreset): string {
+  if (isAiCliToolId(preset)) {
+    return AI_CLI_TOOLS_BY_ID[preset].icon;
+  }
+  return '❯_';
+}
 
 const XTERM_DARK_THEME: ITheme = {
   background: '#0a0c10',
@@ -184,8 +221,20 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     const [activeSessionByCage, setActiveSessionByCage] = useState<Record<CageId, string>>({});
     const [spawningByCage, setSpawningByCage] = useState<Record<CageId, boolean>>({});
     const [errorByCage, setErrorByCage] = useState<Record<CageId, string | null>>({});
+    const [cliToolsByCage, setCliToolsByCage] = useState<Record<CageId, CageCliToolStatus[]>>({});
+    const [cliLoadingByCage, setCliLoadingByCage] = useState<Record<CageId, boolean>>({});
+    const [cliUninstallingByCage, setCliUninstallingByCage] = useState<
+      Record<CageId, AiCliToolId | null>
+    >({});
+    const [cliMenuOpen, setCliMenuOpen] = useState<boolean>(false);
 
     const stageHostRef = useRef<HTMLDivElement | null>(null);
+    const tabStripScrollRef = useRef<HTMLDivElement | null>(null);
+    const cliMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+    const cliMenuPopoverRef = useRef<HTMLDivElement | null>(null);
+    const cliRefreshTimersRef = useRef<Map<CageId, number>>(new Map());
+    const cliReqSeqByCageRef = useRef<Map<CageId, number>>(new Map());
+    const ptyUtf8DecoderRef = useRef<TextDecoder>(new TextDecoder('utf-8'));
     const instancesRef = useRef<Map<string, MountedXtermInstance>>(new Map());
     const pendingChunksRef = useRef<Map<string, Uint8Array[]>>(new Map());
     const pendingExitRef = useRef<Map<string, number>>(new Map());
@@ -220,6 +269,144 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     activeCageIdRef.current = activeCageId;
     const activeSessionIdRef = useRef<string>(activeSessionId);
     activeSessionIdRef.current = activeSessionId;
+
+    const refreshCliToolsForCage = useCallback(async (cageId: CageId): Promise<void> => {
+      const cleanId = cageId.trim();
+      if (!cleanId || typeof window.gulugulu.cliToolsList !== 'function') {
+        return;
+      }
+      const reqSeq = (cliReqSeqByCageRef.current.get(cleanId) ?? 0) + 1;
+      cliReqSeqByCageRef.current.set(cleanId, reqSeq);
+      setCliLoadingByCage((prev) => ({ ...prev, [cleanId]: true }));
+      try {
+        const list = await window.gulugulu.cliToolsList(cleanId);
+        if (cliReqSeqByCageRef.current.get(cleanId) === reqSeq) {
+          setCliToolsByCage((prev) => ({ ...prev, [cleanId]: list }));
+        }
+      } catch {
+        // Ignore transient probe errors when cage is offline/hibernated or booting
+      } finally {
+        if (cliReqSeqByCageRef.current.get(cleanId) === reqSeq) {
+          setCliLoadingByCage((prev) => ({ ...prev, [cleanId]: false }));
+        }
+      }
+    }, []);
+
+    const scheduleCliToolsRefresh = useCallback(
+      (cageId: CageId, delayMs = 90) => {
+        const cleanId = cageId.trim();
+        if (!cleanId) {
+          return;
+        }
+        const prevTimer = cliRefreshTimersRef.current.get(cleanId);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const nextTimer = window.setTimeout(() => {
+          cliRefreshTimersRef.current.delete(cleanId);
+          void refreshCliToolsForCage(cleanId);
+        }, delayMs);
+        cliRefreshTimersRef.current.set(cleanId, nextTimer);
+      },
+      [refreshCliToolsForCage]
+    );
+
+    const handleUninstallCliTool = useCallback(
+      async (cageId: CageId, toolId: AiCliToolId) => {
+        const cleanId = cageId.trim();
+        if (!cleanId) {
+          return;
+        }
+        const pendingTimer = cliRefreshTimersRef.current.get(cleanId);
+        if (pendingTimer !== undefined) {
+          window.clearTimeout(pendingTimer);
+          cliRefreshTimersRef.current.delete(cleanId);
+        }
+        const mutSeq = (cliReqSeqByCageRef.current.get(cleanId) ?? 0) + 1;
+        cliReqSeqByCageRef.current.set(cleanId, mutSeq);
+        setErrorByCage((prev) => ({ ...prev, [cleanId]: null }));
+        setCliUninstallingByCage((prev) => ({ ...prev, [cleanId]: toolId }));
+        try {
+          const updated = await window.gulugulu.cliToolsUninstall(cleanId, toolId);
+          const commitSeq = (cliReqSeqByCageRef.current.get(cleanId) ?? mutSeq) + 1;
+          cliReqSeqByCageRef.current.set(cleanId, commitSeq);
+          setCliToolsByCage((prev) => ({ ...prev, [cleanId]: updated }));
+          setCliLoadingByCage((prev) => ({ ...prev, [cleanId]: false }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setErrorByCage((prev) => ({ ...prev, [cleanId]: msg }));
+        } finally {
+          setCliUninstallingByCage((prev) => ({ ...prev, [cleanId]: null }));
+        }
+      },
+      []
+    );
+
+    // Automatically refresh active cage CLI status when terminal panel is visible and container/menu/tabs are active
+    const shouldAutoProbeActiveCageCli = Boolean(
+      visible &&
+        activeCage &&
+        activeCage.preflightStatus === 'passed' &&
+        !activeCage.hibernated &&
+        (cliMenuOpen || activeCage.containerRunning || activeCageTabs.length > 0)
+    );
+    useEffect(() => {
+      if (shouldAutoProbeActiveCageCli && activeCageId) {
+        void refreshCliToolsForCage(activeCageId);
+      }
+    }, [shouldAutoProbeActiveCageCli, activeCageId, refreshCliToolsForCage]);
+
+    // Close `+ AI CLI ▾` menu whenever active cage changes or terminal panel hides
+    useEffect(() => {
+      setCliMenuOpen(false);
+    }, [activeCageId, visible]);
+
+    // Keep the currently selected terminal tab pill scrolled cleanly into view in narrow 1080×680 split bars
+    useEffect(() => {
+      if (!visible || !activeSessionId) {
+        return;
+      }
+      const strip = tabStripScrollRef.current;
+      const activeEl = strip?.querySelector('[role="tab"][aria-selected="true"]') as HTMLElement | null;
+      activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }, [visible, activeSessionId, activeCageTabs.length]);
+
+    // Click-outside & Escape handler for `+ AI CLI ▾` dropdown menu
+    useEffect(() => {
+      if (!cliMenuOpen) {
+        return undefined;
+      }
+      const onPointerDownWindow = (ev: PointerEvent) => {
+        const target = ev.target as Node | null;
+        if (!target) {
+          return;
+        }
+        if (
+          cliMenuPopoverRef.current?.contains(target) ||
+          cliMenuBtnRef.current?.contains(target)
+        ) {
+          return;
+        }
+        setCliMenuOpen(false);
+      };
+      const onKeyDownWindow = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.stopPropagation();
+          setCliMenuOpen(false);
+          requestAnimationFrame(() => {
+            const sid = activeSessionIdRef.current;
+            const inst = sid ? instancesRef.current.get(sid) : null;
+            inst?.term.focus();
+          });
+        }
+      };
+      window.addEventListener('pointerdown', onPointerDownWindow, true);
+      window.addEventListener('keydown', onKeyDownWindow, true);
+      return () => {
+        window.removeEventListener('pointerdown', onPointerDownWindow, true);
+        window.removeEventListener('keydown', onKeyDownWindow, true);
+      };
+    }, [cliMenuOpen]);
 
     const pullNativeFocusToTerminal = useCallback((targetSessionId?: string) => {
       const sid = targetSessionId ?? activeSessionIdRef.current;
@@ -730,6 +917,18 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           list.push(evt.data);
           pendingChunksRef.current.set(evt.sessionId, list);
         }
+
+        // Detect completion of in-PTY isolated `npm install -g` right before `exec` enters interactive CLI TUI
+        if (evt.data && evt.data.byteLength > 0 && evt.data.byteLength <= 32768) {
+          try {
+            const snippet = ptyUtf8DecoderRef.current.decode(evt.data);
+            if (snippet.includes('已安装就绪')) {
+              scheduleCliToolsRefresh(evt.cageId, 80);
+            }
+          } catch {
+            // Ignore partial UTF-8 chunk boundary decode errors
+          }
+        }
       });
 
       const unsubExit = window.gulugulu.onPtyExit((evt) => {
@@ -756,16 +955,24 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         } else {
           pendingExitRef.current.set(evt.sessionId, evt.exitCode);
         }
+
+        if (visibleRef.current && evt.cageId) {
+          scheduleCliToolsRefresh(evt.cageId, 120);
+        }
       });
 
       return () => {
         unsubData();
         unsubExit();
+        for (const timer of cliRefreshTimersRef.current.values()) {
+          window.clearTimeout(timer);
+        }
+        cliRefreshTimersRef.current.clear();
         for (const sid of [...instancesRef.current.keys()]) {
           destroyXtermInstance(sid);
         }
       };
-    }, [destroyXtermInstance]);
+    }, [destroyXtermInstance, scheduleCliToolsRefresh]);
 
     // Sync Dark / Light theme across all mounted xterm instances
     useEffect(() => {
@@ -1086,6 +1293,19 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     const activeError = activeCageId ? errorByCage[activeCageId] ?? null : null;
     const activeTabObj =
       activeCageTabs.find((t) => t.sessionId === activeSessionId) ?? activeCageTabs[0] ?? null;
+    const activeCliTools = useMemo(() => {
+      const probed = activeCageId ? cliToolsByCage[activeCageId] : undefined;
+      return probed && probed.length > 0 ? probed : DEFAULT_CLI_TOOLS_SNAPSHOT;
+    }, [activeCageId, cliToolsByCage]);
+    const activeCliById = useMemo(() => {
+      const map = new Map<AiCliToolId, CageCliToolStatus>();
+      for (const item of activeCliTools) {
+        map.set(item.id, item);
+      }
+      return map;
+    }, [activeCliTools]);
+    const isCliRefreshing = activeCageId ? Boolean(cliLoadingByCage[activeCageId]) : false;
+    const uninstallingToolId = activeCageId ? cliUninstallingByCage[activeCageId] ?? null : null;
 
     return (
       <section
@@ -1096,7 +1316,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         onPointerDownCapture={(e) => {
           if (visibleRef.current) {
             const targetEl = e.target as HTMLElement | null;
-            if (!targetEl?.closest('button, input, select, a')) {
+            if (!targetEl?.closest('button, input, select, a, [data-ai-cli-menu]')) {
               pullNativeFocusToTerminal();
             } else {
               void window.gulugulu.focusMainRenderer(true);
@@ -1104,10 +1324,10 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
           }
         }}
       >
-        {/* Unified 33px Zed-Style Terminal Bar: Multi-Tab Strip + Single Primary [✦ 启动 agy] + [+ bash] */}
+        {/* Unified 33px Single-Line Terminal Bar: Multi-Tab Strip + [✦ agy] + [+ AI CLI ▾ | >_] */}
         <div className="terminal-pane-header" data-testid="terminal-pane-header">
           <div className="terminal-tabstrip" data-testid="terminal-tabstrip">
-            <div className="terminal-tabs-scroll">
+            <div ref={tabStripScrollRef} className="terminal-tabs-scroll">
               {activeCageTabs.length === 0 && !isSpawning && (
                 <span className="terminal-idle-label">终端</span>
               )}
@@ -1121,6 +1341,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     data-testid={`terminal-tab-${idx}`}
                     data-session-id={tab.sessionId}
                     data-cage-id={tab.cageId}
+                    data-preset={tab.preset}
                     className={`terminal-tab-pill ${isSelected ? 'active' : ''} ${
                       tab.exited ? 'exited' : ''
                     }`}
@@ -1135,10 +1356,14 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     }}
                     title={`${tab.title} · cwd=${tab.cwd} · pid=${tab.guestPid}`}
                   >
-                    <span className={`terminal-tab-icon ${tab.preset === 'agy' ? 'agy' : ''}`}>
-                      {tab.preset === 'agy' ? '✦' : '❯_'}
+                    <span className={`terminal-tab-icon ${tab.preset}`}>
+                      {resolveTabPresetGlyph(tab.preset)}
                     </span>
-                    <span className="terminal-tab-label">{tab.title}</span>
+                    <span className="terminal-tab-label">
+                      {tab.preset === 'agy' && tab.title.startsWith('✦ ')
+                        ? tab.title.slice(2)
+                        : tab.title}
+                    </span>
                     {tab.exited && (
                       <span className="terminal-exit-chip mono-text">rc={tab.exitCode ?? 0}</span>
                     )}
@@ -1172,30 +1397,63 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
               className="terminal-agy-btn"
               disabled={!activeCage || isSpawning}
               onClick={() => {
+                setCliMenuOpen(false);
                 if (activeCage) {
                   void openTabForCage(activeCage.id, 'agy');
                 }
               }}
-              title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity CLI (agy)"
+              title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity (内置 agy CLI)"
             >
               <span>✦</span>
-              <span>启动 agy</span>
+              <span>Antigravity</span>
             </button>
 
-            <button
-              type="button"
-              data-testid="new-bash-tab-btn"
-              className="terminal-bash-btn"
-              disabled={!activeCage || isSpawning}
-              onClick={() => {
-                if (activeCage) {
-                  void openTabForCage(activeCage.id, 'bash');
-                }
-              }}
-              title="在当前笼子内新建隔离 bash 登录终端"
-            >
-              + bash
-            </button>
+            <div className="terminal-cli-split-control">
+              <button
+                ref={cliMenuBtnRef}
+                type="button"
+                data-testid="ai-cli-menu-btn"
+                className={`terminal-cli-menu-btn ${cliMenuOpen ? 'open' : ''}`}
+                disabled={!activeCage}
+                aria-haspopup="menu"
+                aria-expanded={cliMenuOpen}
+                onClick={() => {
+                  const nextOpen = !cliMenuOpen;
+                  setCliMenuOpen(nextOpen);
+                  if (
+                    nextOpen &&
+                    activeCage &&
+                    activeCage.preflightStatus === 'passed' &&
+                    !activeCage.hibernated
+                  ) {
+                    void refreshCliToolsForCage(activeCage.id);
+                  }
+                }}
+                title="启动 Antigravity 或按需启用 Claude Code / Codex CLI / bash"
+              >
+                <span>+ AI CLI</span>
+                <IconChevronDown
+                  size={10}
+                  className={`terminal-cli-chevron ${cliMenuOpen ? 'open' : ''}`}
+                />
+              </button>
+              <button
+                type="button"
+                data-testid="new-bash-tab-btn"
+                className="terminal-bash-quick-btn"
+                disabled={!activeCage || isSpawning}
+                onClick={() => {
+                  setCliMenuOpen(false);
+                  if (activeCage) {
+                    void openTabForCage(activeCage.id, 'bash');
+                  }
+                }}
+                title="在当前笼子内新建隔离 bash 登录终端"
+                aria-label="新建隔离 bash 登录终端"
+              >
+                &gt;_
+              </button>
+            </div>
 
             <button
               type="button"
@@ -1209,6 +1467,178 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             </button>
           </div>
         </div>
+
+        {/* Bounded Per-Cage AI CLI Popover Menu (strictly contained inside terminal pane, zero WebContentsView overlap) */}
+        {cliMenuOpen && activeCage && (
+          <div
+            ref={cliMenuPopoverRef}
+            role="menu"
+            data-ai-cli-menu="true"
+            data-testid="ai-cli-dropdown-menu"
+            className="terminal-ai-cli-menu"
+          >
+            <div className="ai-cli-menu-header" data-testid="ai-cli-menu-note">
+              <IconShield size={13} className="ai-cli-note-shield" />
+              <span className="ai-cli-note-text">
+                按笼独立安装并强制走本笼锁区代理，凭证跨笼 100% 隔离
+              </span>
+              <button
+                type="button"
+                data-testid="ai-cli-refresh-btn"
+                className={`ai-cli-refresh-btn ${isCliRefreshing ? 'spinning' : ''}`}
+                disabled={isCliRefreshing}
+                onClick={() => {
+                  void refreshCliToolsForCage(activeCage.id);
+                }}
+                title="刷新当前笼子 AI CLI 安装状态"
+                aria-label="刷新当前笼子 AI CLI 安装状态"
+              >
+                <IconRefresh size={11.5} />
+              </button>
+            </div>
+
+            <div className="ai-cli-menu-list">
+              {MENU_CLI_TOOL_IDS.map((toolId) => {
+                const tool =
+                  activeCliById.get(toolId) ??
+                  DEFAULT_CLI_TOOLS_SNAPSHOT.find((x) => x.id === toolId)!;
+                const isUninstalling = uninstallingToolId === tool.id;
+                const busy = isSpawning || Boolean(uninstallingToolId);
+
+                return (
+                  <div
+                    key={tool.id}
+                    className={`ai-cli-menu-row ${tool.installed ? 'installed' : 'uninstalled'}`}
+                    data-testid={`ai-cli-item-${tool.id}`}
+                    data-tool-id={tool.id}
+                    data-installed={String(tool.installed)}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`ai-cli-launch-${tool.id}`}
+                      className="ai-cli-menu-main-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setCliMenuOpen(false);
+                        void openTabForCage(activeCage.id, tool.id, {
+                          cliAction: tool.installed || tool.preinstalled ? 'launch' : 'install'
+                        });
+                      }}
+                      title={
+                        tool.preinstalled
+                          ? `在当前笼子启动 ${tool.name} (内置 ${tool.binaryName} CLI · ${tool.binaryPath || '/usr/local/bin/agy'})`
+                          : tool.installed
+                            ? `在当前笼子启动 ${tool.name} (${tool.binaryPath || tool.binaryName})`
+                            : `经当前笼子锁区代理一键安装并自动启动 ${tool.name} (${tool.npmPackage})`
+                      }
+                    >
+                      <span className={`ai-cli-tool-glyph ${tool.id}`} aria-hidden="true">
+                        {tool.icon}
+                      </span>
+                      <span className="ai-cli-tool-copy">
+                        <span className="ai-cli-tool-name">{tool.name}</span>
+                        <span
+                          className={`ai-cli-tool-status ${
+                            isUninstalling
+                              ? 'pending'
+                              : tool.installed
+                                ? 'installed'
+                                : 'uninstalled'
+                          }`}
+                          data-testid={`ai-cli-status-${tool.id}`}
+                        >
+                          <span
+                            className={`ai-cli-status-dot ${
+                              isUninstalling
+                                ? 'pending'
+                                : tool.installed
+                                  ? 'installed'
+                                  : 'uninstalled'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {isUninstalling
+                              ? '正在卸载…'
+                              : tool.preinstalled
+                                ? `内置 agy CLI${tool.version ? ` · v${tool.version}` : ''}`
+                                : tool.installed
+                                  ? `已安装${tool.version ? ` v${tool.version}` : ''}`
+                                  : '未安装 · 点击一键启用'}
+                          </span>
+                        </span>
+                      </span>
+                    </button>
+
+                    {tool.installed && !tool.preinstalled && (
+                      <div className="ai-cli-row-actions">
+                        <button
+                          type="button"
+                          data-testid={`ai-cli-upgrade-${tool.id}`}
+                          className="ai-cli-icon-action"
+                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCliMenuOpen(false);
+                            void openTabForCage(activeCage.id, tool.id, {
+                              cliAction: 'upgrade'
+                            });
+                          }}
+                          title={`升级 ${tool.name}`}
+                          aria-label={`升级 ${tool.name}`}
+                        >
+                          <IconUpgradeArrow size={12.5} />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`ai-cli-uninstall-${tool.id}`}
+                          className="ai-cli-icon-action danger"
+                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleUninstallCliTool(activeCage.id, tool.id);
+                          }}
+                          title={`从当前笼子卸载 ${tool.name}`}
+                          aria-label={`从当前笼子卸载 ${tool.name}`}
+                        >
+                          <IconTrash size={12} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="ai-cli-menu-divider" role="separator" />
+
+              <div className="ai-cli-menu-row bash-row" data-testid="ai-cli-item-bash">
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="ai-cli-launch-bash"
+                  className="ai-cli-menu-main-btn"
+                  disabled={isSpawning}
+                  onClick={() => {
+                    setCliMenuOpen(false);
+                    void openTabForCage(activeCage.id, 'bash');
+                  }}
+                  title="在当前笼子内新建隔离 bash 登录终端"
+                >
+                  <span className="ai-cli-tool-glyph bash" aria-hidden="true">
+                    ❯_
+                  </span>
+                  <span className="ai-cli-tool-copy">
+                    <span className="ai-cli-tool-name mono-text">bash</span>
+                    <span className="ai-cli-tool-status bash-sub">
+                      隔离登录终端 · 已注入本笼 CLI PATH
+                    </span>
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {activeError && (
           <div className="terminal-error-banner" data-testid="terminal-error-banner">
@@ -1262,7 +1692,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     className="btn-primary small"
                     onClick={() => void openTabForCage(activeCage.id, 'agy')}
                   >
-                    ✦ 启动 agy
+                    ✦ 启动 Antigravity
                   </button>
                   <button
                     type="button"
