@@ -117,7 +117,7 @@
 
 ### 5.2 演进规划（v1.1 / v1.2 / v2.0+）
 
-1. **主流代理协议、本机 Clash 客户端一键导入与融合链式代理（v1.1 — 下一里程碑）**：
+1. **主流代理协议、本机 Clash 客户端一键导入与融合链式代理（v1.1 — 已完成发布）**：
    - **架构融合（保留现有护城河 + 吸收 `mihomo` 协议生态）**：在保留宿主机 Swift `CageProxyMultiplexer`（每笼独立本地端口、`<3.5ms` 双端物理 Kill Switch、按笼 RFC 1035 DNS 反查 `ATYP=0x03` 域名还原、休眠唤醒护盾）的前提下，随 `.dmg` 原生内嵌经 `SHA-256` 校验的 macOS `arm64` **`mihomo`（Clash Meta）** 独立子进程核心（附 `THIRD_PARTY_LICENSES` 合规声明）。
    - **按需懒加载与严格零直连隔离**：仅当存在笼子选用导入节点时才拉起全机唯一 1 个受控 `mihomo` 实例（全手动 SOCKS5/HTTP 场景 `0 MB` 增量）；监听 `127.0.0.1` 随机端口 + 随机高熵 `authentication` + `IN-USER` 按笼隔离分流 + 末尾强制 `MATCH,REJECT`（绝不直连）；自动探测并绑定宿主机物理网卡（如 `en0`），彻底绕过宿主机 Clash Verge 等客户端的 `utun` 防止套娃/串区。
    - **本机代理客户端只读扫描与多源节点池**：只读扫描本机 Clash Verge Rev、ClashX / ClashX Meta、Clash Party（Mihomo Party）、Clash Nyanpasu、FlClash、Clash Mi、Surge、ShadowsocksX-NG 配置（绝不启动原软件、不改原文件、不执行覆写脚本、剔除本地路径危险字段、识别私有加密配置并提示，严禁把本机 `127.0.0.1` 代理端口当作节点），同时支持订阅链接拉取与手动更新、本地 YAML/Conf 导入及 `vless://` / `vmess://` / `trojan://` / `ss://` / `hysteria2://` / `tuic://` 分享链接导入，内置按国家分组筛选与批量真延迟测速。
@@ -125,7 +125,11 @@
    - **顺手体验打磨**：翻译 macOS Keychain 锁定错误（`-25308`）为清晰的中文解锁引导。
 2. **Google 账号归属地状态巡检与养号日历（v1.1+）**：辅助记录账号活跃天数与 `policies.google.com/terms` 国家版本核查记录。
 3. **浏览器指纹细粒度调优与 Gemini Live 媒体权限面板（v1.1+）**：利用原生 `WebContentsView` 宿主机媒体栈优势，提供按笼受控开启麦克风语音对话（支持 Gemini Live 实时语音）及 User-Agent Client Hints 精细一致性巡检。
-4. **更多 AI CLI 一键启用与账号环境导入导出（v1.2）**：除首发内置的 `agy` 外，支持一键启用 Gemini CLI、Claude Code、Codex CLI；支持将养好的单个账号笼子（含 `persist:cage-<id>` 浏览器状态与 CLI 凭证）加密打包备份迁移到另一台 Mac。
+4. **更多 AI CLI 一键启用与账号笼子端到端加密备份 / iCloud Drive 跨 Mac 同步（v1.2 — 下一里程碑）**：
+   - **多 AI CLI 一键启用（按需安装，零基础镜像膨胀）**：在保留预装 `agy` 的前提下，支持在隔离终端与设置内一键按需启用/安装 **Claude Code (`@anthropic-ai/claude-code`)**、**Gemini CLI (`@google/gemini-cli`)**、**Codex CLI (`@openai/codex`)**；下载安装全程强制走当前笼子的锁区代理（0 宿主机直连漏包），工具二进制与配置按笼隔离持久化于各自 `/data/cages/<id>/home`（支持可选共享只读工具层），终端快捷栏支持一键新建对应 CLI 会话，且所有 CLI 发起的 OAuth 授权链接统一通过同笼 `$BROWSER`/`xdg-open` 与 `127.0.0.1` 回调桥在同笼 `WebContentsView` 中闭环完成。
+   - **账号笼子端到端加密备份与 iCloud Drive 跨 Mac 同步**：
+     - **跨 Mac Cookie 完整可用（彻底规避 macOS Chromium Safe Storage 密钥不互通问题）**：导出时通过 Electron 主进程 `ses.cookies.get({})` 内存读取解码后的 Cookie，连同 `CageProfile`（含持久化 `fingerprintSeed` 与自定义书签）、Keychain 代理账密（可选）及 Linux 笼内 CLI 凭证目录（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex` 等）打包，并使用用户同步口令经 **`scrypt` + `AES-256-GCM`** 本地强加密为单笼 `.gulucage` 快照；在另一台 Mac 导入恢复时通过 `ses.cookies.set(...)` 自动以目标机 Keychain 重加密写回，确保 Mac mini ↔ MacBook Pro 切换后 Google / Claude / OpenAI 网页与 CLI 登录态 **100% 免重登立即可用**；
+     - **零付费证书直连 macOS iCloud Drive**：通过 macOS 原生 iCloud Drive POSIX 目录（`~/Library/Mobile Documents/com~apple~CloudDocs/Gulugulu Cage Sync/`，同时支持用户自选任意同步文件夹如 Dropbox / Syncthing / 外接盘）实现兼容开源 Ad-hoc 自签名版的零依赖跨机同步，绝不向 iCloud 写入任何明文凭据或活体 SQLite 数据库；内置按笼 `sync-manifest.json` 时间戳/设备名/摘要冲突比对与「一键推送至 iCloud / 从 iCloud 拉取恢复 / 离线导出导入 `.gulucage`」操作，防止旧机器误覆盖新登录态。
 5. **外部 IDE 桥接与影子副本 Diff 审批（v2.0）**：支持外部 Antigravity IDE / VS Code 通过隔离 Unix Socket / `vsock` 连接指定笼子，或提供文件修改 Diff 审批合并。
 
 ---

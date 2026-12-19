@@ -178,3 +178,25 @@
     - **单节点 & 链式代理无缝混搭**：单节点支持「从节点池选」或「手动填 SOCKS5/HTTP」；链式代理的中转跳（第 1 跳）与最终出口（第 2 跳）各自支持自由切换「节点池选择」与「手动填 SOCKS5/HTTP」，顶部链路预览实时可视化（如 `Cage → [🇭🇰 机场中转 (VLESS)] → [🇮🇳 静态住宅 ISP] → 目标网站`），一键检测自动匹配出口国、精确城市 IANA 时区与 Locale；
     - **全局设置新增「内置代理核心与防套娃出口网卡」卡片**：展示 `mihomo` 运行态（未按需启动 `0 MB` / 运行中及独立端口）与物理出口网卡选择器（默认「自动绕过宿主机 TUN (`en0`)」），并美化 macOS Keychain `-25308` 锁定时的中文解锁指引弹窗。
   - **验收标准**：深/浅双主题与 `1080×680` / `1440×900` 实机截图肉眼自审零瑕疵；`make verify-5.2` 覆盖前端扫描导入、节点搜索筛选、测速、单节点与「导入中转 × 手填出口」混搭链式保存激活端到端断言，并完成 `make package-dmg` 验证打包 `.app` 内嵌 `mihomo` 开箱即用。
+
+---
+
+## 里程碑六（v1.2）：多 AI CLI 一键启用与账号笼子 AES-256-GCM 加密备份 / iCloud Drive 跨 Mac 同步
+
+> **交付价值**：一台 Gulugulu Cage 彻底通吃 **`agy` + Claude Code + Gemini CLI + Codex CLI** 四大主流 AI 编程助手（全走同笼锁区代理与同笼 OAuth 浏览器），同时打通 **Mac mini ↔ MacBook Pro 跨机端到端加密 iCloud Drive 同步与 `.gulucage` 离线备份迁移**，换机不用重新登录养号！
+
+- [ ] **Step 6.1：多 AI CLI（Claude Code / Gemini CLI / Codex CLI）按需一键启用、笼内隔离安装与终端快捷启动**
+  - **零镜像膨胀按需启用架构**：保持基础无头引擎压缩包 ~232 MiB 不膨胀（`agy` 继续预装只读层）；新增统一 CLI 工具注册表（`agy`、`claude` `@anthropic-ai/claude-code`、`gemini` `@google/gemini-cli`、`codex` `@openai/codex`），在笼内自动配置独立用户级 npm 全局前缀（`$HOME/.gulugulu-cli`）与 `PATH`（`$HOME/.gulugulu-cli/bin:/usr/local/bin:/usr/bin:/bin`），确保每个笼子的 CLI 安装包与认证凭证（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex`）100% 独立持久化于 `/data/cages/<id>/home` 且绝不污染其他笼子。
+  - **强制走本笼锁区代理安装 + 同笼 OAuth 全兼容**：安装/升级命令在目标笼 5-NS 容器内部执行，100% 经由该笼 `tun0` → `CageProxyMultiplexer`（及 `mihomo`）出网（0 宿主机直连漏包）；核查并完善笼内 `$BROWSER` / `xdg-open` 与 `localhost` OAuth 回调桥，确保 Google (`accounts.google.com`)、Anthropic (`claude.ai`)、OpenAI (`auth.openai.com`) 的 OAuth 登录链接与 `127.0.0.1` 回调在同笼 `WebContentsView` 全链路闭环。
+  - **终端面板多 CLI 快捷入口与状态管理**：在 `TerminalSplitPanel.tsx` 终端栏提供清爽的多 CLI 快捷新建菜单/按钮（`✦ agy` / `Claude Code` / `Gemini CLI` / `Codex CLI` / `bash`）与安装状态检测（未安装时点击一键在实时 PTY 中执行安装并自动启动，支持升级与卸载），同步扩展 `CagePtyManager` 与 `gulugulu-engined` 轻量 CLI 探测接口。
+  - **验收标准**：`make verify-6.1` 在离线可控模拟 npm/包源下验证 4 类 CLI 工具注册表、按笼隔离安装路径与 `PATH` 生效、跨笼安装与凭证 0 串扰（笼 A 安装的 CLI 与凭证在笼 B 不可见）、非预装 CLI 一键触发安装流与 `OAuth` 多域（Google/Anthropic/OpenAI）同笼回调闭环，以及历史 `verify-2.4` / `verify-2.5` / `verify-5.2` 零回归。
+
+- [ ] **Step 6.2：账号笼子 `AES-256-GCM` 端到端加密备份、跨 Mac Cookie 无损重加密与 iCloud Drive 同步**
+  - **端到端加密 `.gulucage` 快照引擎（`cageSyncService.ts`）**：
+    - 导出单个笼子时：通过 Electron 主进程 `ses.cookies.get({})` 内存读取当前笼子解码后的全部 Cookie（**彻底解决 macOS Chromium `Safe Storage` 密钥因机器不同导致直接拷 `Cookies` SQLite 文件失效的致命坑**），联合 `CageProfile` 配置（含持久化 `fingerprintSeed`、自定义书签、代理节点引用/脱敏信息，及用户可选勾选包含的 Keychain 代理密码）与通过 `gulugulu-engine-host` 安全导出的该笼 Linux Home CLI 凭证快照（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex`、`~/.gitconfig` 等，排除大体积缓存 `node_modules`/`.cache`），使用用户同步口令经 **`scrypt` (高成本参数) + `AES-256-GCM`** 加密封装为带版本头与 `SHA-256` 校验的 `.gulucage` 文件（`0600` 权限，支持口令可选托管至 macOS Keychain 免每次重输）。
+    - 导入/恢复时：校验口令与 GCM 认证标签（错密码/篡改 100% 明确拒绝），以原子步骤恢复 `CageProfile`（含原 `fingerprintSeed` 保持指纹跨机一致）、Keychain 密码、通过 `ses.cookies.set(...)` 自动以本机 Keychain 重加密写回浏览器分区、并经 `vsock` 安全恢复该笼 Linux Home 凭证目录（恢复前强制校验路径穿越/符号链接拦截并确保目标笼处于安全静止态）。
+  - **免付费证书 iCloud Drive 原生同步 + 冲突防覆盖 UI**：
+    - 自动探测 macOS iCloud Drive POSIX 根目录（`~/Library/Mobile Documents/com~apple~CloudDocs/Gulugulu Cage Sync/`，100% 兼容开源 Ad-hoc 自签名版零 entitlement 崩溃，同时支持自选任意自定义文件夹如 Dropbox / Syncthing / 外接盘）；
+    - 按笼独立存放 `<cageId>.gulucage` 与脱敏 `sync-manifest.json`（仅记录笼子展示名、国旗、更新时间戳、来源 Mac 设备名与密文 `SHA-256`，零明文凭据、零活体 SQLite 入云）；
+    - 前端在全局设置 `⚙️` 与左侧笼子右键菜单提供 **「云端同步与备份迁移」** 面板：展示本机 vs iCloud Drive 每个笼子的版本状态（已同步 / 本地较新 / 云端较新 / 仅在云端），支持一键「加密推送至 iCloud」、「从 iCloud 恢复/导入」、「离线导出 `.gulucage`」与「离线导入 `.gulucage`」，云端与本地同时有修改时显式弹出冲突对比确认绝不静默覆盖。
+  - **验收标准**：`make verify-6.2` 模拟两台独立 Mac（两套完全隔离的 `userData`、独立 Electron 分区与独立模拟 Keychain）通过共享同步目录完成全闭环：笼子 A（含真实 Cookie、独立 `fingerprintSeed`、Keychain 密码与 Linux 笼内 CLI 凭证）加密推送 → 校验同步目录中 **0 明文 Cookie/密码/凭证** → 篡改/错口令 100% 拦截 → 在「模拟 Mac B」拉取恢复后验证 Cookie（经 `ses.cookies.get` 完整存活）、`fingerprintSeed`、代理配置与 Linux 笼内 CLI 凭证 **100% 一致复现**，冲突检测防误覆盖生效，且 `verify-5.2` / `verify-updater` 全部零回归。
