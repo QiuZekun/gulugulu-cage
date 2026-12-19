@@ -13,6 +13,17 @@ import type {
   CageId,
   CageReconnectInput,
   CageReconnectResult,
+  CageSyncDeleteCloudResult,
+  CageSyncExportFileInput,
+  CageSyncExportFileResult,
+  CageSyncImportFileInput,
+  CageSyncImportFileResult,
+  CageSyncPullInput,
+  CageSyncPullResult,
+  CageSyncPushInput,
+  CageSyncPushResult,
+  CageSyncSettingsPatch,
+  CageSyncStatusSnapshot,
   CreateCageProfileInput,
   CreatePtySessionInput,
   DraftProxyProbeInput,
@@ -476,7 +487,27 @@ const api: GuluguluWorkbenchAPI = {
     balloon_pulse_target_mb?: number;
     before_phys_footprint_mb?: number;
     after_phys_footprint_mb?: number;
-  }> => ipcRenderer.invoke('cli-tools:reclaim-memory')
+  }> => ipcRenderer.invoke('cli-tools:reclaim-memory'),
+
+  // Step 6.2: AES-256-GCM End-to-End Encrypted `.gulucage` Backup, Cross-Mac Cookie Re-Encryption & iCloud Drive Sync IPCs
+  syncGetStatus: (): Promise<CageSyncStatusSnapshot> =>
+    ipcRenderer.invoke('sync:get-status'),
+  syncUpdateSettings: (patch: CageSyncSettingsPatch): Promise<CageSyncStatusSnapshot> =>
+    ipcRenderer.invoke('sync:update-settings', patch),
+  syncPickDirectory: (): Promise<{
+    directoryPath: string;
+    status: CageSyncStatusSnapshot;
+  } | null> => ipcRenderer.invoke('sync:pick-directory'),
+  syncPushCage: (input: CageSyncPushInput): Promise<CageSyncPushResult> =>
+    ipcRenderer.invoke('sync:push-cage', input),
+  syncPullCage: (input: CageSyncPullInput): Promise<CageSyncPullResult> =>
+    ipcRenderer.invoke('sync:pull-cage', input),
+  syncDeleteCloudCage: (cageId: CageId): Promise<CageSyncDeleteCloudResult> =>
+    ipcRenderer.invoke('sync:delete-cloud-cage', { cageId }),
+  syncExportFile: (input: CageSyncExportFileInput): Promise<CageSyncExportFileResult> =>
+    ipcRenderer.invoke('sync:export-file', input),
+  syncImportFile: (input?: CageSyncImportFileInput): Promise<CageSyncImportFileResult> =>
+    ipcRenderer.invoke('sync:import-file', input ?? {})
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

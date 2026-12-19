@@ -24,6 +24,14 @@ import {
   type CageContextAction,
   type CageId,
   type CageReconnectInput,
+  type CageSyncExportFileInput,
+  type CageSyncExportFileResult,
+  type CageSyncImportFileInput,
+  type CageSyncImportFileResult,
+  type CageSyncPullInput,
+  type CageSyncPushInput,
+  type CageSyncSettingsPatch,
+  type CageSyncStatusSnapshot,
   type CreateCageProfileInput,
   type CreatePtySessionInput,
   type DraftProxyProbeInput,
@@ -57,6 +65,7 @@ import {
 } from '../shared/types';
 import { REGION_PRESETS } from '../shared/regionPresets';
 import { CageBrowserManager } from './cageBrowserManager';
+import { CageSyncService } from './cageSyncService';
 import {
   CageProfileStore,
   sanitizeSuggestedMountName,
@@ -96,6 +105,7 @@ import { runLiveGithubReleaseSmokeTest } from './verifyLiveGithubSmoke';
 import { runStep51Verification } from './verifyStep51';
 import { runStep52Verification } from './verifyStep52';
 import { runStep61Verification } from './verifyStep61';
+import { runStep62Verification } from './verifyStep62';
 
 interface CliOptions {
   liveMode: boolean;
@@ -120,6 +130,7 @@ interface CliOptions {
   verifyStep51: boolean;
   verifyStep52: boolean;
   verifyStep61: boolean;
+  verifyStep62: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -164,6 +175,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep51 = false;
   let verifyStep52 = false;
   let verifyStep61 = false;
+  let verifyStep62 = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -227,6 +239,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep52 = true;
     } else if (arg === '--verify-step-6.1' || arg === '--verify-step-6.1-electron') {
       verifyStep61 = true;
+    } else if (arg === '--verify-step-6.2' || arg === '--verify-step-6.2-electron') {
+      verifyStep62 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -338,7 +352,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyLiveGithubSmoke ||
     verifyStep51 ||
     verifyStep52 ||
-    verifyStep61;
+    verifyStep61 ||
+    verifyStep62;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -392,6 +407,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep51,
     verifyStep52,
     verifyStep61,
+    verifyStep62,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -437,7 +453,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyLiveGithubSmoke ||
   cliOptions.verifyStep51 ||
   cliOptions.verifyStep52 ||
-  cliOptions.verifyStep61;
+  cliOptions.verifyStep61 ||
+  cliOptions.verifyStep62;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -446,7 +463,10 @@ if (isAnyVerifyCliMode) {
     console.error(`[gulugulu-verify-error-box] ${title}: ${content}`);
   };
   const defaultTimeoutMs =
-    cliOptions.verifyStep51 || cliOptions.verifyStep52 || cliOptions.verifyStep61
+    cliOptions.verifyStep51 ||
+    cliOptions.verifyStep52 ||
+    cliOptions.verifyStep61 ||
+    cliOptions.verifyStep62
       ? 180000
       : 120000;
   const hardTimeoutMs = Math.max(
@@ -518,6 +538,7 @@ let managedMihomoService: ManagedMihomoService | null = null;
 let browserManager: CageBrowserManager | null = null;
 let onboardingService: EngineOnboardingService | null = null;
 let appUpdateService: AppUpdateService | null = null;
+let cageSyncService: CageSyncService | null = null;
 let engineRuntimeBootPromise: Promise<void> | null = null;
 let pendingViewportBounds: ViewportBounds | null = null;
 let pendingThemeMode: ThemePreference = 'dark';
@@ -1179,7 +1200,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep43 ||
             cliOptions.verifyStep44 ||
             cliOptions.verifyStep51 ||
-            cliOptions.verifyStep61
+            cliOptions.verifyStep61 ||
+            cliOptions.verifyStep62
           ) {
             throw err;
           }
@@ -1469,6 +1491,12 @@ function registerIpcHandlers(): void {
             }
           },
           { type: 'separator' },
+          {
+            label: '加密备份 / 同步至 iCloud…',
+            click: () => {
+              chosen = 'sync-backup';
+            }
+          },
           {
             label: '编辑代理与时区配置…',
             click: () => {
@@ -2419,6 +2447,181 @@ function registerIpcHandlers(): void {
     const client = requireEngineClient();
     return client.reclaimMemory();
   });
+
+  // ===========================================================================
+  // Step 6.2: AES-256-GCM `.gulucage` Backup, Cookie Re-Encryption & iCloud Sync
+  // ===========================================================================
+  const requireCageSyncService = (): CageSyncService => {
+    if (!cageSyncService) {
+      throw new Error('云端同步与加密备份服务尚未初始化');
+    }
+    return cageSyncService;
+  };
+
+  ipcMain.handle('sync:get-status', async (): Promise<CageSyncStatusSnapshot> => {
+    return requireCageSyncService().getStatus();
+  });
+
+  ipcMain.handle(
+    'sync:update-settings',
+    async (_event, patch: CageSyncSettingsPatch): Promise<CageSyncStatusSnapshot> => {
+      return requireCageSyncService().updateSettings(patch ?? {});
+    }
+  );
+
+  ipcMain.handle(
+    'sync:pick-directory',
+    async (): Promise<{
+      directoryPath: string;
+      status: CageSyncStatusSnapshot;
+    } | null> => {
+      const syncSvc = requireCageSyncService();
+      const win = mainWindow;
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: '选择笼子端到端加密同步目录（如 iCloud Drive / Dropbox / 外接硬盘）',
+        buttonLabel: '使用此同步目录',
+        properties: ['openDirectory', 'createDirectory', 'dontAddToRecent']
+      };
+      const picked =
+        win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, dialogOpts)
+          : await dialog.showOpenDialog(dialogOpts);
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return null;
+      }
+      const directoryPath = path.resolve(picked.filePaths[0]);
+      const status = await syncSvc.updateSettings({
+        syncMode: 'custom',
+        customSyncDir: directoryPath
+      });
+      return { directoryPath, status };
+    }
+  );
+
+  ipcMain.handle('sync:push-cage', async (_event, input: CageSyncPushInput) => {
+    return requireCageSyncService().pushCage(input);
+  });
+
+  ipcMain.handle('sync:pull-cage', async (_event, input: CageSyncPullInput) => {
+    const res = await requireCageSyncService().pullCage(input);
+    if (
+      res.ok &&
+      res.workbenchState &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      mainWindow.webContents.send('workbench:state-changed', res.workbenchState);
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'sync:delete-cloud-cage',
+    async (_event, payload: { cageId?: CageId } | CageId) => {
+      const cageId = typeof payload === 'string' ? payload : payload?.cageId ?? '';
+      return requireCageSyncService().deleteCloudCage(cageId);
+    }
+  );
+
+  ipcMain.handle(
+    'sync:export-file',
+    async (_event, input: CageSyncExportFileInput): Promise<CageSyncExportFileResult> => {
+      const syncSvc = requireCageSyncService();
+      let targetPath = input?.filePath?.trim() ? path.resolve(input.filePath.trim()) : '';
+      if (!targetPath) {
+        const win = mainWindow;
+        const safeName = (input?.cageId ?? 'cage').replace(/[^a-zA-Z0-9_-]+/g, '-');
+        const saveOpts: Electron.SaveDialogOptions = {
+          title: '离线导出 AES-256-GCM 加密笼子备份 (.gulucage)',
+          buttonLabel: '加密导出',
+          defaultPath: `${safeName}.gulucage`,
+          filters: [
+            { name: 'Gulugulu 加密笼子快照 (.gulucage)', extensions: ['gulucage'] }
+          ]
+        };
+        const saved =
+          win && !win.isDestroyed()
+            ? await dialog.showSaveDialog(win, saveOpts)
+            : await dialog.showSaveDialog(saveOpts);
+        if (saved.canceled || !saved.filePath) {
+          return {
+            ok: false,
+            canceled: true,
+            cageId: input?.cageId ?? '',
+            filePath: null,
+            status: await syncSvc.getStatus()
+          };
+        }
+        targetPath = saved.filePath.endsWith('.gulucage')
+          ? saved.filePath
+          : `${saved.filePath}.gulucage`;
+      }
+      return syncSvc.exportToFile({
+        ...input,
+        resolvedFilePath: targetPath
+      });
+    }
+  );
+
+  ipcMain.handle(
+    'sync:import-file',
+    async (
+      _event,
+      input?: CageSyncImportFileInput
+    ): Promise<CageSyncImportFileResult> => {
+      const syncSvc = requireCageSyncService();
+      let targetPath = input?.filePath?.trim() ? path.resolve(input.filePath.trim()) : '';
+      if (!targetPath) {
+        const win = mainWindow;
+        const openOpts: Electron.OpenDialogOptions = {
+          title: '选择要离线导入的 .gulucage 加密笼子备份文件',
+          buttonLabel: '预览加密快照',
+          properties: ['openFile', 'dontAddToRecent'],
+          filters: [
+            { name: 'Gulugulu 加密笼子快照 (.gulucage)', extensions: ['gulucage'] },
+            { name: '所有文件', extensions: ['*'] }
+          ]
+        };
+        const picked =
+          win && !win.isDestroyed()
+            ? await dialog.showOpenDialog(win, openOpts)
+            : await dialog.showOpenDialog(openOpts);
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return {
+            ok: false,
+            canceled: true,
+            status: await syncSvc.getStatus()
+          };
+        }
+        targetPath = path.resolve(picked.filePaths[0]);
+        // When opened via native file dialog without explicit previewOnly=false, preview redacted header first
+        if (input?.previewOnly === undefined && !input?.passphrase) {
+          return syncSvc.importFromFile({
+            ...input,
+            previewOnly: true,
+            resolvedFilePath: targetPath
+          });
+        }
+      }
+
+      const res = await syncSvc.importFromFile({
+        ...(input ?? {}),
+        resolvedFilePath: targetPath
+      });
+      if (
+        res.ok &&
+        !res.previewOnly &&
+        res.workbenchState &&
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        !mainWindow.webContents.isDestroyed()
+      ) {
+        mainWindow.webContents.send('workbench:state-changed', res.workbenchState);
+      }
+      return res;
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -2664,6 +2867,17 @@ async function bootstrap(): Promise<void> {
   await profileStore.initialize({
     liveMode: cliOptions.liveMode,
     skipDefaultSeed: engineResolution.onboardingRequired
+  });
+
+  cageSyncService = new CageSyncService({
+    userDataDir: resolvedUserDataDir,
+    keychainStore,
+    getProfileStore: () => profileStore,
+    getPoolService: () => proxyNodePoolService,
+    getBrowserManager: () => browserManager,
+    getEngineClient: () => engineClient,
+    getFallbackBookmarks: () => readFallbackBookmarksFromUserData(),
+    saveFallbackBookmarks: (list) => writeFallbackBookmarksToUserData(list)
   });
 
   const isVerifyMode = isAnyVerifyCliMode;
@@ -3281,6 +3495,44 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-6.1] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep62) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep62Verification({
+      phase: cliOptions.verifyPhase === 'pass2' ? 'pass2' : 'pass1',
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore: profileStore!,
+      keychainStore: keychainStore!,
+      poolService: proxyNodePoolService!,
+      syncService: cageSyncService!,
+      userDataDir: resolvedUserDataDir,
+      screenshotDir: cliOptions.screenshotDir,
+      stateFilePath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-6.2] PASS (phase=${report.phase}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-6.2] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
