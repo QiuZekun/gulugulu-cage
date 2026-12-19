@@ -210,8 +210,37 @@
     - 在 `SecurityPanels.tsx` 全局设置 `settings-engine-section` 无头引擎详情区新增 **`🧹 一键释放闲置缓存`** 按钮（执行中防重复点击，完成后以单行内联反馈条展示释放前后底座内存对比，如 `✓ 已释放 520 MB 闲置缓存 · 底座 1264 MB → 744 MB`，未启动 VM 时清晰提示当前底座待命无需释放）。
   - **验收标准**：新增轻量自动化校验（或扩展 `verify-6.1` / `verify-2.4` 覆盖自动关闭终端回收、短窗口可配空闲超时自动回收与 `engine:reclaim-memory` 手动按钮端到端真实降内存），实机核验双主题下全局设置 `settings-engine-section` 按钮布局无溢出，且 `verify-6.1` / `verify-6.2` / `verify-2.4` 零回归。
 
+- [ ] **Step 6.2.6：P0/P1 底层数据持久化与引擎升级回滚加固（`/dev/vdb` 持久 `/data` 盘 + 事务回滚 + 节点池存活）**
+  - **P0 独立持久化用户数据盘 `/dev/vdb`（彻底根治重启 App / 升级引擎后笼内 CLI 与凭证丢失）**：
+    - 保持 `/dev/vda`（`rootfs.ext4`）继续走 `ephemeral_rootfs: true` 不可变模板（保证 `SHA-256` 校验永不破损、引擎热升级 `v0.2.1 → v0.2.2` 无损替换 OS）；
+    - 在 `Sources/GuluguluCore/EngineVMManager.swift`、`EngineHostController.swift` 与 `desktop/src/main/index.ts` / `cageBrowserManager.ts` 为无头 VM 挂载第 2 块持久化磁盘 `<userData>/cages-data.ext4`（`/dev/vdb`，APFS 8 GB 稀疏文件、初始仅 ~2 MB，自动化测试可通过参数隔离至临时路径）；
+    - 更新 `guest-image/engine/overlay/sbin/engine-init`：若 `/dev/vdb` 存在且未格式化则自动 `mkfs.ext4 -F -L gulu-data /dev/vdb`，否则先 `e2fsck -p` 再挂载至 `/data` 并确保 `/data/cages` 权限就绪（重新执行 `make ensure-engine` 更新引擎镜像）。
+  - **P0 新引擎启动失败自动回滚（先启后删，绝不提前销毁旧引擎备份）**：
+    - 修复 `desktop/src/main/engineOnboardingService.ts` `verifyStagedArtifactsSwapAndBoot`：将 `prevBackupDir` 清理延后至 `onEngineReadyToBoot` 真正启动就绪**之后**；若新引擎启动抛错，立即把故障新目录移走并原子将 `prevBackupDir` 恢复回 `userDataEngineDir`、重置元数据并拉起旧引擎。
+  - **P1 修复引擎升级后节点池服务永久失效**：
+    - 清除 `desktop/src/main/index.ts` `runEngineUpdateInstall` 中误粘贴的 `managedMihomoService = null; proxyClientScanner = null; proxyNodePoolService = null;` 破坏逻辑，确保引擎升级成功、失败或取消后，节点池扫描、测速与 `mihomo` 链式代理 100% 持续可用。
+  - **P1 引擎校验中取消原子性 & 校验失败清缓存**：
+    - 在 `verifyStagedArtifactsSwapAndBoot` 执行原子切换前严格检查 `signal.aborted` / `pendingAbortReason === 'cancel'`，保证用户校验期间点取消后绝不偷偷替换版本；
+    - 区分「网络中断（允许 `.part` 断点续传）」与「归档或解包产物 `SHA-256` 校验失败（必须删除损坏 `.part` 与 `.part.meta.json` 并置 `canResume: false`，避免点重试反复复用损坏缓存）」。
+  - **验收标准**：新增/扩展自动化组合验收覆盖：① 笼内安装/写入 CLI 凭证与 `machine-id` → 完整重启无头 VM（含换新临时 `rootfs`）→ 断言 `/data/cages/<id>/home` 与 `machine-id` 100% 存活；② 模拟新引擎启动失败 → 断言旧引擎备份完好并自动回滚恢复；③ 校验/解包阶段触发取消 → 断言界面与磁盘目录均未发生版本替换；④ 归档/产物校验失败后重试 → 断言已清损坏 `.part` 不复用脏缓存；⑤ 引擎升级成功/失败/取消后节点池与 `mihomo` 仍正常可用；`verify-updater` / `verify-6.1` / `verify-6.2` 全部 PASS。
+
+- [ ] **Step 6.2.7：P0/P1 工作台防误删、编码保护与跨模块组合操作回归加固（含修复测试盲区）**
+  - **P0 废纸篓失败严禁静默降级永久删除**：
+    - 修复 `desktop/src/main/workspaceFileService.ts` `deleteEntry`：移除 `shell.trashItem()` 失败后自动 fallback `fs.promises.rm(..., { recursive: true })` 的高危逻辑；移入废纸篓失败直接返回清晰中文错误（含原因），仅在前端由用户二次显式确认「永久删除（不可恢复）」并传入明确确认标志时才允许永久删除。
+  - **P1 非 UTF-8（GBK / GB18030 / UTF-16 等）文件编码无损保护**：
+    - 修复 `desktop/src/main/workspaceFileService.ts` 读写逻辑：使用严格 UTF-8 校验（`TextDecoder('utf-8', { fatal: true })`）与常见编码识别（支持 GBK/GB18030 与 UTF-16 BOM 无损解码并在写回时保留原文件编码，或在未知非 UTF-8 编码时清晰标识只读保护、拒绝静默写回 `` 破坏原文）。
+  - **P1 切换笼子防误删旧笼文件 & 退出拦截未保存编辑器代码**：
+    - 修复 `desktop/src/renderer/WorkspaceFileTreePanel.tsx`：监听 `activeCage?.id` 切换时立即重置 `pendingDelete`、重命名与新建输入状态，并在 `confirmDelete` 执行前强制核验 `target.cageId === activeCage?.id`；
+    - 在窗口关闭 / `before-quit` 流程中检测 Monaco 编辑器未保存脏标签（含保存进行中并发编辑防竞态），存在未保存修改时弹出明确确认（保存并退出 / 放弃修改 / 取消），绝不静默丢代码。
+  - **P1 休眠组合操作全链路修复**：
+    - 修复 `desktop/src/main/cageBrowserManager.ts` `createTab()`：若目标笼处于 `hibernated` 状态，先完整调用 `wakeCage(cageId)` 恢复原有全部 `hibernatedTabUrls`，再追加打开新标签页，绝不清空原有标签；
+    - 修复「休眠笼子 + 系统合盖 `suspend/resume`」叠加后 `sleep_guard` 锁死问题：确保 `suspend` 不对已休眠笼子遗留无法清除的孤儿 `sleep_guard`，且 `wakeCage` 唤醒时正确完成代理重检并解除 `sleep_guard` 恢复联网。
+  - **补齐跨模块组合操作验收 & 修复测试盲区**：
+    - 修复 `desktop/src/main/verifyStep44.ts` Monaco Worker 检测调用错误全局名 `window.__guluguluMonacoDiag`（应与 `MonacoEditorPanel.tsx` 导出诊断名一致）并移除 `lines > 0 ? 1 : 0` 假阳性兜底；
+    - 新增专门的组合操作自动化验收脚本（`make verify-6.2.7`），端到端验证：废纸篓失败拦截不硬删、GBK 中文文件编辑保存字节无损、切笼后删除确认态自动清零、退出未保存代码拦截、休眠前 3 标签 → 休眠后 `⌘T` 变为 4 标签全保留、休眠 + 系统 `suspend/resume` 叠加后唤醒恢复联网，以及保存中输入防覆盖竞态；全量历史套件（`verify-3.3` / `verify-4.3` / `verify-4.4` / `verify-5.2` / `verify-6.1` / `verify-6.2` / `verify-updater`）100% PASS。
+
 - [ ] **Step 6.3：全应用 UI 视觉重绘（设计系统全面升级）+ 全新 macOS App Icon 换装与 `v1.2.0` 发布收官**
-  - **执行时机与架构边界**：在 Step 6.1、Step 6.2 与 Step 6.2.5 全部合并、所有 v1.2 业务功能与 `window.gulugulu.*` IPC 契约完全定型后专门执行（优先使用顶级视觉审美模型如 Opus 5.5）；**严格限定只改动渲染层表现（`desktop/src/renderer/`、`styles.css`）、图标资源（`Resources/GuluguluCage-icon.svg` & `.icns`）与更新器图标刷新一行脚本，零触碰 `Sources/`、`guest-image/` 与主进程业务逻辑**。
+  - **执行时机与架构边界**：在 Step 6.1、Step 6.2、Step 6.2.5、Step 6.2.6 与 Step 6.2.7 全部合并、所有 v1.2 业务功能、P0/P1 稳定性加固与 `window.gulugulu.*` IPC 契约完全定型后专门执行（优先使用顶级视觉审美模型如 Opus 5.5）；**严格限定只改动渲染层表现（`desktop/src/renderer/`、`styles.css`）、图标资源（`Resources/GuluguluCage-icon.svg` & `.icns`）与更新器图标刷新一行脚本，零触碰 `Sources/`、`guest-image/` 与主进程业务逻辑**。
   - **全应用统一设计系统重绘**：先定视觉方向与 Design Tokens（浅色/深色/跟随系统三态色板、字阶、表面层级、圆角阴影、定制图标与精致微动效），再一次性统一重绘全部核心视图——主工作台三态（顶栏/侧边栏/底栏/文件树/编辑器/终端栏）、Onboarding 向导、六维锁区自检动画、新建/编辑笼子与订阅节点池/混搭链式代理弹窗、iCloud 同步与冲突对比弹窗及全局设置 Popover；严守 `WebContentsView` 容器坐标精度、`setModalOpen` 零遮挡机制与 `1080×680` 最小窗口零溢出红线。
   - **新 App Icon 换装与一键更新即时刷新**：更新 `Resources/GuluguluCage-icon.svg` 并通过 `make build-icon` 重建多分辨率 `Resources/GuluguluCage.icns` 及窗口左上角品牌标识；同步在 `desktop/src/main/appUpdateService.ts` 原位原子替换脚本中补充免权限 `touch` 与 `lsregister -f` 刷新 macOS LaunchServices 图标缓存，确保用户通过应用内一键更新升级 `v1.2.0` 后 Dock 与 Finder 立即呈现新图标。
   - **验收标准**：双主题（浅色/深色）× 多分辨率（`1080×680` / `1440×900`）全页面实机截图肉眼审图零瑕疵，全量自动化验收套件（`verify-4.3` / `verify-5.2` / `verify-6.1` / `verify-6.2` / `verify-updater`）100% 零回归通过，并产出含新图标与新 `v0.2.1` 8 GB 引擎的 `Gulugulu-Cage-1.2.0-arm64.dmg` 正式发布。
