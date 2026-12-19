@@ -208,7 +208,7 @@
     - 前端在全局设置 `⚙️` 与左侧笼子右键菜单提供 **「云端同步与备份迁移」** 面板：展示本机 vs iCloud Drive 每个笼子的版本状态（已同步 / 本地较新 / 云端较新 / 仅在云端），支持一键「加密推送至 iCloud」、「从 iCloud 恢复/导入」、「离线导出 `.gulucage`」与「离线导入 `.gulucage`」，云端与本地同时有修改时显式弹出冲突对比确认绝不静默覆盖。
   - **验收标准**：`make verify-6.2` 模拟两台独立 Mac（两套完全隔离的 `userData`、独立 Electron 分区与独立模拟 Keychain）通过共享同步目录完成全闭环：笼子 A（含真实 Cookie、独立 `fingerprintSeed`、Keychain 密码与 Linux 笼内 CLI 凭证）加密推送 → 校验同步目录中 **0 明文 Cookie/密码/凭证** → 篡改/错口令 100% 拦截 → 在「模拟 Mac B」拉取恢复后验证 Cookie（经 `ses.cookies.get` 完整存活）、`fingerprintSeed`、代理配置与 Linux 笼内 CLI 凭证 **100% 一致复现**，冲突检测防误覆盖生效，且 `verify-5.2` / `verify-updater` 全部零回归。
 
-- [ ] **Step 6.2.5：无头底座空闲自动回收与全局设置「一键释放闲置缓存」（Step 6.3 视觉重绘前最后一项后端 / IPC 收口）**
+- [x] **Step 6.2.5：无头底座空闲自动回收与全局设置「一键释放闲置缓存」（Step 6.3 视觉重绘前最后一项后端 / IPC 收口）**
   - **两类自动轻量回收策略（`CageBrowserManager` / `CagePtyManager`）**：
     - **关闭全部终端标签触发回收**：当所有活跃/挂起 PTY 会话归零时，除把 Virtio-Balloon 目标回调至 `HEADLESS_IDLE_BALLOON_TARGET_MB`（448 MB）外，经短暂防抖（如 `2s`）自动补做一次 `engine.reclaim_memory`（`drop_caches` + Balloon 脉冲回收），避免刚跑完 CLI 留下的数百 MB Linux `buff/cache` 长期占着宿主机物理内存；
     - **终端后台空闲 60 秒自动回收**：记录最近一次 PTY 输入/输出活跃时间戳，在仍有终端开启（如常驻 `claude` / `codex` TUI）但连续 `60s` 无输入/输出活动且无正在进行的 CLI 安装时，自动执行一次低干扰 `engine.reclaim_memory`（附带冷却间隔与底座增量阈值保护，避免空跑抖动；不杀进程、不断会话、不冻结活跃 TUI），回收后立即刷新底栏与状态栏内存读数。

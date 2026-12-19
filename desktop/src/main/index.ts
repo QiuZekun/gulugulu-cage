@@ -36,6 +36,7 @@ import {
   type CreatePtySessionInput,
   type DraftProxyProbeInput,
   type EnginePowerEventKind,
+  type EngineReclaimMemoryResult,
   type OnboardingCompleteInput,
   type OnboardingCompleteResult,
   type OnboardingOfflineImportInput,
@@ -106,6 +107,7 @@ import { runStep51Verification } from './verifyStep51';
 import { runStep52Verification } from './verifyStep52';
 import { runStep61Verification } from './verifyStep61';
 import { runStep62Verification } from './verifyStep62';
+import { runStep625Verification } from './verifyStep625';
 
 interface CliOptions {
   liveMode: boolean;
@@ -131,6 +133,7 @@ interface CliOptions {
   verifyStep52: boolean;
   verifyStep61: boolean;
   verifyStep62: boolean;
+  verifyStep625: boolean;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -176,6 +179,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep52 = false;
   let verifyStep61 = false;
   let verifyStep62 = false;
+  let verifyStep625 = false;
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -241,6 +245,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep61 = true;
     } else if (arg === '--verify-step-6.2' || arg === '--verify-step-6.2-electron') {
       verifyStep62 = true;
+    } else if (arg === '--verify-step-6.2.5' || arg === '--verify-step-6.2.5-electron') {
+      verifyStep625 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -353,7 +359,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep51 ||
     verifyStep52 ||
     verifyStep61 ||
-    verifyStep62;
+    verifyStep62 ||
+    verifyStep625;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -408,6 +415,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep52,
     verifyStep61,
     verifyStep62,
+    verifyStep625,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -454,7 +462,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep51 ||
   cliOptions.verifyStep52 ||
   cliOptions.verifyStep61 ||
-  cliOptions.verifyStep62;
+  cliOptions.verifyStep62 ||
+  cliOptions.verifyStep625;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -466,7 +475,8 @@ if (isAnyVerifyCliMode) {
     cliOptions.verifyStep51 ||
     cliOptions.verifyStep52 ||
     cliOptions.verifyStep61 ||
-    cliOptions.verifyStep62
+    cliOptions.verifyStep62 ||
+    cliOptions.verifyStep625
       ? 180000
       : 120000;
   const hardTimeoutMs = Math.max(
@@ -1201,7 +1211,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep44 ||
             cliOptions.verifyStep51 ||
             cliOptions.verifyStep61 ||
-            cliOptions.verifyStep62
+            cliOptions.verifyStep62 ||
+            cliOptions.verifyStep625
           ) {
             throw err;
           }
@@ -2449,6 +2460,30 @@ function registerIpcHandlers(): void {
   });
 
   // ===========================================================================
+  // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
+  // ===========================================================================
+  ipcMain.handle(
+    'engine:reclaim-memory',
+    async (): Promise<EngineReclaimMemoryResult> => {
+      if (!browserManager || !engineClient) {
+        return {
+          ok: true,
+          vmRunning: false,
+          reclaimed: false,
+          beforeMB: 0,
+          afterMB: 0,
+          reclaimedMB: 0,
+          reclaimedCachedMB: 0,
+          balloonPulsed: false,
+          trigger: 'manual',
+          skippedReason: 'vm_not_running'
+        };
+      }
+      return browserManager.reclaimEngineMemory('manual');
+    }
+  );
+
+  // ===========================================================================
   // Step 6.2: AES-256-GCM `.gulucage` Backup, Cookie Re-Encryption & iCloud Sync
   // ===========================================================================
   const requireCageSyncService = (): CageSyncService => {
@@ -2782,8 +2817,11 @@ async function bootstrap(): Promise<void> {
           shouldRestoreVmOnFailure = true;
         }
         try {
-          const stopped = await engineClient.stopHeadlessVM();
-          browserManager?.recordEngineBootStatus(stopped);
+          if (browserManager) {
+            await browserManager.stopHeadlessVM();
+          } else {
+            await engineClient.stopHeadlessVM();
+          }
         } catch {
           // Ignore if VM was already stopped
         }
@@ -3495,6 +3533,37 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-6.1] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep625) {
+    if (!engineResolution.onboardingRequired && browserManager) {
+      await browserManager.initializeAllCages();
+    }
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep625Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-6.2.5] PASS (manualReclaimed=${report.manualReclaim.reclaimedMB}MB [${report.manualReclaim.beforeMB}MB->${report.manualReclaim.afterMB}MB], idleReclaimed=${report.idleAutoReclaim.reclaimedMB}MB [ptyAlive=${report.idleAutoReclaim.ptySessionSurvived}, count=${report.idleAutoReclaim.idleTriggerCountAfterExtraWait}], closePtyBalloon=${report.closeAllPtyAutoReclaim.finalBalloonTargetMB}MB [count=${report.closeAllPtyAutoReclaim.closeTriggerCount}], screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-6.2.5] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

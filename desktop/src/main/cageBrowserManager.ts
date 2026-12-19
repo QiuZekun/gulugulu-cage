@@ -37,6 +37,8 @@ import {
   type CreateCageProfileInput,
   type DraftProxyProbeInput,
   type EnginePowerEventKind,
+  type EngineReclaimMemoryResult,
+  type EngineReclaimTrigger,
   type EngineRuntimeStatus,
   type FindInPageState,
   type GateAuditRecord,
@@ -158,6 +160,35 @@ export interface CageBrowserManagerOptions {
 }
 
 const ISOLATED_SHORTCUT_WORLD_ID = 999;
+const DEFAULT_EMPTY_PTY_RECLAIM_DELAY_MS = 2000;
+const DEFAULT_PTY_IDLE_RECLAIM_MS = 60000;
+
+function resolvePositiveEnvMs(envName: string, fallbackMs: number, minMs: number): number {
+  const raw = process.env[envName]?.trim();
+  if (!raw) {
+    return fallbackMs;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < minMs) {
+    return fallbackMs;
+  }
+  return Math.round(parsed);
+}
+
+export interface AutoReclaimDiagnostics {
+  emptyPtyReclaimDelayMs: number;
+  ptyIdleReclaimMs: number;
+  ptyIdleReclaimCooldownMs: number;
+  emptyPtyTimerArmed: boolean;
+  ptyIdleTimerArmed: boolean;
+  reclaimInFlight: boolean;
+  lastPtyActivityAt: number;
+  lastReclaimedPtyActivityAt: number;
+  lastReclaimCompletedAt: number;
+  lastAppliedBalloonTargetMB: number;
+  reclaimCounts: Record<EngineReclaimTrigger, number>;
+  lastResult: EngineReclaimMemoryResult | null;
+}
 
 function guardDetachBeforeGoogleAuth(wc: Electron.WebContents, targetUrl: string): void {
   if (!wc.isDestroyed() && wc.debugger.isAttached() && isProtectedOAuthHostUrl(targetUrl)) {
@@ -243,6 +274,23 @@ export class CageBrowserManager {
   private coldBootSeconds: number | null = null;
   private lastAppliedBalloonTargetMB = 0;
   private balloonSyncChain: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private readonly emptyPtyReclaimDelayMs: number;
+  private readonly ptyIdleReclaimMs: number;
+  private readonly ptyIdleReclaimCooldownMs: number;
+  private hadActiveOrPendingPtySessions = false;
+  private emptyPtyReclaimTimer: NodeJS.Timeout | null = null;
+  private ptyIdleReclaimTimer: NodeJS.Timeout | null = null;
+  private reclaimMemoryInFlight: Promise<EngineReclaimMemoryResult> | null = null;
+  private lastReclaimedPtyActivityAt = 0;
+  private lastReclaimCompletedAt = 0;
+  private lastReclaimResult: EngineReclaimMemoryResult | null = null;
+  private readonly reclaimCounts: Record<EngineReclaimTrigger, number> = {
+    manual: 0,
+    all_pty_closed: 0,
+    pty_idle_60s: 0,
+    cli_install_completed: 0
+  };
 
   private findInPageState: FindInPageState = {
     visible: false,
@@ -257,6 +305,20 @@ export class CageBrowserManager {
     this.profileStore = options.profileStore;
     this.liveMode = options.liveMode;
     this.verifyMode = Boolean(options.verifyMode);
+    this.emptyPtyReclaimDelayMs = resolvePositiveEnvMs(
+      'GULUGULU_EMPTY_PTY_RECLAIM_DELAY_MS',
+      DEFAULT_EMPTY_PTY_RECLAIM_DELAY_MS,
+      50
+    );
+    this.ptyIdleReclaimMs = resolvePositiveEnvMs(
+      'GULUGULU_IDLE_RECLAIM_MS',
+      DEFAULT_PTY_IDLE_RECLAIM_MS,
+      200
+    );
+    this.ptyIdleReclaimCooldownMs = Math.max(
+      150,
+      Math.round(this.ptyIdleReclaimMs * 0.75)
+    );
     this.onboardingOverlayOpen = Boolean(options.initialOnboardingOverlayOpen);
     this.getOnboardingSnapshot = options.getOnboardingSnapshot;
     this.getUpdaterSnapshot = options.getUpdaterSnapshot;
@@ -343,14 +405,13 @@ export class CageBrowserManager {
       onSessionsChanged: () => {
         this.emitState();
         this.syncDynamicBalloonTarget();
+        this.handlePtySessionLifecycleForAutoReclaim();
       },
       onCliInstallCompleted: () => {
-        void this.engineClient
-          .reclaimMemory()
-          .then(() => {
-            this.scheduleMemoryRefresh(120);
-          })
-          .catch(() => {});
+        void this.reclaimEngineMemory('cli_install_completed').catch(() => {});
+      },
+      onPtyActivity: () => {
+        this.schedulePtyIdleReclaimCheck();
       }
     });
 
@@ -2981,6 +3042,7 @@ export class CageBrowserManager {
     const nowIso = new Date().toISOString();
 
     if (event === 'suspend') {
+      this.clearAutoReclaimTimers();
       this.powerCycleEpoch += 1;
       this.powerState = {
         ...this.powerState,
@@ -3338,6 +3400,7 @@ export class CageBrowserManager {
     this.vmRunning = status.vm_running;
     if (!status.vm_running) {
       this.lastAppliedBalloonTargetMB = 0;
+      this.clearAutoReclaimTimers();
     } else if (typeof status.balloon_target_mb === 'number' && status.balloon_target_mb > 0) {
       this.lastAppliedBalloonTargetMB = status.balloon_target_mb;
     }
@@ -3346,6 +3409,355 @@ export class CageBrowserManager {
     }
     this.emitState();
     this.scheduleMemoryRefresh(50);
+  }
+
+  public async stopHeadlessVM(): Promise<{
+    vm_state: string;
+    vm_running: boolean;
+    bound_cages_preserved: string[];
+  }> {
+    this.clearAutoReclaimTimers();
+    const stopped = await this.engineClient.stopHeadlessVM();
+    this.recordEngineBootStatus(stopped);
+    return stopped;
+  }
+
+  public getAutoReclaimDiagnostics(): AutoReclaimDiagnostics {
+    return {
+      emptyPtyReclaimDelayMs: this.emptyPtyReclaimDelayMs,
+      ptyIdleReclaimMs: this.ptyIdleReclaimMs,
+      ptyIdleReclaimCooldownMs: this.ptyIdleReclaimCooldownMs,
+      emptyPtyTimerArmed: this.emptyPtyReclaimTimer !== null,
+      ptyIdleTimerArmed: this.ptyIdleReclaimTimer !== null,
+      reclaimInFlight: this.reclaimMemoryInFlight !== null,
+      lastPtyActivityAt: this.ptyManager.getLastPtyActivityAt(),
+      lastReclaimedPtyActivityAt: this.lastReclaimedPtyActivityAt,
+      lastReclaimCompletedAt: this.lastReclaimCompletedAt,
+      lastAppliedBalloonTargetMB: this.lastAppliedBalloonTargetMB,
+      reclaimCounts: { ...this.reclaimCounts },
+      lastResult: this.lastReclaimResult ? { ...this.lastReclaimResult } : null
+    };
+  }
+
+  private clearAutoReclaimTimers(): void {
+    if (this.emptyPtyReclaimTimer) {
+      clearTimeout(this.emptyPtyReclaimTimer);
+      this.emptyPtyReclaimTimer = null;
+    }
+    if (this.ptyIdleReclaimTimer) {
+      clearTimeout(this.ptyIdleReclaimTimer);
+      this.ptyIdleReclaimTimer = null;
+    }
+  }
+
+  private handlePtySessionLifecycleForAutoReclaim(): void {
+    if (this.disposed) {
+      this.clearAutoReclaimTimers();
+      return;
+    }
+    const hasActiveOrPending = this.ptyManager.hasActiveOrPendingSessions();
+    if (hasActiveOrPending) {
+      this.hadActiveOrPendingPtySessions = true;
+      if (this.emptyPtyReclaimTimer) {
+        clearTimeout(this.emptyPtyReclaimTimer);
+        this.emptyPtyReclaimTimer = null;
+      }
+      this.schedulePtyIdleReclaimCheck();
+      return;
+    }
+
+    if (this.ptyIdleReclaimTimer) {
+      clearTimeout(this.ptyIdleReclaimTimer);
+      this.ptyIdleReclaimTimer = null;
+    }
+
+    if (this.hadActiveOrPendingPtySessions) {
+      this.hadActiveOrPendingPtySessions = false;
+      this.scheduleEmptyPtyReclaim();
+    }
+  }
+
+  private scheduleEmptyPtyReclaim(): void {
+    if (this.emptyPtyReclaimTimer) {
+      clearTimeout(this.emptyPtyReclaimTimer);
+      this.emptyPtyReclaimTimer = null;
+    }
+    if (this.disposed || !this.vmRunning) {
+      return;
+    }
+    this.emptyPtyReclaimTimer = setTimeout(() => {
+      this.emptyPtyReclaimTimer = null;
+      void (async () => {
+        if (
+          this.disposed ||
+          !this.vmRunning ||
+          this.ptyManager.hasActiveOrPendingSessions()
+        ) {
+          return;
+        }
+        await this.balloonSyncChain.catch(() => {});
+        if (
+          this.disposed ||
+          !this.vmRunning ||
+          this.ptyManager.hasActiveOrPendingSessions()
+        ) {
+          return;
+        }
+        await this.reclaimEngineMemory('all_pty_closed');
+      })().catch(() => {});
+    }, this.emptyPtyReclaimDelayMs);
+    this.emptyPtyReclaimTimer.unref();
+  }
+
+  private schedulePtyIdleReclaimCheck(): void {
+    if (this.disposed || !this.vmRunning || !this.ptyManager.hasActiveOrPendingSessions()) {
+      if (this.ptyIdleReclaimTimer) {
+        clearTimeout(this.ptyIdleReclaimTimer);
+        this.ptyIdleReclaimTimer = null;
+      }
+      return;
+    }
+
+    const latestActivity = this.ptyManager.getLastPtyActivityAt();
+    if (latestActivity <= 0 || latestActivity <= this.lastReclaimedPtyActivityAt) {
+      if (this.ptyIdleReclaimTimer) {
+        clearTimeout(this.ptyIdleReclaimTimer);
+        this.ptyIdleReclaimTimer = null;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const idleDueAt = latestActivity + this.ptyIdleReclaimMs;
+    const cooldownDueAt =
+      this.lastReclaimCompletedAt > 0
+        ? this.lastReclaimCompletedAt + this.ptyIdleReclaimCooldownMs
+        : 0;
+    const targetAt = Math.max(idleDueAt, cooldownDueAt);
+    const delayMs = Math.max(50, targetAt - now);
+
+    if (this.ptyIdleReclaimTimer) {
+      clearTimeout(this.ptyIdleReclaimTimer);
+      this.ptyIdleReclaimTimer = null;
+    }
+    this.ptyIdleReclaimTimer = setTimeout(() => {
+      this.ptyIdleReclaimTimer = null;
+      this.handlePtyIdleTimerFired();
+    }, delayMs);
+    this.ptyIdleReclaimTimer.unref();
+  }
+
+  private handlePtyIdleTimerFired(): void {
+    if (
+      this.disposed ||
+      !this.vmRunning ||
+      this.powerState.suspended ||
+      !this.ptyManager.hasActiveOrPendingSessions()
+    ) {
+      return;
+    }
+
+    const latestActivity = this.ptyManager.getLastPtyActivityAt();
+    if (latestActivity <= 0 || latestActivity <= this.lastReclaimedPtyActivityAt) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - latestActivity < this.ptyIdleReclaimMs - 25) {
+      this.schedulePtyIdleReclaimCheck();
+      return;
+    }
+
+    if (this.ptyManager.isAnyCliInstalling()) {
+      this.ptyIdleReclaimTimer = setTimeout(() => {
+        this.ptyIdleReclaimTimer = null;
+        this.handlePtyIdleTimerFired();
+      }, this.ptyIdleReclaimMs);
+      this.ptyIdleReclaimTimer.unref();
+      return;
+    }
+
+    if (
+      this.lastReclaimCompletedAt > 0 &&
+      now - this.lastReclaimCompletedAt < this.ptyIdleReclaimCooldownMs - 25
+    ) {
+      this.schedulePtyIdleReclaimCheck();
+      return;
+    }
+
+    void this.reclaimEngineMemory('pty_idle_60s').catch(() => {});
+  }
+
+  public async reclaimEngineMemory(
+    trigger: EngineReclaimTrigger = 'manual'
+  ): Promise<EngineReclaimMemoryResult> {
+    if (this.reclaimMemoryInFlight) {
+      return this.reclaimMemoryInFlight;
+    }
+
+    const task = (async (): Promise<EngineReclaimMemoryResult> => {
+      const currentBaseMB = this.memoryFootprint
+        ? Number(
+            (
+              this.memoryFootprint.daemonPhysFootprintMB +
+              this.memoryFootprint.vmServicePhysFootprintMB
+            ).toFixed(2)
+          )
+        : 0;
+
+      if (this.disposed) {
+        return {
+          ok: true,
+          vmRunning: false,
+          reclaimed: false,
+          beforeMB: 0,
+          afterMB: 0,
+          reclaimedMB: 0,
+          reclaimedCachedMB: 0,
+          balloonPulsed: false,
+          trigger,
+          skippedReason: 'disposed'
+        };
+      }
+
+      if (!this.vmRunning) {
+        const status = await this.engineClient.getStatus(false).catch(() => null);
+        if (!status?.vm_running) {
+          this.vmRunning = false;
+          this.vmState = status?.vm_state || 'stopped';
+          this.clearAutoReclaimTimers();
+          const idleRes: EngineReclaimMemoryResult = {
+            ok: true,
+            vmRunning: false,
+            reclaimed: false,
+            beforeMB: 0,
+            afterMB: 0,
+            reclaimedMB: 0,
+            reclaimedCachedMB: 0,
+            balloonPulsed: false,
+            trigger,
+            skippedReason: 'vm_not_running'
+          };
+          this.lastReclaimResult = idleRes;
+          return idleRes;
+        }
+        this.vmRunning = true;
+        this.vmState = status.vm_state || 'running';
+      }
+
+      const activitySnapshotAtStart = this.ptyManager.getLastPtyActivityAt();
+
+      try {
+        const raw = await this.engineClient.reclaimMemory();
+        if (!raw.vm_running) {
+          this.vmRunning = false;
+          this.vmState = 'stopped';
+          this.clearAutoReclaimTimers();
+          await this.sampleMemoryFootprint(true).catch(() => {});
+          const stoppedRes: EngineReclaimMemoryResult = {
+            ok: true,
+            vmRunning: false,
+            reclaimed: false,
+            beforeMB: 0,
+            afterMB: 0,
+            reclaimedMB: 0,
+            reclaimedCachedMB: 0,
+            balloonPulsed: false,
+            trigger,
+            skippedReason: 'vm_not_running'
+          };
+          this.lastReclaimResult = stoppedRes;
+          return stoppedRes;
+        }
+
+        const rawBeforeObj = raw.before_phys_footprint as
+          | Record<string, unknown>
+          | undefined;
+        const rawAfterObj = raw.phys_footprint as
+          | Record<string, unknown>
+          | undefined;
+        const rawBeforeTotal = Number(rawBeforeObj?.total_phys_footprint_mb);
+        const rawAfterTotal = Number(rawAfterObj?.total_phys_footprint_mb);
+        const fallbackDaemonMB = this.memoryFootprint?.daemonPhysFootprintMB ?? 0;
+
+        const beforeMB = Number(
+          (Number.isFinite(rawBeforeTotal) && rawBeforeTotal > 0
+            ? rawBeforeTotal
+            : typeof raw.before_phys_footprint_mb === 'number'
+              ? raw.before_phys_footprint_mb + fallbackDaemonMB
+              : currentBaseMB
+          ).toFixed(2)
+        );
+
+        const postSnap = await this.sampleMemoryFootprint(true).catch(() => null);
+        this.scheduleMemoryRefresh(120);
+
+        const afterMB = Number(
+          (Number.isFinite(rawAfterTotal) && rawAfterTotal > 0
+            ? rawAfterTotal
+            : postSnap
+              ? postSnap.daemonPhysFootprintMB + postSnap.vmServicePhysFootprintMB
+              : typeof raw.after_phys_footprint_mb === 'number'
+                ? raw.after_phys_footprint_mb + fallbackDaemonMB
+                : beforeMB
+          ).toFixed(2)
+        );
+
+        const reclaimedMB = Number(Math.max(0, beforeMB - afterMB).toFixed(2));
+        const reclaimedCachedMB = Number(
+          (Math.max(0, Number(raw.reclaimed_cached_kb ?? 0)) / 1024).toFixed(2)
+        );
+
+        if (raw.ok) {
+          this.lastReclaimCompletedAt = Date.now();
+          this.lastReclaimedPtyActivityAt = Math.max(
+            this.lastReclaimedPtyActivityAt,
+            activitySnapshotAtStart
+          );
+          this.reclaimCounts[trigger] = (this.reclaimCounts[trigger] ?? 0) + 1;
+        }
+
+        const result: EngineReclaimMemoryResult = {
+          ok: Boolean(raw.ok),
+          vmRunning: true,
+          reclaimed: Boolean(raw.reclaimed),
+          beforeMB,
+          afterMB,
+          reclaimedMB,
+          reclaimedCachedMB,
+          balloonPulsed: Boolean(raw.balloon_pulsed),
+          trigger
+        };
+        this.lastReclaimResult = result;
+        return result;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const failRes: EngineReclaimMemoryResult = {
+          ok: false,
+          vmRunning: this.vmRunning,
+          reclaimed: false,
+          beforeMB: currentBaseMB,
+          afterMB: currentBaseMB,
+          reclaimedMB: 0,
+          reclaimedCachedMB: 0,
+          balloonPulsed: false,
+          trigger,
+          error: errMsg
+        };
+        this.lastReclaimResult = failRes;
+        return failRes;
+      }
+    })();
+
+    this.reclaimMemoryInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.reclaimMemoryInFlight === task) {
+        this.reclaimMemoryInFlight = null;
+      }
+      this.schedulePtyIdleReclaimCheck();
+    }
   }
 
   private startMemoryPolling(): void {
@@ -3363,9 +3775,14 @@ export class CageBrowserManager {
     t.unref();
   }
 
-  public async sampleMemoryFootprint(): Promise<HostMemoryFootprintSnapshot> {
+  public async sampleMemoryFootprint(
+    forceFreshAndEmit = false
+  ): Promise<HostMemoryFootprintSnapshot> {
     if (this.memorySampleInFlight) {
-      return this.memorySampleInFlight;
+      if (!forceFreshAndEmit) {
+        return this.memorySampleInFlight;
+      }
+      await this.memorySampleInFlight.catch(() => {});
     }
     this.memorySampleInFlight = (async () => {
       const metrics = app.getAppMetrics();
@@ -3386,11 +3803,15 @@ export class CageBrowserManager {
       });
       this.vmRunning = snapshot.vmRunning;
       this.vmState = snapshot.vmState;
+      if (!snapshot.vmRunning) {
+        this.clearAutoReclaimTimers();
+      }
 
       const prevMB = this.memoryFootprint?.totalPhysFootprintMB ?? -100;
       const prevRunning = this.memoryFootprint?.vmRunning;
       this.memoryFootprint = snapshot;
       if (
+        forceFreshAndEmit ||
         Math.abs(snapshot.totalPhysFootprintMB - prevMB) >= 1.5 ||
         prevRunning !== snapshot.vmRunning
       ) {
@@ -3785,6 +4206,8 @@ export class CageBrowserManager {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.clearAutoReclaimTimers();
     this.powerCycleEpoch += 1;
     nativeTheme.removeListener('updated', this.onNativeThemeUpdated);
     this.healthMonitor.dispose();

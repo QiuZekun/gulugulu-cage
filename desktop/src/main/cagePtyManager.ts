@@ -55,6 +55,7 @@ interface ManagedPtySession {
   closePromise: Promise<void> | null;
   installDetectTail: string;
   reclaimedAfterInstall: boolean;
+  cliInstalling: boolean;
 }
 
 export interface CagePtyManagerOptions {
@@ -63,9 +64,12 @@ export interface CagePtyManagerOptions {
   getActiveCageId: () => CageId;
   onSessionsChanged: () => void;
   onCliInstallCompleted?: (cageId: CageId) => void;
+  onPtyActivity?: (activityAtMs: number) => void;
 }
 
 export class CagePtyManager {
+  private static readonly PTY_ACTIVITY_NOTIFY_THROTTLE_MS = 1000;
+
   private readonly mainWindow: BrowserWindow;
   private readonly ensureCageReadyForPty: (
     cageId: CageId
@@ -73,11 +77,15 @@ export class CagePtyManager {
   private readonly getActiveCageId: () => CageId;
   private readonly onSessionsChanged: () => void;
   private readonly onCliInstallCompleted?: (cageId: CageId) => void;
+  private readonly onPtyActivity?: (activityAtMs: number) => void;
 
   private readonly sessions = new Map<string, ManagedPtySession>();
   private readonly sessionsByCage = new Map<CageId, Set<string>>();
   private readonly pendingTitlesByCage = new Map<CageId, Set<string>>();
   private pendingHandshakes = 0;
+  private pendingCliInstalls = 0;
+  private lastPtyActivityAt = 0;
+  private lastPtyActivityNotifiedAt = 0;
   private hiddenWindowPumpTimer: NodeJS.Timeout | null = null;
   private disposed = false;
 
@@ -87,6 +95,35 @@ export class CagePtyManager {
     this.getActiveCageId = options.getActiveCageId;
     this.onSessionsChanged = options.onSessionsChanged;
     this.onCliInstallCompleted = options.onCliInstallCompleted;
+    this.onPtyActivity = options.onPtyActivity;
+  }
+
+  public getLastPtyActivityAt(): number {
+    return this.lastPtyActivityAt;
+  }
+
+  public isAnyCliInstalling(): boolean {
+    if (this.pendingCliInstalls > 0) {
+      return true;
+    }
+    for (const sess of this.sessions.values()) {
+      if (!sess.exited && !sess.closing && sess.cliInstalling) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recordPtyActivity(): void {
+    const now = Date.now();
+    this.lastPtyActivityAt = now;
+    if (
+      this.onPtyActivity &&
+      now - this.lastPtyActivityNotifiedAt >= CagePtyManager.PTY_ACTIVITY_NOTIFY_THROTTLE_MS
+    ) {
+      this.lastPtyActivityNotifiedAt = now;
+      this.onPtyActivity(now);
+    }
   }
 
   public getActiveLiveSessionCount(): number {
@@ -294,6 +331,22 @@ export class CagePtyManager {
       argv = ['/bin/bash', '-lc', `${prelude}\nexec /bin/bash -l`];
     }
 
+    const isExplicitCliInstall =
+      isAiCliToolId(preset) &&
+      !AI_CLI_TOOLS_BY_ID[preset].preinstalled &&
+      (cliAction === 'install' || cliAction === 'upgrade');
+    let pendingInstallCounted = false;
+    if (isExplicitCliInstall) {
+      this.pendingCliInstalls += 1;
+      pendingInstallCounted = true;
+    }
+    const releasePendingInstall = () => {
+      if (pendingInstallCounted) {
+        pendingInstallCounted = false;
+        this.pendingCliInstalls = Math.max(0, this.pendingCliInstalls - 1);
+      }
+    };
+
     const title = input.title?.trim() || this.nextTabTitle(cageId, preset, argv);
     let pendingTitleSet = this.pendingTitlesByCage.get(cageId);
     if (!pendingTitleSet) {
@@ -461,9 +514,11 @@ export class CagePtyManager {
               closing: false,
               closePromise: null,
               installDetectTail: '',
-              reclaimedAfterInstall: false
+              reclaimedAfterInstall: false,
+              cliInstalling: isExplicitCliInstall
             };
             managedSession = session;
+            releasePendingInstall();
             this.sessions.set(session.sessionId, session);
             let cageSet = this.sessionsByCage.get(cageId);
             if (!cageSet) {
@@ -472,6 +527,7 @@ export class CagePtyManager {
             }
             cageSet.add(session.sessionId);
             releaseReservedTitle();
+            this.recordPtyActivity();
             this.syncHiddenWindowPump();
             this.onSessionsChanged();
 
@@ -525,6 +581,7 @@ export class CagePtyManager {
         });
       });
     } finally {
+      releasePendingInstall();
       releaseReservedTitle();
       this.pendingHandshakes = Math.max(0, this.pendingHandshakes - 1);
       this.syncHiddenWindowPump();
@@ -552,18 +609,38 @@ export class CagePtyManager {
 
       if (frameType === PTY_FRAME_DATA) {
         if (payload.length > 0) {
+          this.recordPtyActivity();
           if (
-            !session.reclaimedAfterInstall &&
+            (!session.reclaimedAfterInstall || session.cliInstalling) &&
             isAiCliToolId(session.preset) &&
             !AI_CLI_TOOLS_BY_ID[session.preset].preinstalled &&
             payload.length <= 32768
           ) {
             const textChunk = payload.toString('utf8');
             const combined = session.installDetectTail + textChunk;
+            if (
+              !session.cliInstalling &&
+              !session.reclaimedAfterInstall &&
+              (combined.includes('正在按需安装') || combined.includes('正在升级'))
+            ) {
+              session.cliInstalling = true;
+            }
             if (combined.includes('已安装就绪')) {
-              session.reclaimedAfterInstall = true;
+              session.cliInstalling = false;
               session.installDetectTail = '';
-              this.onCliInstallCompleted?.(session.cageId);
+              if (!session.reclaimedAfterInstall) {
+                session.reclaimedAfterInstall = true;
+                this.onCliInstallCompleted?.(session.cageId);
+              }
+            } else if (
+              session.cliInstalling &&
+              (combined.includes('已中止安装') ||
+                combined.includes('已中断安装') ||
+                combined.includes('安装未完整成功') ||
+                combined.includes('安装失败'))
+            ) {
+              session.cliInstalling = false;
+              session.installDetectTail = '';
             } else {
               session.installDetectTail = combined.slice(-96);
             }
@@ -590,6 +667,7 @@ export class CagePtyManager {
       return;
     }
     session.exited = true;
+    session.cliInstalling = false;
     session.exitCode = exitCode;
     try {
       session.socket.destroy();
@@ -620,6 +698,8 @@ export class CagePtyManager {
     if (payload.length === 0) {
       return;
     }
+
+    this.recordPtyActivity();
 
     const maxChunk = PTY_MAX_FRAME_BYTES;
     for (let offset = 0; offset < payload.length; offset += maxChunk) {
@@ -662,6 +742,7 @@ export class CagePtyManager {
       return session.closePromise;
     }
     session.closing = true;
+    session.cliInstalling = false;
     this.sessions.delete(session.sessionId);
     const cageSet = this.sessionsByCage.get(session.cageId);
     if (cageSet) {

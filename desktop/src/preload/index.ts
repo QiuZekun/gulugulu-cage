@@ -29,6 +29,7 @@ import type {
   DraftProxyProbeInput,
   EgressNicSnapshot,
   EnginePowerEventKind,
+  EngineReclaimMemoryResult,
   GuluguluWorkbenchAPI,
   LayoutActionKind,
   MihomoEngineStatusSnapshot,
@@ -507,7 +508,11 @@ const api: GuluguluWorkbenchAPI = {
   syncExportFile: (input: CageSyncExportFileInput): Promise<CageSyncExportFileResult> =>
     ipcRenderer.invoke('sync:export-file', input),
   syncImportFile: (input?: CageSyncImportFileInput): Promise<CageSyncImportFileResult> =>
-    ipcRenderer.invoke('sync:import-file', input ?? {})
+    ipcRenderer.invoke('sync:import-file', input ?? {}),
+
+  // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
+  reclaimEngineMemory: (): Promise<EngineReclaimMemoryResult> =>
+    ipcRenderer.invoke('engine:reclaim-memory')
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

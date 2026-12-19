@@ -1700,6 +1700,33 @@ export interface GuluguluWorkbenchAPI {
   syncDeleteCloudCage: (cageId: CageId) => Promise<CageSyncDeleteCloudResult>;
   syncExportFile: (input: CageSyncExportFileInput) => Promise<CageSyncExportFileResult>;
   syncImportFile: (input?: CageSyncImportFileInput) => Promise<CageSyncImportFileResult>;
+
+  // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
+  reclaimEngineMemory: () => Promise<EngineReclaimMemoryResult>;
+}
+
+// =============================================================================
+// Step 6.2.5: Headless Engine Idle Page-Cache & Virtio-Balloon Reclaim DTOs
+// =============================================================================
+
+export type EngineReclaimTrigger =
+  | 'manual'
+  | 'all_pty_closed'
+  | 'pty_idle_60s'
+  | 'cli_install_completed';
+
+export interface EngineReclaimMemoryResult {
+  ok: boolean;
+  vmRunning: boolean;
+  reclaimed: boolean;
+  beforeMB: number;
+  afterMB: number;
+  reclaimedMB: number;
+  reclaimedCachedMB: number;
+  balloonPulsed: boolean;
+  trigger?: EngineReclaimTrigger;
+  skippedReason?: string;
+  error?: string;
 }
 
 // =============================================================================
