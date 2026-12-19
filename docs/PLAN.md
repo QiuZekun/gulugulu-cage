@@ -1,6 +1,13 @@
 # Gulugulu Cage 第一版（v1.0）敏捷开发计划
 
-本计划严格对应 [docs/PRD.md](./PRD.md)（v1.3 **「Electron 原生渲染工作台（`WebContentsView`）+ Swift 超轻无头 Linux 微内核底座（`Virtualization.framework` + 多 `netns` 容器）」**双核混合架构），摒弃传统「先画完所有外壳最后调底座」的瀑布流，采用**「先做核心技术拆雷（Spike PoC）→ 实测复盘定稿混合架构 → 再按每做完一刀自己当天就能真正在用（Dogfooding）的 4 个垂直里程碑」**拆解为 **20 个可独立验收的小步骤**。
+本计划严格对应 [docs/PRD.md](./PRD.md)（v1.3 **「Electron 原生渲染工作台（`WebContentsView`）+ Swift 超轻无头 Linux 微内核底座（`Virtualization.framework` + 多 `netns` 容器）」**双核混合架构），摒弃传统「先画完所有外壳最后调底座」的瀑布流，采用**「先做核心技术拆雷（Spike PoC）→ 实测复盘定稿混合架构 → 再按每做完一刀自己当天就能真正在用（Dogfooding）的垂直里程碑」**推进迭代。
+
+> [!IMPORTANT]
+> **研发协作与发版质量门禁（Release Quality Gate — 全版本强制执行）**
+>
+> 为彻底避免 AI 开发自测盲区与隐性缺陷（屎山）跨版本累积，自 **v1.2 起** 每个大版本发布前严格执行 **「1 道主闸门 + 1 道轻量复核」**：
+> 1. **主闸门（Feature Freeze 后、UI 收官/打包前 · 强制）**：引入一个**全新上下文、严格只读不改码的独立红队审核 Agent**（条件允许优先异构模型），按照 [docs/RELEASE_AUDIT_CHECKLIST.md](./RELEASE_AUDIT_CHECKLIST.md) 聚焦审查 5 大高危维度（数据寿命与跨重启持久化、误删与非 UTF-8 编码保护、升级/回滚/取消一致性、跨模块连续组合操作、自动化测试假阳性盲区与发布脚本），输出带证据分级与离线复现脚本的审查报告；所有 **P0/P1** 问题必须建专步修复，并将复现断言**反转写入自动化回归套件**后方可放行。
+> 2. **轻量复核（正式 `package-dmg` / 打 Tag 发版前 · 5 分钟）**：仅复审「审计修复 PR + UI 重绘 Diff + `release.yml`」，确认未误删安全确认框、未破坏 IPC 契约且打包校验路径无回归。
 
 ---
 
