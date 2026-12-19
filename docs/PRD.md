@@ -125,11 +125,12 @@
    - **顺手体验打磨**：翻译 macOS Keychain 锁定错误（`-25308`）为清晰的中文解锁引导。
 2. **Google 账号归属地状态巡检与养号日历（v1.1+）**：辅助记录账号活跃天数与 `policies.google.com/terms` 国家版本核查记录。
 3. **浏览器指纹细粒度调优与 Gemini Live 媒体权限面板（v1.1+）**：利用原生 `WebContentsView` 宿主机媒体栈优势，提供按笼受控开启麦克风语音对话（支持 Gemini Live 实时语音）及 User-Agent Client Hints 精细一致性巡检。
-4. **更多 AI CLI 一键启用与账号笼子端到端加密备份 / iCloud Drive 跨 Mac 同步（v1.2 — 下一里程碑）**：
-   - **多 AI CLI 一键启用（按需安装，零基础镜像膨胀）**：在保留预装 `agy` 的前提下，支持在隔离终端与设置内一键按需启用/安装 **Claude Code (`@anthropic-ai/claude-code`)**、**Gemini CLI (`@google/gemini-cli`)**、**Codex CLI (`@openai/codex`)**；下载安装全程强制走当前笼子的锁区代理（0 宿主机直连漏包），工具二进制与配置按笼隔离持久化于各自 `/data/cages/<id>/home`（支持可选共享只读工具层），终端快捷栏支持一键新建对应 CLI 会话，且所有 CLI 发起的 OAuth 授权链接统一通过同笼 `$BROWSER`/`xdg-open` 与 `127.0.0.1` 回调桥在同笼 `WebContentsView` 中闭环完成。
+4. **更多 AI CLI 一键启用、账号笼子端到端加密备份 / iCloud Drive 跨 Mac 同步与全应用视觉重绘（v1.2 — 下一里程碑）**：
+   - **多 AI CLI 一键启用（`Antigravity` 预装 + `Claude Code` / `Codex CLI` 按需安装，8 GB 稀疏盘扩容）**：在保留预装 `Antigravity`（底层 `agy` CLI）的基础上，将无头引擎升级至 `v0.2.1`（`8 GB` 稀疏 `ext4` 镜像 + `256 MB` `/tmp` + `drop_caches` 联动 Virtio-Balloon 物理内存回收，`.tar.zst` 压缩包仍维持 ~232 MiB 零膨胀）；支持在隔离终端与 `+ AI CLI ▾` 菜单内一键按需启用/安装 **Claude Code (`@anthropic-ai/claude-code`)**、**Codex CLI (`@openai/codex`)**；下载安装全程强制走当前笼子的锁区代理（0 宿主机直连漏包）并在装后自动清空临时缓存与验活，工具二进制与配置按笼隔离持久化于各自 `/data/cages/<id>/home`，所有 CLI 发起的 Google / Anthropic / OpenAI OAuth 授权链接统一通过同笼 `$BROWSER`/`xdg-open` 与 `127.0.0.1` 回调桥在同笼 `WebContentsView` 中闭环完成。
    - **账号笼子端到端加密备份与 iCloud Drive 跨 Mac 同步**：
      - **跨 Mac Cookie 完整可用（彻底规避 macOS Chromium Safe Storage 密钥不互通问题）**：导出时通过 Electron 主进程 `ses.cookies.get({})` 内存读取解码后的 Cookie，连同 `CageProfile`（含持久化 `fingerprintSeed` 与自定义书签）、Keychain 代理账密（可选）及 Linux 笼内 CLI 凭证目录（`~/.gemini`、`~/.claude`、`~/.claude.json`、`~/.codex` 等）打包，并使用用户同步口令经 **`scrypt` + `AES-256-GCM`** 本地强加密为单笼 `.gulucage` 快照；在另一台 Mac 导入恢复时通过 `ses.cookies.set(...)` 自动以目标机 Keychain 重加密写回，确保 Mac mini ↔ MacBook Pro 切换后 Google / Claude / OpenAI 网页与 CLI 登录态 **100% 免重登立即可用**；
      - **零付费证书直连 macOS iCloud Drive**：通过 macOS 原生 iCloud Drive POSIX 目录（`~/Library/Mobile Documents/com~apple~CloudDocs/Gulugulu Cage Sync/`，同时支持用户自选任意同步文件夹如 Dropbox / Syncthing / 外接盘）实现兼容开源 Ad-hoc 自签名版的零依赖跨机同步，绝不向 iCloud 写入任何明文凭据或活体 SQLite 数据库；内置按笼 `sync-manifest.json` 时间戳/设备名/摘要冲突比对与「一键推送至 iCloud / 从 iCloud 拉取恢复 / 离线导出导入 `.gulucage`」操作，防止旧机器误覆盖新登录态。
+   - **全应用 UI 设计系统重绘与新 App Icon 换装（v1.2 收官）**：待全部后端 IPC 与 v1.2 业务功能定型后，在零触碰后端虚拟化与主进程逻辑的前提下，对全应用视觉体系（主工作台三态、Onboarding、六维自检仪、节点池与混搭链式弹窗、多 AI CLI 终端栏、iCloud 同步面板与全局设置）进行统一深度视觉重绘，同步更新全新设计的 macOS `.icns` 应用图标并在双层原子更新器中集成 `touch` + `lsregister` 刷新 Dock/Finder 图标缓存，确保用户通过应用内一键更新即可原地换装。
 5. **外部 IDE 桥接与影子副本 Diff 审批（v2.0）**：支持外部 Antigravity IDE / VS Code 通过隔离 Unix Socket / `vsock` 连接指定笼子，或提供文件修改 Diff 审批合并。
 
 ---

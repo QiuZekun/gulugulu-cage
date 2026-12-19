@@ -200,3 +200,9 @@
     - 按笼独立存放 `<cageId>.gulucage` 与脱敏 `sync-manifest.json`（仅记录笼子展示名、国旗、更新时间戳、来源 Mac 设备名与密文 `SHA-256`，零明文凭据、零活体 SQLite 入云）；
     - 前端在全局设置 `⚙️` 与左侧笼子右键菜单提供 **「云端同步与备份迁移」** 面板：展示本机 vs iCloud Drive 每个笼子的版本状态（已同步 / 本地较新 / 云端较新 / 仅在云端），支持一键「加密推送至 iCloud」、「从 iCloud 恢复/导入」、「离线导出 `.gulucage`」与「离线导入 `.gulucage`」，云端与本地同时有修改时显式弹出冲突对比确认绝不静默覆盖。
   - **验收标准**：`make verify-6.2` 模拟两台独立 Mac（两套完全隔离的 `userData`、独立 Electron 分区与独立模拟 Keychain）通过共享同步目录完成全闭环：笼子 A（含真实 Cookie、独立 `fingerprintSeed`、Keychain 密码与 Linux 笼内 CLI 凭证）加密推送 → 校验同步目录中 **0 明文 Cookie/密码/凭证** → 篡改/错口令 100% 拦截 → 在「模拟 Mac B」拉取恢复后验证 Cookie（经 `ses.cookies.get` 完整存活）、`fingerprintSeed`、代理配置与 Linux 笼内 CLI 凭证 **100% 一致复现**，冲突检测防误覆盖生效，且 `verify-5.2` / `verify-updater` 全部零回归。
+
+- [ ] **Step 6.3：全应用 UI 视觉重绘（设计系统全面升级）+ 全新 macOS App Icon 换装与 `v1.2.0` 发布收官**
+  - **执行时机与架构边界**：在 Step 6.1 与 Step 6.2 合并、全部 v1.2 业务功能与 `window.gulugulu.*` IPC 契约完全定型后专门执行（优先使用顶级视觉审美模型如 Opus 5.5）；**严格限定只改动渲染层表现（`desktop/src/renderer/`、`styles.css`）、图标资源（`Resources/GuluguluCage-icon.svg` & `.icns`）与更新器图标刷新一行脚本，零触碰 `Sources/`、`guest-image/` 与主进程业务逻辑**。
+  - **全应用统一设计系统重绘**：先定视觉方向与 Design Tokens（浅色/深色/跟随系统三态色板、字阶、表面层级、圆角阴影、定制图标与精致微动效），再一次性统一重绘全部核心视图——主工作台三态（顶栏/侧边栏/底栏/文件树/编辑器/终端栏）、Onboarding 向导、六维锁区自检动画、新建/编辑笼子与订阅节点池/混搭链式代理弹窗、iCloud 同步与冲突对比弹窗及全局设置 Popover；严守 `WebContentsView` 容器坐标精度、`setModalOpen` 零遮挡机制与 `1080×680` 最小窗口零溢出红线。
+  - **新 App Icon 换装与一键更新即时刷新**：更新 `Resources/GuluguluCage-icon.svg` 并通过 `make build-icon` 重建多分辨率 `Resources/GuluguluCage.icns` 及窗口左上角品牌标识；同步在 `desktop/src/main/appUpdateService.ts` 原位原子替换脚本中补充免权限 `touch` 与 `lsregister -f` 刷新 macOS LaunchServices 图标缓存，确保用户通过应用内一键更新升级 `v1.2.0` 后 Dock 与 Finder 立即呈现新图标。
+  - **验收标准**：双主题（浅色/深色）× 多分辨率（`1080×680` / `1440×900`）全页面实机截图肉眼审图零瑕疵，全量自动化验收套件（`verify-4.3` / `verify-5.2` / `verify-6.1` / `verify-6.2` / `verify-updater`）100% 零回归通过，并产出含新图标与新 `v0.2.1` 8 GB 引擎的 `Gulugulu-Cage-1.2.0-arm64.dmg` 正式发布。
