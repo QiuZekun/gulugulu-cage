@@ -30,6 +30,330 @@ import {
 export const KEYCHAIN_UNLOCK_COMMAND =
   'security unlock-keychain ~/Library/Keychains/login.keychain-db';
 
+const SHA256_ROUND_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]);
+
+function sha256HexPrefix12(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const totalBytes = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(totalBytes);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalBytes - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalBytes - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < totalBytes; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
+      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_ROUND_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return (
+    (h0 >>> 0).toString(16).padStart(8, '0') +
+    (h1 >>> 0).toString(16).padStart(8, '0')
+  ).slice(0, 12);
+}
+
+export function normalizeClientServerHost(rawServer: string): string {
+  let clean = (rawServer ?? '').trim();
+  if (!clean) {
+    return '';
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean)) {
+    try {
+      clean = new URL(clean).hostname;
+    } catch {
+      // Fall back to raw trimming
+    }
+  }
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx >= 0) {
+    clean = clean.slice(atIdx + 1);
+  }
+  clean = clean.trim();
+  if (clean.startsWith('[')) {
+    const closeIdx = clean.indexOf(']');
+    if (closeIdx > 0) {
+      clean = clean.slice(1, closeIdx);
+    } else {
+      clean = clean.replace(/^\[|\]$/g, '');
+    }
+  } else {
+    const firstColon = clean.indexOf(':');
+    const lastColon = clean.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon && /^\d+$/.test(clean.slice(firstColon + 1))) {
+      clean = clean.slice(0, firstColon);
+    }
+  }
+  return clean.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+}
+
+export function computeClientServerFingerprint(rawServer: string): string | undefined {
+  const normalized = normalizeClientServerHost(rawServer);
+  if (!normalized) {
+    return undefined;
+  }
+  return sha256HexPrefix12(normalized);
+}
+
+function isClientLoopbackHost(normalizedHost: string): boolean {
+  if (!normalizedHost) {
+    return false;
+  }
+  if (
+    normalizedHost === 'localhost' ||
+    normalizedHost.endsWith('.localhost') ||
+    normalizedHost === '::1' ||
+    normalizedHost === '0:0:0:0:0:0:0:1'
+  ) {
+    return true;
+  }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalizedHost)) {
+    return true;
+  }
+  if (normalizedHost.startsWith('::ffff:')) {
+    const v4 = normalizedHost.slice('::ffff:'.length);
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+  }
+  return false;
+}
+
+export type ChainGuardWarningKind =
+  | 'same-entry-server'
+  | 'double-vless-vision'
+  | 'same-source';
+
+export interface ChainGuardWarning {
+  kind: ChainGuardWarningKind;
+  probeErrorHint: string;
+}
+
+export interface EvaluateChainProxyGuardInput {
+  proxyMode: ProxyRoutingMode;
+  relaySource: ProxyHopSource;
+  exitSource: ProxyHopSource;
+  relayNode: ProxyNodeSummary | null;
+  exitNode: ProxyNodeSummary | null;
+  relayHost: string;
+  relayPort: string;
+  exitHost: string;
+  exitPort: string;
+}
+
+function doesManualHostMatchPoolNode(
+  manualRawHost: string,
+  manualRawPort: string,
+  poolNode: ProxyNodeSummary
+): boolean {
+  const normManual = normalizeClientServerHost(manualRawHost);
+  if (!normManual) {
+    return false;
+  }
+  const manualFp = computeClientServerFingerprint(normManual);
+  const fpMatch = Boolean(
+    poolNode.serverFingerprint && manualFp && poolNode.serverFingerprint === manualFp
+  );
+  const maskedDomain = (poolNode.serverMasked ?? '').trim().toLowerCase();
+  const domainMatch = Boolean(
+    maskedDomain && !maskedDomain.includes('*') && maskedDomain === normManual
+  );
+
+  if (isClientLoopbackHost(normManual)) {
+    const parsedManualPort = Number(manualRawPort.trim());
+    const poolLooksLoopback =
+      fpMatch ||
+      domainMatch ||
+      maskedDomain.startsWith('127.') ||
+      maskedDomain === 'localhost';
+    return Boolean(
+      poolLooksLoopback &&
+        Number.isInteger(parsedManualPort) &&
+        parsedManualPort > 0 &&
+        parsedManualPort === poolNode.port
+    );
+  }
+
+  return fpMatch || domainMatch;
+}
+
+export function evaluateChainProxyGuard(
+  input: EvaluateChainProxyGuardInput
+): ChainGuardWarning | null {
+  if (input.proxyMode !== 'chain') {
+    return null;
+  }
+
+  const hasRelay =
+    input.relaySource === 'pool'
+      ? Boolean(input.relayNode)
+      : normalizeClientServerHost(input.relayHost).length > 0;
+  const hasExit =
+    input.exitSource === 'pool'
+      ? Boolean(input.exitNode)
+      : normalizeClientServerHost(input.exitHost).length > 0;
+
+  if (!hasRelay || !hasExit) {
+    return null;
+  }
+
+  // Priority 1: Same entry server self-connection loopback
+  let isSameEntryServer = false;
+  if (input.relaySource === 'pool' && input.exitSource === 'pool') {
+    const relayNode = input.relayNode!;
+    const exitNode = input.exitNode!;
+    isSameEntryServer = Boolean(
+      relayNode.serverFingerprint &&
+        exitNode.serverFingerprint &&
+        relayNode.serverFingerprint === exitNode.serverFingerprint
+    );
+  } else if (input.relaySource === 'pool' && input.exitSource === 'manual') {
+    isSameEntryServer = doesManualHostMatchPoolNode(
+      input.exitHost,
+      input.exitPort,
+      input.relayNode!
+    );
+  } else if (input.relaySource === 'manual' && input.exitSource === 'pool') {
+    isSameEntryServer = doesManualHostMatchPoolNode(
+      input.relayHost,
+      input.relayPort,
+      input.exitNode!
+    );
+  } else {
+    const normRelay = normalizeClientServerHost(input.relayHost);
+    const normExit = normalizeClientServerHost(input.exitHost);
+    if (normRelay && normExit) {
+      if (isClientLoopbackHost(normRelay) && isClientLoopbackHost(normExit)) {
+        const rp = input.relayPort.trim();
+        const ep = input.exitPort.trim();
+        isSameEntryServer = Boolean(rp && ep && rp === ep);
+      } else {
+        isSameEntryServer = normRelay === normExit;
+      }
+    }
+  }
+
+  if (isSameEntryServer) {
+    return {
+      kind: 'same-entry-server',
+      probeErrorHint:
+        '💡 排查建议：当前两跳指向同一入口服务器，极可能已被服务端拦截自连回环；建议点击上方「改用此出口单节点」直接测试。'
+    };
+  }
+
+  // Priority 2: Double VLESS Vision (`xtls-rprx-vision`) protocol nesting
+  if (
+    input.relaySource === 'pool' &&
+    input.exitSource === 'pool' &&
+    Boolean(input.relayNode?.usesVisionFlow && input.exitNode?.usesVisionFlow)
+  ) {
+    return {
+      kind: 'double-vless-vision',
+      probeErrorHint:
+        '💡 排查建议：双层 VLESS Vision 嵌套常触发 TLS 握手中断（curl exit=35 / 超时）；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立住宅 SOCKS5 / HTTP 代理。'
+    };
+  }
+
+  // Priority 3: Same subscription source internal interconnect
+  if (
+    input.relaySource === 'pool' &&
+    input.exitSource === 'pool' &&
+    Boolean(
+      input.relayNode &&
+        input.exitNode &&
+        input.relayNode.sourceId === input.exitNode.sourceId
+    )
+  ) {
+    return {
+      kind: 'same-source',
+      probeErrorHint:
+        '💡 排查建议：同订阅节点串联可能被机场防火墙阻断内部互连；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立静态住宅代理。'
+    };
+  }
+
+  return null;
+}
+
+export function isChainHandshakeOrTimeoutProbeError(
+  reason: string | null | undefined
+): boolean {
+  if (!reason) {
+    return false;
+  }
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes('ssl_error_syscall') ||
+    lower.includes('curl exit=35') ||
+    lower.includes('exit=35') ||
+    lower.includes('curl: (35)') ||
+    lower.includes('context deadline exceeded')
+  );
+}
+
 export function isKeychainLockedErrorMessage(message: string | null | undefined): boolean {
   if (!message) {
     return false;
@@ -447,6 +771,58 @@ export function ProxyConfigSection({
   const selectedRelayNode = form.relayNodeId
     ? poolNodeMap.get(form.relayNodeId) ?? null
     : null;
+
+  const chainGuardWarning = useMemo(
+    () =>
+      evaluateChainProxyGuard({
+        proxyMode: form.proxyMode,
+        relaySource: form.relaySource,
+        exitSource: form.exitSource,
+        relayNode: selectedRelayNode,
+        exitNode: selectedExitNode,
+        relayHost: form.relayHost,
+        relayPort: form.relayPort,
+        exitHost: form.host,
+        exitPort: form.port
+      }),
+    [
+      form.proxyMode,
+      form.relaySource,
+      form.exitSource,
+      selectedRelayNode,
+      selectedExitNode,
+      form.relayHost,
+      form.relayPort,
+      form.host,
+      form.port
+    ]
+  );
+
+  const handleSwitchToCurrentExitSingleNode = () => {
+    if (form.exitSource === 'pool' && selectedExitNode) {
+      onSelectPoolSingleExit(selectedExitNode);
+      onPatchForm({
+        proxyUiTab: 'single',
+        proxyMode: 'single',
+        exitSource: 'pool'
+      });
+      return;
+    }
+    if (form.exitSource === 'pool') {
+      onPatchForm({
+        proxyUiTab: 'single',
+        proxyMode: 'single',
+        exitSource: 'pool'
+      });
+      return;
+    }
+    onPatchForm({
+      proxyUiTab: 'single',
+      proxyMode: 'single',
+      exitSource: 'manual',
+      protocol: form.protocol === 'mock' ? 'socks5' : form.protocol
+    });
+  };
 
   const handleSwitchUiTab = (targetTab: ProxyUiTab) => {
     if (form.proxyUiTab === targetTab) {
@@ -1255,34 +1631,82 @@ export function ProxyConfigSection({
         </button>
       </div>
 
-      {modalProbeResult && (
+      {chainGuardWarning && (
         <div
-          className={`probe-banner ${modalProbeResult.ok ? 'ok' : 'blocked'}`}
-          data-testid="modal-probe-result"
+          className="chain-guard-tip-bar"
+          data-testid="modal-chain-guard-tip"
+          data-guard-kind={chainGuardWarning.kind}
+          role="status"
         >
-          {modalProbeResult.ok ? (
-            <>
-              ✅ <strong>节点连通正常：</strong>出口 IP{' '}
-              <code>{modalProbeResult.exitIp}</code> ·{' '}
-              {countryCodeToFlag(modalProbeResult.actualCountry)}{' '}
-              <code>{modalProbeResult.actualCountry}</code>
-              {modalProbeResult.city ? ` (${modalProbeResult.city})` : ''} · 时区{' '}
-              <code>
-                {modalProbeResult.timezone ||
-                  inferRegionDefaultsFromCountry(
-                    modalProbeResult.actualCountry ?? 'US'
-                  ).timezone}
-              </code>{' '}
-              · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
-              {modalProbeResult.latencyMs?.toFixed(1)} ms
-            </>
-          ) : (
-            <>
-              🚨 <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
-              {modalProbeResult.reason}
-            </>
-          )}
+          <span className="chain-guard-tip-text">
+            {chainGuardWarning.kind === 'same-entry-server' && (
+              <>
+                ⚠️ 中转与出口指向同一入口服务器，服务端通常会拦截自连回环导致检测失败。如该出口节点本身已是机场中转落地，建议直接改用「单节点」模式。
+              </>
+            )}
+            {chainGuardWarning.kind === 'double-vless-vision' && (
+              <>
+                ⚠️ 中转与出口均为 VLESS Vision (<code>xtls-rprx-vision</code>) 协议，双层 Vision 嵌套易导致 TLS 握手超时断连；建议直接用该出口的「单节点」，或将第 2 跳改为独立静态住宅 SOCKS5 / HTTP 代理。
+              </>
+            )}
+            {chainGuardWarning.kind === 'same-source' && (
+              <>
+                ⚠️ 中转与出口来自同一订阅来源，部分机场会拦截节点间内部互连；若检测超时，建议直接改用「单节点」，或将第 2 跳改为独立静态住宅代理。
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            className="chain-guard-switch-btn"
+            data-testid="modal-chain-guard-switch-single-btn"
+            disabled={modalSaving}
+            onClick={handleSwitchToCurrentExitSingleNode}
+          >
+            改用此出口单节点
+          </button>
         </div>
+      )}
+
+      {modalProbeResult && (
+        <>
+          <div
+            className={`probe-banner ${modalProbeResult.ok ? 'ok' : 'blocked'}`}
+            data-testid="modal-probe-result"
+          >
+            {modalProbeResult.ok ? (
+              <>
+                ✅ <strong>节点连通正常：</strong>出口 IP{' '}
+                <code>{modalProbeResult.exitIp}</code> ·{' '}
+                {countryCodeToFlag(modalProbeResult.actualCountry)}{' '}
+                <code>{modalProbeResult.actualCountry}</code>
+                {modalProbeResult.city ? ` (${modalProbeResult.city})` : ''} · 时区{' '}
+                <code>
+                  {modalProbeResult.timezone ||
+                    inferRegionDefaultsFromCountry(
+                      modalProbeResult.actualCountry ?? 'US'
+                    ).timezone}
+                </code>{' '}
+                · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
+                {modalProbeResult.latencyMs?.toFixed(1)} ms
+              </>
+            ) : (
+              <>
+                🚨 <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
+                {modalProbeResult.reason}
+              </>
+            )}
+          </div>
+          {!modalProbeResult.ok &&
+            chainGuardWarning &&
+            isChainHandshakeOrTimeoutProbeError(modalProbeResult.reason) && (
+              <div
+                className="chain-probe-error-hint"
+                data-testid="modal-chain-probe-error-hint"
+              >
+                {chainGuardWarning.probeErrorHint}
+              </div>
+            )}
+        </>
       )}
     </div>
   );

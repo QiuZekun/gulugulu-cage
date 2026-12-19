@@ -159,7 +159,18 @@ ms = rep["modalSegmentedAndScanner"]
 hyb = rep["hybridChainCreationAndOnline"]
 st = rep["settingsAndStandalonePoolModal"]
 kc = rep["keychainMinus25308Polish"]
+cg = rep["chainGuardSmartTip"]
 geo = rep["dualThemeAndGeometryAudit"]
+
+assert cg["serverFingerprintAndVisionMetadataVerified"] is True
+assert cg["legacyPoolDiskBackwardCompatVerified"] is True
+assert cg["sameEntryServerTipVerified"] is True
+assert cg["poolVsManualSameIpFingerprintMatchVerified"] is True
+assert cg["doubleVlessVisionTipVerified"] is True
+assert cg["probeHandshakeErrorHintLinkageVerified"] is True
+assert cg["sameSourceTipVerified"] is True
+assert cg["differentSourcePoolRelayManualExitNoFalseTip"] is True
+assert cg["quickSwitchToSingleExitPreservedNode"] is True
 
 assert ms["segmentedTabsVerified"] is True
 assert ms["wizardStepOrderVerified"] is True
@@ -234,6 +245,12 @@ print(
 print(
     f"  Keychain -25308 & Badges : guideCard={kc['guidanceCardRendered']} | copyCmd=OK | "
     f"sidebar='{hyb['sidebarBadgeText']}' | statusbar='{hyb['statusbarTunnelText']}' | shots={len(shots)}"
+)
+print(
+    f"  Chain Guard Smart Tip    : meta={cg['serverFingerprintAndVisionMetadataVerified']} | "
+    f"sameEntry={cg['sameEntryServerTipVerified']} | doubleVision={cg['doubleVlessVisionTipVerified']} | "
+    f"sameSource={cg['sameSourceTipVerified']} | errHint={cg['probeHandshakeErrorHintLinkageVerified']} | "
+    f"quickSwitch={cg['quickSwitchToSingleExitPreservedNode']} | noFalseTip={cg['differentSourcePoolRelayManualExitNoFalseTip']}"
 )
 print("----------------------------------------------------------------------")
 PY

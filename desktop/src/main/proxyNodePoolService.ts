@@ -295,6 +295,59 @@ export function maskProxyServerForDisplay(rawServer: string): string {
   return hostOnly.toLowerCase();
 }
 
+export function normalizeProxyServerForFingerprint(rawServer: string): string {
+  let clean = (rawServer ?? '').trim();
+  if (!clean) {
+    return '';
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean)) {
+    try {
+      clean = new URL(clean).hostname;
+    } catch {
+      // Keep raw string fallback
+    }
+  }
+  const atIdx = clean.lastIndexOf('@');
+  if (atIdx >= 0) {
+    clean = clean.slice(atIdx + 1);
+  }
+  clean = clean.trim();
+  if (clean.startsWith('[')) {
+    const closeIdx = clean.indexOf(']');
+    if (closeIdx > 0) {
+      clean = clean.slice(1, closeIdx);
+    } else {
+      clean = clean.replace(/^\[|\]$/g, '');
+    }
+  } else {
+    const firstColon = clean.indexOf(':');
+    const lastColon = clean.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon && /^\d+$/.test(clean.slice(firstColon + 1))) {
+      clean = clean.slice(0, firstColon);
+    }
+  }
+  return clean.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+}
+
+export function computeProxyServerFingerprint(rawServer: string): string | undefined {
+  const normalized = normalizeProxyServerForFingerprint(rawServer);
+  if (!normalized) {
+    return undefined;
+  }
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+}
+
+export function detectProxyNodeVisionFlow(
+  type: string,
+  mihomoConfig?: Record<string, unknown> | null
+): boolean {
+  if ((type ?? '').trim().toLowerCase() !== 'vless') {
+    return false;
+  }
+  const rawFlow = mihomoConfig?.flow;
+  return typeof rawFlow === 'string' && rawFlow.toLowerCase().includes('vision');
+}
+
 function extractUnicodeFlagCountryCode(text: string): string | null {
   const codePoints = Array.from(text);
   for (let i = 0; i + 1 < codePoints.length; i++) {
@@ -1949,6 +2002,7 @@ export class ProxyNodePoolService {
     sourceById: Map<string, StoredProxySourceRecord>
   ): ProxyNodeSummary {
     const src = sourceById.get(node.sourceId);
+    const serverFingerprint = computeProxyServerFingerprint(node.server);
     return {
       id: node.id,
       sourceId: node.sourceId,
@@ -1957,6 +2011,8 @@ export class ProxyNodePoolService {
       name: node.name,
       type: node.type,
       serverMasked: maskProxyServerForDisplay(node.server),
+      ...(serverFingerprint ? { serverFingerprint } : {}),
+      usesVisionFlow: detectProxyNodeVisionFlow(node.type, node.mihomoConfig),
       port: node.port,
       countryCodeHint: node.countryCodeHint,
       hasImportedChain: Boolean(node.importedDialerProxyName),

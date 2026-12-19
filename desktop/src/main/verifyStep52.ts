@@ -1,4 +1,5 @@
 import { app, clipboard as electronClipboard, type BrowserWindow } from 'electron';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -12,7 +13,11 @@ import {
 } from './keychainSecretStore';
 import type { ManagedMihomoService } from './managedMihomoService';
 import type { ProxyClientScanner } from './proxyClientScanner';
-import type { ProxyNodePoolService } from './proxyNodePoolService';
+import {
+  computeProxyServerFingerprint,
+  detectProxyNodeVisionFlow,
+  ProxyNodePoolService
+} from './proxyNodePoolService';
 
 // Anti-Hang Hard Rule #2: Top-level uncaughtException / unhandledRejection / 180s hard exit timer
 // strictly active whenever Electron is launched with `--verify-step-5.2`.
@@ -101,6 +106,17 @@ export interface Step52VerifyReport {
     guidanceCardRendered: boolean;
     chineseGuidanceVerified: boolean;
     copiedCommandExactMatch: boolean;
+  };
+  chainGuardSmartTip: {
+    serverFingerprintAndVisionMetadataVerified: boolean;
+    legacyPoolDiskBackwardCompatVerified: boolean;
+    sameEntryServerTipVerified: boolean;
+    poolVsManualSameIpFingerprintMatchVerified: boolean;
+    doubleVlessVisionTipVerified: boolean;
+    probeHandshakeErrorHintLinkageVerified: boolean;
+    sameSourceTipVerified: boolean;
+    differentSourcePoolRelayManualExitNoFalseTip: boolean;
+    quickSwitchToSingleExitPreservedNode: boolean;
   };
   dualThemeAndGeometryAudit: {
     topbarSingleLine45PxMax: number;
@@ -1443,6 +1459,18 @@ export async function runStep52Verification(
       );
     }
 
+    const hybridChainFalseGuardTip = Boolean(
+      await mainWindow.webContents.executeJavaScript(
+        `Boolean(document.querySelector('[data-testid="modal-chain-guard-tip"]'))`,
+        true
+      )
+    );
+    if (hybridChainFalseGuardTip) {
+      errors.push(
+        'Unexpected false-positive modal-chain-guard-tip on Pool Relay x Manual Residential SOCKS5 Exit hybrid chain!'
+      );
+    }
+
     // Click `⚡ 检测节点并自动匹配地区与时区`!
     await mainWindow.webContents.executeJavaScript(
       `document.querySelector('[data-testid="modal-auto-probe-btn"]')?.click(); true;`,
@@ -2120,6 +2148,468 @@ export async function runStep52Verification(
     }
 
     // =========================================================================
+    // 5b. Chain Proxy Smart Guard Tip (Same Entry / Dual VLESS Vision / Same Source)
+    //     + Probe Error Hint Linkage + One-Click Switch to Single Exit Node
+    // =========================================================================
+    let serverFingerprintAndVisionMetadataVerified = false;
+    let legacyPoolDiskBackwardCompatVerified = false;
+    let sameEntryServerTipVerified = false;
+    let poolVsManualSameIpFingerprintMatchVerified = false;
+    let doubleVlessVisionTipVerified = false;
+    let probeHandshakeErrorHintLinkageVerified = false;
+    let sameSourceTipVerified = false;
+    let differentSourcePoolRelayManualExitNoFalseTip = !hybridChainFalseGuardTip;
+    let quickSwitchToSingleExitPreservedNode = false;
+
+    // 5b-1: Unit verification of `serverFingerprint` (12-hex SHA-256) & `usesVisionFlow` + disk compatibility
+    const unitPoolDir = path.join(userDataDir, 'unit-chain-guard-metadata');
+    try {
+      const unitPool = new ProxyNodePoolService({ userDataDir: unitPoolDir });
+      const unitYaml = [
+        'proxies:',
+        '  - { name: "🇭🇰 Vision-UpperHost", type: vless, server: "Entry-GZ.Airport.EXAMPLE", port: 443, uuid: "11111111-1111-4111-8111-111111111111", tls: true, flow: "xtls-rprx-vision", servername: "hk.example.com" }',
+        '  - { name: "🇯🇵 VLESS-WS-NoVision", type: vless, server: "ws-jp.airport.example", port: 443, uuid: "22222222-2222-4222-8222-222222222222", tls: true, network: "ws" }',
+        '  - { name: "🇺🇸 Trojan-IPv6", type: trojan, server: "2001:DB8::88", port: 443, password: "unit_trojan_secret" }'
+      ].join('\n');
+      const unitYamlPath = path.join(unitPoolDir, 'unit.yaml');
+      fs.mkdirSync(unitPoolDir, { recursive: true });
+      fs.writeFileSync(unitYamlPath, unitYaml, 'utf8');
+      unitPool.importFromLocalFilePath(unitYamlPath, '单元测试YAML');
+
+      const unitVisionShare = `vless://33333333-3333-4333-8333-333333333333@203.0.113.88:443?security=reality&flow=XTLS-RPRX-VISION&pbk=testpbk&sni=us.example.com#${encodeURIComponent(
+        '🇺🇸 Vision-Share-IPv4'
+      )}`;
+      unitPool.importFromShareLinks({ name: '单元测试链接', content: unitVisionShare });
+
+      const snap = unitPool.getSnapshot();
+      const expectedDomainFp = crypto
+        .createHash('sha256')
+        .update('entry-gz.airport.example', 'utf8')
+        .digest('hex')
+        .slice(0, 12);
+      const expectedIpv4Fp = crypto
+        .createHash('sha256')
+        .update('203.0.113.88', 'utf8')
+        .digest('hex')
+        .slice(0, 12);
+      const expectedIpv6Fp = crypto
+        .createHash('sha256')
+        .update('2001:db8::88', 'utf8')
+        .digest('hex')
+        .slice(0, 12);
+
+      const nVisionYaml = snap.nodes.find((n) => n.name.includes('Vision-UpperHost'));
+      const nNoVision = snap.nodes.find((n) => n.name.includes('VLESS-WS-NoVision'));
+      const nTrojanV6 = snap.nodes.find((n) => n.name.includes('Trojan-IPv6'));
+      const nVisionLink = snap.nodes.find((n) => n.name.includes('Vision-Share-IPv4'));
+
+      const noPlainIpInSummary = !JSON.stringify(snap).includes('203.0.113.88');
+      const helperChecks =
+        computeProxyServerFingerprint('  [2001:DB8::88] ') === expectedIpv6Fp &&
+        detectProxyNodeVisionFlow('vless', { flow: 'xtls-rprx-vision' }) === true &&
+        detectProxyNodeVisionFlow('vless', { flow: '' }) === false &&
+        detectProxyNodeVisionFlow('trojan', { flow: 'xtls-rprx-vision' }) === false;
+
+      serverFingerprintAndVisionMetadataVerified = Boolean(
+        helperChecks &&
+          noPlainIpInSummary &&
+          nVisionYaml?.serverFingerprint === expectedDomainFp &&
+          nVisionYaml?.usesVisionFlow === true &&
+          nNoVision?.usesVisionFlow === false &&
+          nTrojanV6?.serverFingerprint === expectedIpv6Fp &&
+          nTrojanV6?.usesVisionFlow === false &&
+          nVisionLink?.serverMasked === '203.0.*.*' &&
+          nVisionLink?.serverFingerprint === expectedIpv4Fp &&
+          nVisionLink?.usesVisionFlow === true
+      );
+
+      // Reload a fresh ProxyNodePoolService from existing `proxy-node-pool.json` without migration
+      const reloadedUnitPool = new ProxyNodePoolService({ userDataDir: unitPoolDir });
+      const reloadedSnap = reloadedUnitPool.getSnapshot();
+      const reloadedVision = reloadedSnap.nodes.find((n) => n.name.includes('Vision-UpperHost'));
+      const reloadedIpv4 = reloadedSnap.nodes.find((n) => n.name.includes('Vision-Share-IPv4'));
+      legacyPoolDiskBackwardCompatVerified = Boolean(
+        reloadedVision?.serverFingerprint === expectedDomainFp &&
+          reloadedVision?.usesVisionFlow === true &&
+          reloadedIpv4?.serverFingerprint === expectedIpv4Fp &&
+          reloadedIpv4?.usesVisionFlow === true
+      );
+    } catch (err) {
+      errors.push(`Chain guard metadata unit check threw error: ${String(err)}`);
+    } finally {
+      fs.rmSync(unitPoolDir, { recursive: true, force: true });
+    }
+
+    if (!serverFingerprintAndVisionMetadataVerified || !legacyPoolDiskBackwardCompatVerified) {
+      errors.push(
+        `Chain guard metadata unit check failed (meta=${serverFingerprintAndVisionMetadataVerified}, compat=${legacyPoolDiskBackwardCompatVerified})`
+      );
+    }
+
+    // 5b-2: UI verification in Profile Modal (`链式代理` guard banner + probe error linkage + quick switch)
+    let guardSourceAId = '';
+    let guardSourceBId = '';
+    const origTestDraftProxyPreflight = manager.testDraftProxyPreflight.bind(manager);
+    try {
+      const guardSourceAYaml = [
+        'proxies:',
+        '  - { name: "🇭🇰 机场A-同入口香港", type: trojan, server: "bgp-entry.airport-a.example", port: 21001, password: "guard_a_pw_1" }',
+        '  - { name: "🇺🇸 机场A-同入口美国", type: trojan, server: "BGP-Entry.Airport-A.Example", port: 21002, password: "guard_a_pw_2" }',
+        '  - { name: "🇸🇬 机场A-独立入口狮城", type: trojan, server: "sg-direct.airport-a.example", port: 21003, password: "guard_a_pw_3" }',
+        '  - { name: "🇭🇰 机场A-Vision香港", type: vless, server: "hk-vision.airport-a.example", port: 443, uuid: "44444444-4444-4444-8444-444444444444", tls: true, flow: "xtls-rprx-vision", servername: "hk-v.example.com" }'
+      ].join('\n');
+      const guardSourceBYaml = [
+        'proxies:',
+        '  - { name: "🇺🇸 机场B-Vision美国", type: vless, server: "us-vision.provider-b.example", port: 443, uuid: "55555555-5555-4555-8555-555555555555", tls: true, flow: "XTLS-RPRX-VISION", servername: "us-v.example.com" }',
+        '  - { name: "🇬🇧 机场B-伦敦专线", type: trojan, server: "203.0.113.199", port: 443, password: "guard_b_pw_2" }'
+      ].join('\n');
+
+      const guardTmpDir = path.join(userDataDir, 'guard-ui-fixtures');
+      fs.mkdirSync(guardTmpDir, { recursive: true });
+      const fileA = path.join(guardTmpDir, 'source-a.yaml');
+      const fileB = path.join(guardTmpDir, 'source-b.yaml');
+      fs.writeFileSync(fileA, guardSourceAYaml, 'utf8');
+      fs.writeFileSync(fileB, guardSourceBYaml, 'utf8');
+
+      const resA = ctx.poolService.importFromLocalFilePath(fileA, '机场A-防呆测试源');
+      const resB = ctx.poolService.importFromLocalFilePath(fileB, '机场B-独立测试源');
+      fs.rmSync(guardTmpDir, { recursive: true, force: true });
+
+      guardSourceAId = resA.source?.id ?? '';
+      guardSourceBId = resB.source?.id ?? '';
+
+      const nodeSameEntryHk = resA.importedNodes.find((n) => n.name.includes('同入口香港'))!;
+      const nodeSameEntryUs = resA.importedNodes.find((n) => n.name.includes('同入口美国'))!;
+      const nodeSameSourceSg = resA.importedNodes.find((n) => n.name.includes('独立入口狮城'))!;
+      const nodeVisionHkA = resA.importedNodes.find((n) => n.name.includes('Vision香港'))!;
+      const nodeVisionUsB = resB.importedNodes.find((n) => n.name.includes('Vision美国'))!;
+      const nodeLondonIpB = resB.importedNodes.find((n) => n.name.includes('伦敦专线'))!;
+
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="new-cage-btn"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="profile-modal"]'))`,
+            true
+          ),
+        3500
+      );
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="modal-proxy-mode-chain"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              document.querySelector('[data-testid="modal-relay-source-pool"]')?.click();
+              document.querySelector('[data-testid="modal-exit-source-pool"]')?.click();
+              const relaySel = document.querySelector('[data-testid="modal-relay-pool-select"]');
+              return Boolean(relaySel && [...relaySel.options].some((o) => o.value === ${JSON.stringify(
+                nodeVisionUsB.id
+              )}));
+            })()`,
+            true
+          ),
+        3500
+      );
+
+      const selectChainPoolPair = async (relayId: string, exitId: string) => {
+        await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const relayBtn = document.querySelector('[data-testid="modal-relay-source-pool"]');
+            const exitBtn = document.querySelector('[data-testid="modal-exit-source-pool"]');
+            if (relayBtn?.getAttribute('aria-checked') !== 'true') relayBtn?.click();
+            if (exitBtn?.getAttribute('aria-checked') !== 'true') exitBtn?.click();
+            return true;
+          })()`,
+          true
+        );
+        await waitForCondition(
+          () =>
+            mainWindow.webContents.executeJavaScript(
+              `Boolean(
+                document.querySelector('[data-testid="modal-relay-pool-select"]') &&
+                document.querySelector('[data-testid="modal-exit-pool-select"]')
+              )`,
+              true
+            ),
+          2500
+        );
+        await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const setSelect = (sel, val) => {
+              const el = document.querySelector(sel);
+              if (!el) throw new Error('Missing ' + sel);
+              const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+              setter.call(el, val);
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            };
+            setSelect('[data-testid="modal-relay-pool-select"]', ${JSON.stringify(relayId)});
+            return true;
+          })()`,
+          true
+        );
+        await sleep(40);
+        await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const setSelect = (sel, val) => {
+              const el = document.querySelector(sel);
+              if (!el) throw new Error('Missing ' + sel);
+              const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+              setter.call(el, val);
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            };
+            setSelect('[data-testid="modal-exit-pool-select"]', ${JSON.stringify(exitId)});
+            setSelect('[data-testid="modal-relay-pool-select"]', ${JSON.stringify(relayId)});
+            return true;
+          })()`,
+          true
+        );
+        await sleep(70);
+      };
+
+      // (1) Same Entry Server (`same-entry-server`)
+      await selectChainPoolPair(nodeSameEntryHk.id, nodeSameEntryUs.id);
+      sameEntryServerTipVerified = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const tip = document.querySelector('[data-testid="modal-chain-guard-tip"]');
+              const probeBtn = document.querySelector('[data-testid="modal-auto-probe-btn"]');
+              const saveBtn = document.querySelector('[data-testid="modal-save-btn"]');
+              const txt = tip?.textContent ?? '';
+              return Boolean(
+                tip &&
+                  tip.getAttribute('data-guard-kind') === 'same-entry-server' &&
+                  txt.includes('中转与出口指向同一入口服务器，服务端通常会拦截自连回环导致检测失败') &&
+                  txt.includes('建议直接改用「单节点」模式') &&
+                  probeBtn &&
+                  !probeBtn.disabled &&
+                  saveBtn &&
+                  !saveBtn.disabled
+              );
+            })()`,
+            true
+          ),
+        2500
+      );
+
+      // (1b) Pool Relay x Manual Exit pointing to exact same IP (`203.0.113.199`) matched via client SHA-256 fingerprint
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const relaySel = document.querySelector('[data-testid="modal-relay-pool-select"]');
+          const selSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          selSetter.call(relaySel, ${JSON.stringify(nodeLondonIpB.id)});
+          relaySel.dispatchEvent(new Event('change', { bubbles: true }));
+          document.querySelector('[data-testid="modal-exit-source-manual"]')?.click();
+          return true;
+        })()`,
+        true
+      );
+      await sleep(60);
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const setInput = (sel, val) => {
+            const el = document.querySelector(sel);
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            setter.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          setInput('[data-testid="modal-exit-host"]', '203.0.113.199');
+          setInput('[data-testid="modal-exit-port"]', '1080');
+          return true;
+        })()`,
+        true
+      );
+      poolVsManualSameIpFingerprintMatchVerified = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `document.querySelector('[data-testid="modal-chain-guard-tip"]')?.getAttribute('data-guard-kind') === 'same-entry-server'`,
+            true
+          ),
+        2500
+      );
+
+      // (2) Different-origin Pool Relay x Manual Residential SOCKS5 Exit -> ZERO false tip
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const relaySel = document.querySelector('[data-testid="modal-relay-pool-select"]');
+          const selSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          selSetter.call(relaySel, ${JSON.stringify(nodeVisionHkA.id)});
+          relaySel.dispatchEvent(new Event('change', { bubbles: true }));
+          const hostEl = document.querySelector('[data-testid="modal-exit-host"]');
+          const inSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          inSetter.call(hostEl, 'isp.mumbai-residential.example');
+          hostEl.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`,
+        true
+      );
+      await sleep(70);
+      const noTipOnDifferentManualExit = Boolean(
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="modal-chain-guard-tip"]') === null`,
+          true
+        )
+      );
+      differentSourcePoolRelayManualExitNoFalseTip =
+        differentSourcePoolRelayManualExitNoFalseTip && noTipOnDifferentManualExit;
+
+      // (3) Same Subscription Source (`same-source`, non-Vision, different entry servers)
+      await selectChainPoolPair(nodeSameEntryHk.id, nodeSameSourceSg.id);
+      sameSourceTipVerified = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const tip = document.querySelector('[data-testid="modal-chain-guard-tip"]');
+              const txt = tip?.textContent ?? '';
+              return Boolean(
+                tip &&
+                  tip.getAttribute('data-guard-kind') === 'same-source' &&
+                  txt.includes('中转与出口来自同一订阅来源，部分机场会拦截节点间内部互连')
+              );
+            })()`,
+            true
+          ),
+        2500
+      );
+
+      // (4) Double VLESS Vision (`double-vless-vision`) across different subscriptions + Probe Error Linkage
+      await selectChainPoolPair(nodeVisionHkA.id, nodeVisionUsB.id);
+      doubleVlessVisionTipVerified = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const tip = document.querySelector('[data-testid="modal-chain-guard-tip"]');
+              const txt = tip?.textContent ?? '';
+              return Boolean(
+                tip &&
+                  tip.getAttribute('data-guard-kind') === 'double-vless-vision' &&
+                  txt.includes('中转与出口均为 VLESS Vision (xtls-rprx-vision) 协议，双层 Vision 嵌套易导致 TLS 握手超时断连')
+              );
+            })()`,
+            true
+          ),
+        2500
+      );
+
+      // Simulate `curl exit=35` / `SSL_ERROR_SYSCALL` / `context deadline exceeded` during chain auto-probe
+      manager.testDraftProxyPreflight = async (draftInput) => ({
+        cageId: draftInput.cageId ?? 'draft-probe',
+        ok: false,
+        blocked: true,
+        code: 'PROBE_FAILED',
+        expectedCountry: draftInput.expectedCountry,
+        actualCountry: null,
+        exitIp: null,
+        city: null,
+        timezone: null,
+        asn: null,
+        org: null,
+        dnsPop: null,
+        latencyMs: null,
+        probeSource: null,
+        redactedProxy: 'chain://hk-vision->us-vision',
+        reason:
+          'HTTPS GeoIP fetch failed on ipinfo.io (curl exit=35): LibreSSL SSL_connect: SSL_ERROR_SYSCALL / context deadline exceeded',
+        checkedAt: new Date().toISOString()
+      });
+
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="modal-auto-probe-btn"]')?.click(); true;`,
+        true
+      );
+      probeHandshakeErrorHintLinkageVerified = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const errCard = document.querySelector('[data-testid="modal-probe-result"].blocked');
+              const hint = document.querySelector('[data-testid="modal-chain-probe-error-hint"]');
+              const hintTxt = hint?.textContent ?? '';
+              return Boolean(
+                errCard &&
+                  hint &&
+                  hintTxt.includes('排查建议') &&
+                  hintTxt.includes('改用此出口单节点')
+              );
+            })()`,
+            true
+          ),
+        3000
+      );
+      manager.testDraftProxyPreflight = origTestDraftProxyPreflight;
+
+      await recordGeometry('dark-1440-modal-chain-guard-tip');
+
+      // (5) Click `改用此出口单节点` -> verify seamless switch to `单节点` preserving `🇺🇸 机场B-Vision美国`
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="modal-chain-guard-switch-single-btn"]')?.click(); true;`,
+        true
+      );
+      quickSwitchToSingleExitPreservedNode = await waitForCondition(
+        () =>
+          mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const singleTabActive =
+                document.querySelector('[data-testid="modal-proxy-mode-single"]')?.getAttribute('aria-selected') === 'true';
+              const poolRadioActive =
+                document.querySelector('[data-testid="modal-single-source-pool"]')?.getAttribute('aria-checked') === 'true';
+              const singleSelectVal =
+                document.querySelector('[data-testid="modal-single-pool-select"]')?.value ?? '';
+              const summaryTxt =
+                document.querySelector('[data-testid="modal-single-pool-summary"]')?.textContent ?? '';
+              const topoTxt =
+                (document.querySelector('[data-testid="modal-topology-preview"]')?.textContent ?? '').replace(/\\s+/g, ' ').trim();
+              const guardTipGone = !document.querySelector('[data-testid="modal-chain-guard-tip"]');
+              return Boolean(
+                singleTabActive &&
+                  poolRadioActive &&
+                  singleSelectVal === ${JSON.stringify(nodeVisionUsB.id)} &&
+                  summaryTxt.includes('机场B-Vision美国') &&
+                  topoTxt.includes('机场B-Vision美国') &&
+                  !topoTxt.includes('机场A-Vision香港') &&
+                  guardTipGone
+              );
+            })()`,
+            true
+          ),
+        3000
+      );
+
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="profile-modal"] .modal-close-btn')?.click(); true;`,
+        true
+      );
+      await sleep(120);
+    } finally {
+      manager.testDraftProxyPreflight = origTestDraftProxyPreflight;
+      if (guardSourceAId) {
+        ctx.poolService.deleteSource(guardSourceAId);
+      }
+      if (guardSourceBId) {
+        ctx.poolService.deleteSource(guardSourceBId);
+      }
+    }
+
+    if (
+      !sameEntryServerTipVerified ||
+      !poolVsManualSameIpFingerprintMatchVerified ||
+      !doubleVlessVisionTipVerified ||
+      !probeHandshakeErrorHintLinkageVerified ||
+      !sameSourceTipVerified ||
+      !differentSourcePoolRelayManualExitNoFalseTip ||
+      !quickSwitchToSingleExitPreservedNode
+    ) {
+      errors.push(
+        `Chain guard UI verification failed (sameEntry=${sameEntryServerTipVerified}, manualIpFp=${poolVsManualSameIpFingerprintMatchVerified}, doubleVision=${doubleVlessVisionTipVerified}, errorHint=${probeHandshakeErrorHintLinkageVerified}, sameSource=${sameSourceTipVerified}, noFalseTip=${differentSourcePoolRelayManualExitNoFalseTip}, quickSwitch=${quickSwitchToSingleExitPreservedNode})`
+      );
+    }
+
+    // =========================================================================
     // 6. Main Workbench Dual-Theme & Dual-Resolution (1440×900 & 1080×680) Screenshots
     // =========================================================================
     manager.switchCage(newCageId);
@@ -2197,6 +2687,17 @@ export async function runStep52Verification(
         guidanceCardRendered,
         chineseGuidanceVerified,
         copiedCommandExactMatch
+      },
+      chainGuardSmartTip: {
+        serverFingerprintAndVisionMetadataVerified,
+        legacyPoolDiskBackwardCompatVerified,
+        sameEntryServerTipVerified,
+        poolVsManualSameIpFingerprintMatchVerified,
+        doubleVlessVisionTipVerified,
+        probeHandshakeErrorHintLinkageVerified,
+        sameSourceTipVerified,
+        differentSourcePoolRelayManualExitNoFalseTip,
+        quickSwitchToSingleExitPreservedNode
       },
       dualThemeAndGeometryAudit: {
         topbarSingleLine45PxMax,
