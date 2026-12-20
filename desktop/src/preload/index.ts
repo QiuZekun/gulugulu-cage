@@ -335,6 +335,8 @@ const api: GuluguluWorkbenchAPI = {
     input?: OnboardingStartDownloadInput
   ): Promise<OnboardingStateSnapshot> =>
     ipcRenderer.invoke('onboarding:start-download', input ?? {}),
+  onboardingRetryBoot: (): Promise<OnboardingStateSnapshot> =>
+    ipcRenderer.invoke('onboarding:retry-boot'),
   onboardingPauseDownload: (): Promise<OnboardingStateSnapshot> =>
     ipcRenderer.invoke('onboarding:pause-download'),
   onboardingCancelDownload: (): Promise<OnboardingStateSnapshot> =>

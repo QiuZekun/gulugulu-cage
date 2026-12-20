@@ -150,6 +150,7 @@ export interface CageBrowserManagerOptions {
   engineClient: EngineHostClient;
   profileStore: CageProfileStore;
   liveMode: boolean;
+  dataDiskPath?: string;
   verifyMode?: boolean;
   healthCheckIntervalMs?: number;
   initialOnboardingOverlayOpen?: boolean;
@@ -225,6 +226,7 @@ export class CageBrowserManager {
   private readonly preloadBaseDir: string;
   private readonly layoutStoreFilePath: string;
   private readonly bookmarksStoreFilePath: string;
+  public readonly dataDiskPath: string;
   private readonly unsubscribeOpenUrl: () => void;
   private readonly unsubscribePowerState: () => void;
   private readonly onNativeThemeUpdated: () => void;
@@ -336,6 +338,10 @@ export class CageBrowserManager {
     this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
     this.layoutStoreFilePath = path.join(app.getPath('userData'), 'workbench-layout.json');
     this.bookmarksStoreFilePath = path.join(app.getPath('userData'), 'bookmarks.json');
+    this.dataDiskPath =
+      options.dataDiskPath ??
+      this.engineClient.getDataDiskPath() ??
+      path.join(app.getPath('userData'), 'cages-data.ext4');
     this.layoutState = this.loadPersistedLayoutState();
     this.bookmarks = this.loadPersistedBookmarks();
     this.onNativeThemeUpdated = () => {
@@ -2089,6 +2095,7 @@ export class CageBrowserManager {
       timezone: cage.profile.timezone,
       locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale),
       ephemeral_rootfs: true,
+      data_disk_path: this.dataDiskPath,
       balloon_target_mb: desiredBalloonMB,
       workspace_mounts: cage.profile.workspaceMounts.map((ws) => ({
         mount_name: ws.name,
@@ -2133,6 +2140,7 @@ export class CageBrowserManager {
       timezone: cage.profile.timezone,
       locale: CageBrowserManager.toPosixUtf8Locale(cage.profile.locale),
       ephemeral_rootfs: true,
+      data_disk_path: this.dataDiskPath,
       balloon_target_mb: HEADLESS_ACTIVE_PTY_BALLOON_TARGET_MB,
       workspace_mounts: cage.profile.workspaceMounts.map((ws) => ({
         mount_name: ws.name,

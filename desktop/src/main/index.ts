@@ -74,7 +74,8 @@ import {
 } from './cageProfileStore';
 import {
   EngineHostClient,
-  HEADLESS_IDLE_BALLOON_TARGET_MB
+  HEADLESS_IDLE_BALLOON_TARGET_MB,
+  type EngineStatusSnapshot
 } from './engineHostClient';
 import { EngineOnboardingService } from './engineOnboardingService';
 import { AppUpdateService } from './appUpdateService';
@@ -108,6 +109,10 @@ import { runStep52Verification } from './verifyStep52';
 import { runStep61Verification } from './verifyStep61';
 import { runStep62Verification } from './verifyStep62';
 import { runStep625Verification } from './verifyStep625';
+import {
+  runStep626Verification,
+  type Step626VerifyPhase
+} from './verifyStep626';
 
 interface CliOptions {
   liveMode: boolean;
@@ -134,6 +139,8 @@ interface CliOptions {
   verifyStep61: boolean;
   verifyStep62: boolean;
   verifyStep625: boolean;
+  verifyStep626: boolean;
+  verifyStep626Phase: Step626VerifyPhase;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
   screenshotDir?: string;
@@ -180,6 +187,8 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep61 = false;
   let verifyStep62 = false;
   let verifyStep625 = false;
+  let verifyStep626 = false;
+  let verifyStep626Phase: Step626VerifyPhase = 'pass1';
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
   let screenshotDir: string | undefined;
@@ -247,6 +256,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep62 = true;
     } else if (arg === '--verify-step-6.2.5' || arg === '--verify-step-6.2.5-electron') {
       verifyStep625 = true;
+    } else if (arg === '--verify-step-6.2.6' || arg === '--verify-step-6.2.6-electron') {
+      verifyStep626 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -290,6 +301,9 @@ function parseCliOptions(argv: string[]): CliOptions {
       if (p === 'upgrade' || p === 'post-relaunch' || p === 'dev-mode') {
         verifyUpdaterPhase = p;
       }
+      if (p === 'pass1' || p === 'pass2' || p === 'onboarding') {
+        verifyStep626Phase = p;
+      }
     } else if (arg.startsWith('--verify-phase=')) {
       const p = arg.slice('--verify-phase='.length);
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
@@ -300,6 +314,9 @@ function parseCliOptions(argv: string[]): CliOptions {
       }
       if (p === 'upgrade' || p === 'post-relaunch' || p === 'dev-mode') {
         verifyUpdaterPhase = p;
+      }
+      if (p === 'pass1' || p === 'pass2' || p === 'onboarding') {
+        verifyStep626Phase = p;
       }
     } else if (arg === '--verify-expected-layout' && i + 1 < argv.length) {
       verifyExpectedLayout = path.resolve(argv[++i]);
@@ -360,7 +377,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep52 ||
     verifyStep61 ||
     verifyStep62 ||
-    verifyStep625;
+    verifyStep625 ||
+    verifyStep626;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -416,6 +434,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep61,
     verifyStep62,
     verifyStep625,
+    verifyStep626,
+    verifyStep626Phase,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
     screenshotDir,
@@ -463,7 +483,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep52 ||
   cliOptions.verifyStep61 ||
   cliOptions.verifyStep62 ||
-  cliOptions.verifyStep625;
+  cliOptions.verifyStep625 ||
+  cliOptions.verifyStep626;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -476,7 +497,8 @@ if (isAnyVerifyCliMode) {
     cliOptions.verifyStep52 ||
     cliOptions.verifyStep61 ||
     cliOptions.verifyStep62 ||
-    cliOptions.verifyStep625
+    cliOptions.verifyStep625 ||
+    cliOptions.verifyStep626
       ? 180000
       : 120000;
   const hardTimeoutMs = Math.max(
@@ -1112,16 +1134,64 @@ function buildOnboardingMacMenu(win: BrowserWindow): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function getUserDataDiskPath(): string {
+  return path.join(app.getPath('userData'), 'cages-data.ext4');
+}
+
+async function verifyBootedHeadlessVmHealth(
+  client: EngineHostClient,
+  engineDir: string
+): Promise<EngineStatusSnapshot> {
+  const rootfsPath = path.join(engineDir, 'rootfs.ext4');
+  if (!fs.existsSync(rootfsPath)) {
+    throw new Error(`引擎目录缺少 rootfs.ext4: ${rootfsPath}`);
+  }
+  const vmStatus = await client.startHeadlessVM({
+    engine_dir: engineDir,
+    ephemeral_rootfs: true,
+    data_disk_path: getUserDataDiskPath(),
+    balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+  });
+  if (!vmStatus.vm_running) {
+    throw new Error('无头虚拟化底座启动后未进入运行状态 (vm_running=false)');
+  }
+  const liveStatus = vmStatus.guest_status ? vmStatus : await client.getStatus(true);
+  if (!liveStatus.vm_running || liveStatus.guest_status?.ok === false) {
+    throw new Error('无头虚拟化底座 vsock 健康自检未通过');
+  }
+  if (
+    liveStatus.guest_status?.data_disk_attached === true &&
+    liveStatus.guest_status?.data_disk_mounted !== true
+  ) {
+    throw new Error(
+      `持久化用户数据盘 (/dev/vdb) 挂载失败：${String(
+        liveStatus.guest_status?.data_disk_error ?? '未知错误'
+      )}`
+    );
+  }
+  return liveStatus;
+}
+
 async function ensureEngineRuntimeStarted(
   engineDir: string,
-  options?: { onboardingOverlayActive?: boolean }
+  options?: { onboardingOverlayActive?: boolean; requireVmBoot?: boolean }
 ): Promise<CageBrowserManager> {
   if (browserManager && engineClient) {
+    if (options?.requireVmBoot) {
+      await browserManager.syncAllPersistedWorkspacesWithEngine().catch(() => {});
+      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+      browserManager.recordEngineBootStatus(vmStatus);
+    }
     return browserManager;
   }
   if (engineRuntimeBootPromise) {
     await engineRuntimeBootPromise;
-    return requireBrowserManager();
+    const manager = requireBrowserManager();
+    if (options?.requireVmBoot && engineClient) {
+      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+      manager.recordEngineBootStatus(vmStatus);
+    }
+    return manager;
   }
 
   engineRuntimeBootPromise = (async () => {
@@ -1136,10 +1206,12 @@ async function ensureEngineRuntimeStarted(
       cliOptions.repoRoot,
       cliOptions.hasExplicitRepoRoot
     );
+    const dataDiskPath = getUserDataDiskPath();
     const client = new EngineHostClient({
       binaryPath: engineHostBinary,
       engineDir,
-      liveMode: cliOptions.liveMode
+      liveMode: cliOptions.liveMode,
+      dataDiskPath
     });
     await client.start();
     engineClient = client;
@@ -1150,6 +1222,7 @@ async function ensureEngineRuntimeStarted(
       engineClient: client,
       profileStore,
       liveMode: cliOptions.liveMode,
+      dataDiskPath,
       verifyMode: isVerifyMode,
       healthCheckIntervalMs: cliOptions.healthCheckIntervalMs,
       initialOnboardingOverlayOpen: Boolean(options?.onboardingOverlayActive),
@@ -1185,13 +1258,17 @@ async function ensureEngineRuntimeStarted(
       );
     });
 
-    // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs)
-    if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
+    // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs + persistent /dev/vdb /data disk)
+    if (options?.requireVmBoot) {
+      const vmStatus = await verifyBootedHeadlessVmHealth(client, engineDir);
+      manager.recordEngineBootStatus(vmStatus);
+    } else if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
       const rootfsPath = path.join(engineDir, 'rootfs.ext4');
       if (fs.existsSync(rootfsPath)) {
         try {
           const vmStatus = await client.startHeadlessVM({
             ephemeral_rootfs: true,
+            data_disk_path: dataDiskPath,
             balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
           });
           manager.recordEngineBootStatus(vmStatus);
@@ -1212,7 +1289,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep51 ||
             cliOptions.verifyStep61 ||
             cliOptions.verifyStep62 ||
-            cliOptions.verifyStep625
+            cliOptions.verifyStep625 ||
+            cliOptions.verifyStep626
           ) {
             throw err;
           }
@@ -1953,7 +2031,7 @@ function registerIpcHandlers(): void {
     if (!onboardingService) {
       throw new Error('Onboarding 服务尚未初始化');
     }
-    return onboardingService.runEnvironmentCheck();
+    return onboardingService.recheckEnvironment();
   });
 
   ipcMain.handle(
@@ -1975,6 +2053,13 @@ function registerIpcHandlers(): void {
       return onboardingService.startDownload(input);
     }
   );
+
+  ipcMain.handle('onboarding:retry-boot', async () => {
+    if (!onboardingService) {
+      throw new Error('Onboarding 服务尚未初始化');
+    }
+    return onboardingService.retryBootVerifiedEngine();
+  });
 
   ipcMain.handle('onboarding:pause-download', async () => {
     if (!onboardingService) {
@@ -2727,19 +2812,13 @@ async function bootstrap(): Promise<void> {
     onEngineReadyToBoot: async ({ engineDir }) => {
       if (browserManager && engineClient) {
         await browserManager.syncAllPersistedWorkspacesWithEngine().catch(() => {});
-        const rootfsPath = path.join(engineDir, 'rootfs.ext4');
-        if (fs.existsSync(rootfsPath)) {
-          const vmStatus = await engineClient.startHeadlessVM({
-            engine_dir: engineDir,
-            ephemeral_rootfs: true,
-            balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
-          });
-          browserManager.recordEngineBootStatus(vmStatus);
-        }
+        const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+        browserManager.recordEngineBootStatus(vmStatus);
         return;
       }
       await ensureEngineRuntimeStarted(engineDir, {
-        onboardingOverlayActive: onboardingService?.isOnboardingActive() ?? true
+        onboardingOverlayActive: onboardingService?.isOnboardingActive() ?? true,
+        requireVmBoot: true
       });
     }
   });
@@ -2797,19 +2876,7 @@ async function bootstrap(): Promise<void> {
       }
       let shouldRestoreVmOnFailure = false;
       const previousEngineDir = onboardingService.getActiveEngineDir();
-      if (managedMihomoService) {
-    try {
-      await managedMihomoService.dispose();
-    } catch {
-      // Ignore managed mihomo teardown errors
-    }
-    managedMihomoService = null;
-  }
-  proxyClientScanner?.clearSessions();
-  proxyClientScanner = null;
-  proxyNodePoolService = null;
-
-  if (engineClient) {
+      if (engineClient) {
         try {
           const st = await engineClient.getStatus(false);
           shouldRestoreVmOnFailure = Boolean(st.vm_running);
@@ -2832,22 +2899,31 @@ async function bootstrap(): Promise<void> {
         { onProgress }
       );
       if (resultSnap.progress.phase !== 'ready' || !resultSnap.installedManifest) {
-        if (
-          shouldRestoreVmOnFailure &&
-          engineClient &&
-          previousEngineDir &&
-          fs.existsSync(path.join(previousEngineDir, 'rootfs.ext4'))
-        ) {
-          try {
-            const restored = await engineClient.startHeadlessVM({
-              engine_dir: previousEngineDir,
-              ephemeral_rootfs: true,
-              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
-            });
-            browserManager?.recordEngineBootStatus(restored);
-          } catch {
-            // Ignore VM recovery fallback error
+        if (shouldRestoreVmOnFailure && engineClient) {
+          const curStatus = await engineClient.getStatus(false).catch(() => null);
+          const fallbackDir = onboardingService.getActiveEngineDir() ?? previousEngineDir;
+          if (
+            !curStatus?.vm_running &&
+            fallbackDir &&
+            fs.existsSync(path.join(fallbackDir, 'rootfs.ext4'))
+          ) {
+            try {
+              const restored = await engineClient.startHeadlessVM({
+                engine_dir: fallbackDir,
+                ephemeral_rootfs: true,
+                data_disk_path: getUserDataDiskPath(),
+                balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+              });
+              browserManager?.recordEngineBootStatus(restored);
+            } catch {
+              // Ignore VM recovery fallback error
+            }
+          } else if (curStatus?.vm_running) {
+            browserManager?.recordEngineBootStatus(curStatus);
           }
+        }
+        if (resultSnap.progress.phase === 'idle') {
+          throw new Error('ENGINE_UPDATE_CANCELLED: 用户已取消无头引擎更新');
         }
         throw new Error(
           resultSnap.progress.error ||
@@ -2981,9 +3057,20 @@ async function bootstrap(): Promise<void> {
   // In fresh beginner first-launch mode (or --simulate-fresh-install with clean userData),
   // neither gulugulu-engine-host nor any WebContentsView starts until Onboarding installs <userData>/engine/.
   if (engineResolution.installed && engineResolution.engineDir) {
-    await ensureEngineRuntimeStarted(engineResolution.engineDir, {
-      onboardingOverlayActive: engineResolution.onboardingRequired
-    });
+    if (engineResolution.onboardingRequired) {
+      try {
+        await ensureEngineRuntimeStarted(engineResolution.engineDir, {
+          onboardingOverlayActive: true,
+          requireVmBoot: true
+        });
+      } catch (bootErr) {
+        onboardingService.recordInitialBootFailure(bootErr);
+      }
+    } else {
+      await ensureEngineRuntimeStarted(engineResolution.engineDir, {
+        onboardingOverlayActive: false
+      });
+    }
   }
 
   const step33ExternalRequests: string[] = [];
@@ -3533,6 +3620,42 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-6.1] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep626) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep626Verification({
+      phase: cliOptions.verifyStep626Phase,
+      mainWindow,
+      onboardingService,
+      appUpdateService,
+      getEngineClient: () => engineClient,
+      getBrowserManager: () => browserManager,
+      getProfileStore: () => profileStore,
+      getPoolService: () => proxyNodePoolService,
+      getScanner: () => proxyClientScanner,
+      getMihomoService: () => managedMihomoService,
+      engineHostBinaryPath: engineHostBinary,
+      repoRoot: cliOptions.repoRoot,
+      userDataDir: resolvedUserDataDir,
+      handoffFilePath: cliOptions.verifyExpectedLayout,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(`[verify-step-6.2.6] PASS (phase=${report.phase})`);
+      await shutdownAllAndExit(0);
+    } else {
+      console.error(`[verify-step-6.2.6] FAIL (phase=${report.phase}):`);
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }

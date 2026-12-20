@@ -233,6 +233,7 @@ export async function verifyEngineDirectoryIntegrity(
   engineDir: string,
   options?: {
     onProgressBytes?: (verifiedBytes: number, totalBytes: number, currentFile: string) => void;
+    shouldAbort?: () => boolean;
   }
 ): Promise<{
   ok: boolean;
@@ -299,6 +300,7 @@ export async function verifyEngineDirectoryIntegrity(
       const targetPath = path.join(engineDir, item.filename);
       const baseBeforeFile = cumulativeVerified;
       const actual = await computeStreamingSha256(targetPath, {
+        shouldAbort: options?.shouldAbort,
         onChunkBytes: (_chunkLen, fileBytes) => {
           options?.onProgressBytes?.(
             baseBeforeFile + fileBytes,
@@ -326,6 +328,9 @@ export async function verifyEngineDirectoryIntegrity(
 
     return { ok: true, manifest, error: null };
   } catch (err) {
+    if (err instanceof Error && err.message === 'ABORTED') {
+      throw err;
+    }
     return {
       ok: false,
       manifest: null,
@@ -879,10 +884,21 @@ export class EngineOnboardingService {
   private completedAt: string | null = null;
   private customManifestUrl = '';
   private engineInstalled = false;
+  private engineFilesVerified = false;
+  private engineReady = false;
+  private commitInProgress = false;
   private engineSource: EngineResolutionSource = 'none';
   private activeEngineDir: string | null = null;
   private installedManifest: EngineManifestSummary | null = null;
   private environmentCheck: OnboardingEnvironmentCheck | null = null;
+  private diskSpaceProbeOverride: ((targetDir: string) => number) | null = null;
+  private bootOverrideForTesting:
+    | ((params: {
+        engineDir: string;
+        manifest: EngineManifestSummary;
+        source: EngineResolutionSource;
+      }) => Promise<void>)
+    | null = null;
 
   private progress: OnboardingProgressPayload;
   private lastProgressEmitMs = 0;
@@ -910,6 +926,7 @@ export class EngineOnboardingService {
       etaSeconds: null,
       resumedFromBytes: 0,
       canResume: initialPartBytes > 0,
+      canRetryBoot: false,
       message:
         initialPartBytes > 0
           ? '检测到上次未完成的下载进度，点击「继续下载」即可断点续传'
@@ -1031,7 +1048,9 @@ export class EngineOnboardingService {
     if (this.options.explicitEngineDir) {
       const check = await verifyEngineDirectoryIntegrity(this.options.explicitEngineDir);
       if (check.ok && check.manifest) {
+        this.engineFilesVerified = true;
         this.engineInstalled = true;
+        this.engineReady = true;
         this.activeEngineDir = this.options.explicitEngineDir;
         this.engineSource = 'explicit-cli';
         this.installedManifest = check.manifest;
@@ -1052,7 +1071,9 @@ export class EngineOnboardingService {
     // Priority 2: Persistent <userData>/engine/
     const userEngineCheck = await verifyEngineDirectoryIntegrity(this.userDataEngineDir);
     if (userEngineCheck.ok && userEngineCheck.manifest) {
+      this.engineFilesVerified = true;
       this.engineInstalled = true;
+      this.engineReady = true;
       this.activeEngineDir = this.userDataEngineDir;
       this.engineSource = 'userdata-engine';
       this.installedManifest = userEngineCheck.manifest;
@@ -1097,7 +1118,9 @@ export class EngineOnboardingService {
       const repoEngineDir = path.join(this.options.repoRoot, '.build', 'engine');
       const repoCheck = await verifyEngineDirectoryIntegrity(repoEngineDir);
       if (repoCheck.ok && repoCheck.manifest) {
+        this.engineFilesVerified = true;
         this.engineInstalled = true;
+        this.engineReady = true;
         this.activeEngineDir = repoEngineDir;
         this.engineSource = 'dev-repo';
         this.installedManifest = repoCheck.manifest;
@@ -1115,7 +1138,9 @@ export class EngineOnboardingService {
     }
 
     // Priority 4: Brand-new user / --simulate-fresh-install -> enter Onboarding Wizard!
+    this.engineFilesVerified = false;
     this.engineInstalled = false;
+    this.engineReady = false;
     this.activeEngineDir = null;
     this.engineSource = 'none';
     this.installedManifest = null;
@@ -1144,6 +1169,7 @@ export class EngineOnboardingService {
       speedBytesPerSec: 0,
       etaSeconds: 0,
       canResume: false,
+      canRetryBoot: false,
       message,
       error: null,
       errorCode: null,
@@ -1154,6 +1180,68 @@ export class EngineOnboardingService {
     };
   }
 
+  public setDiskSpaceProbeOverrideForTesting(
+    fn: ((targetDir: string) => number) | null
+  ): void {
+    this.diskSpaceProbeOverride = fn;
+  }
+
+  public setEngineBootHookOverrideForTesting(
+    fn:
+      | ((params: {
+          engineDir: string;
+          manifest: EngineManifestSummary;
+          source: EngineResolutionSource;
+        }) => Promise<void>)
+      | null
+  ): void {
+    this.bootOverrideForTesting = fn;
+  }
+
+  public isCommitInProgress(): boolean {
+    return this.commitInProgress;
+  }
+
+  public recordInitialBootFailure(err: unknown): OnboardingStateSnapshot {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    this.engineFilesVerified = true;
+    this.engineInstalled = false;
+    this.engineReady = false;
+    this.emitProgress(
+      {
+        phase: 'error',
+        percent: 100,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        canResume: false,
+        canRetryBoot: true,
+        errorCode: 'ENGINE_BOOT_FAILED',
+        error: rawMsg,
+        message: `引擎镜像文件已校验通过，但启动虚拟化底座失败（${rawMsg}），请点击重试启动（无需重复下载）`
+      },
+      true
+    );
+    return this.getStateSnapshot();
+  }
+
+  private async invokeEngineReadyToBoot(params: {
+    engineDir: string;
+    manifest: EngineManifestSummary;
+    source: EngineResolutionSource;
+  }): Promise<void> {
+    if (this.bootOverrideForTesting) {
+      await this.bootOverrideForTesting(params);
+      return;
+    }
+    if (this.options.onEngineReadyToBoot) {
+      await this.options.onEngineReadyToBoot(params);
+    }
+  }
+
+  public async recheckEnvironment(): Promise<OnboardingEnvironmentCheck> {
+    return this.runEnvironmentCheck({ emitState: true });
+  }
+
   /**
    * Executes beginner-friendly zero-jargon hardware & zero-dependency readiness checks:
    * 1. Apple Silicon (`arm64`)
@@ -1161,7 +1249,9 @@ export class EngineOnboardingService {
    * 3. Built-in signed `gulugulu-engine-host` with `com.apple.security.virtualization` (zero Docker / Xcode / CLI needed)
    * 4. Available disk space (`>= 3.0 GB` recommended)
    */
-  public async runEnvironmentCheck(): Promise<OnboardingEnvironmentCheck> {
+  public async runEnvironmentCheck(options?: {
+    emitState?: boolean;
+  }): Promise<OnboardingEnvironmentCheck> {
     const arch = process.arch;
     const isAppleSilicon = arch === 'arm64';
     const rawCpuModel = os.cpus()[0]?.model?.trim() || 'Apple Silicon';
@@ -1237,11 +1327,22 @@ export class EngineOnboardingService {
     }
 
     let availableDiskBytes = 0;
-    try {
-      const stfs = fs.statfsSync(diskProbeDir || '/');
-      availableDiskBytes = Number(stfs.bavail) * Number(stfs.bsize);
-    } catch {
-      availableDiskBytes = 0;
+    if (this.diskSpaceProbeOverride) {
+      try {
+        availableDiskBytes = Math.max(
+          0,
+          Number(this.diskSpaceProbeOverride(diskProbeDir || '/')) || 0
+        );
+      } catch {
+        availableDiskBytes = 0;
+      }
+    } else {
+      try {
+        const stfs = fs.statfsSync(diskProbeDir || '/');
+        availableDiskBytes = Number(stfs.bavail) * Number(stfs.bsize);
+      } catch {
+        availableDiskBytes = 0;
+      }
     }
     const availableDiskGB = Number(
       (availableDiskBytes / (1024 * 1024 * 1024)).toFixed(1)
@@ -1319,6 +1420,32 @@ export class EngineOnboardingService {
       checkedAt: new Date().toISOString()
     };
     this.environmentCheck = result;
+    if (
+      result.allPassed &&
+      this.progress.phase === 'error' &&
+      this.progress.errorCode === 'ENV_CHECK_FAILED'
+    ) {
+      const existingPartBytes = this.detectAnyExistingPartBytes();
+      this.progress = {
+        ...this.progress,
+        phase: existingPartBytes > 0 ? 'paused' : 'idle',
+        canResume: existingPartBytes > 0,
+        canRetryBoot: Boolean(this.engineFilesVerified && !this.engineReady),
+        error: null,
+        errorCode: null,
+        message:
+          this.engineFilesVerified && !this.engineReady
+            ? '环境自检已通过，本地引擎文件已校验，点击「重试启动虚拟化引擎」即可继续'
+            : existingPartBytes > 0
+              ? '环境自检已通过，点击「继续下载」即可断点续传'
+              : '运行环境与磁盘空间自检通过，现在可以一键部署内置 AI 隔离引擎',
+        updatedAt: new Date().toISOString()
+      };
+      this.options.onProgress?.({ ...this.progress });
+    }
+    if (options?.emitState) {
+      this.emitStateSnapshot();
+    }
     return result;
   }
 
@@ -1382,6 +1509,8 @@ export class EngineOnboardingService {
       completedAt: this.completedAt,
       simulateFreshInstall: Boolean(this.options.simulateFreshInstall),
       engineInstalled: this.engineInstalled,
+      engineFilesVerified: this.engineFilesVerified,
+      engineReady: this.engineReady,
       engineSource: this.engineSource,
       activeEngineDir: this.activeEngineDir,
       userDataEngineDir: this.userDataEngineDir,
@@ -1434,14 +1563,30 @@ export class EngineOnboardingService {
     return this.getStateSnapshot();
   }
 
+  private isAbortOrCancelRequested(signal?: AbortSignal): boolean {
+    return Boolean(
+      signal?.aborted ||
+        this.pendingAbortReason === 'cancel' ||
+        this.pendingAbortReason === 'pause'
+    );
+  }
+
   public async cancelDownload(): Promise<OnboardingStateSnapshot> {
-    if (this.activeAbortController) {
-      this.pendingAbortReason = 'cancel';
-      this.activeAbortController.abort();
+    if (this.commitInProgress) {
       if (this.activeTaskPromise) {
         await this.activeTaskPromise.catch(() => {});
       }
+      return this.getStateSnapshot();
     }
+
+    if (this.activeAbortController && this.activeTaskPromise) {
+      this.pendingAbortReason = 'cancel';
+      this.activeAbortController.abort();
+      await this.activeTaskPromise.catch(() => {});
+      this.cleanupStagingDirectory();
+      return this.getStateSnapshot();
+    }
+
     this.cleanupStagingDirectory();
     this.emitProgress(
       {
@@ -1453,6 +1598,7 @@ export class EngineOnboardingService {
         etaSeconds: null,
         resumedFromBytes: 0,
         canResume: false,
+        canRetryBoot: Boolean(this.engineFilesVerified && !this.engineReady),
         usedHttpRange206: false,
         httpStatusCode: null,
         message: '已取消下载并清理暂存文件',
@@ -1475,15 +1621,15 @@ export class EngineOnboardingService {
   }
 
   private cleanupPartFiles(partPath: string, partMetaPath: string): void {
-    try {
-      fs.rmSync(partPath, { force: true });
-    } catch {
-      // Ignore
-    }
-    try {
-      fs.rmSync(partMetaPath, { force: true });
-    } catch {
-      // Ignore
+    for (const candidate of [partPath, partMetaPath, `${partPath}.meta.json`]) {
+      if (!candidate) {
+        continue;
+      }
+      try {
+        fs.rmSync(candidate, { force: true });
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -1524,11 +1670,183 @@ export class EngineOnboardingService {
     }
   }
 
+  public async retryBootVerifiedEngine(): Promise<OnboardingStateSnapshot> {
+    if (this.activeTaskPromise) {
+      return this.activeTaskPromise;
+    }
+    const task = this.runRetryBootVerifiedEngine();
+    this.activeTaskPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.activeTaskPromise === task) {
+        this.activeTaskPromise = null;
+      }
+    }
+  }
+
+  private async runRetryBootVerifiedEngine(): Promise<OnboardingStateSnapshot> {
+    const env = await this.runEnvironmentCheck({ emitState: true });
+    if (!env.allPassed) {
+      const failed = env.items.find((i) => !i.ok);
+      this.emitProgress(
+        {
+          phase: 'error',
+          canResume: false,
+          canRetryBoot: true,
+          errorCode: 'ENV_CHECK_FAILED',
+          error: failed?.summary || '系统环境自检未通过',
+          message: failed?.summary || '系统环境自检未通过'
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    }
+
+    const targetDir = this.activeEngineDir ?? this.userDataEngineDir;
+    const verify = await verifyEngineDirectoryIntegrity(targetDir);
+    if (!verify.ok || !verify.manifest) {
+      this.engineFilesVerified = false;
+      this.engineInstalled = false;
+      this.engineReady = false;
+      const errMsg = `本地引擎镜像不完整（${verify.error ?? '校验失败'}），请重新下载部署`;
+      this.emitProgress(
+        {
+          phase: 'error',
+          percent: 0,
+          downloadedBytes: 0,
+          canResume: false,
+          canRetryBoot: false,
+          errorCode: 'ARTIFACT_SHA256_MISMATCH',
+          error: errMsg,
+          message: errMsg
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    }
+
+    const manifest = verify.manifest;
+    const source: EngineResolutionSource =
+      this.engineSource !== 'none' ? this.engineSource : 'userdata-engine';
+    this.engineFilesVerified = true;
+    this.commitInProgress = true;
+    try {
+      this.emitProgress(
+        {
+          phase: 'files-verified',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '本地引擎镜像文件已通过完整性核验，准备启动虚拟化底座…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      this.emitProgress(
+        {
+          phase: 'starting-engine',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '引擎启动中：正在拉起内置无头虚拟化底座（免重复下载）…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      await this.invokeEngineReadyToBoot({
+        engineDir: targetDir,
+        manifest,
+        source
+      });
+
+      this.engineFilesVerified = true;
+      this.engineInstalled = true;
+      this.engineReady = true;
+      this.activeEngineDir = targetDir;
+      this.engineSource = source;
+      this.installedManifest = manifest;
+      this.persistState();
+
+      this.emitProgress(
+        {
+          phase: 'ready',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    } catch (bootErr) {
+      const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+      this.engineFilesVerified = true;
+      this.engineInstalled = false;
+      this.engineReady = false;
+      this.activeEngineDir = targetDir;
+      this.installedManifest = manifest;
+      this.emitProgress(
+        {
+          phase: 'error',
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume: false,
+          canRetryBoot: true,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          errorCode: 'ENGINE_BOOT_FAILED',
+          error: bootMsg,
+          message: `引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败（${bootMsg}），请点击重试启动（无需重复下载）`
+        },
+        true
+      );
+      return this.getStateSnapshot();
+    } finally {
+      this.commitInProgress = false;
+    }
+  }
+
   public async startDownload(
     input?: OnboardingStartDownloadInput
   ): Promise<OnboardingStateSnapshot> {
     if (this.activeTaskPromise) {
       return this.activeTaskPromise;
+    }
+
+    if (
+      !input?.manifestUrl &&
+      this.engineFilesVerified &&
+      !this.engineReady &&
+      this.progress.errorCode === 'ENGINE_BOOT_FAILED' &&
+      fs.existsSync(path.join(this.userDataEngineDir, 'manifest.json'))
+    ) {
+      return this.retryBootVerifiedEngine();
     }
 
     if (input?.manifestUrl !== undefined) {
@@ -1555,6 +1873,8 @@ export class EngineOnboardingService {
 
     let partPath = '';
     let partMetaPath = '';
+    let expectedArchiveBytes = 0;
+    let archiveDownloadCompleted = false;
 
     try {
       this.emitProgress(
@@ -1562,6 +1882,7 @@ export class EngineOnboardingService {
           phase: 'checking',
           speedBytesPerSec: 0,
           etaSeconds: null,
+          canRetryBoot: false,
           error: null,
           errorCode: null,
           message: '正在检查本机运行环境与可用磁盘空间…'
@@ -1569,12 +1890,14 @@ export class EngineOnboardingService {
         true
       );
 
-      const env = await this.runEnvironmentCheck();
+      const env = await this.runEnvironmentCheck({ emitState: true });
       if (!env.allPassed) {
         const failed = env.items.find((i) => !i.ok);
         this.emitProgress(
           {
             phase: 'error',
+            canResume: false,
+            canRetryBoot: false,
             errorCode: 'ENV_CHECK_FAILED',
             error: failed?.summary || '系统环境自检未通过',
             message: failed?.summary || '系统环境自检未通过'
@@ -1593,6 +1916,7 @@ export class EngineOnboardingService {
           manifestUrl: requestedManifestUrl,
           speedBytesPerSec: 0,
           etaSeconds: null,
+          canRetryBoot: false,
           error: null,
           errorCode: null,
           message: '正在获取引擎版本与安全校验清单 (manifest.json)…'
@@ -1606,6 +1930,7 @@ export class EngineOnboardingService {
       );
       const rawManifestObj = JSON.parse(bodyText) as Record<string, unknown>;
       const manifest = parseEngineManifest(rawManifestObj);
+      expectedArchiveBytes = manifest.archive.sizeBytes;
       const archiveUrl = resolveArchiveUrlFromManifest(manifest, requestedManifestUrl);
 
       fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
@@ -1620,6 +1945,11 @@ export class EngineOnboardingService {
         partMetaPath,
         signal: abortController.signal
       });
+      archiveDownloadCompleted = true;
+
+      if (this.isAbortOrCancelRequested(abortController.signal)) {
+        throw new Error('ABORTED');
+      }
 
       // Strictly stream-verify archive SHA-256 & byte size BEFORE any decompression!
       this.emitProgress(
@@ -1631,6 +1961,7 @@ export class EngineOnboardingService {
           speedBytesPerSec: 0,
           etaSeconds: null,
           canResume: false,
+          canRetryBoot: false,
           message: '下载完成，正在执行安装包 SHA-256 防篡改完整性校验…',
           error: null,
           errorCode: null
@@ -1639,7 +1970,7 @@ export class EngineOnboardingService {
       );
 
       const archiveDigest = await computeStreamingSha256(partPath, {
-        shouldAbort: () => abortController.signal.aborted,
+        shouldAbort: () => this.isAbortOrCancelRequested(abortController.signal),
         onChunkBytes: (_len, cumulative) => {
           const pct = Math.min(
             100,
@@ -1653,12 +1984,17 @@ export class EngineOnboardingService {
         }
       });
 
+      if (this.isAbortOrCancelRequested(abortController.signal)) {
+        throw new Error('ABORTED');
+      }
+
       if (
         archiveDigest.sizeBytes !== manifest.archive.sizeBytes ||
         archiveDigest.sha256 !== manifest.archive.sha256.toLowerCase()
       ) {
-        // Tampered / corrupted archive: IMMEDIATELY wipe damaged .part and block extraction!
+        // Tampered / corrupted archive: IMMEDIATELY wipe damaged .part + metadata and block extraction!
         this.cleanupPartFiles(partPath, partMetaPath);
+        this.cleanupStagingDirectory();
         const mismatchMsg = `安装包安全校验未通过（SHA-256 不匹配：期望 ${manifest.archive.sha256.slice(0, 12)}…，实际 ${archiveDigest.sha256.slice(0, 12)}…）。已自动清理损坏缓存，请点击重试。`;
         this.emitProgress(
           {
@@ -1669,8 +2005,9 @@ export class EngineOnboardingService {
             etaSeconds: null,
             resumedFromBytes: 0,
             canResume: false,
+            canRetryBoot: false,
             errorCode: 'ARCHIVE_SHA256_MISMATCH',
-            error: mismatchMsg,
+            error: `ARCHIVE_SHA256_MISMATCH: ${mismatchMsg}`,
             message: mismatchMsg
           },
           true
@@ -1693,8 +2030,8 @@ export class EngineOnboardingService {
       const existingBytes =
         partPath && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
 
-      if (this.pendingAbortReason === 'pause') {
-        const total = this.progress.totalBytes;
+      if (this.pendingAbortReason === 'pause' && !archiveDownloadCompleted) {
+        const total = expectedArchiveBytes || this.progress.totalBytes;
         const pct =
           total > 0 ? Math.min(99, Math.round((existingBytes / total) * 100)) : 0;
         this.emitProgress(
@@ -1705,6 +2042,7 @@ export class EngineOnboardingService {
             speedBytesPerSec: 0,
             etaSeconds: null,
             canResume: existingBytes > 0,
+            canRetryBoot: false,
             message: '下载已暂停，已保留当前进度，随时点击「继续下载」可断点续传',
             error: null,
             errorCode: null
@@ -1714,10 +2052,11 @@ export class EngineOnboardingService {
         return this.getStateSnapshot();
       }
 
-      if (this.pendingAbortReason === 'cancel') {
+      if (this.pendingAbortReason === 'cancel' || rawMsg === 'ABORTED') {
         if (partPath || partMetaPath) {
           this.cleanupPartFiles(partPath, partMetaPath);
         }
+        this.cleanupStagingDirectory();
         this.emitProgress(
           {
             phase: 'idle',
@@ -1727,6 +2066,7 @@ export class EngineOnboardingService {
             etaSeconds: null,
             resumedFromBytes: 0,
             canResume: false,
+            canRetryBoot: Boolean(this.engineFilesVerified && !this.engineReady),
             message: '已取消下载并清理暂存文件',
             error: null,
             errorCode: null
@@ -1736,8 +2076,100 @@ export class EngineOnboardingService {
         return this.getStateSnapshot();
       }
 
-      const canResume = existingBytes > 0;
-      const total = this.progress.totalBytes;
+      if (
+        rawMsg.startsWith('ENGINE_BOOT_FAILED_ROLLED_BACK:') ||
+        rawMsg.startsWith('ENGINE_BOOT_FAILED_ROLLBACK_ERROR:')
+      ) {
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.cleanupStagingDirectory();
+        const code = rawMsg.split(':', 1)[0];
+        const cleanMsg = rawMsg.replace(/^[A-Z0-9_]+:\s*/, '');
+        this.emitProgress(
+          {
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: false,
+            imageVersion: this.installedManifest?.imageVersion ?? null,
+            errorCode: code,
+            error: rawMsg,
+            message: cleanMsg
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      if (rawMsg.startsWith('ENGINE_BOOT_FAILED:')) {
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.cleanupStagingDirectory();
+        const cleanMsg = rawMsg.replace(/^ENGINE_BOOT_FAILED:\s*/, '');
+        this.emitProgress(
+          {
+            phase: 'error',
+            percent: 100,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: true,
+            errorCode: 'ENGINE_BOOT_FAILED',
+            error: rawMsg,
+            message: `${cleanMsg}（文件已校验通过，点击「重试启动虚拟化引擎」即可，无需重复下载）`
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      const isVerificationOrArchiveCorruption =
+        rawMsg.startsWith('ARTIFACT_SHA256_MISMATCH') ||
+        rawMsg.startsWith('ARCHIVE_SHA256_MISMATCH') ||
+        rawMsg.startsWith('TAR_SECURITY_VIOLATION') ||
+        rawMsg.startsWith('TAR_TRUNCATED') ||
+        archiveDownloadCompleted;
+
+      if (isVerificationOrArchiveCorruption) {
+        // Hard integrity invariant: NEVER classify SHA-256 / archive corruption as resumable network interruption!
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.cleanupStagingDirectory();
+        const explicitCodeMatch = /^([A-Z0-9_]+):\s*/.exec(rawMsg);
+        const errorCode = explicitCodeMatch ? explicitCodeMatch[1] : 'EXTRACT_FAILED';
+        const cleanMsg = rawMsg.replace(/^[A-Z0-9_]+:\s*/, '');
+        this.emitProgress(
+          {
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: false,
+            errorCode,
+            error: rawMsg,
+            message: `${cleanMsg}（已自动清理损坏缓存，请点击重新下载）`
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      const total = expectedArchiveBytes || this.progress.totalBytes;
+      const canResume = existingBytes > 0 && (total <= 0 || existingBytes < total);
+      if (!canResume && (partPath || partMetaPath)) {
+        this.cleanupPartFiles(partPath, partMetaPath);
+      }
       const pct =
         canResume && total > 0
           ? Math.min(99, Math.round((existingBytes / total) * 100))
@@ -1749,11 +2181,12 @@ export class EngineOnboardingService {
       this.emitProgress(
         {
           phase: 'error',
-          downloadedBytes: existingBytes,
+          downloadedBytes: canResume ? existingBytes : 0,
           percent: pct,
           speedBytesPerSec: 0,
           etaSeconds: null,
           canResume,
+          canRetryBoot: false,
           errorCode: canResume ? 'NETWORK_INTERRUPTED' : 'DOWNLOAD_FAILED',
           error: rawMsg,
           message: friendlyMsg
@@ -2157,15 +2590,41 @@ export class EngineOnboardingService {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (this.pendingAbortReason === 'cancel' || msg === 'ABORTED') {
+        this.cleanupStagingDirectory();
+        this.emitProgress(
+          {
+            phase: 'idle',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: Boolean(this.engineFilesVerified && !this.engineReady),
+            message: '已取消离线导入并清理暂存文件',
+            error: null,
+            errorCode: null
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+      const codeMatch = /^([A-Z0-9_]+):\s*/.exec(msg);
+      const errorCode = codeMatch ? codeMatch[1] : 'OFFLINE_IMPORT_FAILED';
+      const canRetryBoot = errorCode === 'ENGINE_BOOT_FAILED';
       this.emitProgress(
         {
           phase: 'error',
           speedBytesPerSec: 0,
           etaSeconds: null,
           canResume: false,
-          errorCode: 'OFFLINE_IMPORT_FAILED',
+          canRetryBoot,
+          errorCode,
           error: msg,
-          message: msg
+          message: canRetryBoot
+            ? `${msg.replace(/^ENGINE_BOOT_FAILED:\s*/, '')}（文件已校验通过，点击「重试启动虚拟化引擎」即可）`
+            : msg
         },
         true
       );
@@ -2174,6 +2633,7 @@ export class EngineOnboardingService {
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }
+      this.pendingAbortReason = null;
     }
   }
 
@@ -2289,7 +2749,8 @@ export class EngineOnboardingService {
         stagingExtractDir,
         manifest,
         rawManifestObj,
-        source: 'offline-directory'
+        source: 'offline-directory',
+        signal
       });
       return this.getStateSnapshot();
     } catch (err) {
@@ -2339,7 +2800,7 @@ export class EngineOnboardingService {
         archivePath,
         destDir: stagingExtractDir,
         allowedFilenames,
-        shouldAbort: () => signal.aborted,
+        shouldAbort: () => this.isAbortOrCancelRequested(signal),
         onCompressedProgress: (readBytes, totalBytes) => {
           const pct = Math.min(
             100,
@@ -2353,11 +2814,16 @@ export class EngineOnboardingService {
         }
       });
 
+      if (this.isAbortOrCancelRequested(signal)) {
+        throw new Error('ABORTED');
+      }
+
       await this.verifyStagedArtifactsSwapAndBoot({
         stagingExtractDir,
         manifest,
         rawManifestObj,
-        source
+        source,
+        signal
       });
     } catch (err) {
       try {
@@ -2376,8 +2842,13 @@ export class EngineOnboardingService {
     manifest: EngineManifestSummary;
     rawManifestObj?: Record<string, unknown>;
     source: EngineResolutionSource;
+    signal?: AbortSignal;
   }): Promise<void> {
-    const { stagingExtractDir, manifest, rawManifestObj, source } = params;
+    const { stagingExtractDir, manifest, rawManifestObj, source, signal } = params;
+
+    if (this.isAbortOrCancelRequested(signal)) {
+      throw new Error('ABORTED');
+    }
 
     this.emitProgress(
       {
@@ -2385,6 +2856,7 @@ export class EngineOnboardingService {
         percent: 0,
         speedBytesPerSec: 0,
         etaSeconds: null,
+        canRetryBoot: false,
         message: '正在逐一校验内核与根文件系统 SHA-256 签名…',
         error: null,
         errorCode: null
@@ -2404,6 +2876,7 @@ export class EngineOnboardingService {
     );
 
     const artifactVerify = await verifyEngineDirectoryIntegrity(stagingExtractDir, {
+      shouldAbort: () => this.isAbortOrCancelRequested(signal),
       onProgressBytes: (verified, total, currentFile) => {
         const pct = Math.min(100, Math.round((verified / Math.max(1, total)) * 100));
         this.emitProgress({
@@ -2413,6 +2886,10 @@ export class EngineOnboardingService {
         });
       }
     });
+
+    if (this.isAbortOrCancelRequested(signal)) {
+      throw new Error('ABORTED');
+    }
 
     if (!artifactVerify.ok) {
       throw new Error(
@@ -2430,90 +2907,237 @@ export class EngineOnboardingService {
     }
     fs.chmodSync(stagingExtractDir, 0o755);
 
-    // Atomic directory swap into <userData>/engine/
-    fs.mkdirSync(path.dirname(this.userDataEngineDir), { recursive: true, mode: 0o700 });
-    const backupNonce = crypto.randomBytes(4).toString('hex');
-    const prevBackupDir = `${this.userDataEngineDir}.prev-${backupNonce}`;
-    let hadExistingEngineDir = false;
-
-    if (fs.existsSync(this.userDataEngineDir)) {
-      fs.renameSync(this.userDataEngineDir, prevBackupDir);
-      hadExistingEngineDir = true;
+    // Final atomic cancellation gate right before swapping <userData>/engine/
+    if (this.isAbortOrCancelRequested(signal)) {
+      throw new Error('ABORTED');
     }
 
+    this.commitInProgress = true;
     try {
-      fs.renameSync(stagingExtractDir, this.userDataEngineDir);
-    } catch (swapErr) {
+      const prevSnapshot = {
+        engineInstalled: this.engineInstalled,
+        engineFilesVerified: this.engineFilesVerified,
+        engineReady: this.engineReady,
+        activeEngineDir: this.activeEngineDir,
+        engineSource: this.engineSource,
+        installedManifest: this.installedManifest
+      };
+
+      fs.mkdirSync(path.dirname(this.userDataEngineDir), { recursive: true, mode: 0o700 });
+      const backupNonce = crypto.randomBytes(4).toString('hex');
+      const prevBackupDir = `${this.userDataEngineDir}.prev-${backupNonce}`;
+      let hadExistingEngineDir = false;
+
+      if (fs.existsSync(this.userDataEngineDir)) {
+        if (!prevSnapshot.installedManifest) {
+          try {
+            const rawExisting = fs.readFileSync(
+              path.join(this.userDataEngineDir, 'manifest.json'),
+              'utf8'
+            );
+            prevSnapshot.installedManifest = parseEngineManifest(rawExisting);
+          } catch {
+            // Ignore unreadable previous manifest
+          }
+        }
+        fs.renameSync(this.userDataEngineDir, prevBackupDir);
+        hadExistingEngineDir = true;
+      }
+
+      try {
+        fs.renameSync(stagingExtractDir, this.userDataEngineDir);
+      } catch (swapErr) {
+        if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
+          try {
+            fs.renameSync(prevBackupDir, this.userDataEngineDir);
+          } catch {
+            // Ignore rollback failure
+          }
+        }
+        throw swapErr;
+      }
+
+      // Note: Do NOT delete `prevBackupDir` and do NOT persist final `engineInstalled = true` /
+      // `installedManifest = manifest` until `onEngineReadyToBoot` actually boots and passes health check!
+      if (!hadExistingEngineDir) {
+        this.engineFilesVerified = true;
+        this.engineInstalled = false;
+        this.engineReady = false;
+      }
+
+      this.emitProgress(
+        {
+          phase: 'files-verified',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '核心镜像文件已全部通过 SHA-256 校验，准备启动虚拟化底座…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      this.emitProgress(
+        {
+          phase: 'starting-engine',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '引擎启动中：正在拉起内置无头虚拟化底座…',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+
+      try {
+        await this.invokeEngineReadyToBoot({
+          engineDir: this.userDataEngineDir,
+          manifest,
+          source
+        });
+      } catch (bootErr) {
+        const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+
+        if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
+          // Transactional Upgrade Rollback:
+          // 1. Evict faulty new engine directory
+          const brokenTempDir = `${this.userDataEngineDir}.broken-${backupNonce}`;
+          try {
+            if (fs.existsSync(this.userDataEngineDir)) {
+              fs.renameSync(this.userDataEngineDir, brokenTempDir);
+              fs.rmSync(brokenTempDir, { recursive: true, force: true });
+            }
+          } catch {
+            try {
+              fs.rmSync(this.userDataEngineDir, { recursive: true, force: true });
+            } catch {
+              // Ignore
+            }
+          }
+
+          // 2. Atomically restore prevBackupDir -> userDataEngineDir
+          fs.renameSync(prevBackupDir, this.userDataEngineDir);
+
+          // 3. Restore in-memory & persisted state back to previous manifest
+          let restoredManifest = prevSnapshot.installedManifest;
+          try {
+            const rawRestored = fs.readFileSync(
+              path.join(this.userDataEngineDir, 'manifest.json'),
+              'utf8'
+            );
+            restoredManifest = parseEngineManifest(rawRestored);
+          } catch {
+            // Keep prevSnapshot.installedManifest
+          }
+
+          this.engineFilesVerified =
+            Boolean(restoredManifest) || prevSnapshot.engineFilesVerified;
+          this.engineInstalled =
+            prevSnapshot.engineInstalled || Boolean(restoredManifest);
+          this.engineReady = false;
+          this.activeEngineDir = prevSnapshot.activeEngineDir ?? this.userDataEngineDir;
+          this.engineSource =
+            prevSnapshot.engineSource !== 'none'
+              ? prevSnapshot.engineSource
+              : 'userdata-engine';
+          this.installedManifest = restoredManifest;
+          this.persistState();
+          this.cleanupStagingDirectory();
+
+          // 4. Reboot restored previous engine and confirm it genuinely boots cleanly
+          let rollbackRebootErr: string | null = null;
+          if (restoredManifest) {
+            try {
+              await this.invokeEngineReadyToBoot({
+                engineDir: this.userDataEngineDir,
+                manifest: restoredManifest,
+                source: this.engineSource
+              });
+              this.engineReady = true;
+            } catch (rbErr) {
+              rollbackRebootErr =
+                rbErr instanceof Error ? rbErr.message : String(rbErr);
+            }
+          }
+
+          if (rollbackRebootErr) {
+            throw new Error(
+              `ENGINE_BOOT_FAILED_ROLLBACK_ERROR: 新版引擎 (v${manifest.imageVersion}) 启动失败（${bootMsg}），已还原旧版 v${restoredManifest?.imageVersion ?? 'unknown'} 文件但旧版重启异常（${rollbackRebootErr}）`
+            );
+          }
+
+          throw new Error(
+            `ENGINE_BOOT_FAILED_ROLLED_BACK: 新版引擎 (v${manifest.imageVersion}) 启动失败（${bootMsg}），已自动无损回滚至旧版 v${restoredManifest?.imageVersion ?? 'unknown'} 并恢复运行`
+          );
+        }
+
+        // First-time fresh install boot failure: preserve verified files in <userData>/engine
+        // so user can retry booting in-place without re-downloading 230+ MB, and NEVER claim ready!
+        this.cleanupStagingDirectory();
+        this.engineFilesVerified = true;
+        this.engineInstalled = false;
+        this.engineReady = false;
+        this.activeEngineDir = this.userDataEngineDir;
+        this.engineSource = source;
+        this.installedManifest = manifest;
+        throw new Error(
+          `ENGINE_BOOT_FAILED: 引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败：${bootMsg}`
+        );
+      }
+
+      // New engine booted and passed health check: commit state & remove old backup + staging!
+      this.engineFilesVerified = true;
+      this.engineInstalled = true;
+      this.engineReady = true;
+      this.activeEngineDir = this.userDataEngineDir;
+      this.engineSource = source;
+      this.installedManifest = manifest;
+      this.persistState();
+
       if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
         try {
-          fs.renameSync(prevBackupDir, this.userDataEngineDir);
+          fs.rmSync(prevBackupDir, { recursive: true, force: true });
         } catch {
-          // Ignore rollback failure
+          // Ignore old engine backup cleanup error
         }
       }
-      throw swapErr;
+      this.cleanupStagingDirectory();
+
+      this.emitProgress(
+        {
+          phase: 'ready',
+          downloadedBytes: manifest.archive.sizeBytes,
+          totalBytes: manifest.archive.sizeBytes,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          canResume: false,
+          canRetryBoot: false,
+          imageVersion: manifest.imageVersion,
+          archiveFilename: manifest.archive.filename,
+          message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
+          error: null,
+          errorCode: null
+        },
+        true
+      );
+    } finally {
+      this.commitInProgress = false;
     }
-
-    if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
-      try {
-        fs.rmSync(prevBackupDir, { recursive: true, force: true });
-      } catch {
-        // Ignore old engine backup cleanup error
-      }
-    }
-
-    // Clean up <userData>/engine-staging/ completely so no temporary .part files waste SSD space
-    this.cleanupStagingDirectory();
-
-    this.engineInstalled = true;
-    this.activeEngineDir = this.userDataEngineDir;
-    this.engineSource = source;
-    this.installedManifest = manifest;
-    this.persistState();
-
-    this.emitProgress(
-      {
-        phase: 'starting-engine',
-        downloadedBytes: manifest.archive.sizeBytes,
-        totalBytes: manifest.archive.sizeBytes,
-        percent: 100,
-        speedBytesPerSec: 0,
-        etaSeconds: 0,
-        canResume: false,
-        imageVersion: manifest.imageVersion,
-        archiveFilename: manifest.archive.filename,
-        message: '引擎校验通过，正在启动内置无头虚拟化底座…',
-        error: null,
-        errorCode: null
-      },
-      true
-    );
-
-    if (this.options.onEngineReadyToBoot) {
-      await this.options.onEngineReadyToBoot({
-        engineDir: this.userDataEngineDir,
-        manifest,
-        source
-      });
-    }
-
-    this.emitProgress(
-      {
-        phase: 'ready',
-        downloadedBytes: manifest.archive.sizeBytes,
-        totalBytes: manifest.archive.sizeBytes,
-        percent: 100,
-        speedBytesPerSec: 0,
-        etaSeconds: 0,
-        canResume: false,
-        imageVersion: manifest.imageVersion,
-        archiveFilename: manifest.archive.filename,
-        message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
-        error: null,
-        errorCode: null
-      },
-      true
-    );
   }
 
   public async reverifyActiveEngine(): Promise<OnboardingVerifyEngineResult> {

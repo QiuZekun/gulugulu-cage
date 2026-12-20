@@ -7,6 +7,7 @@ struct EngineHostOptions: Sendable {
     var socketPath: String
     var ptySocketPath: String
     var engineDir: URL
+    var dataDiskURL: URL? = nil
     var mockProxies: Bool = false
     var cpuCount: Int = EngineVMConfiguration.defaultEngineCPUCount
     var memoryMB: UInt64 = EngineVMConfiguration.defaultEngineMemorySizeMB
@@ -68,6 +69,11 @@ struct EngineHostOptions: Sendable {
         if let envDNS = environment["CAGE_REMOTE_DNS"], !envDNS.isEmpty {
             opts.remoteDNSHost = envDNS
         }
+        if let envDataDisk = environment["GULUGULU_DATA_DISK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envDataDisk.isEmpty {
+            opts.dataDiskURL = URL(fileURLWithPath: envDataDisk).standardizedFileURL
+        }
 
         var idx = 1
         while idx < arguments.count {
@@ -94,6 +100,16 @@ struct EngineHostOptions: Sendable {
                     throw EngineHostRPCError.invalidParams("Missing value for --engine-dir")
                 }
                 opts.engineDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
+                idx += 1
+            case "--data-disk":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --data-disk")
+                }
+                let rawDisk = arguments[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawDisk.isEmpty else {
+                    throw EngineHostRPCError.invalidParams("Empty path for --data-disk")
+                }
+                opts.dataDiskURL = URL(fileURLWithPath: rawDisk).standardizedFileURL
                 idx += 1
             case "--mock-proxies":
                 opts.mockProxies = true
@@ -134,6 +150,7 @@ struct EngineHostOptions: Sendable {
           --socket <path>        Unix Domain Socket path for JSON-RPC (created with mode 0600)
           --pty-socket <path>    Unix Domain Socket path for binary PTY streams (default: pty.sock, mode 0600)
           --engine-dir <dir>     Directory containing vmlinuz, initrd.img, rootfs.ext4
+          --data-disk <path>     Persistent user data disk image (8 GiB sparse ext4 mounted at /data via /dev/vdb)
           --mock-proxies         Start built-in offline IN/US dual LocalMockSocksServer instances
           --ephemeral-rootfs     Clone rootfs.ext4 via APFS CoW before booting so source stays pristine
           --cpu-count <n>        Requested vCPU count (default: 4, clamped to host cores)
@@ -292,6 +309,7 @@ final class EngineHostController {
     private var cachedVmReusableBytes: UInt64 = 0
     private var activeCageEnsureTasks: [String: Task<SendableJSONDictBox, any Error>] = [:]
     private var activeEngineDir: URL
+    private var activeDataDiskURL: URL?
     private var activeRootfsURL: URL?
     private var ephemeralRootfsTempURL: URL?
 
@@ -322,6 +340,7 @@ final class EngineHostController {
     init(options: EngineHostOptions) throws {
         self.options = options
         self.activeEngineDir = options.engineDir
+        self.activeDataDiskURL = options.dataDiskURL
         if options.mockProxies {
             let srvA = LocalMockSocksServer(identity: .indiaProxyA)
             let srvB = LocalMockSocksServer(identity: .usProxyB)
@@ -426,7 +445,7 @@ final class EngineHostController {
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
                 await vsockClient.requestGuestShutdown(on: vm)
-                try? await Task.sleep(for: .milliseconds(150))
+                await waitForGuestCleanPoweroff(vm)
             }
             await manager.stop()
         }
@@ -503,6 +522,15 @@ final class EngineHostController {
 
         case "engine.sync_clock":
             return (try await handleSyncClock(params: params), false)
+
+        case "engine.sync_data_disk":
+            let vm = try requireRunningVM()
+            let prepareShutdown = (params["prepare_shutdown"] as? Bool) ?? false
+            let res = try await vsockClient.syncGuestDataDisk(
+                prepareForShutdown: prepareShutdown,
+                on: vm
+            )
+            return (try Self.encodeToJSONObject(res), false)
 
         case "mock_proxy.control":
             return (try handleMockProxyControl(params: params), false)
@@ -589,7 +617,31 @@ final class EngineHostController {
 
     // MARK: - Engine Lifecycle Handlers
 
+    private func resolveAndRememberDataDiskURL(from params: [String: Any]) -> URL? {
+        if let rawPath = params["data_disk_path"] as? String {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let resolved = URL(fileURLWithPath: trimmed).standardizedFileURL
+                self.activeDataDiskURL = resolved
+                return resolved
+            }
+        }
+        return self.activeDataDiskURL ?? self.options.dataDiskURL
+    }
+
+    private func waitForGuestCleanPoweroff(_ vm: VZVirtualMachine, maxMilliseconds: Int = 500) async {
+        var waited = 0
+        while waited < maxMilliseconds {
+            if vm.state != .running && vm.state != .starting {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+            waited += 25
+        }
+    }
+
     private func handleEngineStart(params: [String: Any]) async throws -> [String: Any] {
+        _ = resolveAndRememberDataDiskURL(from: params)
         if let manager = vmManager,
            let vm = manager.virtualMachine,
            manager.stateDescription == "running" {
@@ -634,10 +686,12 @@ final class EngineHostController {
         let requestedCPUs = Self.extractInt(from: params["cpu_count"]) ?? options.cpuCount
         let requestedMemMB = Self.extractUInt64(from: params["memory_mb"]) ?? options.memoryMB
         let useEphemeralRootfs = (params["ephemeral_rootfs"] as? Bool) ?? options.ephemeralRootfs
+        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
 
         var cfg = EngineVMConfiguration.defaultEngine(
             baseDirectory: dir,
             engineDirectory: dir,
+            dataDiskURL: resolvedDataDiskURL,
             cpuCount: requestedCPUs,
             memorySizeMB: requestedMemMB,
             enableGraphics: false
@@ -739,7 +793,7 @@ final class EngineHostController {
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
                 await vsockClient.requestGuestShutdown(on: vm)
-                try? await Task.sleep(for: .milliseconds(150))
+                await waitForGuestCleanPoweroff(vm)
             }
             await manager.stop()
         }
@@ -1949,11 +2003,16 @@ final class EngineHostController {
 
         let autoBootVM = (params["auto_boot_vm"] as? Bool) ?? false
         let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
+        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
         if autoBootVM && (vmManager == nil || vmManager?.stateDescription != "running" || vmManager?.virtualMachine == nil) {
-            _ = try await handleEngineStart(params: [
+            var bootParams: [String: Any] = [
                 "ephemeral_rootfs": useEphemeral,
                 "balloon_target_mb": 448
-            ])
+            ]
+            if let resolvedDataDiskURL {
+                bootParams["data_disk_path"] = resolvedDataDiskURL.path
+            }
+            _ = try await handleEngineStart(params: bootParams)
         }
 
         guard let manager = vmManager,
@@ -2013,16 +2072,21 @@ final class EngineHostController {
         let stopIfRunning = (params["stop_if_running"] as? Bool) ?? false
         let autoBootVM = (params["auto_boot_vm"] as? Bool) ?? true
         let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
+        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
 
         if let inflightBoot = activeEngineStartTask {
             _ = try await inflightBoot.value
         }
 
         if autoBootVM && (vmManager == nil || vmManager?.stateDescription != "running" || vmManager?.virtualMachine == nil) {
-            _ = try await handleEngineStart(params: [
+            var bootParams: [String: Any] = [
                 "ephemeral_rootfs": useEphemeral,
                 "balloon_target_mb": 448
-            ])
+            ]
+            if let resolvedDataDiskURL {
+                bootParams["data_disk_path"] = resolvedDataDiskURL.path
+            }
+            _ = try await handleEngineStart(params: bootParams)
         }
 
         let vm = try requireRunningVM()
@@ -2382,6 +2446,7 @@ final class EngineHostController {
         //    and expand Virtio-Balloon when requested even if the VM was already running at idle low-water mark.
         var vmColdBooted = false
         let requestedBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"])
+        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
         if !vmWasRunning {
             var bootParams: [String: Any] = [:]
             if let eph = params["ephemeral_rootfs"] as? Bool {
@@ -2389,6 +2454,9 @@ final class EngineHostController {
             }
             if let balloonMB = requestedBalloonMB {
                 bootParams["balloon_target_mb"] = balloonMB
+            }
+            if let resolvedDataDiskURL {
+                bootParams["data_disk_path"] = resolvedDataDiskURL.path
             }
             let bootSnap = try await handleEngineStart(params: bootParams)
             vmColdBooted = !((bootSnap["already_running"] as? Bool) ?? false)
@@ -2999,6 +3067,8 @@ final class EngineHostController {
             "active_pty_sessions": ptyBridgeServer?.activeSessionCount ?? 0,
             "total_pty_sessions": ptyBridgeServer?.totalAcceptedSessions ?? 0,
             "engine_dir": activeEngineDir.path,
+            "data_disk_path": activeDataDiskURL?.path ?? NSNull(),
+            "ephemeral_rootfs_path": ephemeralRootfsTempURL?.path ?? NSNull(),
             "vm_state": stateDesc,
             "vm_running": isRunning,
             "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),
@@ -3006,6 +3076,8 @@ final class EngineHostController {
             "configured_cpus": vmManager?.configuredCPUCount
                 ?? EngineVMConfiguration.clampedHostCPUCount(options.cpuCount),
             "configured_memory_mb": vmManager?.configuredMemorySizeMB ?? options.memoryMB,
+            "configured_storage_devices": vmManager?.configuredStorageDeviceCount
+                ?? (activeDataDiskURL != nil ? 2 : 1),
             "configured_network_devices": vmManager?.configuredNetworkDeviceCount ?? 0,
             "configured_graphics_devices": vmManager?.configuredGraphicsDeviceCount ?? 0,
             "configured_directory_sharing_devices": vmManager?.configuredDirectorySharingDeviceCount ?? 1,

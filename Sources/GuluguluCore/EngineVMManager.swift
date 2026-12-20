@@ -1,15 +1,18 @@
+import Darwin
 import Foundation
 @preconcurrency import Virtualization
 
 public struct EngineVMConfiguration: Sendable {
     public static let defaultEngineCPUCount: Int = 4
     public static let defaultEngineMemorySizeMB: UInt64 = 2048
+    public static let defaultDataDiskSizeBytes: UInt64 = 8 * 1024 * 1024 * 1024 // 8 GiB APFS sparse file
     public static let defaultEngineKernelCommandLine: String =
         "init=/sbin/engine-init console=hvc0 root=/dev/vda rw noresume swiotlb=512 init_on_alloc=0 init_on_free=0 quiet loglevel=3 ipv6.disable_ipv6=1"
 
     public var kernelURL: URL
     public var initrdURL: URL
     public var rootfsURL: URL
+    public var dataDiskURL: URL?
     public var cpuCount: Int
     public var memorySizeMB: UInt64
     public var enableGraphics: Bool
@@ -19,6 +22,7 @@ public struct EngineVMConfiguration: Sendable {
         kernelURL: URL,
         initrdURL: URL,
         rootfsURL: URL,
+        dataDiskURL: URL? = nil,
         cpuCount: Int = 2,
         memorySizeMB: UInt64 = 512,
         enableGraphics: Bool = true,
@@ -27,10 +31,96 @@ public struct EngineVMConfiguration: Sendable {
         self.kernelURL = kernelURL
         self.initrdURL = initrdURL
         self.rootfsURL = rootfsURL
+        self.dataDiskURL = dataDiskURL
         self.cpuCount = cpuCount
         self.memorySizeMB = memorySizeMB
         self.enableGraphics = enableGraphics
         self.kernelCommandLine = kernelCommandLine
+    }
+
+    /// Ensures the persistent user data disk file exists as an owner-only (`0600`) APFS sparse image (`8 GiB` default).
+    public static func ensureSparseDataDiskFile(
+        at url: URL,
+        sizeBytes: UInt64 = defaultDataDiskSizeBytes
+    ) throws {
+        let standardizedURL = url.standardizedFileURL
+        let parentURL = standardizedURL.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parentURL.path) {
+            try FileManager.default.createDirectory(
+                at: parentURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+
+        var st = Darwin.stat()
+        if Darwin.lstat(standardizedURL.path, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            guard fileType != S_IFLNK else {
+                throw EngineVMError.invalidDataDisk(
+                    "Refusing symbolic link for persistent data disk at \(standardizedURL.path)"
+                )
+            }
+            guard fileType == S_IFREG else {
+                throw EngineVMError.invalidDataDisk(
+                    "Persistent data disk path is not a regular file: \(standardizedURL.path)"
+                )
+            }
+            if st.st_size <= 0 {
+                let fd = Darwin.open(standardizedURL.path, O_RDWR)
+                guard fd >= 0 else {
+                    throw EngineVMError.invalidDataDisk(
+                        "Failed opening empty persistent data disk at \(standardizedURL.path) (errno=\(errno))"
+                    )
+                }
+                defer { Darwin.close(fd) }
+                guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
+                    throw EngineVMError.invalidDataDisk(
+                        "fchmod(0600) failed on \(standardizedURL.path) (errno=\(errno))"
+                    )
+                }
+                guard Darwin.ftruncate(fd, off_t(sizeBytes)) == 0 else {
+                    throw EngineVMError.invalidDataDisk(
+                        "ftruncate(\(sizeBytes)) failed on \(standardizedURL.path) (errno=\(errno))"
+                    )
+                }
+            } else {
+                _ = Darwin.chmod(standardizedURL.path, mode_t(0o600))
+            }
+            return
+        }
+
+        guard errno == ENOENT else {
+            throw EngineVMError.invalidDataDisk(
+                "lstat failed on persistent data disk \(standardizedURL.path) (errno=\(errno))"
+            )
+        }
+
+        let prevUmask = Darwin.umask(0o077)
+        let fd = Darwin.open(standardizedURL.path, O_CREAT | O_EXCL | O_RDWR, mode_t(0o600))
+        let openErr = errno
+        _ = Darwin.umask(prevUmask)
+        guard fd >= 0 else {
+            throw EngineVMError.invalidDataDisk(
+                "Failed creating sparse persistent data disk at \(standardizedURL.path) (errno=\(openErr))"
+            )
+        }
+        defer { Darwin.close(fd) }
+
+        guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
+            let err = errno
+            _ = Darwin.unlink(standardizedURL.path)
+            throw EngineVMError.invalidDataDisk(
+                "fchmod(0600) failed on \(standardizedURL.path) (errno=\(err))"
+            )
+        }
+        guard Darwin.ftruncate(fd, off_t(sizeBytes)) == 0 else {
+            let err = errno
+            _ = Darwin.unlink(standardizedURL.path)
+            throw EngineVMError.invalidDataDisk(
+                "ftruncate(\(sizeBytes)) failed on \(standardizedURL.path) (errno=\(err))"
+            )
+        }
     }
 
     /// Clamps requested vCPU count to the host's active logical core count and Virtualization.framework bounds.
@@ -47,6 +137,7 @@ public struct EngineVMConfiguration: Sendable {
     public static func defaultEngine(
         baseDirectory: URL,
         engineDirectory: URL? = nil,
+        dataDiskURL: URL? = nil,
         cpuCount: Int = defaultEngineCPUCount,
         memorySizeMB: UInt64 = defaultEngineMemorySizeMB,
         enableGraphics: Bool = false
@@ -56,6 +147,7 @@ public struct EngineVMConfiguration: Sendable {
             kernelURL: dir.appendingPathComponent("vmlinuz"),
             initrdURL: dir.appendingPathComponent("initrd.img"),
             rootfsURL: dir.appendingPathComponent("rootfs.ext4"),
+            dataDiskURL: dataDiskURL,
             cpuCount: clampedHostCPUCount(cpuCount),
             memorySizeMB: memorySizeMB,
             enableGraphics: enableGraphics,
@@ -94,6 +186,7 @@ public struct EngineVMConfiguration: Sendable {
 public enum EngineVMError: Error, LocalizedError {
     case virtualizationUnsupported
     case missingArtifact(String)
+    case invalidDataDisk(String)
     case vmNotInitialized
     case missingBalloonDevice
     case missingGraphicsDisplay
@@ -106,6 +199,8 @@ public enum EngineVMError: Error, LocalizedError {
         case .missingArtifact(let path):
             let hint = path.contains("/engine/") ? "make build-engine" : "make build-guest"
             return "Missing guest image artifact at \(path) (run `\(hint)` first)"
+        case .invalidDataDisk(let reason):
+            return reason
         case .vmNotInitialized:
             return "VZVirtualMachine has not been initialized"
         case .missingBalloonDevice:
@@ -132,6 +227,8 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
     @Published public private(set) var configuredGraphicsDeviceCount: Int = 0
     @Published public private(set) var configuredMemoryBalloonDeviceCount: Int = 0
     @Published public private(set) var configuredDirectorySharingDeviceCount: Int = 0
+    @Published public private(set) var configuredStorageDeviceCount: Int = 0
+    @Published public private(set) var configuredDataDiskURL: URL? = nil
     @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
     @Published public private(set) var consoleLines: [String] = []
 
@@ -193,13 +290,28 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         vzConfig.serialPorts = [serialPort]
         installConsoleReader(pipe: outPipe)
 
-        // Virtio block rootfs (/dev/vda)
+        // Virtio block rootfs (/dev/vda) + optional persistent user data disk (/dev/vdb)
         let diskAttachment = try VZDiskImageStorageDeviceAttachment(
             url: config.rootfsURL,
             readOnly: false
         )
-        let blockDevice = VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
-        vzConfig.storageDevices = [blockDevice]
+        var storageDevices: [VZStorageDeviceConfiguration] = [
+            VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
+        ]
+        if let rawDataDiskURL = config.dataDiskURL {
+            let cleanDataDiskURL = rawDataDiskURL.standardizedFileURL
+            try EngineVMConfiguration.ensureSparseDataDiskFile(at: cleanDataDiskURL)
+            let dataDiskAttachment = try VZDiskImageStorageDeviceAttachment(
+                url: cleanDataDiskURL,
+                readOnly: false
+            )
+            storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: dataDiskAttachment))
+            self.configuredDataDiskURL = cleanDataDiskURL
+        } else {
+            self.configuredDataDiskURL = nil
+        }
+        vzConfig.storageDevices = storageDevices
+        self.configuredStorageDeviceCount = vzConfig.storageDevices.count
 
         // Virtio socket bus (sole host <-> guest communication channel)
         vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
