@@ -10,7 +10,7 @@ mountpoint -q /proc || mount -t proc proc /proc
 mountpoint -q /sys  || mount -t sysfs sysfs /sys
 mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev
 
-mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data/cages /var/lib/cages /workspace
+mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp /data /var/lib/cages /workspace
 mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts -o gid=5,mode=620
 mountpoint -q /dev/shm || mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=64m
 mountpoint -q /run     || mount -t tmpfs tmpfs /run -o mode=0755,size=64m
@@ -22,10 +22,163 @@ mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mkdir -p /sys/fs/cgroup/gulugulu.slice
 
 mkdir -p /run/cages-empty /run/gulugulu-cage /run/gulugulu /run/gulugulu/virtiofs /run/gulugulu/cage-ws /run/user/1000
-chmod 0755 /data /data/cages /workspace
+chmod 0755 /data /workspace
 chmod 0555 /run/cages-empty /run/gulugulu-cage
 chmod 0700 /run/gulugulu /run/gulugulu/virtiofs /run/gulugulu/cage-ws /run/user/1000
 chown 1000:1000 /run/user/1000 || true
+
+# Step 6.2.6: Detect & mount persistent user data disk /dev/vdb -> /data
+# - Blank sparse /dev/vdb: auto-format ext4 (label=gulu-data, 0% reserved blocks)
+# - Existing ext4 /dev/vdb: run `e2fsck -p` (rc 0/1/2 proceed; rc >= 4 fail-closed, NEVER silently fall back to ephemeral /data!)
+# - Absent /dev/vdb (legacy Spike tests without data disk): preserve ephemeral /data/cages behavior
+if [ -d /sys/block/vdb ] && [ ! -b /dev/vdb ]; then
+    i=0
+    while [ ! -b /dev/vdb ] && [ "${i}" -lt 25 ]; do
+        sleep 0.02
+        i=$((i + 1))
+    done
+fi
+
+/usr/bin/python3 -S - <<'PY'
+import json
+import os
+import stat
+import subprocess
+
+DEV = "/dev/vdb"
+MOUNT_POINT = "/data"
+STATUS_PATH = "/run/gulugulu/data-disk-status"
+
+status = {
+    "attached": False,
+    "mounted": False,
+    "device": None,
+    "fstype": None,
+    "formatted_on_boot": False,
+    "fsck_rc": None,
+    "error": None,
+}
+
+def is_block_device(path: str) -> bool:
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+def is_mounted_at(dev: str, target: str) -> bool:
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8") as mf:
+            for line in mf:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == dev and parts[1] == target:
+                    return True
+    except OSError:
+        pass
+    return False
+
+if is_block_device(DEV):
+    status["attached"] = True
+    status["device"] = DEV
+
+    blkid = subprocess.run(
+        ["blkid", "-o", "value", "-s", "TYPE", DEV],
+        capture_output=True,
+        text=True,
+    )
+    fstype = (blkid.stdout or "").strip() if blkid.returncode == 0 else ""
+    if not fstype:
+        d2 = subprocess.run(["dumpe2fs", "-h", DEV], capture_output=True, text=True)
+        if d2.returncode == 0:
+            fstype = "ext4"
+
+    if not fstype:
+        is_blank = False
+        try:
+            with open(DEV, "rb") as df:
+                head = df.read(262144)
+            is_blank = len(head) > 0 and all(b == 0 for b in head)
+        except OSError as exc:
+            status["error"] = f"failed reading {DEV}: {exc}"
+
+        if status["error"] is None:
+            if is_blank:
+                mk = subprocess.run(
+                    ["mkfs.ext4", "-F", "-q", "-L", "gulu-data", "-m", "0", DEV],
+                    capture_output=True,
+                    text=True,
+                )
+                if mk.returncode != 0:
+                    detail = ((mk.stderr or "") + " " + (mk.stdout or "")).strip()
+                    status["error"] = f"mkfs.ext4 failed (rc={mk.returncode}): {detail}"
+                else:
+                    fstype = "ext4"
+                    status["fstype"] = "ext4"
+                    status["formatted_on_boot"] = True
+                    status["fsck_rc"] = 0
+            else:
+                fsck = subprocess.run(["e2fsck", "-p", DEV], capture_output=True, text=True)
+                status["fsck_rc"] = int(fsck.returncode)
+                detail = ((fsck.stderr or "") + " " + (fsck.stdout or "")).strip()
+                status["error"] = (
+                    f"corrupted or unrecognized superblock on {DEV} "
+                    f"(e2fsck rc={fsck.returncode}): {detail}"
+                )
+    elif fstype in ("ext4", "ext3", "ext2"):
+        status["fstype"] = fstype
+        fsck = subprocess.run(["e2fsck", "-p", DEV], capture_output=True, text=True)
+        rc = int(fsck.returncode)
+        status["fsck_rc"] = rc
+        if rc >= 4 or rc < 0:
+            detail = ((fsck.stderr or "") + " " + (fsck.stdout or "")).strip()
+            status["error"] = f"e2fsck detected severe corruption on {DEV} (rc={rc}): {detail}"
+    else:
+        status["fstype"] = fstype
+        status["error"] = f"unexpected filesystem type '{fstype}' on {DEV} (expected ext4)"
+
+    if status["error"] is None:
+        os.makedirs(MOUNT_POINT, exist_ok=True)
+        mnt = subprocess.run(
+            ["mount", "-t", "ext4", "-o", "noatime", DEV, MOUNT_POINT],
+            capture_output=True,
+            text=True,
+        )
+        if mnt.returncode != 0 or not is_mounted_at(DEV, MOUNT_POINT):
+            detail = ((mnt.stderr or "") + " " + (mnt.stdout or "")).strip()
+            status["error"] = f"mount {DEV} -> {MOUNT_POINT} failed (rc={mnt.returncode}): {detail}"
+        else:
+            os.makedirs("/data/cages", exist_ok=True)
+            os.chown("/data", 0, 0)
+            os.chmod("/data", 0o755)
+            os.chown("/data/cages", 0, 0)
+            os.chmod("/data/cages", 0o755)
+            status["mounted"] = True
+else:
+    os.makedirs("/data/cages", exist_ok=True)
+    os.chown("/data", 0, 0)
+    os.chmod("/data", 0o755)
+    os.chown("/data/cages", 0, 0)
+    os.chmod("/data/cages", 0o755)
+
+tmp_status = f"{STATUS_PATH}.tmp"
+with open(tmp_status, "w", encoding="utf-8") as sf:
+    json.dump(status, sf)
+    sf.write("\n")
+os.chmod(tmp_status, 0o600)
+os.replace(tmp_status, STATUS_PATH)
+
+if status["attached"]:
+    if status["mounted"]:
+        print(
+            f"[engine-init] persistent data disk {DEV} mounted at {MOUNT_POINT} "
+            f"(formatted={status['formatted_on_boot']}, fsck_rc={status['fsck_rc']})",
+            flush=True,
+        )
+    else:
+        print(
+            f"[engine-init] ERROR: persistent data disk {DEV} NOT mounted: {status['error']}",
+            flush=True,
+        )
+PY
 
 hostname gulugulu-engine || true
 

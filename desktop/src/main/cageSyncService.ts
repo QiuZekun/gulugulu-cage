@@ -1427,7 +1427,10 @@ export class CageSyncService {
     const engineClient = this.deps.getEngineClient();
     if (engineClient) {
       const exported = await engineClient.exportCageState(profile.id, {
-        autoBootVm: true
+        autoBootVm: true,
+        dataDiskPath:
+          engineClient.getDataDiskPath() ??
+          path.join(this.deps.userDataDir, 'cages-data.ext4')
       });
       guestState = {
         machineId: exported.machine_id ?? null,
@@ -1706,7 +1709,10 @@ export class CageSyncService {
         machine_id: payload.guestState?.machineId ?? null,
         home_tar_gz_b64: payload.guestState?.homeTarGzB64 ?? '',
         stop_if_running: true,
-        auto_boot_vm: true
+        auto_boot_vm: true,
+        data_disk_path:
+          engineClient.getDataDiskPath() ??
+          path.join(this.deps.userDataDir, 'cages-data.ext4')
       });
       restoredCliFileCount = importRes.restored_file_count;
       restoredMachineId = importRes.machine_id ?? restoredMachineId;

@@ -522,6 +522,7 @@ export type OnboardingPhase =
   | 'verifying-archive'
   | 'extracting'
   | 'verifying-artifacts'
+  | 'files-verified'
   | 'starting-engine'
   | 'ready'
   | 'error';
@@ -599,6 +600,7 @@ export interface OnboardingProgressPayload {
   etaSeconds: number | null;
   resumedFromBytes: number;
   canResume: boolean;
+  canRetryBoot?: boolean;
   message: string;
   error: string | null;
   errorCode?: string | null;
@@ -618,6 +620,8 @@ export interface OnboardingStateSnapshot {
   completedAt: string | null;
   simulateFreshInstall: boolean;
   engineInstalled: boolean;
+  engineFilesVerified?: boolean;
+  engineReady?: boolean;
   engineSource: EngineResolutionSource;
   activeEngineDir: string | null;
   userDataEngineDir: string;
@@ -1620,6 +1624,7 @@ export interface GuluguluWorkbenchAPI {
   onboardingStartDownload: (
     input?: OnboardingStartDownloadInput
   ) => Promise<OnboardingStateSnapshot>;
+  onboardingRetryBoot: () => Promise<OnboardingStateSnapshot>;
   onboardingPauseDownload: () => Promise<OnboardingStateSnapshot>;
   onboardingCancelDownload: () => Promise<OnboardingStateSnapshot>;
   onboardingPickOfflineArchive: () => Promise<OnboardingPickedOfflineSource | null>;

@@ -34,7 +34,25 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let host_event_vsock_port: Int?
     public let oauth_callback_vsock_port: Int?
     public let active_pty_sessions: Int?
+    public let data_disk_attached: Bool?
+    public let data_disk_mounted: Bool?
+    public let data_disk_device: String?
+    public let data_disk_fstype: String?
+    public let data_disk_formatted_on_boot: Bool?
+    public let data_disk_fsck_rc: Int?
+    public let data_disk_error: String?
     public let meminfo_kb: GuestMemInfoKB
+}
+
+public struct GuestSyncDataDiskResponse: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let synced: Bool?
+    public let data_disk_attached: Bool?
+    public let data_disk_mounted: Bool?
+    public let remounted_readonly: Bool?
+    public let unmounted: Bool?
+    public let elapsed_ms: Double?
+    public let error: String?
 }
 
 public struct GuestMemoryActionResponse: Sendable, Codable, Equatable {
@@ -913,8 +931,27 @@ public final class VsockControlClient {
         try await dropGuestCaches(on: vm)
     }
 
+    public func syncGuestDataDisk(
+        prepareForShutdown: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestSyncDataDiskResponse {
+        let res = try await request(
+            [
+                "cmd": "sync_data_disk",
+                "prepare_shutdown": prepareForShutdown
+            ],
+            on: vm,
+            as: GuestSyncDataDiskResponse.self
+        ).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "sync_data_disk failed")
+        }
+        return res
+    }
+
     public func requestGuestShutdown(on vm: VZVirtualMachine) async {
         closePersistentConnections()
+        _ = try? await syncGuestDataDisk(prepareForShutdown: true, on: vm)
         struct ShutdownAck: Decodable, Sendable { let ok: Bool }
         _ = try? await request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
     }

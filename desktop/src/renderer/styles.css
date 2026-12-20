@@ -4678,6 +4678,7 @@ button:disabled {
 .onboarding-phase-chip.phase-extracting,
 .onboarding-phase-chip.phase-verifying-archive,
 .onboarding-phase-chip.phase-verifying-artifacts,
+.onboarding-phase-chip.phase-files-verified,
 .onboarding-phase-chip.phase-starting-engine {
   color: var(--accent-blue);
 }

@@ -71,6 +71,10 @@ VIRTIOFS_TAG = "gulugulu-ws"
 GULUGULU_RUN_ROOT = "/run/gulugulu"
 VIRTIOFS_ROOT_DIR = "/run/gulugulu/virtiofs"
 CAGE_WS_ROOT_DIR = "/run/gulugulu/cage-ws"
+DATA_DISK_DEV = "/dev/vdb"
+DATA_DISK_MOUNT_DIR = "/data"
+DATA_DISK_STATUS_PATH = "/run/gulugulu/data-disk-status"
+BLKFLSBUF_IOCTL = 0x1261
 WORKSPACE_MOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKSPACE_SHARE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 
@@ -453,6 +457,82 @@ def _is_mountpoint_in_proc_mounts(target_path: str) -> bool:
     return False
 
 
+def _is_dev_mounted_at(dev_path: str, target_path: str) -> bool:
+    norm_dev = os.path.normpath(dev_path)
+    norm_target = os.path.normpath(target_path)
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8") as mf:
+            for line in mf:
+                parts = line.split()
+                if len(parts) >= 2:
+                    src = parts[0].replace("\\040", " ")
+                    mp = parts[1].replace("\\040", " ")
+                    if src == norm_dev and mp == norm_target:
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def get_data_disk_status() -> dict[str, Any]:
+    import stat
+
+    attached = False
+    try:
+        if os.path.exists(DATA_DISK_DEV):
+            attached = stat.S_ISBLK(os.stat(DATA_DISK_DEV).st_mode)
+    except OSError:
+        attached = False
+
+    boot_info: dict[str, Any] = {}
+    try:
+        if os.path.isfile(DATA_DISK_STATUS_PATH):
+            with open(DATA_DISK_STATUS_PATH, "r", encoding="utf-8") as sf:
+                parsed = json.load(sf)
+            if isinstance(parsed, dict):
+                boot_info = parsed
+    except Exception:
+        boot_info = {}
+
+    live_mounted = _is_dev_mounted_at(DATA_DISK_DEV, DATA_DISK_MOUNT_DIR)
+    mounted = bool(attached and live_mounted)
+    fstype = boot_info.get("fstype") if attached else None
+    formatted_on_boot = bool(boot_info.get("formatted_on_boot", False)) if attached else False
+    raw_fsck_rc = boot_info.get("fsck_rc") if attached else None
+    fsck_rc = int(raw_fsck_rc) if isinstance(raw_fsck_rc, int) else None
+    boot_err = boot_info.get("error")
+    shutdown_unmounted = bool(boot_info.get("shutdown_unmounted", False))
+
+    error: str | None = None
+    if attached and not mounted:
+        if isinstance(boot_err, str) and boot_err.strip():
+            error = boot_err.strip()
+        elif shutdown_unmounted:
+            error = "persistent data disk /dev/vdb was cleanly unmounted for shutdown"
+        else:
+            error = "persistent data disk /dev/vdb is attached but not mounted at /data"
+
+    return {
+        "data_disk_attached": attached,
+        "data_disk_mounted": mounted,
+        "data_disk_device": DATA_DISK_DEV if attached else None,
+        "data_disk_fstype": fstype if isinstance(fstype, str) and fstype else None,
+        "data_disk_formatted_on_boot": formatted_on_boot,
+        "data_disk_fsck_rc": fsck_rc,
+        "data_disk_error": error,
+    }
+
+
+def require_persistent_data_disk_healthy() -> None:
+    st = get_data_disk_status()
+    if st["data_disk_attached"] and not st["data_disk_mounted"]:
+        raise RuntimeError(
+            f"DATA_DISK_NOT_MOUNTED: persistent data disk {DATA_DISK_DEV} is attached "
+            f"but {DATA_DISK_MOUNT_DIR} is not mounted ({st['data_disk_error']}); "
+            "refusing to create cages or read/write state on ephemeral rootfs"
+        )
+
+
 def validate_workspace_mount_name(mount_name: str) -> str:
     cleaned = (mount_name or "").strip()
     if (
@@ -831,6 +911,7 @@ def ensure_cage_persistent_state(
     - `/data/cages/<cage_id>/resolv.conf` (`nameserver <gateway_ipv4>\\n...`)
     Plus ephemeral `/run/cages/<cage_id>/{cages-mask,tmp,runtime,workspace}` staging dirs.
     """
+    require_persistent_data_disk_healthy()
     cid = validate_cage_id(cage_id)
 
     os.makedirs("/data/cages", exist_ok=True)
@@ -1043,6 +1124,7 @@ def export_cage_state(cage_id: str) -> dict[str, Any]:
     import stat
     import tarfile
 
+    require_persistent_data_disk_healthy()
     cid = validate_cage_id(cage_id)
     cage_root = f"/data/cages/{cid}"
     cage_home = f"{cage_root}/home"
@@ -1336,6 +1418,7 @@ def import_cage_state(
     import stat
     import tarfile
 
+    require_persistent_data_disk_healthy()
     cid = validate_cage_id(cage_id)
 
     # 1. Validate container is not actively running (unless stop_if_running=True)
@@ -3036,7 +3119,10 @@ def _build_container_status_locked(cage_id: str) -> dict[str, Any]:
     cid = validate_cage_id(cage_id)
     cg_dir = cage_cgroup_path(cid)
     cage_root = f"/data/cages/{cid}"
-    data_persisted = os.path.isdir(cage_root)
+    dd_st = get_data_disk_status()
+    data_persisted = (
+        not dd_st["data_disk_attached"] or dd_st["data_disk_mounted"]
+    ) and os.path.isdir(cage_root)
 
     root_ns_links, root_ns_inodes = _read_five_ns_links_and_inodes(1)
 
@@ -3389,6 +3475,7 @@ def destroy_cage_container(cage_id: str, *, purge_data: bool = False) -> dict[st
 
         cage_root = f"/data/cages/{cid}"
         if purge_data:
+            require_persistent_data_disk_healthy()
             shutil.rmtree(cage_root, ignore_errors=True)
 
         return {
@@ -4367,10 +4454,102 @@ def audit_engine_components() -> dict[str, Any]:
     }
 
 
+def sync_data_disk(*, prepare_shutdown: bool = False) -> dict[str, Any]:
+    import fcntl
+
+    t0 = time.monotonic()
+    if prepare_shutdown:
+        try:
+            _terminate_all_pty_sessions()
+        except Exception:
+            pass
+        try:
+            teardown_cages()
+        except Exception:
+            pass
+
+    os.sync()
+    st = get_data_disk_status()
+    if st["data_disk_mounted"]:
+        try:
+            dir_fd = os.open(
+                DATA_DISK_MOUNT_DIR,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                if hasattr(_NS_LIBC, "syncfs"):
+                    _NS_LIBC.syncfs.argtypes = [ctypes.c_int]
+                    _NS_LIBC.syncfs.restype = ctypes.c_int
+                    _NS_LIBC.syncfs(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+        os.sync()
+
+    remounted_ro = False
+    unmounted = False
+    if prepare_shutdown and st["data_disk_mounted"]:
+        rc_ro = _NS_LIBC.mount(
+            DATA_DISK_DEV.encode("utf-8"),
+            DATA_DISK_MOUNT_DIR.encode("utf-8"),
+            b"ext4",
+            ctypes.c_ulong(MS_REMOUNT | MS_RDONLY),
+            None,
+        )
+        if rc_ro == 0:
+            remounted_ro = True
+        rc_um = _NS_LIBC.umount2(DATA_DISK_MOUNT_DIR.encode("utf-8"), ctypes.c_int(0))
+        if rc_um == 0:
+            unmounted = True
+            try:
+                if os.path.isfile(DATA_DISK_STATUS_PATH):
+                    with open(DATA_DISK_STATUS_PATH, "r", encoding="utf-8") as sf:
+                        info = json.load(sf)
+                    if isinstance(info, dict):
+                        info["mounted"] = False
+                        info["shutdown_unmounted"] = True
+                        _atomic_write_root_file(
+                            DATA_DISK_STATUS_PATH,
+                            json.dumps(info) + "\n",
+                            mode=0o600,
+                        )
+            except Exception:
+                pass
+
+    if st["data_disk_attached"] and os.path.exists(DATA_DISK_DEV):
+        try:
+            dev_fd = os.open(DATA_DISK_DEV, os.O_RDONLY)
+            try:
+                try:
+                    os.fsync(dev_fd)
+                except OSError:
+                    pass
+                try:
+                    fcntl.ioctl(dev_fd, BLKFLSBUF_IOCTL)
+                except OSError:
+                    pass
+            finally:
+                os.close(dev_fd)
+        except OSError:
+            pass
+
+    os.sync()
+    post_st = get_data_disk_status()
+    return {
+        "ok": True,
+        "synced": True,
+        "data_disk_attached": post_st["data_disk_attached"],
+        "data_disk_mounted": post_st["data_disk_mounted"],
+        "remounted_readonly": remounted_ro,
+        "unmounted": unmounted,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+
 def poweroff_system() -> None:
     try:
-        teardown_cages()
-        os.sync()
+        sync_data_disk(prepare_shutdown=True)
         libc = ctypes.CDLL("libc.so.6")
         libc.reboot(ctypes.c_int(LINUX_REBOOT_CMD_POWER_OFF))
     except Exception as exc:
@@ -4399,6 +4578,7 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 ifaces = sorted(os.listdir("/sys/class/net"))
             except OSError:
                 ifaces = []
+            dd_status = get_data_disk_status()
             return reply(
                 {
                     "ok": True,
@@ -4418,6 +4598,7 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     "oauth_callback_vsock_port": VSOCK_OAUTH_CALLBACK_PORT,
                     "active_pty_sessions": count_active_pty_sessions(),
                     "meminfo_kb": read_meminfo_kb(),
+                    **dd_status,
                 }
             )
 
@@ -4612,6 +4793,10 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 raise ValueError("missing required integer field 'unix_seconds'")
             raw_nsec = req.get("unix_nanos", 0)
             return reply(sync_system_clock(int(raw_sec), int(raw_nsec)))
+
+        if cmd == "sync_data_disk":
+            prepare_shutdown = bool(req.get("prepare_shutdown", False))
+            return reply(sync_data_disk(prepare_shutdown=prepare_shutdown))
 
         if cmd == "shutdown":
             return reply({"ok": True, "shutting_down": True}, should_shutdown=True)

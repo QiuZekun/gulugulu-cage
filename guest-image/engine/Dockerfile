@@ -94,6 +94,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         kmod \
         iproute2 \
         nftables \
+        e2fsprogs \
         util-linux \
         mount \
         procps \
@@ -267,6 +268,10 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && command -v jq >/dev/null 2>&1 \
     && command -v less >/dev/null 2>&1 \
     && command -v file >/dev/null 2>&1 \
+    && command -v mkfs.ext4 >/dev/null 2>&1 \
+    && command -v e2fsck >/dev/null 2>&1 \
+    && command -v blkid >/dev/null 2>&1 \
+    && command -v dumpe2fs >/dev/null 2>&1 \
     && command -v pip3 >/dev/null 2>&1 \
     && su - cage -c 'command -v agy | grep -qx "/usr/local/bin/agy" && command -v xdg-open | grep -qx "/usr/local/bin/xdg-open" && test "$BROWSER" = "/usr/local/bin/gulugulu-open-url" && xdg-open --version >/dev/null && agy --version >/dev/null && node --version >/dev/null && npm --version >/dev/null && git --version >/dev/null && rg --version >/dev/null' \
     && ! command -v sway >/dev/null 2>&1 \

@@ -217,7 +217,7 @@
     - 在 `SecurityPanels.tsx` 全局设置 `settings-engine-section` 无头引擎详情区新增 **`🧹 一键释放闲置缓存`** 按钮（执行中防重复点击，完成后以单行内联反馈条展示释放前后底座内存对比，如 `✓ 已释放 520 MB 闲置缓存 · 底座 1264 MB → 744 MB`，未启动 VM 时清晰提示当前底座待命无需释放）。
   - **验收标准**：新增轻量自动化校验（或扩展 `verify-6.1` / `verify-2.4` 覆盖自动关闭终端回收、短窗口可配空闲超时自动回收与 `engine:reclaim-memory` 手动按钮端到端真实降内存），实机核验双主题下全局设置 `settings-engine-section` 按钮布局无溢出，且 `verify-6.1` / `verify-6.2` / `verify-2.4` 零回归。
 
-- [ ] **Step 6.2.6：P0/P1 底层数据持久化、引擎升级回滚与 Onboarding/发布链路加固（`/dev/vdb` 持久 `/data` 盘 + 事务回滚 + 节点池存活）**
+- [x] **Step 6.2.6：P0/P1 底层数据持久化、引擎升级回滚与 Onboarding/发布链路加固（`/dev/vdb` 持久 `/data` 盘 + 事务回滚 + 节点池存活）**
   - **P0 独立持久化用户数据盘 `/dev/vdb`（彻底根治重启 App / 升级引擎后笼内 CLI 与凭证丢失）**：
     - 保持 `/dev/vda`（`rootfs.ext4`）继续走 `ephemeral_rootfs: true` 不可变模板（保证 `SHA-256` 校验永不破损、引擎热升级 `v0.2.1 → v0.2.2` 无损替换 OS）；
     - 在 `Sources/GuluguluCore/EngineVMManager.swift`、`EngineHostController.swift` 与 `desktop/src/main/index.ts` / `cageBrowserManager.ts` 为无头 VM 挂载第 2 块持久化磁盘 `<userData>/cages-data.ext4`（`/dev/vdb`，APFS 8 GB 稀疏文件、初始仅 ~2 MB，自动化测试可通过参数隔离至临时路径）；

@@ -922,8 +922,9 @@ export class AppUpdateService {
   }
 
   public async cancelActiveDownload(): Promise<AppUpdaterStateSnapshot> {
+    const wasUpdatingEngine = this.progress.phase === 'updating-engine';
     this.cancelledByUser = true;
-    if (this.progress.phase === 'updating-engine' && this.options.cancelEngineUpdateDownload) {
+    if (wasUpdatingEngine && this.options.cancelEngineUpdateDownload) {
       await this.options.cancelEngineUpdateDownload().catch(() => {});
     }
     if (this.activeAbortController) {
@@ -933,6 +934,14 @@ export class AppUpdateService {
       await this.activeTaskPromise.catch(() => {});
     }
     this.cleanupPartFilesInUpdatesDir();
+    if (
+      wasUpdatingEngine &&
+      (!this.engineUpdateAvailable ||
+        this.progress.errorCode === 'ENGINE_BOOT_FAILED_ROLLED_BACK' ||
+        this.progress.errorCode === 'ENGINE_BOOT_FAILED_ROLLBACK_ERROR')
+    ) {
+      return this.getStateSnapshot();
+    }
     const nextPhase: AppUpdaterPhase =
       this.appUpdateAvailable || this.engineUpdateAvailable ? 'available' : 'idle';
     this.emitProgress(
@@ -1864,6 +1873,8 @@ export class AppUpdateService {
       return this.getStateSnapshot();
     }
 
+    this.cancelledByUser = false;
+
     try {
       this.emitProgress(
         {
@@ -1920,14 +1931,39 @@ export class AppUpdateService {
       return this.getStateSnapshot();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg === 'ENGINE_UPDATE_CANCELLED' ||
+        msg.startsWith('ENGINE_UPDATE_CANCELLED:')
+      ) {
+        const nextPhase: AppUpdaterPhase =
+          this.appUpdateAvailable || this.engineUpdateAvailable ? 'available' : 'idle';
+        this.emitProgress(
+          {
+            phase: nextPhase,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            error: null,
+            errorCode: null,
+            message: '已取消下载并清理临时文件'
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+      const codeMatch = /^([A-Z0-9_]+):\s*/.exec(msg);
+      const errorCode = codeMatch ? codeMatch[1] : 'ENGINE_UPDATE_FAILED';
+      const cleanMsg = msg.replace(/^[A-Z0-9_]+:\s*/, '');
       this.emitProgress(
         {
           phase: 'error',
           speedBytesPerSec: 0,
           etaSeconds: null,
-          errorCode: 'ENGINE_UPDATE_FAILED',
+          errorCode,
           error: msg,
-          message: `更新引擎底座失败：${msg}`
+          message: `更新引擎底座失败：${cleanMsg}`
         },
         true
       );

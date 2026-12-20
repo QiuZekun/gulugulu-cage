@@ -299,6 +299,7 @@ export interface CageImportStateRpcParams {
   stop_if_running?: boolean;
   auto_boot_vm?: boolean;
   ephemeral_rootfs?: boolean;
+  data_disk_path?: string;
 }
 
 export interface CageImportStateRpcResult {
@@ -328,6 +329,7 @@ export interface EnsureCagePtyReadyRpcParams {
   hostname?: string;
   workspace_mounts?: EnsureCagePtyReadyWorkspaceItem[];
   ephemeral_rootfs?: boolean;
+  data_disk_path?: string;
   balloon_target_mb?: number;
 }
 
@@ -395,13 +397,28 @@ export interface EngineStatusSnapshot {
   total_pty_sessions?: number;
   balloon_target_mb?: number;
   configured_memory_mb?: number;
+  configured_storage_devices?: number;
+  phys_footprint?: {
+    vm_service_pid?: number | null;
+    [key: string]: unknown;
+  } | null;
   guest_status?: {
+    ok?: boolean;
     active_pty_sessions?: number;
     user_procs?: number;
+    data_disk_attached?: boolean;
+    data_disk_mounted?: boolean;
+    data_disk_device?: string | null;
+    data_disk_fstype?: string | null;
+    data_disk_formatted_on_boot?: boolean;
+    data_disk_fsck_rc?: number | null;
+    data_disk_error?: string | null;
     meminfo_kb?: Record<string, number>;
     [key: string]: unknown;
   } | null;
   engine_dir: string;
+  data_disk_path?: string | null;
+  ephemeral_rootfs_path?: string | null;
   vm_state: string;
   vm_running: boolean;
   cold_boot_seconds?: number | null;
@@ -443,6 +460,7 @@ export interface EngineHostClientOptions {
   engineDir: string;
   liveMode: boolean;
   socketPath?: string;
+  dataDiskPath?: string;
 }
 
 interface PendingRpc {
@@ -508,6 +526,9 @@ export class EngineHostClient {
     }
 
     const args = ['--socket', this.socketPath, '--engine-dir', this.options.engineDir];
+    if (this.options.dataDiskPath) {
+      args.push('--data-disk', this.options.dataDiskPath);
+    }
     if (!this.options.liveMode) {
       args.push('--mock-proxies');
     }
@@ -825,13 +846,40 @@ export class EngineHostClient {
     });
   }
 
+  public getDataDiskPath(): string | undefined {
+    return this.options.dataDiskPath;
+  }
+
   public async startHeadlessVM(params: {
     engine_dir?: string;
     ephemeral_rootfs?: boolean;
+    data_disk_path?: string;
     balloon_target_mb?: number;
     memory_mb?: number;
   } = { ephemeral_rootfs: true, balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB }): Promise<EngineStatusSnapshot> {
-    return this.call<EngineStatusSnapshot>('engine.start', params as Record<string, unknown>, 20000);
+    const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
+    const rpcParams: Record<string, unknown> = {
+      ...params,
+      ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
+    };
+    return this.call<EngineStatusSnapshot>('engine.start', rpcParams, 20000);
+  }
+
+  public async syncDataDisk(prepareShutdown = false): Promise<{
+    ok: boolean;
+    synced?: boolean;
+    data_disk_attached?: boolean;
+    data_disk_mounted?: boolean;
+    remounted_readonly?: boolean;
+    unmounted?: boolean;
+    elapsed_ms?: number;
+    error?: string | null;
+  }> {
+    return this.call(
+      'engine.sync_data_disk',
+      { prepare_shutdown: Boolean(prepareShutdown) },
+      10000
+    );
   }
 
   public async setBalloonTarget(targetMemoryMb: number): Promise<{
@@ -1256,13 +1304,15 @@ export class EngineHostClient {
 
   public async exportCageState(
     cageId: string,
-    options?: { autoBootVm?: boolean; ephemeralRootfs?: boolean }
+    options?: { autoBootVm?: boolean; ephemeralRootfs?: boolean; dataDiskPath?: string }
   ): Promise<CageExportStateRpcResult> {
+    const effectiveDataDisk = options?.dataDiskPath ?? this.options.dataDiskPath;
     return this.call<CageExportStateRpcResult>(
       'cage.export_state',
       {
         cage_id: cageId,
         ephemeral_rootfs: options?.ephemeralRootfs ?? true,
+        ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
         ...(options?.autoBootVm !== undefined
           ? { auto_boot_vm: Boolean(options.autoBootVm) }
           : {})
@@ -1274,11 +1324,13 @@ export class EngineHostClient {
   public async importCageState(
     params: CageImportStateRpcParams
   ): Promise<CageImportStateRpcResult> {
+    const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
     return this.call<CageImportStateRpcResult>(
       'cage.import_state',
       {
         cage_id: params.cage_id,
         ephemeral_rootfs: params.ephemeral_rootfs ?? true,
+        ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
         ...(params.machine_id !== undefined ? { machine_id: params.machine_id } : {}),
         ...(params.home_tar_gz_b64 !== undefined
           ? { home_tar_gz_b64: params.home_tar_gz_b64 }
@@ -1297,9 +1349,14 @@ export class EngineHostClient {
   public async ensurePtyReady(
     params: EnsureCagePtyReadyRpcParams
   ): Promise<EnsureCagePtyReadyRpcResult> {
+    const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
+    const rpcParams: Record<string, unknown> = {
+      ...(params as unknown as Record<string, unknown>),
+      ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
+    };
     const res = await this.call<EnsureCagePtyReadyRpcResult>(
       'cage.ensure_pty_ready',
-      params as unknown as Record<string, unknown>,
+      rpcParams,
       30000
     );
     if (res.pty_socket_path) {
@@ -1387,7 +1444,7 @@ export class EngineHostClient {
           } catch {
             // Ignore
           }
-        }, 4000);
+        }, 6000);
 
         child.once('exit', (code, signal) => {
           clearTimeout(forceKillTimer);

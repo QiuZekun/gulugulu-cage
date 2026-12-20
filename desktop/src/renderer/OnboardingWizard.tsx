@@ -9,6 +9,7 @@ import {
 } from '../shared/regionPresets';
 import {
   MOCK_INSPECT_URL,
+  type OnboardingEnvironmentCheck,
   type OnboardingProgressPayload,
   type OnboardingStateSnapshot,
   type OnboardingVerifyEngineResult,
@@ -48,8 +49,8 @@ export function formatEtaHuman(seconds: number | null | undefined): string {
   return `预计剩余 ${mins} 分 ${secs} 秒`;
 }
 
-function describePhaseLabel(phase: OnboardingProgressPayload['phase']): string {
-  switch (phase) {
+function describePhaseLabel(progress: OnboardingProgressPayload): string {
+  switch (progress.phase) {
     case 'idle':
       return '待部署';
     case 'checking':
@@ -66,12 +67,16 @@ function describePhaseLabel(phase: OnboardingProgressPayload['phase']): string {
       return '零依赖流式解压中';
     case 'verifying-artifacts':
       return '核心镜像签名核验';
+    case 'files-verified':
+      return '文件已校验';
     case 'starting-engine':
-      return '启动原生虚拟化底座';
+      return '引擎启动中';
     case 'ready':
-      return '引擎已就绪';
+      return '启动就绪';
     case 'error':
-      return '操作受阻';
+      return progress.canRetryBoot || progress.errorCode === 'ENGINE_BOOT_FAILED'
+        ? '启动失败（可原地重试）'
+        : '操作受阻';
   }
 }
 
@@ -304,6 +309,8 @@ export function OnboardingWizard({
   const [mirrorInput, setMirrorInput] = useState<string>(onboarding.customManifestUrl || '');
   const [mirrorNotice, setMirrorNotice] = useState<string | null>(null);
   const [recheckingEnv, setRecheckingEnv] = useState<boolean>(false);
+  const [latestEnvCheck, setLatestEnvCheck] =
+    useState<OnboardingEnvironmentCheck | null>(null);
 
   // Step 2: Create First Locked Cage state
   const [countryCode, setCountryCode] = useState<string>(defaultPreset.countryCode);
@@ -329,17 +336,42 @@ export function OnboardingWizard({
     }
   }, [onboarding.customManifestUrl]);
 
-  const isBusyInstalling =
+  useEffect(() => {
+    setLatestEnvCheck(onboarding.environmentCheck);
+  }, [onboarding.environmentCheck]);
+
+  const isCommittingOrBootingEngine =
+    progress.phase === 'files-verified' || progress.phase === 'starting-engine';
+
+  const isCancellableVerifyOrExtract =
     progress.phase === 'checking' ||
     progress.phase === 'fetching-manifest' ||
-    progress.phase === 'downloading' ||
     progress.phase === 'verifying-archive' ||
     progress.phase === 'extracting' ||
-    progress.phase === 'verifying-artifacts' ||
-    progress.phase === 'starting-engine';
+    progress.phase === 'verifying-artifacts';
 
-  const envCheck = onboarding.environmentCheck;
-  const activeStep: 1 | 2 = onboarding.engineInstalled ? 2 : 1;
+  const isBusyInstalling =
+    progress.phase === 'downloading' ||
+    isCancellableVerifyOrExtract ||
+    isCommittingOrBootingEngine;
+
+  const canRetryBootInPlace = Boolean(
+    progress.canRetryBoot ||
+      (progress.phase === 'error' && progress.errorCode === 'ENGINE_BOOT_FAILED') ||
+      (onboarding.engineFilesVerified &&
+        onboarding.engineReady === false &&
+        progress.phase === 'error')
+  );
+
+  const envCheck = latestEnvCheck ?? onboarding.environmentCheck;
+  const activeStep: 1 | 2 =
+    onboarding.engineInstalled &&
+    onboarding.engineReady !== false &&
+    progress.phase !== 'files-verified' &&
+    progress.phase !== 'starting-engine' &&
+    progress.phase !== 'error'
+      ? 2
+      : 1;
 
   const activePresetMeta = useMemo(() => getRegionPreset(countryCode), [countryCode]);
 
@@ -386,7 +418,10 @@ export function OnboardingWizard({
   const handleRecheckEnv = async () => {
     setRecheckingEnv(true);
     try {
-      await window.gulugulu.onboardingRunEnvCheck();
+      const refreshed = await window.gulugulu.onboardingRunEnvCheck();
+      if (refreshed) {
+        setLatestEnvCheck(refreshed);
+      }
     } finally {
       setRecheckingEnv(false);
     }
@@ -416,6 +451,21 @@ export function OnboardingWizard({
   const handleStartOrResumeDownload = () => {
     setMirrorNotice(null);
     const desiredUrl = mirrorExpanded ? mirrorInput.trim() : onboarding.customManifestUrl;
+    void window.gulugulu.onboardingStartDownload({
+      manifestUrl: desiredUrl
+    });
+  };
+
+  const handleRetryBootInPlace = () => {
+    setMirrorNotice(null);
+    void window.gulugulu.onboardingRetryBoot();
+  };
+
+  const handleForceRedownload = () => {
+    setMirrorNotice(null);
+    const desiredUrl =
+      (mirrorExpanded ? mirrorInput.trim() : onboarding.customManifestUrl) ||
+      onboarding.effectiveManifestUrl;
     void window.gulugulu.onboardingStartDownload({
       manifestUrl: desiredUrl
     });
@@ -635,7 +685,7 @@ export function OnboardingWizard({
                   className={`onboarding-phase-chip phase-${progress.phase}`}
                   data-testid="onboarding-phase-badge"
                 >
-                  {describePhaseLabel(progress.phase)}
+                  {describePhaseLabel(progress)}
                 </span>
               </div>
 
@@ -730,15 +780,55 @@ export function OnboardingWizard({
                       ✕ 取消并清理
                     </button>
                   </>
-                ) : isBusyInstalling ? (
+                ) : isCommittingOrBootingEngine ? (
                   <button
                     type="button"
                     className="btn-primary onboarding-cta-btn"
                     disabled
-                    data-testid="onboarding-installing-busy-btn"
+                    data-testid="onboarding-starting-engine-busy-btn"
                   >
-                    🔄 正在自动校验并安装引擎，请稍候…
+                    🔄 引擎文件已校验，正在启动虚拟化底座…
                   </button>
+                ) : isCancellableVerifyOrExtract ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-primary onboarding-cta-btn"
+                      disabled
+                      data-testid="onboarding-installing-busy-btn"
+                    >
+                      🔄 正在自动校验并解压引擎，请稍候…
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-danger"
+                      data-testid="onboarding-cancel-download-btn"
+                      onClick={handleCancelDownload}
+                    >
+                      ✕ 取消并清理
+                    </button>
+                  </>
+                ) : canRetryBootInPlace ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-primary onboarding-cta-btn"
+                      data-testid="onboarding-retry-boot-btn"
+                      disabled={!envCheck.allPassed}
+                      onClick={handleRetryBootInPlace}
+                    >
+                      🔄 重试启动虚拟化引擎（免重新下载）
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      data-testid="onboarding-redownload-btn"
+                      disabled={!envCheck.allPassed}
+                      onClick={handleForceRedownload}
+                    >
+                      重新下载引擎包
+                    </button>
+                  </>
                 ) : progress.canResume || progress.phase === 'paused' ? (
                   <>
                     <button
