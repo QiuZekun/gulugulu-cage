@@ -643,6 +643,12 @@ fi
 
 log_msg "Atomic swap complete: $TARGET_APP replaced."
 
+# Refresh macOS LaunchServices icon cache (no admin rights needed) so Dock & Finder
+# immediately show the new v1.2 App Icon after an in-app one-click upgrade.
+/usr/bin/touch "$TARGET_APP" "$TARGET_APP/Contents/Info.plist" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+log_msg "LaunchServices icon cache refreshed for $TARGET_APP."
+
 rm -rf "$BACKUP_APP" 2>/dev/null || true
 if [ -n "$DMG_FILE" ]; then
   rm -f "$DMG_FILE" "\${DMG_FILE}.part" 2>/dev/null || true

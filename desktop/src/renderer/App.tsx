@@ -71,19 +71,37 @@ import {
 } from './TerminalSplitPanel';
 import { WorkspaceFileTreePanel } from './WorkspaceFileTreePanel';
 import {
+  BookmarkGlyph,
+  IconAlertTriangle,
+  IconArrowDown,
+  IconArrowLeft,
+  IconArrowRight,
+  IconArrowUp,
+  IconBrandMark,
+  IconCheckCircle,
+  IconChevronDown,
+  IconChevronRight,
+  IconClock,
   IconCodeTerminal,
+  IconCpu,
+  IconCross,
   IconEditorPane,
   IconFileTree,
   IconGlobe,
   IconKillSwitch,
   IconLock,
   IconMoon,
+  IconPlus,
+  IconRefresh,
   IconSettings,
   IconShield,
   IconShieldAlert,
   IconSidebarLeft,
+  IconSpinner,
   IconSplitWorkspace,
-  IconSun
+  IconSun,
+  IconTrash,
+  IconZap
 } from './Icons';
 import {
   PreflightSecurityVisualizer,
@@ -270,40 +288,39 @@ function formatMemoryTooltip(mem: HostMemoryFootprintSnapshot | null | undefined
 
 function resolveCageStatusVisual(cage: CageStateSnapshot): {
   dotClass: 'online' | 'hibernated' | 'blocked' | 'cut' | 'checking' | 'idle';
-  badgeIcon: string;
   shortLabel: string;
 } {
   if (cage.preflightStatus === 'blocked') {
-    return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '熔断阻断' };
+    return { dotClass: 'blocked', shortLabel: '熔断阻断' };
   }
   if (cage.preflightStatus === 'checking') {
-    return { dotClass: 'checking', badgeIcon: '🟡', shortLabel: '预检中…' };
+    return { dotClass: 'checking', shortLabel: '预检中…' };
   }
   if (cage.preflightStatus === 'passed') {
     const healthState = cage.networkHealth?.state ?? 'healthy';
     if (healthState === 'proxy_dropped') {
-      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '代理掉线 · 已断流' };
+      return { dotClass: 'blocked', shortLabel: '代理掉线 · 已断流' };
     }
     if (healthState === 'region_drift') {
-      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '出口国漂移 · 已拦截' };
+      return { dotClass: 'blocked', shortLabel: '出口国漂移 · 已拦截' };
     }
     if (healthState === 'sleep_guard_revalidating') {
-      return { dotClass: 'checking', badgeIcon: '🟡', shortLabel: '唤醒复检中…' };
+      return { dotClass: 'checking', shortLabel: '唤醒复检中…' };
     }
     if (healthState === 'sleep_guard_blocked') {
-      return { dotClass: 'blocked', badgeIcon: '🔴', shortLabel: '唤醒未恢复 · 已断流' };
+      return { dotClass: 'blocked', shortLabel: '唤醒未恢复 · 已断流' };
     }
     if (cage.manualKillSwitchEngaged || cage.killSwitchEngaged) {
-      return { dotClass: 'cut', badgeIcon: '✂️', shortLabel: '已断流' };
+      return { dotClass: 'cut', shortLabel: '已断流' };
     }
     if (cage.hibernated) {
       return cage.containerFrozen
-        ? { dotClass: 'hibernated', badgeIcon: '❄️', shortLabel: '已冷冻' }
-        : { dotClass: 'hibernated', badgeIcon: '🌙', shortLabel: '已休眠' };
+        ? { dotClass: 'hibernated', shortLabel: '已冷冻' }
+        : { dotClass: 'hibernated', shortLabel: '已休眠' };
     }
-    return { dotClass: 'online', badgeIcon: '🟢', shortLabel: '已锁定在线' };
+    return { dotClass: 'online', shortLabel: '已锁定在线' };
   }
-  return { dotClass: 'idle', badgeIcon: '⚪', shortLabel: '未启动' };
+  return { dotClass: 'idle', shortLabel: '未启动' };
 }
 
 function readInitialThemePreference(): ThemePreference {
@@ -3489,7 +3506,7 @@ export function App(): React.JSX.Element {
         <aside className="workbench-sidebar" data-testid="workbench-sidebar">
           <div className="sidebar-traffic-header">
             <div className="sidebar-brand">
-              <span className="brand-glyph">◈</span>
+              <IconBrandMark size={20} className="brand-glyph" />
               <span className="brand-wordmark">Gulugulu</span>
             </div>
             <button
@@ -3613,7 +3630,7 @@ export function App(): React.JSX.Element {
               onClick={openCreateModal}
               title="新建 Google 账号锁区笼子（国家预设模板 + Keychain 账密托管）"
             >
-              <span>＋</span>
+              <IconPlus size={12} />
               <span>新建谷歌笼子</span>
             </button>
           </div>
@@ -3731,7 +3748,7 @@ export function App(): React.JSX.Element {
                   </span>
                 )}
                 <span className="shield-chevron" aria-hidden="true">
-                  ▾
+                  <IconChevronDown size={9} />
                 </span>
               </button>
             ) : (
@@ -4027,7 +4044,17 @@ export function App(): React.JSX.Element {
                 disabled={isActiveReconnecting}
                 onClick={() => void handleHotReconnect(activeCage.id)}
               >
-                {isActiveReconnecting ? '🔄 热重连验区中…' : '⚡ 一键热重连'}
+                {isActiveReconnecting ? (
+                  <>
+                    <IconSpinner size={12} />
+                    <span>热重连验区中…</span>
+                  </>
+                ) : (
+                  <>
+                    <IconZap size={12} />
+                    <span>一键热重连</span>
+                  </>
+                )}
               </button>
 
               <button
@@ -4246,7 +4273,7 @@ export function App(): React.JSX.Element {
                         title={tab.url}
                       >
                         <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
-                          {tab.isLoading ? '◌' : activeCage.profile.flag}
+                          {tab.isLoading ? <IconSpinner size={11} /> : activeCage.profile.flag}
                         </span>
                         <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
                         <button
@@ -4258,7 +4285,7 @@ export function App(): React.JSX.Element {
                             void window.gulugulu.closeTab(tab.id).then(setState);
                           }}
                         >
-                          ×
+                          <IconCross size={10} />
                         </button>
                       </div>
                     );
@@ -4271,8 +4298,9 @@ export function App(): React.JSX.Element {
                       className="new-tab-icon-btn"
                       title="在当前笼子内新建标签页 (⌘T)"
                       onClick={() => void window.gulugulu.createTab().then(setState)}
+                      aria-label="新建标签页"
                     >
-                      +
+                      <IconPlus size={12} />
                     </button>
                   )}
                 </div>
@@ -4287,8 +4315,9 @@ export function App(): React.JSX.Element {
                     disabled={!isBrowserActive || !activeTab?.canGoBack}
                     onClick={() => void window.gulugulu.goBack().then(setState)}
                     title="后退 (⌘[)"
+                    aria-label="后退"
                   >
-                    ←
+                    <IconArrowLeft size={13} />
                   </button>
                   <button
                     type="button"
@@ -4296,8 +4325,9 @@ export function App(): React.JSX.Element {
                     disabled={!isBrowserActive || !activeTab?.canGoForward}
                     onClick={() => void window.gulugulu.goForward().then(setState)}
                     title="前进 (⌘])"
+                    aria-label="前进"
                   >
-                    →
+                    <IconArrowRight size={13} />
                   </button>
                   <button
                     type="button"
@@ -4305,8 +4335,9 @@ export function App(): React.JSX.Element {
                     disabled={!isBrowserActive}
                     onClick={() => void window.gulugulu.reload().then(setState)}
                     title="刷新 (⌘R)"
+                    aria-label="刷新"
                   >
-                    ↻
+                    <IconRefresh size={12.5} />
                   </button>
                 </div>
 
@@ -4369,7 +4400,7 @@ export function App(): React.JSX.Element {
                       }}
                       title={`${bm.label} · ${bm.url} (⌘+点击新标签页打开)`}
                     >
-                      <span className="bm-icon">{bm.icon}</span>
+                      <span className="bm-icon"><BookmarkGlyph icon={bm.icon} size={12} /></span>
                       <span>{bm.label}</span>
                     </button>
                   ))}
@@ -4422,24 +4453,27 @@ export function App(): React.JSX.Element {
                     className="nav-icon-btn small"
                     onClick={() => void window.gulugulu.findInPage(findQuery, false, true)}
                     title="上一个"
+                    aria-label="上一个"
                   >
-                    ↑
+                    <IconArrowUp size={11} />
                   </button>
                   <button
                     type="button"
                     className="nav-icon-btn small"
                     onClick={() => void window.gulugulu.findInPage(findQuery, true, true)}
                     title="下一个"
+                    aria-label="下一个"
                   >
-                    ↓
+                    <IconArrowDown size={11} />
                   </button>
                   <button
                     type="button"
                     className="nav-icon-btn small"
                     onClick={handleCloseFind}
                     title="关闭 (Esc)"
+                    aria-label="关闭页内查找"
                   >
-                    ×
+                    <IconCross size={11} />
                   </button>
                 </div>
               )}
@@ -4456,12 +4490,13 @@ export function App(): React.JSX.Element {
                   <div className="guard-card neutral">
                     <h2>尚未配置任何 Google 锁区账号笼子</h2>
                     <p className="guard-desc">
-                      点击左侧「＋ 新建谷歌笼子」或下方按钮选择目标国家预设模板（🇮🇳 印度 / 🇺🇸 美国 /
+                      点击左侧「新建谷歌笼子」或下方按钮选择目标国家预设模板（🇮🇳 印度 / 🇺🇸 美国 /
                       🇯🇵 日本 / 🇸🇬 新加坡等），自动锁定标准 IANA 时区、Locale 与独立持久化分区。
                     </p>
                     <div className="guard-actions">
                       <button type="button" className="btn-primary" onClick={openCreateModal}>
-                        ＋ 新建首个谷歌笼子
+                        <IconPlus size={12} />
+                        <span>新建首个谷歌笼子</span>
                       </button>
                     </div>
                   </div>
@@ -4706,7 +4741,11 @@ export function App(): React.JSX.Element {
             onClick={() => setIpMasked((prev) => !prev)}
             title="点击切换出口 IP 打码脱敏 / 完整显示"
           >
-            <span>{activeCage?.profile.flag ?? '🌐'}</span>
+            {activeCage?.profile.flag ? (
+              <span>{activeCage.profile.flag}</span>
+            ) : (
+              <IconGlobe size={12} />
+            )}
             <span className="mono-text">{displayExitIp}</span>
           </button>
 
@@ -4742,7 +4781,7 @@ export function App(): React.JSX.Element {
             onClick={() => void handleRefreshLatency()}
             title="代理实测 RTT 延迟（点击实时重测延迟）"
           >
-            <span>⚡</span>
+            <IconZap size={11.5} className="status-seg-icon" />
             <span className="mono-text">
               {refreshingLatency
                 ? '测速中…'
@@ -4760,7 +4799,7 @@ export function App(): React.JSX.Element {
             data-testid="status-target-clock"
             title="按当前笼子锁定 IANA 时区实时跳动的目标国本地时钟"
           >
-            <span>🕒</span>
+            <IconClock size={11.5} className="status-seg-icon" />
             <span className="mono-text">{targetClockText}</span>
           </span>
 
@@ -4771,6 +4810,7 @@ export function App(): React.JSX.Element {
             data-testid="status-total-memory"
             title={memTooltip}
           >
+            <IconCpu size={11.5} className="status-seg-icon" />
             <span>内存</span>
             <span className="mono-text">{memShortText}</span>
           </span>
@@ -4795,7 +4835,7 @@ export function App(): React.JSX.Element {
                 onClick={closeModal}
                 aria-label="关闭弹窗"
               >
-                ×
+                <IconCross size={12} />
               </button>
             </div>
 
@@ -4807,11 +4847,13 @@ export function App(): React.JSX.Element {
                   data-testid="modal-toggle-principles-btn"
                   onClick={() => setModalShowPrinciples((prev) => !prev)}
                 >
-                  <span>
-                    🛡️ Google 账号防改区三原则（严禁跨端混登 · 固定目标国 · 优选静态住宅代理）
+                  <span className="gc-with-icon">
+                    <IconShield size={13} className="gc-tone-ok" />
+                    <span>Google 账号防改区三原则（严禁跨端混登 · 固定目标国 · 优选静态住宅代理）</span>
                   </span>
-                  <span className="toggle-chevron">
-                    {modalShowPrinciples ? '▾ 收起' : '▸ 展开查看'}
+                  <span className="toggle-chevron gc-with-icon">
+                    {modalShowPrinciples ? <IconChevronDown size={9} /> : <IconChevronRight size={9} />}
+                    <span>{modalShowPrinciples ? '收起' : '展开查看'}</span>
                   </span>
                 </button>
                 {modalShowPrinciples && <AntiDriftPrinciplesCard compact />}
@@ -4984,7 +5026,7 @@ export function App(): React.JSX.Element {
                       className="probe-banner blocked"
                       data-testid="modal-region-mismatch-hint"
                     >
-                      ⚠️ 当前选定锁区国 <code>{modalForm.countryCode || '??'}</code> 与刚测得的节点出口国{' '}
+                      <IconAlertTriangle size={13} className="gc-tone-danger" /> 当前选定锁区国 <code>{modalForm.countryCode || '??'}</code> 与刚测得的节点出口国{' '}
                       <code>{modalProbeResult.actualCountry}</code> 不一致，正式激活笼子时将触发红灯防改区熔断。
                     </div>
                   )}
@@ -5245,7 +5287,8 @@ export function App(): React.JSX.Element {
                       disabled={modalSaving || deleteCageBusy}
                       onClick={() => handleDeleteProfileInModal()}
                     >
-                      🗑 删除此笼子（含 Keychain 凭证）
+                      <IconTrash size={12} />
+                      <span>删除此笼子（含 Keychain 凭证）</span>
                     </button>
                   )}
                 </div>
@@ -5326,7 +5369,9 @@ export function App(): React.JSX.Element {
       {deleteCageConfirmState && (() => {
         const targetCage = state?.cages[deleteCageConfirmState.cageId] ?? null;
         const cageDisplayName = targetCage
-          ? `${targetCage.profile.flag} ${targetCage.profile.name} (${targetCage.profile.countryCode})`
+          ? targetCage.profile.name.endsWith(`(${targetCage.profile.countryCode})`)
+            ? `${targetCage.profile.flag} ${targetCage.profile.name}`
+            : `${targetCage.profile.flag} ${targetCage.profile.name} (${targetCage.profile.countryCode})`
           : deleteCageConfirmState.cageId;
         const activePtyCount = (targetCage?.ptySessions ?? []).filter(
           (s) => !s.exited
@@ -5345,9 +5390,24 @@ export function App(): React.JSX.Element {
             data-testid="delete-cage-confirm-modal"
             data-target-cage-id={deleteCageConfirmState.cageId}
           >
-            <div className="modal-panel confirm-dialog-panel">
-              <div className="modal-header">
-                <h3>确认删除此谷歌笼子？</h3>
+            <div
+              className="modal-panel confirm-dialog-panel delete-cage-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="delete-cage-dialog-title"
+            >
+              <div className="modal-header confirm-dialog-header">
+                <div className="confirm-dialog-heading">
+                  <span className="confirm-dialog-badge danger" aria-hidden="true">
+                    <IconTrash size={15} />
+                  </span>
+                  <div className="confirm-dialog-heading-text">
+                    <h3 id="delete-cage-dialog-title">确认删除此谷歌笼子？</h3>
+                    <p className="confirm-dialog-subtitle">
+                      请核对下方影响范围清单，确认后此笼的隔离数据将无法找回。
+                    </p>
+                  </div>
+                </div>
                 <button
                   type="button"
                   className="modal-close-btn"
@@ -5355,65 +5415,76 @@ export function App(): React.JSX.Element {
                   onClick={() => setDeleteCageConfirmState(null)}
                   aria-label="取消并关闭"
                 >
-                  ×
+                  <IconCross size={12} />
                 </button>
               </div>
 
               <div className="modal-body confirm-dialog-body">
-                <div className="confirm-summary-card">
-                  <div className="confirm-summary-row">
-                    <span className="confirm-summary-label">目标笼子</span>
-                    <strong data-testid="delete-cage-confirm-name">
-                      {cageDisplayName}
-                    </strong>
+                <dl className="confirm-facts-strip">
+                  <div className="confirm-fact confirm-fact-name">
+                    <dt>目标笼子</dt>
+                    <dd data-testid="delete-cage-confirm-name">{cageDisplayName}</dd>
                   </div>
-                  <div className="confirm-summary-row">
-                    <span className="confirm-summary-label">当前活跃终端会话数</span>
-                    <strong
-                      className="mono-text"
-                      data-testid="delete-cage-active-pty-count"
-                    >
+                  <div className="confirm-fact">
+                    <dt>活跃终端会话</dt>
+                    <dd className="mono-text" data-testid="delete-cage-active-pty-count">
                       {activePtyCount}
-                    </strong>
+                    </dd>
                   </div>
-                  <div className="confirm-summary-row">
-                    <span className="confirm-summary-label">未保存代码草稿数</span>
-                    <strong
-                      className="mono-text"
-                      data-testid="delete-cage-dirty-count"
-                    >
+                  <div className={`confirm-fact ${dirtyDraftsForCage.length > 0 ? 'warn' : ''}`}>
+                    <dt>未保存代码草稿</dt>
+                    <dd className="mono-text" data-testid="delete-cage-dirty-count">
                       {dirtyDraftsForCage.length}
-                    </strong>
+                    </dd>
                   </div>
-                </div>
+                </dl>
 
-                <div className="confirm-distinction-grid">
-                  <div
-                    className="confirm-distinction-box safe"
-                    data-testid="delete-cage-mac-mount-notice"
-                  >
-                    <div className="confirm-distinction-title">
-                      📂 仅卸载 Mac 本地项目目录（不删宿主机文件）
-                    </div>
-                    <p className="confirm-distinction-desc">
-                      {mountNames.length > 0
-                        ? `已挂载的 ${mountNames.map((n) => `/workspace/${n}`).join('、')} 仅解除容器映射，宿主机 Mac 上的所有项目源代码文件 100% 完好保留。`
-                        : '此笼未挂载本地项目目录；即使有挂载目录也仅解除映射，绝不删除宿主机 Mac 上的任何项目文件。'}
-                    </p>
-                  </div>
+                <section className="delete-impact-panel" aria-label="删除影响范围清单">
+                  <div className="delete-impact-head">删除影响范围清单</div>
+                  <ul className="delete-impact-list">
+                    <li
+                      className="delete-impact-row keep"
+                      data-testid="delete-cage-mac-mount-notice"
+                    >
+                      <span className="delete-impact-icon" aria-hidden="true">
+                        <IconCheckCircle size={15} />
+                      </span>
+                      <div className="delete-impact-content">
+                        <div className="delete-impact-title">
+                          <span className="delete-impact-tag keep">不会删除</span>
+                          <span>Mac 本地项目目录 · 仅卸载挂载，宿主机源码 100% 保留</span>
+                        </div>
+                        <p className="delete-impact-desc">
+                          {mountNames.length > 0
+                            ? `${mountNames.map((n) => `/workspace/${n}`).join('、')} 仅解除容器映射，Mac 上的项目源代码文件不会被触碰。`
+                            : '此笼当前未挂载本地项目目录；即使存在挂载也只解除映射，绝不删除 Mac 上的任何文件。'}
+                        </p>
+                      </div>
+                    </li>
 
-                  <div
-                    className="confirm-distinction-box danger"
-                    data-testid="delete-cage-purge-warning"
-                  >
-                    <div className="confirm-distinction-title">
-                      🗑️ 彻底删除笼内数据 / 配置 / 代理密码（不可恢复）
-                    </div>
-                    <p className="confirm-distinction-desc">
-                      将永久销毁此笼独立浏览器分区 Cookie 与 Google 登录态、Linux 笼内持久化 Home 与 CLI 登录凭证、笼子配置及 macOS Keychain 中保存的代理密码。
-                    </p>
-                  </div>
-                </div>
+                    <li
+                      className="delete-impact-row purge"
+                      data-testid="delete-cage-purge-warning"
+                    >
+                      <span className="delete-impact-icon" aria-hidden="true">
+                        <IconAlertTriangle size={15} />
+                      </span>
+                      <div className="delete-impact-content">
+                        <div className="delete-impact-title">
+                          <span className="delete-impact-tag purge">永久销毁</span>
+                          <span>彻底删除笼内数据（不可恢复）</span>
+                        </div>
+                        <ul className="delete-impact-bullets">
+                          <li>浏览器分区 Cookie 与 Google 登录态</li>
+                          <li>Linux 笼内持久化 Home</li>
+                          <li>CLI 登录凭证</li>
+                          <li>笼子配置</li>
+                          <li>macOS Keychain 代理密码</li>
+                        </ul>
+                      </div>
+                    </li>
+                  </ul>
+                </section>
 
                 <div className="modal-footer confirm-dialog-footer">
                   <button
@@ -5454,9 +5525,24 @@ export function App(): React.JSX.Element {
           data-testid="unsaved-drafts-guard-modal"
           data-guard-kind={unsavedGuardState.kind}
         >
-          <div className="modal-panel confirm-dialog-panel">
-            <div className="modal-header">
-              <h3>{unsavedGuardState.title}</h3>
+          <div
+            className="modal-panel confirm-dialog-panel unsaved-guard-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="unsaved-guard-dialog-title"
+          >
+            <div className="modal-header confirm-dialog-header">
+              <div className="confirm-dialog-heading">
+                <span className="confirm-dialog-badge warn" aria-hidden="true">
+                  <IconAlertTriangle size={15} />
+                </span>
+                <div className="confirm-dialog-heading-text">
+                  <h3 id="unsaved-guard-dialog-title">{unsavedGuardState.title}</h3>
+                  <p className="confirm-dialog-subtitle">
+                    {unsavedGuardState.drafts.length} 个文件尚有未保存修改
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
                 className="modal-close-btn"
@@ -5464,7 +5550,7 @@ export function App(): React.JSX.Element {
                 onClick={handleUnsavedGuardCancel}
                 aria-label="取消"
               >
-                ×
+                <IconCross size={12} />
               </button>
             </div>
 

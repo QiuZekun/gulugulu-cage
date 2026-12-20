@@ -8,7 +8,16 @@ import type {
   ProxyNodeSummary,
   ProxyPoolSnapshot
 } from '../shared/types';
-import { IconCheck, IconCross, IconRefresh, IconTrash } from './Icons';
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCross,
+  IconGlobe,
+  IconRefresh,
+  IconTrash,
+  IconZap
+} from './Icons';
 
 export type ProxyUiTab = 'import' | 'single' | 'chain';
 
@@ -582,7 +591,9 @@ export function ProxyNodePoolPanel({
                     }`
                   : '未检测到已知客户端目录'}
             </span>
-            <span className="pool-disclosure-chevron">{scannerExpanded ? '▾' : '▸'}</span>
+            <span className="pool-disclosure-chevron">
+              {scannerExpanded ? <IconChevronDown size={9} /> : <IconChevronRight size={9} />}
+            </span>
           </button>
 
           <button
@@ -929,7 +940,7 @@ export function ProxyNodePoolPanel({
             onClick={() => setFeedbackBanner(null)}
             aria-label="关闭提示"
           >
-            ×
+            <IconCross size={11} />
           </button>
         </div>
       )}
@@ -961,7 +972,7 @@ export function ProxyNodePoolPanel({
                 onClick={() => setSearchQuery('')}
                 aria-label="清空搜索"
               >
-                ×
+                <IconCross size={11} />
               </button>
             )}
           </div>
@@ -989,7 +1000,10 @@ export function ProxyNodePoolPanel({
             onClick={() => void handleBatchLatencyTest()}
             title="拉起受控单实例 mihomo 并发测试当前列表节点真实统一延迟"
           >
-            <span>{batchTesting ? '⚡ 测速中…' : '⚡ 批量测速'}</span>
+            <span className="gc-with-icon">
+              <IconZap size={12} />
+              <span>{batchTesting ? '测速中…' : '批量测速'}</span>
+            </span>
           </button>
         </div>
 
@@ -1041,7 +1055,9 @@ export function ProxyNodePoolPanel({
                 className={`pool-country-chip ${countryFilter === 'OTHER' ? 'active' : ''}`}
                 onClick={() => setCountryFilter('OTHER')}
               >
-                <span>🌐</span>
+                <span>
+                  <IconGlobe size={12} />
+                </span>
                 <span>其他</span>
                 <span className="pool-country-count mono-text">
                   {countryGroups.otherCount}
@@ -1228,7 +1244,7 @@ export function ProxyPoolManagerModal({
             onClick={onClose}
             aria-label="关闭订阅与节点池管理弹窗"
           >
-            ×
+            <IconCross size={11} />
           </button>
         </div>
 
