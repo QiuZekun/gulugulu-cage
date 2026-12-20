@@ -239,9 +239,14 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
     const pendingChunksRef = useRef<Map<string, Uint8Array[]>>(new Map());
     const pendingExitRef = useRef<Map<string, number>>(new Map());
     const closingSessionIdsRef = useRef<Set<string>>(new Set());
+    const exitedSessionIdsRef = useRef<Set<string>>(new Set());
     const tabsByCageRef = useRef<Record<CageId, PtySessionSnapshot[]>>(tabsByCage);
     tabsByCageRef.current = tabsByCage;
-    const ensureInFlightByCageRef = useRef<Map<CageId, Promise<PtySessionSnapshot | null>>>(
+    const activeSessionByCageRef = useRef<Record<CageId, string>>(activeSessionByCage);
+    activeSessionByCageRef.current = activeSessionByCage;
+    const cagesRef = useRef<Record<CageId, CageStateSnapshot>>(cages);
+    cagesRef.current = cages;
+    const ensureInFlightByCageRef = useRef<Map<string, Promise<PtySessionSnapshot | null>>>(
       new Map()
     );
     const visibleRef = useRef<boolean>(visible);
@@ -932,12 +937,13 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
       });
 
       const unsubExit = window.gulugulu.onPtyExit((evt) => {
+        exitedSessionIdsRef.current.add(evt.sessionId);
         setTabsByCage((prev) => {
           const cageTabs = prev[evt.cageId];
           if (!cageTabs) {
             return prev;
           }
-          return {
+          const next = {
             ...prev,
             [evt.cageId]: cageTabs.map((t) =>
               t.sessionId === evt.sessionId
@@ -945,6 +951,8 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                 : t
             )
           };
+          tabsByCageRef.current = next;
+          return next;
         });
 
         const inst = instancesRef.current.get(evt.sessionId);
@@ -1211,29 +1219,63 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
         if (!cageId) {
           return;
         }
+        // Only reuse an existing terminal session if it is STILL RUNNING (`!exited`) and of the SAME `preset`!
+        // If all existing sessions of `preset` have exited, preserve their scrollback output tabs intact
+        // and spawn a brand-new active interactive session.
+        const authById = new Map(
+          (cagesRef.current[cageId]?.ptySessions ?? []).map((s) => [s.sessionId, s])
+        );
         const existing = tabsByCageRef.current[cageId] ?? [];
-        if (existing.length > 0) {
-          const activeSid = activeSessionByCage[cageId] ?? existing[0]?.sessionId;
-          requestAnimationFrame(() => {
-            syncVisibleInstanceLayoutAndPaint(activeSid);
-            if (activeSid) {
-              pullNativeFocusToTerminal(activeSid);
+        const isLiveMatchingSession = (s: PtySessionSnapshot): boolean => {
+          if (
+            s.exited ||
+            exitedSessionIdsRef.current.has(s.sessionId) ||
+            closingSessionIdsRef.current.has(s.sessionId)
+          ) {
+            return false;
+          }
+          const auth = authById.get(s.sessionId);
+          if (auth && auth.exited) {
+            return false;
+          }
+          return s.preset === preset;
+        };
+
+        const preferredSid = activeSessionByCageRef.current[cageId];
+        const preferredLive = preferredSid
+          ? existing.find((s) => s.sessionId === preferredSid && isLiveMatchingSession(s))
+          : undefined;
+        const reusable = preferredLive ?? existing.find(isLiveMatchingSession);
+
+        if (reusable) {
+          setActiveSessionByCage((prev) => {
+            if (prev[cageId] === reusable.sessionId) {
+              return prev;
             }
+            const next = { ...prev, [cageId]: reusable.sessionId };
+            activeSessionByCageRef.current = next;
+            return next;
+          });
+          requestAnimationFrame(() => {
+            syncVisibleInstanceLayoutAndPaint(reusable.sessionId);
+            pullNativeFocusToTerminal(reusable.sessionId);
           });
           return;
         }
-        const inFlight = ensureInFlightByCageRef.current.get(cageId);
+
+        const flightKey = `${cageId}::${preset}`;
+        const inFlight = ensureInFlightByCageRef.current.get(flightKey);
         if (inFlight) {
           await inFlight;
           return;
         }
         const task = openTabForCage(cageId, preset).finally(() => {
-          ensureInFlightByCageRef.current.delete(cageId);
+          ensureInFlightByCageRef.current.delete(flightKey);
         });
-        ensureInFlightByCageRef.current.set(cageId, task);
+        ensureInFlightByCageRef.current.set(flightKey, task);
         await task;
       },
-      [activeSessionByCage, openTabForCage, syncVisibleInstanceLayoutAndPaint, pullNativeFocusToTerminal]
+      [openTabForCage, syncVisibleInstanceLayoutAndPaint, pullNativeFocusToTerminal]
     );
 
     const handleCloseTab = useCallback(

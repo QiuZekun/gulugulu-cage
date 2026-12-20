@@ -1,5 +1,6 @@
 import { app, type BrowserWindow, type WebContents } from 'electron';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -105,10 +106,31 @@ export interface FootprintCliSample {
   withinBudget: boolean;
 }
 
+export type SocketCollectionOutcomeKind =
+  | 'collected_zero_leak'
+  | 'sockets_found'
+  | 'pid_missing'
+  | 'collection_failed';
+
+export interface PidSocketCollectionResult {
+  ok: boolean;
+  outcome: SocketCollectionOutcomeKind;
+  pid: number | null;
+  label: string;
+  fdCount: number;
+  sockets: string[];
+  error: string | null;
+}
+
 export interface Step44SocketAudit {
+  auditStatus: 'collected_zero_leak' | 'leak_detected' | 'collection_failed';
+  collectionOk: boolean;
+  collectionErrors: string[];
   vmServicePid: number | null;
   daemonPid: number | null;
   electronProcessCount: number;
+  inspectedLiveElectronCount: number;
+  daemonTotalIpSocketCount: number;
   hypervisorIpSockets: string[];
   electronEscapeSockets: string[];
   daemonEscapeSockets: string[];
@@ -178,8 +200,11 @@ export interface Step44StandaloneSmokeReport {
     webViewMountedAndLockedIndia: boolean;
     webTimezone: string;
     webCountry: string | null;
+    monacoDiagnosticsPresent?: boolean;
     monacoRenderedLines: number;
     monacoWorkerCount: number;
+    ptySessionId?: string;
+    ptySameSessionEchoVerified?: boolean;
     ptyAgyVersionOutput: string;
     ptyTimezoneOutput: string;
     rendererConsoleErrors: string[];
@@ -255,23 +280,170 @@ function detectHostLeakTokens(values: Array<string | null | undefined>, allowEur
   return [...leaks];
 }
 
-function listIpSocketsForPid(pid: number | null): string[] {
-  if (!pid || pid <= 0) {
-    return [];
+function isHostPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
   }
   try {
-    const out = execFileSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-i'], {
-      encoding: 'utf8',
-      timeout: 6000,
-      stdio: ['ignore', 'pipe', 'ignore']
-    });
-    return out
-      .split(/\r?\n/)
-      .map((ln) => ln.trim())
-      .filter((ln) => ln.length > 0 && !ln.startsWith('COMMAND'));
-  } catch {
-    return [];
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
   }
+}
+
+/**
+ * Strictly distinguishes:
+ * 1. `collected_zero_leak` (PID verified alive, FD table readable via `lsof`, and 0 IP sockets);
+ * 2. `sockets_found` (PID verified alive and >= 1 IP socket rows collected for leak filtering);
+ * 3. `pid_missing` / `collection_failed` (null/invalid/dead PID or `lsof` binary/probe failure — NEVER treated as 0 leaks!).
+ */
+export function collectIpSocketsForPid(
+  pid: number | null,
+  label: string,
+  options?: { lsofPath?: string }
+): PidSocketCollectionResult {
+  const lsofBin = options?.lsofPath ?? '/usr/sbin/lsof';
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return {
+      ok: false,
+      outcome: 'pid_missing',
+      pid: pid ?? null,
+      label,
+      fdCount: 0,
+      sockets: [],
+      error: `${label}: PID missing or invalid (${String(pid)})`
+    };
+  }
+
+  if (!isHostPidAlive(pid)) {
+    return {
+      ok: false,
+      outcome: 'pid_missing',
+      pid,
+      label,
+      fdCount: 0,
+      sockets: [],
+      error: `${label}: PID ${pid} is not alive (ESRCH)`
+    };
+  }
+
+  try {
+    fs.accessSync(lsofBin, fs.constants.X_OK);
+  } catch (err) {
+    return {
+      ok: false,
+      outcome: 'collection_failed',
+      pid,
+      label,
+      fdCount: 0,
+      sockets: [],
+      error: `${label}: lsof binary '${lsofBin}' not executable (${
+        err instanceof Error ? err.message : String(err)
+      })`
+    };
+  }
+
+  // Step 1: Verify `lsof` can actually inspect this PID's open descriptor table (`rc === 0` with >= 1 row)
+  const fdProbe = spawnSync(lsofBin, ['-w', '-b', '-nP', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: 8000,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  if (fdProbe.error || fdProbe.signal || fdProbe.status !== 0) {
+    return {
+      ok: false,
+      outcome: 'collection_failed',
+      pid,
+      label,
+      fdCount: 0,
+      sockets: [],
+      error: `${label}: lsof FD table probe failed for PID ${pid} (status=${String(
+        fdProbe.status
+      )}, signal=${String(fdProbe.signal)}, err=${
+        fdProbe.error?.message ?? (fdProbe.stderr || '').trim()
+      })`
+    };
+  }
+
+  const fdRows = (fdProbe.stdout || '')
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter((ln) => ln.length > 0 && !ln.startsWith('COMMAND'));
+  if (fdRows.length === 0) {
+    return {
+      ok: false,
+      outcome: 'collection_failed',
+      pid,
+      label,
+      fdCount: 0,
+      sockets: [],
+      error: `${label}: lsof returned 0 FD entries for live PID ${pid}`
+    };
+  }
+
+  // Step 2: Query IP sockets specifically (`-a -p <pid> -i`)
+  const ipProbe = spawnSync(lsofBin, ['-w', '-b', '-nP', '-a', '-p', String(pid), '-i'], {
+    encoding: 'utf8',
+    timeout: 8000,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  if (ipProbe.error || ipProbe.signal) {
+    return {
+      ok: false,
+      outcome: 'collection_failed',
+      pid,
+      label,
+      fdCount: fdRows.length,
+      sockets: [],
+      error: `${label}: lsof IP socket probe errored for PID ${pid} (signal=${String(
+        ipProbe.signal
+      )}, err=${ipProbe.error?.message ?? 'unknown'})`
+    };
+  }
+
+  const ipRows = (ipProbe.stdout || '')
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter((ln) => ln.length > 0 && !ln.startsWith('COMMAND'));
+
+  if (ipProbe.status === 0) {
+    return {
+      ok: true,
+      outcome: ipRows.length === 0 ? 'collected_zero_leak' : 'sockets_found',
+      pid,
+      label,
+      fdCount: fdRows.length,
+      sockets: ipRows,
+      error: null
+    };
+  }
+
+  // On macOS, `lsof -a -p <live_pid> -i` exits with code 1 and empty stdout when the live PID has 0 IP sockets.
+  if (ipProbe.status === 1 && ipRows.length === 0) {
+    return {
+      ok: true,
+      outcome: 'collected_zero_leak',
+      pid,
+      label,
+      fdCount: fdRows.length,
+      sockets: [],
+      error: null
+    };
+  }
+
+  return {
+    ok: false,
+    outcome: 'collection_failed',
+    pid,
+    label,
+    fdCount: fdRows.length,
+    sockets: [],
+    error: `${label}: unexpected lsof -i exit status ${String(ipProbe.status)} (stderr=${(
+      ipProbe.stderr || ''
+    ).trim()})`
+  };
 }
 
 function isPureLoopbackLsofLine(line: string): boolean {
@@ -1274,18 +1446,63 @@ print(json.dumps({
       .getAppMetrics()
       .filter((m) => typeof m.pid === 'number' && m.pid > 0);
 
-    const hypervisorIpSockets = listIpSocketsForPid(vmServicePid);
+    const collectionErrors: string[] = [];
+    const vmCollect = collectIpSocketsForPid(vmServicePid, 'hypervisor:vmServicePid');
+    if (!vmCollect.ok) {
+      collectionErrors.push(vmCollect.error ?? 'Failed collecting vmServicePid sockets');
+    }
+    const hypervisorIpSockets = vmCollect.sockets;
+
+    const daemonCollect = collectIpSocketsForPid(daemonPid, 'daemon:gulugulu-engine-host');
+    if (!daemonCollect.ok) {
+      collectionErrors.push(daemonCollect.error ?? 'Failed collecting daemonPid sockets');
+    }
+    const daemonTotalIpSocketCount = daemonCollect.sockets.length;
+    if (daemonCollect.ok && daemonTotalIpSocketCount === 0) {
+      collectionErrors.push(
+        `daemonPid (${String(daemonPid)}) reported 0 total IP sockets while 4 cages & gateways are bound`
+      );
+    }
+    const daemonEscapeSockets = daemonCollect.sockets.filter(
+      (ln) => !isPureLoopbackLsofLine(ln)
+    );
+
     const electronEscapeSockets: string[] = [];
+    let inspectedLiveElectronCount = 0;
+    if (electronMetrics.length === 0) {
+      collectionErrors.push('app.getAppMetrics() returned 0 Electron PIDs');
+    }
     for (const metric of electronMetrics) {
-      for (const ln of listIpSocketsForPid(metric.pid)) {
+      const eCollect = collectIpSocketsForPid(
+        metric.pid,
+        `electron:${metric.type}:${metric.pid}`
+      );
+      if (!eCollect.ok) {
+        const isTransientDeadHelper =
+          eCollect.outcome === 'pid_missing' &&
+          metric.pid !== process.pid &&
+          metric.type !== 'Browser' &&
+          !isHostPidAlive(metric.pid);
+        if (!isTransientDeadHelper) {
+          collectionErrors.push(
+            eCollect.error ??
+              `Failed collecting sockets for Electron ${metric.type} pid=${metric.pid}`
+          );
+        }
+        continue;
+      }
+      inspectedLiveElectronCount += 1;
+      for (const ln of eCollect.sockets) {
         if (!isPureLoopbackLsofLine(ln) && !isPassiveNetworkServiceMdnsSocket(metric.type, ln)) {
           electronEscapeSockets.push(`pid=${metric.pid}(${metric.type}) ${ln}`);
         }
       }
     }
-    const daemonEscapeSockets = listIpSocketsForPid(daemonPid).filter(
-      (ln) => !isPureLoopbackLsofLine(ln)
-    );
+    if (inspectedLiveElectronCount < 2) {
+      collectionErrors.push(
+        `Expected >= 2 live Electron processes inspected via lsof, got ${inspectedLiveElectronCount}`
+      );
+    }
 
     const rootProbe = await engineClient.call<{
       ok: boolean;
@@ -1305,23 +1522,36 @@ print(json.dumps({
       Array.isArray(rootProbe.probes) &&
       rootProbe.probes.every((p) => p.unreachable === true);
 
+    const collectionOk = collectionErrors.length === 0;
+    const hasSocketLeak =
+      hypervisorIpSockets.length > 0 ||
+      electronEscapeSockets.length > 0 ||
+      daemonEscapeSockets.length > 0 ||
+      !guestRootZeroNetOk;
+    const auditStatus: Step44SocketAudit['auditStatus'] = !collectionOk
+      ? 'collection_failed'
+      : hasSocketLeak
+        ? 'leak_detected'
+        : 'collected_zero_leak';
+
     const socketAudit: Step44SocketAudit = {
+      auditStatus,
+      collectionOk,
+      collectionErrors,
       vmServicePid,
       daemonPid,
       electronProcessCount: electronMetrics.length,
+      inspectedLiveElectronCount,
+      daemonTotalIpSocketCount,
       hypervisorIpSockets,
       electronEscapeSockets,
       daemonEscapeSockets,
       guestRootZeroNetOk,
-      passed:
-        hypervisorIpSockets.length === 0 &&
-        electronEscapeSockets.length === 0 &&
-        daemonEscapeSockets.length === 0 &&
-        guestRootZeroNetOk
+      passed: auditStatus === 'collected_zero_leak'
     };
 
     if (!socketAudit.passed) {
-      errors.push(`Zero-escape socket audit failed: ${JSON.stringify(socketAudit)}`);
+      errors.push(`Zero-escape socket audit failed (${auditStatus}): ${JSON.stringify(socketAudit)}`);
     }
 
     return {
@@ -1547,8 +1777,11 @@ async function runStandaloneDmgSmokeSuite(params: {
 
   // Switch to Split layout, mount an isolated temp directory, open a TypeScript file in Monaco Editor & run agy in PTY!
   const smokeWsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gulu-smoke-proj-'));
+  let monacoDiagnosticsPresent = false;
   let monacoRenderedLines = 0;
   let monacoWorkerCount = 0;
+  let ptySessionId = '';
+  let ptySameSessionEchoVerified = false;
   let ptyAgyVersionOutput = '';
   let ptyTimezoneOutput = '';
 
@@ -1591,45 +1824,181 @@ async function runStandaloneDmgSmokeSuite(params: {
       10000
     );
 
+    // Strictly query the REAL `window.__guluMonacoDiagnostics?.getActiveDiagnostic?.()` export
+    // with ZERO fake `lines > 0 ? 1 : 0` fallback, and wait for `workerCount >= 1`!
     const monacoDiag = await waitForDomCondition<{
-      lineCount: number;
+      hasDiagnostics: boolean;
+      domLineCount: number;
+      modelLineCount: number;
       workerCount: number;
+      activeRelativePath: string | null;
+      contentKind: string | null;
     }>(
       mainWindow,
       `(() => {
-        const lines = document.querySelectorAll('.monaco-editor .view-lines .view-line').length;
-        const diag = window.__guluguluMonacoDiag ? window.__guluguluMonacoDiag() : null;
+        const domLineCount = document.querySelectorAll('.monaco-editor .view-lines .view-line').length;
+        const api = window.__guluMonacoDiagnostics;
+        const diag = api && typeof api.getActiveDiagnostic === 'function'
+          ? api.getActiveDiagnostic()
+          : null;
+        if (!diag) {
+          return {
+            hasDiagnostics: false,
+            domLineCount,
+            modelLineCount: 0,
+            workerCount: 0,
+            activeRelativePath: null,
+            contentKind: null
+          };
+        }
         return {
-          lineCount: lines,
-          workerCount: diag && typeof diag.spawnedWorkerCount === 'number' ? diag.spawnedWorkerCount : lines > 0 ? 1 : 0
+          hasDiagnostics: Boolean(diag.mounted),
+          domLineCount,
+          modelLineCount: typeof diag.lineCount === 'number' ? diag.lineCount : 0,
+          workerCount: typeof diag.spawnedWorkerCount === 'number' ? diag.spawnedWorkerCount : 0,
+          activeRelativePath: diag.activeRelativePath,
+          contentKind: diag.contentKind
         };
       })()`,
-      (d) => d.lineCount >= 3,
-      12000
+      (d) =>
+        d.hasDiagnostics &&
+        d.activeRelativePath === 'agent.ts' &&
+        d.contentKind === 'text' &&
+        d.domLineCount >= 3 &&
+        d.modelLineCount >= 5 &&
+        d.workerCount >= 1,
+      15000
     );
-    monacoRenderedLines = monacoDiag.lineCount;
+    monacoDiagnosticsPresent = monacoDiag.hasDiagnostics;
+    monacoRenderedLines = monacoDiag.domLineCount;
     monacoWorkerCount = monacoDiag.workerCount;
 
-    // Verify packaged xterm.js + 5-NS Linux container `agy --version` & `date +%Z`
-    const ptySess = await manager.ptyManager.createSession({
-      cageId: firstCageId,
-      preset: 'bash',
-      cols: 90,
-      rows: 24
-    });
-    const agyCheck = await getEngineClient()!.execInCage({
-      cage_id: firstCageId,
-      argv: ['/bin/sh', '-c', 'agy --version && date +%Z && ls /workspace/smoke-app/agent.ts'],
-      timeout_s: 10
-    });
-    const lines = (agyCheck.stdout || '')
-      .trim()
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    ptyAgyVersionOutput = lines[0] ?? '';
-    ptyTimezoneOutput = lines[1] ?? '';
-    await manager.ptyManager.closeSessionAsync(ptySess.sessionId).catch(() => {});
+    // Verify packaged xterm.js + 5-NS Linux container via REAL visible PTY session input -> output stream echo
+    // (NOT a side-channel `execInCage` bypass)!
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const dec = new TextDecoder('utf-8');
+        const bySession = {};
+        if (window.__guluStep44PtyUnsub) {
+          try { window.__guluStep44PtyUnsub(); } catch (_) {}
+        }
+        window.__guluStep44PtyStreams = bySession;
+        window.__guluStep44PtyUnsub = window.gulugulu.onPtyData((evt) => {
+          if (!evt || !evt.sessionId || !evt.data) return;
+          bySession[evt.sessionId] = (bySession[evt.sessionId] || '') + dec.decode(evt.data, { stream: true });
+        });
+        const newBashBtn =
+          document.querySelector('[data-testid="new-bash-tab-btn"]') ||
+          document.querySelector('[data-testid="empty-open-bash-btn"]');
+        if (newBashBtn) {
+          newBashBtn.click();
+          return true;
+        }
+        return false;
+      })()`,
+      true
+    );
+
+    const mountedPty = await waitForDomCondition<{
+      sessionId: string;
+      mounted: boolean;
+    }>(
+      mainWindow,
+      `(() => {
+        const pill = document.querySelector('[data-testid^="terminal-tab-"][data-cage-id=${JSON.stringify(
+          firstCageId
+        )}]');
+        const sid = pill ? (pill.getAttribute('data-session-id') || '') : '';
+        const xdiag = sid && window.__guluXtermDiagnostics
+          ? window.__guluXtermDiagnostics.getSessionDiagnostic(sid)
+          : null;
+        return {
+          sessionId: sid,
+          mounted: Boolean(sid && xdiag)
+        };
+      })()`,
+      (v) => v.mounted && v.sessionId.length > 0,
+      15000
+    );
+    ptySessionId = mountedPty.sessionId;
+
+    const ptyMarkerNonce = crypto.randomBytes(6).toString('hex');
+    // Use `printf 'GULU44_PTY_%s::...' '${nonce}' ...` so raw keyboard echo NEVER contains `GULU44_PTY_${nonce}::`,
+    // guaranteeing only real shell execution stdout from the SAME PTY stream matches!
+    const ptyProbeCmd = `printf 'GULU44_PTY_%s::%s::%s::%s\\n' '${ptyMarkerNonce}' "$(agy --version | head -n 1)" "$(date +%Z)" "$(test -f /workspace/smoke-app/agent.ts && echo WS_OK || echo WS_MISS)"\r`;
+    await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.ptyWrite(${JSON.stringify(ptySessionId)}, ${JSON.stringify(ptyProbeCmd)})`,
+      true
+    );
+
+    const expectedPrefix = `GULU44_PTY_${ptyMarkerNonce}::`;
+    const ptyEchoResult = await waitForDomCondition<{
+      matched: boolean;
+      inRawStream: boolean;
+      inXtermBuffer: boolean;
+      agyVer: string;
+      tzAbbr: string;
+      wsFlag: string;
+    }>(
+      mainWindow,
+      `(() => {
+        const sid = ${JSON.stringify(ptySessionId)};
+        const prefix = ${JSON.stringify(expectedPrefix)};
+        const rawStream = (window.__guluStep44PtyStreams && window.__guluStep44PtyStreams[sid]) || '';
+        const xdiag = window.__guluXtermDiagnostics
+          ? window.__guluXtermDiagnostics.getSessionDiagnostic(sid)
+          : null;
+        const xtermBuf = (xdiag && xdiag.bufferText) || '';
+        const parseLine = (txt) => {
+          const idx = txt.indexOf(prefix);
+          if (idx < 0) return null;
+          const tail = txt.slice(idx + prefix.length).split(/[\\r\\n]/)[0] || '';
+          const parts = tail.split('::');
+          if (parts.length < 3) return null;
+          return {
+            agyVer: (parts[0] || '').trim(),
+            tzAbbr: (parts[1] || '').trim(),
+            wsFlag: (parts[2] || '').trim()
+          };
+        };
+        const fromStream = parseLine(rawStream);
+        const fromXterm = parseLine(xtermBuf);
+        const parsed = fromStream && fromXterm ? fromStream : null;
+        return {
+          matched: Boolean(parsed && parsed.agyVer.length > 0 && parsed.wsFlag === 'WS_OK'),
+          inRawStream: Boolean(fromStream),
+          inXtermBuffer: Boolean(fromXterm),
+          agyVer: parsed ? parsed.agyVer : '',
+          tzAbbr: parsed ? parsed.tzAbbr : '',
+          wsFlag: parsed ? parsed.wsFlag : ''
+        };
+      })()`,
+      (v) => v.matched && v.inRawStream && v.inXtermBuffer,
+      15000
+    );
+
+    ptySameSessionEchoVerified =
+      ptyEchoResult.matched && ptyEchoResult.inRawStream && ptyEchoResult.inXtermBuffer;
+    ptyAgyVersionOutput = ptyEchoResult.agyVer;
+    ptyTimezoneOutput = ptyEchoResult.tzAbbr;
+
+    await mainWindow.webContents
+      .executeJavaScript(
+        `(() => {
+          if (window.__guluStep44PtyUnsub) {
+            try { window.__guluStep44PtyUnsub(); } catch (_) {}
+            delete window.__guluStep44PtyUnsub;
+          }
+          delete window.__guluStep44PtyStreams;
+          return true;
+        })()`,
+        true
+      )
+      .catch(() => {});
+
+    if (ptySessionId) {
+      await manager.ptyManager.closeSessionAsync(ptySessionId).catch(() => {});
+    }
     if (mountId) {
       await manager.removeCageWorkspaceMount(firstCageId, mountId).catch(() => {});
     }
@@ -1642,12 +2011,14 @@ async function runStandaloneDmgSmokeSuite(params: {
   if (!webViewMountedAndLockedIndia) {
     errors.push(`Standalone first cage WebContentsView lock failed: ${JSON.stringify(webCheck)}`);
   }
-  if (monacoRenderedLines < 3) {
-    errors.push(`Packaged offline Monaco Editor failed rendering agent.ts (lines=${monacoRenderedLines})`);
-  }
-  if (!ptyAgyVersionOutput || ptyTimezoneOutput !== 'IST') {
+  if (!monacoDiagnosticsPresent || monacoRenderedLines < 3 || monacoWorkerCount < 1) {
     errors.push(
-      `Packaged container agy/timezone check failed: agy='${ptyAgyVersionOutput}', tz='${ptyTimezoneOutput}'`
+      `Packaged offline Monaco Editor check failed (diagPresent=${monacoDiagnosticsPresent}, lines=${monacoRenderedLines}, workers=${monacoWorkerCount})`
+    );
+  }
+  if (!ptySameSessionEchoVerified || !ptyAgyVersionOutput || ptyTimezoneOutput !== 'IST') {
+    errors.push(
+      `Packaged visible PTY session echo check failed: sameSession=${ptySameSessionEchoVerified}, agy='${ptyAgyVersionOutput}', tz='${ptyTimezoneOutput}'`
     );
   }
   if (preCapturedConsoleErrors.length > 0) {
@@ -1693,8 +2064,11 @@ async function runStandaloneDmgSmokeSuite(params: {
       webViewMountedAndLockedIndia,
       webTimezone: webCheck.timezone,
       webCountry: webCheck.country,
+      monacoDiagnosticsPresent,
       monacoRenderedLines,
       monacoWorkerCount,
+      ptySessionId,
+      ptySameSessionEchoVerified,
       ptyAgyVersionOutput,
       ptyTimezoneOutput,
       rendererConsoleErrors: [...preCapturedConsoleErrors]

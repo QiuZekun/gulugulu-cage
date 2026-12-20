@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CageId,
   CageProfileDTO,
@@ -62,11 +62,14 @@ interface InlineRenameState {
 
 interface PendingDeleteState {
   cageId: CageId;
+  cageLabel: string;
   mountId: string;
   mountName: string;
   relativePath: string;
   name: string;
   kind: WorkspaceFsEntryKind;
+  trashFailed?: boolean;
+  trashError?: string;
 }
 
 function makeScopeKey(cageId: CageId, mountId: string): string {
@@ -133,8 +136,11 @@ export function WorkspaceFileTreePanel(
   const [inlineCreate, setInlineCreate] = useState<InlineCreateState | null>(null);
   const [inlineRename, setInlineRename] = useState<InlineRenameState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteState | null>(null);
+  const pendingDeleteRef = useRef<PendingDeleteState | null>(null);
+  pendingDeleteRef.current = pendingDelete;
   const [actionBusy, setActionBusy] = useState<boolean>(false);
   const [treeError, setTreeError] = useState<string | null>(null);
+  const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const createInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -146,6 +152,49 @@ export function WorkspaceFileTreePanel(
   selectedFileRef.current = selectedFile;
   const onSelectFileRef = useRef(onSelectFile);
   onSelectFileRef.current = onSelectFile;
+
+  const activeCageId = activeCage?.id ?? '';
+  const activeMountsSignature = useMemo(
+    () =>
+      (activeCage?.profile.workspaceMounts ?? [])
+        .map((m) => `${m.id}::${m.name}::${m.hostPath}::${m.readOnly ? '1' : '0'}`)
+        .join('|'),
+    [activeCage?.profile.workspaceMounts]
+  );
+
+  // Immediately clear pendingDelete, inlineRename, inlineCreate & transient error banner whenever
+  // activeCage.id or activeCage.profile.workspaceMounts changes, and on component unmount.
+  useEffect(() => {
+    pendingDeleteRef.current = null;
+    setPendingDelete(null);
+    setInlineRename(null);
+    setInlineCreate(null);
+    setTreeError(null);
+    return () => {
+      pendingDeleteRef.current = null;
+      setPendingDelete(null);
+      setInlineRename(null);
+      setInlineCreate(null);
+    };
+  }, [activeCageId, activeMountsSignature]);
+
+  useLayoutEffect(() => {
+    if (!pendingDelete || actionBusy) {
+      return;
+    }
+    void window.gulugulu.focusMainRenderer(true);
+    deleteCancelBtnRef.current?.focus();
+    const raf = requestAnimationFrame(() => {
+      deleteCancelBtnRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    pendingDelete?.cageId,
+    pendingDelete?.mountId,
+    pendingDelete?.relativePath,
+    pendingDelete?.trashFailed,
+    actionBusy
+  ]);
 
   const setScopeExpandedUpdater = useCallback(
     (scopeKey: string, updater: (prev: string[]) => string[]) => {
@@ -496,6 +545,17 @@ export function WorkspaceFileTreePanel(
     if (!inlineCreate || actionBusy) {
       return;
     }
+    const liveCageForCreate = activeCageRef.current;
+    if (
+      !liveCageForCreate ||
+      liveCageForCreate.id !== inlineCreate.cageId ||
+      !liveCageForCreate.profile.workspaceMounts.some(
+        (m) => m.id === inlineCreate.mountId && !m.readOnly
+      )
+    ) {
+      setInlineCreate(null);
+      return;
+    }
     const trimmed = inlineCreate.draftName.trim();
     if (!trimmed) {
       setInlineCreate(null);
@@ -575,6 +635,17 @@ export function WorkspaceFileTreePanel(
       e.preventDefault();
     }
     if (!inlineRename || actionBusy) {
+      return;
+    }
+    const liveCageForRename = activeCageRef.current;
+    if (
+      !liveCageForRename ||
+      liveCageForRename.id !== inlineRename.cageId ||
+      !liveCageForRename.profile.workspaceMounts.some(
+        (m) => m.id === inlineRename.mountId && !m.readOnly
+      )
+    ) {
+      setInlineRename(null);
       return;
     }
     const newName = inlineRename.draftName.trim();
@@ -669,26 +740,55 @@ export function WorkspaceFileTreePanel(
     mount: WorkspaceMount,
     entry: WorkspaceFsEntry
   ) => {
+    const curCage = activeCageRef.current;
+    if (!curCage || curCage.id !== cageId) {
+      return;
+    }
+    const cageLabel = `${curCage.profile.flag} ${curCage.profile.name}`.trim();
     setTreeError(null);
     setInlineCreate(null);
     setInlineRename(null);
-    setPendingDelete({
+    const nextPending: PendingDeleteState = {
       cageId,
+      cageLabel,
       mountId: mount.id,
       mountName: mount.name,
       relativePath: entry.relativePath,
       name: entry.name,
-      kind: entry.kind
-    });
+      kind: entry.kind,
+      trashFailed: false
+    };
+    pendingDeleteRef.current = nextPending;
+    setPendingDelete(nextPending);
   };
 
-  const confirmDelete = async () => {
-    if (!pendingDelete || actionBusy) {
+  const confirmDelete = async (permanentDeleteConfirmed = false) => {
+    const target = pendingDeleteRef.current;
+    if (!target || actionBusy) {
       return;
     }
+    // Mandatory pre-IPC cross-cage & mount ownership guard:
+    // Immediately abort without calling delete IPC if user switched cages or unmounted this mount!
+    const liveActiveCage = activeCageRef.current;
+    const liveMount = liveActiveCage?.profile.workspaceMounts.find(
+      (m) => m.id === target.mountId
+    );
+    if (
+      !liveActiveCage ||
+      target.cageId !== liveActiveCage.id ||
+      !liveMount ||
+      liveMount.readOnly
+    ) {
+      pendingDeleteRef.current = null;
+      setPendingDelete(null);
+      return;
+    }
+    if (permanentDeleteConfirmed && !target.trashFailed) {
+      return;
+    }
+
     setActionBusy(true);
     setTreeError(null);
-    const target = pendingDelete;
     const scopeKey = makeScopeKey(target.cageId, target.mountId);
     const previousExpanded = expandedByScopeRef.current[scopeKey] ?? [''];
 
@@ -704,11 +804,44 @@ export function WorkspaceFileTreePanel(
     }
 
     try {
-      await window.gulugulu.workspaceDelete({
+      const delRes = await window.gulugulu.workspaceDelete({
         cageId: target.cageId,
         mountId: target.mountId,
-        relativePath: target.relativePath
+        relativePath: target.relativePath,
+        permanentDeleteConfirmed
       });
+
+      if (!delRes.ok) {
+        if (target.kind === 'directory') {
+          setScopeExpandedUpdater(scopeKey, () => previousExpanded);
+        }
+        const errMsg =
+          delRes.error ||
+          delRes.trashError ||
+          `无法将「${target.relativePath}」移入废纸篓（原文件已保留）`;
+        setTreeError(errMsg);
+
+        const stillSameCage =
+          activeCageRef.current?.id === target.cageId &&
+          Boolean(
+            activeCageRef.current?.profile.workspaceMounts.some(
+              (m) => m.id === target.mountId && !m.readOnly
+            )
+          );
+        if (delRes.trashFailed && !permanentDeleteConfirmed && stillSameCage) {
+          const escalated: PendingDeleteState = {
+            ...target,
+            trashFailed: true,
+            trashError: delRes.trashError || errMsg
+          };
+          pendingDeleteRef.current = escalated;
+          setPendingDelete(escalated);
+        } else if (!stillSameCage) {
+          pendingDeleteRef.current = null;
+          setPendingDelete(null);
+        }
+        return;
+      }
 
       const currentSel = selectedFileRef.current;
       if (
@@ -721,6 +854,7 @@ export function WorkspaceFileTreePanel(
         onSelectFile(null);
       }
 
+      pendingDeleteRef.current = null;
       setPendingDelete(null);
       await loadDirectoryEntries(
         target.cageId,
@@ -1214,37 +1348,77 @@ export function WorkspaceFileTreePanel(
         </div>
       )}
 
-      {pendingDelete && (
-        <div
-          className="filetree-delete-confirm-bar"
-          data-testid="filetree-delete-confirm-bar"
-        >
-          <div className="filetree-delete-confirm-text">
-            确认删除{pendingDelete.kind === 'directory' ? '文件夹' : '文件'}{' '}
-            <code className="mono-text">{pendingDelete.relativePath}</code>？
+      {pendingDelete &&
+        activeCage &&
+        pendingDelete.cageId === activeCage.id &&
+        activeCage.profile.workspaceMounts.some(
+          (m) => m.id === pendingDelete.mountId && !m.readOnly
+        ) && (
+          <div
+            className="filetree-delete-confirm-bar"
+            data-testid="filetree-delete-confirm-bar"
+            data-target-cage-id={pendingDelete.cageId}
+            data-target-mount-id={pendingDelete.mountId}
+            data-permanent-confirm={String(Boolean(pendingDelete.trashFailed))}
+          >
+            {pendingDelete.trashFailed ? (
+              <div className="filetree-delete-confirm-text">
+                <div>
+                  ⚠️ <strong>移入废纸篓失败</strong>，原{pendingDelete.kind === 'directory' ? '文件夹' : '文件'}已保留。是否<strong>永久删除</strong>？
+                </div>
+                <div>
+                  笼子：<code className="mono-text">{pendingDelete.cageLabel}</code> · 项目：
+                  <code className="mono-text">{pendingDelete.mountName}</code> · 路径：
+                  <code className="mono-text">{pendingDelete.relativePath}</code>
+                </div>
+                <div>此操作将直接从宿主机磁盘抹除，<strong>不可恢复</strong>（无法从废纸篓找回）。</div>
+              </div>
+            ) : (
+              <div className="filetree-delete-confirm-text">
+                确认将笼子 <code className="mono-text">{pendingDelete.cageLabel}</code> 项目{' '}
+                <code className="mono-text">{pendingDelete.mountName}</code> 中的
+                {pendingDelete.kind === 'directory' ? '文件夹' : '文件'}{' '}
+                <code className="mono-text">{pendingDelete.relativePath}</code> 移入废纸篓？
+              </div>
+            )}
+            <div className="filetree-delete-confirm-actions">
+              <button
+                ref={deleteCancelBtnRef}
+                type="button"
+                data-testid="filetree-delete-cancel-btn"
+                className="filetree-confirm-btn"
+                disabled={actionBusy}
+                onClick={() => {
+                  pendingDeleteRef.current = null;
+                  setPendingDelete(null);
+                }}
+              >
+                取消
+              </button>
+              {pendingDelete.trashFailed ? (
+                <button
+                  type="button"
+                  data-testid="filetree-permanent-delete-confirm-btn"
+                  className="filetree-confirm-btn danger"
+                  disabled={actionBusy}
+                  onClick={() => void confirmDelete(true)}
+                >
+                  永久删除（不可恢复）
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="filetree-delete-confirm-btn"
+                  className="filetree-confirm-btn danger"
+                  disabled={actionBusy}
+                  onClick={() => void confirmDelete(false)}
+                >
+                  删除
+                </button>
+              )}
+            </div>
           </div>
-          <div className="filetree-delete-confirm-actions">
-            <button
-              type="button"
-              data-testid="filetree-delete-confirm-btn"
-              className="filetree-confirm-btn danger"
-              disabled={actionBusy}
-              onClick={() => void confirmDelete()}
-            >
-              删除
-            </button>
-            <button
-              type="button"
-              data-testid="filetree-delete-cancel-btn"
-              className="filetree-confirm-btn"
-              disabled={actionBusy}
-              onClick={() => setPendingDelete(null)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      )}
+        )}
 
       <div className="filetree-body" role="tree" data-testid="filetree-mounts-list">
         {!activeCage ? (

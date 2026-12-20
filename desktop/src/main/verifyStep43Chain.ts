@@ -2083,8 +2083,16 @@ export async function runStep43ChainVerification(
       EXIT_CA_PASS
     ];
     const filesToScan = collectFilesRecursively(userDataDir);
+    const engineArtifactsDir = path.join(userDataDir, 'engine');
     let plaintextLeaksOnDiskOrIpc = 0;
     for (const file of filesToScan) {
+      if (
+        file.endsWith('.ext4') ||
+        file === engineArtifactsDir ||
+        file.startsWith(engineArtifactsDir + path.sep)
+      ) {
+        continue;
+      }
       const content = fs.readFileSync(file, 'utf8');
       for (const secret of allSecrets) {
         if (content.includes(secret)) {

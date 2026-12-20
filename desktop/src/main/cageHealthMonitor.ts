@@ -79,6 +79,10 @@ export class CageHealthMonitor {
     return this.intervalMs;
   }
 
+  public isPaused(): boolean {
+    return this.disposed || this.options.isPaused();
+  }
+
   public start(): void {
     if (this.disposed) {
       return;

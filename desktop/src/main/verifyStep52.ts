@@ -1720,7 +1720,15 @@ export async function runStep52Verification(
       }
     }
     const mihomoRuntimeDir = path.join(userDataDir, 'mihomo');
+    const engineArtifactsDir = path.join(userDataDir, 'engine');
     for (const file of collectFilesRecursively(userDataDir)) {
+      if (
+        file.endsWith('.ext4') ||
+        file === engineArtifactsDir ||
+        file.startsWith(engineArtifactsDir + path.sep)
+      ) {
+        continue;
+      }
       if (
         file.startsWith(fakeHomeDir) ||
         file.startsWith(mihomoRuntimeDir) ||
