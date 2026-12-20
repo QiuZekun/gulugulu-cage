@@ -56,6 +56,8 @@ import {
 } from '../shared/types';
 import {
   MonacoEditorPanel,
+  type DirtyDraftFilter,
+  type DirtyDraftSummaryItem,
   type MonacoEditorPanelHandle
 } from './MonacoEditorPanel';
 import {
@@ -138,6 +140,23 @@ interface VisualizerCeremonyState {
 }
 
 type ActiveSplitterDragKind = 'filetree' | 'browser' | 'editor-row' | 'editor-col' | null;
+
+interface DeleteCageConfirmState {
+  cageId: CageId;
+  fromEditModal: boolean;
+}
+
+interface UnsavedDraftGuardState {
+  kind: 'quit-app' | 'unmount-dir' | 'delete-cage';
+  quitRequestId?: string;
+  filter?: DirtyDraftFilter;
+  title: string;
+  description: string;
+  drafts: DirtyDraftSummaryItem[];
+  busy: boolean;
+  errorMessage: string | null;
+  onProceed?: () => Promise<void>;
+}
 
 interface ProfileFormState {
   mode: 'create' | 'edit';
@@ -720,6 +739,13 @@ export function App(): React.JSX.Element {
   const [retryingCageId, setRetryingCageId] = useState<string | null>(null);
   const [reconnectingCageId, setReconnectingCageId] = useState<string | null>(null);
   const [reloadOnReconnect, setReloadOnReconnect] = useState<boolean>(false);
+  const [deleteCageConfirmState, setDeleteCageConfirmState] =
+    useState<DeleteCageConfirmState | null>(null);
+  const [deleteCageBusy, setDeleteCageBusy] = useState<boolean>(false);
+  const [unsavedGuardState, setUnsavedGuardState] =
+    useState<UnsavedDraftGuardState | null>(null);
+  const deleteCageCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const unsavedGuardCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const onlineVisitedCagesRef = useRef<Set<CageId>>(new Set());
   const awaitingFreshPreflightCagesRef = useRef<Set<CageId>>(new Set());
@@ -1505,6 +1531,34 @@ export function App(): React.JSX.Element {
       setFocusUpdaterTick((n) => n + 1);
     });
 
+    const unsubQuitCheck = window.gulugulu.onCheckUnsavedBeforeQuit(({ requestId }) => {
+      const allDirty = editorPanelRef.current?.listDirtyDrafts() ?? [];
+      if (allDirty.length === 0) {
+        window.gulugulu.respondUnsavedBeforeQuit({
+          requestId,
+          decision: 'proceed',
+          reason: 'clean'
+        });
+        return;
+      }
+      window.gulugulu.ackUnsavedBeforeQuitPromptShown({
+        requestId,
+        dirtyCount: allDirty.length
+      });
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(false);
+      setUnsavedGuardState({
+        kind: 'quit-app',
+        quitRequestId: requestId,
+        filter: undefined,
+        title: '退出应用前检测到未保存草稿',
+        description: `共检测到 ${allDirty.length} 个未保存文件（包含后台未选中笼子）。请选择保存全部后继续退出、放弃修改直接退出，或取消留在原处。`,
+        drafts: allDirty,
+        busy: false,
+        errorMessage: null
+      });
+    });
+
     return () => {
       mounted = false;
       unsubState();
@@ -1519,6 +1573,7 @@ export function App(): React.JSX.Element {
       unsubUpdaterState();
       unsubUpdaterProgress();
       unsubUpdaterMenuCheck();
+      unsubQuitCheck();
     };
   }, [
     commitLayoutPatch,
@@ -1537,6 +1592,27 @@ export function App(): React.JSX.Element {
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (unsavedGuardState) {
+          e.preventDefault();
+          if (!unsavedGuardState.busy) {
+            if (unsavedGuardState.kind === 'quit-app' && unsavedGuardState.quitRequestId) {
+              window.gulugulu.respondUnsavedBeforeQuit({
+                requestId: unsavedGuardState.quitRequestId,
+                decision: 'cancel',
+                reason: 'user_cancelled'
+              });
+            }
+            setUnsavedGuardState(null);
+          }
+          return;
+        }
+        if (deleteCageConfirmState) {
+          e.preventDefault();
+          if (!deleteCageBusy) {
+            setDeleteCageConfirmState(null);
+          }
+          return;
+        }
         if (proxyPoolModalOpen) {
           e.preventDefault();
           setProxyPoolModalOpen(false);
@@ -1581,12 +1657,15 @@ export function App(): React.JSX.Element {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [
+    deleteCageBusy,
+    deleteCageConfirmState,
     isOnboardingActive,
     proxyPoolModalOpen,
     settingsPopoverOpen,
     shieldPopoverOpen,
     switchLayoutMode,
-    triggerCmdJShortcut
+    triggerCmdJShortcut,
+    unsavedGuardState
   ]);
 
   const activeCage =
@@ -1733,6 +1812,8 @@ export function App(): React.JSX.Element {
 
   const isModalOpen =
     modalForm !== null ||
+    deleteCageConfirmState !== null ||
+    unsavedGuardState !== null ||
     proxyPoolModalOpen ||
     syncModalOpen ||
     guideModalOpen ||
@@ -1744,6 +1825,60 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     void window.gulugulu.setModalOpen(isModalOpen);
   }, [isModalOpen]);
+
+  useLayoutEffect(() => {
+    if (!deleteCageConfirmState || deleteCageBusy) {
+      return;
+    }
+    let cancelled = false;
+    deleteCageCancelBtnRef.current?.focus();
+    const raf = requestAnimationFrame(() => {
+      if (!cancelled) {
+        deleteCageCancelBtnRef.current?.focus();
+      }
+    });
+    void Promise.all([
+      window.gulugulu.setModalOpen(true),
+      window.gulugulu.focusMainRenderer(false)
+    ])
+      .then(() => {
+        if (!cancelled) {
+          deleteCageCancelBtnRef.current?.focus();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [deleteCageConfirmState?.cageId, deleteCageBusy]);
+
+  useLayoutEffect(() => {
+    if (!unsavedGuardState || unsavedGuardState.busy) {
+      return;
+    }
+    let cancelled = false;
+    unsavedGuardCancelBtnRef.current?.focus();
+    const raf = requestAnimationFrame(() => {
+      if (!cancelled) {
+        unsavedGuardCancelBtnRef.current?.focus();
+      }
+    });
+    void Promise.all([
+      window.gulugulu.setModalOpen(true),
+      window.gulugulu.focusMainRenderer(false)
+    ])
+      .then(() => {
+        if (!cancelled) {
+          unsavedGuardCancelBtnRef.current?.focus();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [unsavedGuardState?.kind, unsavedGuardState?.quitRequestId, unsavedGuardState?.busy]);
 
   useEffect(() => {
     if (!addressFocused) {
@@ -2233,7 +2368,7 @@ export function App(): React.JSX.Element {
     []
   );
 
-  const handleUnmountWorkspaceFromTree = useCallback(
+  const performUnmountWorkspaceNow = useCallback(
     async (cageId: CageId, mountId: string) => {
       await window.gulugulu.removeWorkspaceMount(cageId, mountId);
       setSelectedFilesByCage((prev) => {
@@ -2247,6 +2382,53 @@ export function App(): React.JSX.Element {
       setState(refreshed);
     },
     []
+  );
+
+  const runActionWithUnsavedDraftGuard = useCallback(
+    async (params: {
+      kind: 'unmount-dir' | 'delete-cage';
+      filter: DirtyDraftFilter;
+      title: string;
+      descriptionPrefix: string;
+      onProceed: () => Promise<void>;
+    }) => {
+      const dirty = editorPanelRef.current?.listDirtyDrafts(params.filter) ?? [];
+      if (dirty.length === 0) {
+        await params.onProceed();
+        return;
+      }
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(false);
+      setUnsavedGuardState({
+        kind: params.kind,
+        filter: params.filter,
+        title: params.title,
+        description: `${params.descriptionPrefix}检测到 ${dirty.length} 个未保存文件，请选择保存全部并继续、放弃修改并继续，或取消留在原处。`,
+        drafts: dirty,
+        busy: false,
+        errorMessage: null,
+        onProceed: params.onProceed
+      });
+    },
+    []
+  );
+
+  const handleUnmountWorkspaceFromTree = useCallback(
+    async (cageId: CageId, mountId: string) => {
+      const cageSnap = stateRef.current?.cages[cageId];
+      const mountObj = cageSnap?.profile.workspaceMounts.find((m) => m.id === mountId);
+      const mountLabel = mountObj ? `「${mountObj.name}」` : '该项目目录';
+      await runActionWithUnsavedDraftGuard({
+        kind: 'unmount-dir',
+        filter: { cageId, mountIds: [mountId] },
+        title: `卸载项目目录 ${mountLabel} 前检测到未保存草稿`,
+        descriptionPrefix: `从笼子「${cageSnap?.profile.name ?? cageId}」卸载项目目录 ${mountLabel} 前，`,
+        onProceed: async () => {
+          await performUnmountWorkspaceNow(cageId, mountId);
+        }
+      });
+    },
+    [performUnmountWorkspaceNow, runActionWithUnsavedDraftGuard]
   );
 
   const activeSelectedFile: WorkspaceSelectedFile | null = useMemo(() => {
@@ -2798,35 +2980,72 @@ export function App(): React.JSX.Element {
                   ));
         const proxyUnchanged = exitUnchanged && relayUnchanged;
 
-        await window.gulugulu.updateProfile({
-          id: targetId,
-          name: resolvedName,
-          countryCode: cleanCountryCode,
-          countryName: customCountryName ?? '',
-          timezone: modalForm.timezone,
-          locale: modalForm.locale,
-          acceptLanguage: modalForm.acceptLanguage,
-          startUrl: modalForm.startUrl,
-          fingerprintSeed: modalForm.fingerprintSeed,
-          fingerprintIsolationEnabled: modalForm.fingerprintIsolationEnabled,
-          ...(proxyUnchanged ? {} : { proxy: proxyInput }),
-          workspaceMounts: workspaceMountsInput
-        });
-        setModalForm(null);
-        if (
-          proxyUnchanged &&
-          existingCage?.networkHealth?.state &&
-          existingCage.networkHealth.state !== 'healthy'
-        ) {
-          const recon = await window.gulugulu.reconnectCage({
-            cageId: targetId,
-            reloadActiveTab: reloadOnReconnect
-          });
-          setState(recon.state);
-        } else {
-          const refreshed = await window.gulugulu.getInitialState();
-          setState(refreshed);
+        const nextMountIds = new Set(workspaceMountsInput.map((m) => m.id));
+        const removedMountIds = (existingProfile?.workspaceMounts ?? [])
+          .filter((m) => !nextMountIds.has(m.id))
+          .map((m) => m.id);
+
+        const applyEditProfileUpdate = async () => {
+          setModalSaving(true);
+          try {
+            await window.gulugulu.updateProfile({
+              id: targetId,
+              name: resolvedName,
+              countryCode: cleanCountryCode,
+              countryName: customCountryName ?? '',
+              timezone: modalForm.timezone,
+              locale: modalForm.locale,
+              acceptLanguage: modalForm.acceptLanguage,
+              startUrl: modalForm.startUrl,
+              fingerprintSeed: modalForm.fingerprintSeed,
+              fingerprintIsolationEnabled: modalForm.fingerprintIsolationEnabled,
+              ...(proxyUnchanged ? {} : { proxy: proxyInput }),
+              workspaceMounts: workspaceMountsInput
+            });
+            setModalForm(null);
+            if (
+              proxyUnchanged &&
+              existingCage?.networkHealth?.state &&
+              existingCage.networkHealth.state !== 'healthy'
+            ) {
+              const recon = await window.gulugulu.reconnectCage({
+                cageId: targetId,
+                reloadActiveTab: reloadOnReconnect
+              });
+              setState(recon.state);
+            } else {
+              const refreshed = await window.gulugulu.getInitialState();
+              setState(refreshed);
+            }
+          } catch (innerErr) {
+            setModalError(
+              innerErr instanceof Error ? innerErr.message : String(innerErr)
+            );
+          } finally {
+            setModalSaving(false);
+          }
+        };
+
+        if (removedMountIds.length > 0) {
+          const removedDirty =
+            editorPanelRef.current?.listDirtyDrafts({
+              cageId: targetId,
+              mountIds: removedMountIds
+            }) ?? [];
+          if (removedDirty.length > 0) {
+            setModalSaving(false);
+            await runActionWithUnsavedDraftGuard({
+              kind: 'unmount-dir',
+              filter: { cageId: targetId, mountIds: removedMountIds },
+              title: '移除挂载项目目录前检测到未保存草稿',
+              descriptionPrefix: `保存笼子「${resolvedName}」配置将卸载已修改的项目目录，`,
+              onProceed: applyEditProfileUpdate
+            });
+            return;
+          }
         }
+
+        await applyEditProfileUpdate();
       }
     } catch (err) {
       setModalError(err instanceof Error ? err.message : String(err));
@@ -2835,26 +3054,145 @@ export function App(): React.JSX.Element {
     }
   };
 
-  const handleDeleteCage = useCallback(async (cageId: CageId) => {
-    await window.gulugulu.deleteProfile(cageId);
-    const refreshed = await window.gulugulu.getInitialState();
-    setState(refreshed);
-  }, []);
+  const performDeleteCageConfirmed = useCallback(
+    async (cageId: CageId, fromEditModal = false) => {
+      setDeleteCageBusy(true);
+      try {
+        await window.gulugulu.deleteProfile(cageId);
+        if (fromEditModal) {
+          setModalForm(null);
+        }
+        const refreshed = await window.gulugulu.getInitialState();
+        setState(refreshed);
+      } finally {
+        setDeleteCageBusy(false);
+      }
+    },
+    []
+  );
 
-  const handleDeleteProfileInModal = async () => {
+  const requestDeleteCageConfirmation = useCallback(
+    (cageId: CageId, fromEditModal = false) => {
+      setShieldPopoverOpen(false);
+      setSettingsPopoverOpen(false);
+      setDeleteCageConfirmState({
+        cageId,
+        fromEditModal
+      });
+    },
+    []
+  );
+
+  const handleConfirmDeleteCageModal = async () => {
+    if (!deleteCageConfirmState || deleteCageBusy) {
+      return;
+    }
+    const { cageId, fromEditModal } = deleteCageConfirmState;
+    const cageSnap = stateRef.current?.cages[cageId];
+    const cageLabel = cageSnap
+      ? `${cageSnap.profile.flag} ${cageSnap.profile.name}`
+      : cageId;
+    setDeleteCageConfirmState(null);
+
+    await runActionWithUnsavedDraftGuard({
+      kind: 'delete-cage',
+      filter: { cageId },
+      title: `删除笼子「${cageLabel}」前检测到未保存草稿`,
+      descriptionPrefix: `彻底删除笼子「${cageLabel}」前，`,
+      onProceed: async () => {
+        await performDeleteCageConfirmed(cageId, fromEditModal);
+      }
+    });
+  };
+
+  const handleUnsavedGuardSaveAllAndContinue = async () => {
+    if (!unsavedGuardState || unsavedGuardState.busy) {
+      return;
+    }
+    const current = unsavedGuardState;
+    setUnsavedGuardState((prev) =>
+      prev ? { ...prev, busy: true, errorMessage: null } : null
+    );
+    const res = await editorPanelRef.current?.saveDirtyDrafts(current.filter);
+    if (!res || !res.ok) {
+      const refreshedDrafts =
+        editorPanelRef.current?.listDirtyDrafts(current.filter) ?? current.drafts;
+      const detail =
+        res && res.failedItems.length > 0
+          ? res.failedItems
+              .map((f) => `${f.relativePath}（${f.reason}）`)
+              .join('；')
+          : '保存未成功';
+      const actionVerb =
+        current.kind === 'quit-app'
+          ? '退出应用'
+          : current.kind === 'unmount-dir'
+            ? '卸载项目目录'
+            : '删除笼子';
+      setUnsavedGuardState((prev) =>
+        prev
+          ? {
+              ...prev,
+              busy: false,
+              drafts: refreshedDrafts.length > 0 ? refreshedDrafts : prev.drafts,
+              errorMessage: `部分草稿保存失败，已中止${actionVerb}并保留在原处：${detail}`
+            }
+          : null
+      );
+      return;
+    }
+
+    setUnsavedGuardState(null);
+    if (current.kind === 'quit-app' && current.quitRequestId) {
+      window.gulugulu.respondUnsavedBeforeQuit({
+        requestId: current.quitRequestId,
+        decision: 'proceed',
+        reason: 'saved_all'
+      });
+      return;
+    }
+    await current.onProceed?.();
+  };
+
+  const handleUnsavedGuardDiscardAndContinue = async () => {
+    if (!unsavedGuardState || unsavedGuardState.busy) {
+      return;
+    }
+    const current = unsavedGuardState;
+    editorPanelRef.current?.discardDirtyDrafts(current.filter);
+    setUnsavedGuardState(null);
+    if (current.kind === 'quit-app' && current.quitRequestId) {
+      window.gulugulu.respondUnsavedBeforeQuit({
+        requestId: current.quitRequestId,
+        decision: 'proceed',
+        reason: 'discarded_all'
+      });
+      return;
+    }
+    await current.onProceed?.();
+  };
+
+  const handleUnsavedGuardCancel = () => {
+    if (!unsavedGuardState || unsavedGuardState.busy) {
+      return;
+    }
+    const current = unsavedGuardState;
+    setUnsavedGuardState(null);
+    if (current.kind === 'quit-app' && current.quitRequestId) {
+      window.gulugulu.respondUnsavedBeforeQuit({
+        requestId: current.quitRequestId,
+        decision: 'cancel',
+        reason: 'user_cancelled'
+      });
+    }
+  };
+
+  const handleDeleteProfileInModal = () => {
     if (!modalForm || modalForm.mode !== 'edit' || !modalForm.editId) {
       return;
     }
     setModalError(null);
-    setModalSaving(true);
-    try {
-      await handleDeleteCage(modalForm.editId);
-      setModalForm(null);
-    } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setModalSaving(false);
-    }
+    requestDeleteCageConfirmation(modalForm.editId, true);
   };
 
   const handleCageSwitch = async (cageId: CageId) => {
@@ -2988,10 +3326,16 @@ export function App(): React.JSX.Element {
         );
         setState(next);
       } else if (action === 'delete') {
-        await handleDeleteCage(cage.id);
+        requestDeleteCageConfirmation(cage.id, false);
       }
     },
-    [openEditModal, handleRetryPreflight, handleDeleteCage, state?.activeCageId, openTerminalWithAction]
+    [
+      openEditModal,
+      handleRetryPreflight,
+      requestDeleteCageConfirmation,
+      state?.activeCageId,
+      openTerminalWithAction
+    ]
   );
 
   const handleRefreshLatency = async () => {
@@ -3097,7 +3441,13 @@ export function App(): React.JSX.Element {
   const onlineCageCount = cageIds.filter((id) => {
     const c = state?.cages[id];
     const h = c?.networkHealth?.state ?? 'healthy';
-    return c && c.preflightStatus === 'passed' && !c.killSwitchEngaged && h === 'healthy';
+    return (
+      c &&
+      c.preflightStatus === 'passed' &&
+      !c.hibernated &&
+      !c.killSwitchEngaged &&
+      h === 'healthy'
+    );
   }).length;
 
   const activeHealthState = activeCage?.networkHealth?.state ?? 'healthy';
@@ -3156,7 +3506,11 @@ export function App(): React.JSX.Element {
 
           <div className="sidebar-section-bar">
             <span className="sidebar-section-title">账号笼子</span>
-            <span className="sidebar-section-count" title="当前在线锁区笼子数 / 总配置数">
+            <span
+              className="sidebar-section-count"
+              data-testid="sidebar-online-cage-count"
+              title="当前在线锁区笼子数（不含已休眠笼子） / 总配置数"
+            >
               {onlineCageCount} / {cageIds.length}
             </span>
           </div>
@@ -4886,9 +5240,10 @@ export function App(): React.JSX.Element {
                   {modalForm.mode === 'edit' && modalForm.editId && (
                     <button
                       type="button"
+                      data-testid="modal-delete-cage-btn"
                       className="btn-delete"
-                      disabled={modalSaving}
-                      onClick={() => void handleDeleteProfileInModal()}
+                      disabled={modalSaving || deleteCageBusy}
+                      onClick={() => handleDeleteProfileInModal()}
                     >
                       🗑 删除此笼子（含 Keychain 凭证）
                     </button>
@@ -4963,6 +5318,240 @@ export function App(): React.JSX.Element {
           onboarding={state?.onboarding}
           onClose={() => setGuideModalOpen(false)}
         />
+      )}
+
+      {/* =====================================================================
+          Secondary Confirmation Modal for Deleting a Google Account Cage
+         ===================================================================== */}
+      {deleteCageConfirmState && (() => {
+        const targetCage = state?.cages[deleteCageConfirmState.cageId] ?? null;
+        const cageDisplayName = targetCage
+          ? `${targetCage.profile.flag} ${targetCage.profile.name} (${targetCage.profile.countryCode})`
+          : deleteCageConfirmState.cageId;
+        const activePtyCount = (targetCage?.ptySessions ?? []).filter(
+          (s) => !s.exited
+        ).length;
+        const dirtyDraftsForCage =
+          editorPanelRef.current?.listDirtyDrafts({
+            cageId: deleteCageConfirmState.cageId
+          }) ?? [];
+        const mountNames = (targetCage?.profile.workspaceMounts ?? []).map(
+          (m) => m.name
+        );
+
+        return (
+          <div
+            className="modal-overlay confirm-modal-overlay"
+            data-testid="delete-cage-confirm-modal"
+            data-target-cage-id={deleteCageConfirmState.cageId}
+          >
+            <div className="modal-panel confirm-dialog-panel">
+              <div className="modal-header">
+                <h3>确认删除此谷歌笼子？</h3>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  disabled={deleteCageBusy}
+                  onClick={() => setDeleteCageConfirmState(null)}
+                  aria-label="取消并关闭"
+                >
+                  ×
+                </button>
+              </div>
+
+              <div className="modal-body confirm-dialog-body">
+                <div className="confirm-summary-card">
+                  <div className="confirm-summary-row">
+                    <span className="confirm-summary-label">目标笼子</span>
+                    <strong data-testid="delete-cage-confirm-name">
+                      {cageDisplayName}
+                    </strong>
+                  </div>
+                  <div className="confirm-summary-row">
+                    <span className="confirm-summary-label">当前活跃终端会话数</span>
+                    <strong
+                      className="mono-text"
+                      data-testid="delete-cage-active-pty-count"
+                    >
+                      {activePtyCount}
+                    </strong>
+                  </div>
+                  <div className="confirm-summary-row">
+                    <span className="confirm-summary-label">未保存代码草稿数</span>
+                    <strong
+                      className="mono-text"
+                      data-testid="delete-cage-dirty-count"
+                    >
+                      {dirtyDraftsForCage.length}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="confirm-distinction-grid">
+                  <div
+                    className="confirm-distinction-box safe"
+                    data-testid="delete-cage-mac-mount-notice"
+                  >
+                    <div className="confirm-distinction-title">
+                      📂 仅卸载 Mac 本地项目目录（不删宿主机文件）
+                    </div>
+                    <p className="confirm-distinction-desc">
+                      {mountNames.length > 0
+                        ? `已挂载的 ${mountNames.map((n) => `/workspace/${n}`).join('、')} 仅解除容器映射，宿主机 Mac 上的所有项目源代码文件 100% 完好保留。`
+                        : '此笼未挂载本地项目目录；即使有挂载目录也仅解除映射，绝不删除宿主机 Mac 上的任何项目文件。'}
+                    </p>
+                  </div>
+
+                  <div
+                    className="confirm-distinction-box danger"
+                    data-testid="delete-cage-purge-warning"
+                  >
+                    <div className="confirm-distinction-title">
+                      🗑️ 彻底删除笼内数据 / 配置 / 代理密码（不可恢复）
+                    </div>
+                    <p className="confirm-distinction-desc">
+                      将永久销毁此笼独立浏览器分区 Cookie 与 Google 登录态、Linux 笼内持久化 Home 与 CLI 登录凭证、笼子配置及 macOS Keychain 中保存的代理密码。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="modal-footer confirm-dialog-footer">
+                  <button
+                    ref={deleteCageCancelBtnRef}
+                    type="button"
+                    autoFocus
+                    data-testid="delete-cage-cancel-btn"
+                    className="btn-secondary"
+                    disabled={deleteCageBusy}
+                    onClick={() => setDeleteCageConfirmState(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="delete-cage-confirm-btn"
+                    className="btn-danger-primary"
+                    disabled={deleteCageBusy}
+                    onClick={() => void handleConfirmDeleteCageModal()}
+                  >
+                    {dirtyDraftsForCage.length > 0
+                      ? `下一步：处理 ${dirtyDraftsForCage.length} 个未保存草稿…`
+                      : '确认彻底删除笼子'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* =====================================================================
+          Unified Unsaved Drafts Interception Modal (Before Quit / Unmount / Delete Cage)
+         ===================================================================== */}
+      {unsavedGuardState && (
+        <div
+          className="modal-overlay confirm-modal-overlay"
+          data-testid="unsaved-drafts-guard-modal"
+          data-guard-kind={unsavedGuardState.kind}
+        >
+          <div className="modal-panel confirm-dialog-panel">
+            <div className="modal-header">
+              <h3>{unsavedGuardState.title}</h3>
+              <button
+                type="button"
+                className="modal-close-btn"
+                disabled={unsavedGuardState.busy}
+                onClick={handleUnsavedGuardCancel}
+                aria-label="取消"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="modal-body confirm-dialog-body">
+              <p className="confirm-lead-text">{unsavedGuardState.description}</p>
+
+              <div
+                className="unsaved-drafts-list"
+                data-testid="unsaved-drafts-list"
+              >
+                {unsavedGuardState.drafts.map((item) => {
+                  const isBackgroundCage =
+                    Boolean(state?.activeCageId) &&
+                    item.cageId !== state?.activeCageId;
+                  return (
+                    <div
+                      key={item.tabKey}
+                      className="unsaved-draft-row"
+                      data-testid="unsaved-draft-item"
+                      data-cage-id={item.cageId}
+                      data-mount-id={item.mountId}
+                      data-rel-path={item.relativePath}
+                    >
+                      <span className="unsaved-draft-cage">
+                        {item.cageFlag} {item.cageName}
+                        {isBackgroundCage ? ' (后台笼)' : ''}
+                      </span>
+                      <code className="unsaved-draft-path mono-text">
+                        {item.mountName}/{item.relativePath}
+                      </code>
+                      {item.diskDeleted && (
+                        <span className="unsaved-draft-tag danger">磁盘已删</span>
+                      )}
+                      {item.hasConflict && (
+                        <span className="unsaved-draft-tag warn">外部冲突</span>
+                      )}
+                      {(item.readOnly || item.nonUtf8ReadOnly) && (
+                        <span className="unsaved-draft-tag warn">只读保护</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {unsavedGuardState.errorMessage && (
+                <div
+                  className="modal-error-banner"
+                  data-testid="unsaved-guard-error-banner"
+                >
+                  {unsavedGuardState.errorMessage}
+                </div>
+              )}
+
+              <div className="modal-footer confirm-dialog-footer">
+                <button
+                  ref={unsavedGuardCancelBtnRef}
+                  type="button"
+                  autoFocus
+                  data-testid="unsaved-guard-cancel-btn"
+                  className="btn-secondary"
+                  disabled={unsavedGuardState.busy}
+                  onClick={handleUnsavedGuardCancel}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="unsaved-guard-discard-btn"
+                  className="btn-delete"
+                  disabled={unsavedGuardState.busy}
+                  onClick={() => void handleUnsavedGuardDiscardAndContinue()}
+                >
+                  放弃修改并继续
+                </button>
+                <button
+                  type="button"
+                  data-testid="unsaved-guard-save-all-btn"
+                  className="btn-primary"
+                  disabled={unsavedGuardState.busy}
+                  onClick={() => void handleUnsavedGuardSaveAllAndContinue()}
+                >
+                  {unsavedGuardState.busy ? '正在保存…' : '保存全部并继续'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

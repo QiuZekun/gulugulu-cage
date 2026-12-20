@@ -883,12 +883,16 @@ export interface WorkspaceFsDeleteInput {
   cageId: CageId;
   mountId: string;
   relativePath: string;
+  permanentDeleteConfirmed?: boolean;
 }
 
 export interface WorkspaceFsDeleteResult {
   ok: boolean;
   deletedRelativePath: string;
-  method: 'trash' | 'rm';
+  method?: 'trash' | 'rm';
+  trashFailed?: boolean;
+  trashError?: string;
+  error?: string;
 }
 
 export interface WorkspaceFsRevealInput {
@@ -920,6 +924,9 @@ export interface WorkspaceFsReadFileResult {
   sha256: string;
   isBinary: boolean;
   tooLarge: boolean;
+  detectedEncoding?: string;
+  nonUtf8ReadOnly?: boolean;
+  encodingWarning?: string;
 }
 
 export interface WorkspaceFsWriteFileInput {
@@ -929,6 +936,7 @@ export interface WorkspaceFsWriteFileInput {
   content: string;
   expectedSha256?: string;
   force?: boolean;
+  allowNonUtf8Overwrite?: boolean;
 }
 
 export type WorkspaceFsWriteFileResult =
@@ -949,7 +957,31 @@ export type WorkspaceFsWriteFileResult =
       diskSha256: string;
       diskIsBinary?: boolean;
       diskTooLarge?: boolean;
+      diskDetectedEncoding?: string;
+      diskNonUtf8ReadOnly?: boolean;
+    }
+  | {
+      ok: false;
+      conflict?: false;
+      nonUtf8ReadOnly: true;
+      detectedEncoding: string;
+      error: string;
     };
+
+export interface UnsavedBeforeQuitCheckEvent {
+  requestId: string;
+}
+
+export interface UnsavedBeforeQuitAckPayload {
+  requestId: string;
+  dirtyCount: number;
+}
+
+export interface UnsavedBeforeQuitResponsePayload {
+  requestId: string;
+  decision: 'proceed' | 'cancel';
+  reason?: string;
+}
 
 export interface CageRelayProxyDTO {
   protocol: RelayProxyProtocol;
@@ -1708,6 +1740,13 @@ export interface GuluguluWorkbenchAPI {
 
   // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
   reclaimEngineMemory: () => Promise<EngineReclaimMemoryResult>;
+
+  // Step 6.2.7: Unified Unsaved Draft Interception Before App Quit / Window Close
+  onCheckUnsavedBeforeQuit: (
+    callback: (payload: UnsavedBeforeQuitCheckEvent) => void
+  ) => () => void;
+  ackUnsavedBeforeQuitPromptShown: (payload: UnsavedBeforeQuitAckPayload) => void;
+  respondUnsavedBeforeQuit: (payload: UnsavedBeforeQuitResponsePayload) => void;
 }
 
 // =============================================================================

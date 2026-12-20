@@ -233,7 +233,7 @@
     - 修复 `.github/workflows/release.yml` 校验 `SHA256SUMS.txt` 工作目录路径问题：改为 `(cd dist/release && shasum -a 256 -c SHA256SUMS.txt)`。
   - **验收标准**：新增/扩展自动化组合验收（含反转复现脚本中的引擎/节点池断言）覆盖：① 笼内 A/B 各自写入 HOME 文件与 CLI 凭证 + `machine-id` → 完整停机并换新临时 `rootfs` 重启 VM → 断言 100% 存活不串笼；② 模拟新引擎启动失败 → 断言旧引擎备份完好、自动回滚并实际启动旧版成功；③ `verifying-artifacts` 阶段触发取消 → 断言界面与磁盘目录均未切换版本；④ 组件校验失败两次重试 → 断言错误码非 `NETWORK_INTERRUPTED` 且清理脏缓存重新拉取；⑤ 引擎升级 `ready`/`error`/`idle` 三种结束态后节点池与 `mihomo` 均正常可用；⑥ Onboarding 空间不足重检刷新与 `.github/workflows/release.yml` 校验命令验证通过；`verify-updater` / `verify-6.1` / `verify-6.2` 全部 PASS。
 
-- [ ] **Step 6.2.7：P0/P1 工作台防误删、编辑器/编码保护、休眠组合操作与自动化测试盲区彻底补齐**
+- [x] **Step 6.2.7：P0/P1 工作台防误删、编辑器/编码保护、休眠组合操作与自动化测试盲区彻底补齐**
   - **P0 废纸篓失败严禁静默降级永久删除**：
     - 修复 `desktop/src/main/workspaceFileService.ts` `deleteEntry`：移除 `shell.trashItem()` 失败后自动 fallback `fs.promises.rm(..., { recursive: true })` 的高危逻辑；移入废纸篓失败直接保留原件并返回清晰中文错误，仅在前端明确展示笼名/项目/相对路径并经用户显式二次确认「永久删除（不可恢复）」时才允许调用永久删除。
   - **P1 非 UTF-8（GBK / GB18030 / UTF-16 等）文件编码无损保护**：

@@ -49,6 +49,8 @@ import {
   type ProxyPoolImportResult,
   type ProxyPoolImportUrlInput,
   type ThemePreference,
+  type UnsavedBeforeQuitAckPayload,
+  type UnsavedBeforeQuitResponsePayload,
   type UpdateCageProfileInput,
   type ViewportBounds,
   type WorkbenchLayoutState,
@@ -113,6 +115,7 @@ import {
   runStep626Verification,
   type Step626VerifyPhase
 } from './verifyStep626';
+import { runStep627Verification } from './verifyStep627';
 
 interface CliOptions {
   liveMode: boolean;
@@ -140,6 +143,7 @@ interface CliOptions {
   verifyStep62: boolean;
   verifyStep625: boolean;
   verifyStep626: boolean;
+  verifyStep627: boolean;
   verifyStep626Phase: Step626VerifyPhase;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
@@ -188,6 +192,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep62 = false;
   let verifyStep625 = false;
   let verifyStep626 = false;
+  let verifyStep627 = false;
   let verifyStep626Phase: Step626VerifyPhase = 'pass1';
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
@@ -258,6 +263,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep625 = true;
     } else if (arg === '--verify-step-6.2.6' || arg === '--verify-step-6.2.6-electron') {
       verifyStep626 = true;
+    } else if (arg === '--verify-step-6.2.7' || arg === '--verify-step-6.2.7-electron') {
+      verifyStep627 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -378,7 +385,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep61 ||
     verifyStep62 ||
     verifyStep625 ||
-    verifyStep626;
+    verifyStep626 ||
+    verifyStep627;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -435,6 +443,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep62,
     verifyStep625,
     verifyStep626,
+    verifyStep627,
     verifyStep626Phase,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
@@ -484,7 +493,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep61 ||
   cliOptions.verifyStep62 ||
   cliOptions.verifyStep625 ||
-  cliOptions.verifyStep626;
+  cliOptions.verifyStep626 ||
+  cliOptions.verifyStep627;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -498,7 +508,8 @@ if (isAnyVerifyCliMode) {
     cliOptions.verifyStep61 ||
     cliOptions.verifyStep62 ||
     cliOptions.verifyStep625 ||
-    cliOptions.verifyStep626
+    cliOptions.verifyStep626 ||
+    cliOptions.verifyStep627
       ? 180000
       : 120000;
   const hardTimeoutMs = Math.max(
@@ -577,6 +588,147 @@ let pendingThemeMode: ThemePreference = 'dark';
 let pendingLayoutState: WorkbenchLayoutState = { ...DEFAULT_WORKBENCH_LAYOUT_STATE };
 let pendingBookmarks: BookmarkPreset[] | null = null;
 let shuttingDown = false;
+let quitConfirmedByGuard = false;
+let suppressQuitExitForVerifyTest = false;
+let lastQuitGuardOutcome: {
+  requestId: string;
+  proceed: boolean;
+  dirtyCount: number;
+  reason?: string;
+} | null = null;
+
+interface ActiveQuitGuardSession {
+  requestId: string;
+  dirtyCount: number;
+  ackTimer: NodeJS.Timeout | null;
+  promise: Promise<{ proceed: boolean; dirtyCount: number; reason?: string }>;
+  settle: (outcome: { proceed: boolean; dirtyCount: number; reason?: string }) => void;
+}
+
+let activeQuitGuardSession: ActiveQuitGuardSession | null = null;
+let queuedVerifyCageContextAction: CageContextAction | null | undefined = undefined;
+let queuedVerifyWorkspaceContextAction: WorkspaceTreeContextAction | null | undefined =
+  undefined;
+
+export function queueNextCageContextMenuActionForVerify(
+  action: CageContextAction | null
+): void {
+  if (isAnyVerifyCliMode) {
+    queuedVerifyCageContextAction = action;
+  }
+}
+
+export function queueNextWorkspaceContextMenuActionForVerify(
+  action: WorkspaceTreeContextAction | null
+): void {
+  if (isAnyVerifyCliMode) {
+    queuedVerifyWorkspaceContextAction = action;
+  }
+}
+
+export function setSuppressQuitExitForVerifyTest(suppress: boolean): void {
+  suppressQuitExitForVerifyTest = Boolean(suppress);
+  if (suppress) {
+    quitConfirmedByGuard = false;
+  }
+}
+
+export function getLastQuitGuardOutcome(): {
+  requestId: string;
+  proceed: boolean;
+  dirtyCount: number;
+  reason?: string;
+} | null {
+  return lastQuitGuardOutcome ? { ...lastQuitGuardOutcome } : null;
+}
+
+export async function coordinateQuitWithRendererDraftGuard(options?: {
+  dryRunNoExit?: boolean;
+}): Promise<{ proceed: boolean; dirtyCount: number; reason?: string }> {
+  const dryRun = Boolean(options?.dryRunNoExit || suppressQuitExitForVerifyTest);
+  if (shuttingDown) {
+    return { proceed: true, dirtyCount: 0, reason: 'already_shutting_down' };
+  }
+
+  const win = mainWindow;
+  if (
+    !win ||
+    win.isDestroyed() ||
+    win.webContents.isDestroyed() ||
+    win.webContents.isLoadingMainFrame()
+  ) {
+    if (!dryRun) {
+      quitConfirmedByGuard = true;
+      await shutdownAllAndExit(0);
+    }
+    return { proceed: true, dirtyCount: 0, reason: 'no_live_renderer' };
+  }
+
+  if (activeQuitGuardSession) {
+    if (!isAnyVerifyCliMode && !win.isDestroyed()) {
+      win.show();
+      win.focus();
+    }
+    return activeQuitGuardSession.promise;
+  }
+
+  const requestId = crypto.randomBytes(6).toString('hex');
+  let settleFn!: (outcome: { proceed: boolean; dirtyCount: number; reason?: string }) => void;
+  const promise = new Promise<{ proceed: boolean; dirtyCount: number; reason?: string }>(
+    (resolve) => {
+      settleFn = resolve;
+    }
+  );
+
+  const sessionObj: ActiveQuitGuardSession = {
+    requestId,
+    dirtyCount: 0,
+    ackTimer: null,
+    promise,
+    settle: (outcome) => {
+      if (activeQuitGuardSession !== sessionObj) {
+        return;
+      }
+      if (sessionObj.ackTimer) {
+        clearTimeout(sessionObj.ackTimer);
+        sessionObj.ackTimer = null;
+      }
+      activeQuitGuardSession = null;
+      lastQuitGuardOutcome = {
+        requestId,
+        ...outcome
+      };
+      settleFn(outcome);
+    }
+  };
+
+  sessionObj.ackTimer = setTimeout(() => {
+    sessionObj.settle({
+      proceed: true,
+      dirtyCount: 0,
+      reason: 'renderer_ack_timeout'
+    });
+  }, 1500);
+  sessionObj.ackTimer.unref();
+
+  activeQuitGuardSession = sessionObj;
+  try {
+    win.webContents.send('workbench:check-unsaved-before-quit', { requestId });
+  } catch {
+    sessionObj.settle({
+      proceed: true,
+      dirtyCount: 0,
+      reason: 'renderer_send_failed'
+    });
+  }
+
+  const outcome = await promise;
+  if (outcome.proceed && !dryRun) {
+    quitConfirmedByGuard = true;
+    await shutdownAllAndExit(0);
+  }
+  return outcome;
+}
 
 function readFallbackBookmarksFromUserData(): BookmarkPreset[] {
   if (pendingBookmarks) {
@@ -835,7 +987,7 @@ function buildNativeMacMenu(manager: CageBrowserManager, win: BrowserWindow): vo
           label: 'Quit Gulugulu Cage',
           accelerator: 'CmdOrCtrl+Q',
           click: () => {
-            void shutdownAllAndExit(0);
+            void coordinateQuitWithRendererDraftGuard();
           }
         }
       ]
@@ -1099,7 +1251,7 @@ function buildOnboardingMacMenu(win: BrowserWindow): void {
           label: 'Quit Gulugulu Cage',
           accelerator: 'CmdOrCtrl+Q',
           click: () => {
-            void shutdownAllAndExit(0);
+            void coordinateQuitWithRendererDraftGuard();
           }
         }
       ]
@@ -1290,7 +1442,8 @@ async function ensureEngineRuntimeStarted(
             cliOptions.verifyStep61 ||
             cliOptions.verifyStep62 ||
             cliOptions.verifyStep625 ||
-            cliOptions.verifyStep626
+            cliOptions.verifyStep626 ||
+            cliOptions.verifyStep627
           ) {
             throw err;
           }
@@ -1536,6 +1689,12 @@ function registerIpcHandlers(): void {
       const win = mainWindow;
       if (!cage || !win || win.isDestroyed()) {
         return null;
+      }
+
+      if (isAnyVerifyCliMode && queuedVerifyCageContextAction !== undefined) {
+        const simulated = queuedVerifyCageContextAction;
+        queuedVerifyCageContextAction = undefined;
+        return simulated;
       }
 
       return new Promise<CageContextAction | null>((resolve) => {
@@ -1879,6 +2038,12 @@ function registerIpcHandlers(): void {
       const mount = cage?.profile.workspaceMounts.find((m) => m.id === input.mountId);
       if (!cage || !mount) {
         return null;
+      }
+
+      if (isAnyVerifyCliMode && queuedVerifyWorkspaceContextAction !== undefined) {
+        const simulated = queuedVerifyWorkspaceContextAction;
+        queuedVerifyWorkspaceContextAction = undefined;
+        return simulated;
       }
 
       const writable = !mount.readOnly;
@@ -2569,6 +2734,49 @@ function registerIpcHandlers(): void {
   );
 
   // ===========================================================================
+  // Step 6.2.7: Unified Unsaved Draft Interception Before App Quit / Window Close
+  // ===========================================================================
+  ipcMain.on(
+    'workbench:unsaved-before-quit-ack',
+    (_event, payload: UnsavedBeforeQuitAckPayload) => {
+      if (
+        !activeQuitGuardSession ||
+        !payload ||
+        payload.requestId !== activeQuitGuardSession.requestId
+      ) {
+        return;
+      }
+      activeQuitGuardSession.dirtyCount = Math.max(0, Number(payload.dirtyCount) || 0);
+      if (activeQuitGuardSession.ackTimer) {
+        clearTimeout(activeQuitGuardSession.ackTimer);
+        activeQuitGuardSession.ackTimer = null;
+      }
+      if (!isAnyVerifyCliMode && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    }
+  );
+
+  ipcMain.on(
+    'workbench:unsaved-before-quit-response',
+    (_event, payload: UnsavedBeforeQuitResponsePayload) => {
+      if (
+        !activeQuitGuardSession ||
+        !payload ||
+        payload.requestId !== activeQuitGuardSession.requestId
+      ) {
+        return;
+      }
+      activeQuitGuardSession.settle({
+        proceed: payload.decision === 'proceed',
+        dirtyCount: activeQuitGuardSession.dirtyCount,
+        reason: payload.reason
+      });
+    }
+  );
+
+  // ===========================================================================
   // Step 6.2: AES-256-GCM `.gulucage` Backup, Cookie Re-Encryption & iCloud Sync
   // ===========================================================================
   const requireCageSyncService = (): CageSyncService => {
@@ -3027,7 +3235,21 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  mainWindow.on('close', (event) => {
+    if (!shuttingDown && !quitConfirmedByGuard) {
+      event.preventDefault();
+      void coordinateQuitWithRendererDraftGuard();
+    }
+  });
+
   mainWindow.on('closed', () => {
+    if (activeQuitGuardSession) {
+      activeQuitGuardSession.settle({
+        proceed: true,
+        dirtyCount: 0,
+        reason: 'window_closed'
+      });
+    }
     mainWindow = null;
     if (!isVerifyMode) {
       void shutdownAllAndExit(0);
@@ -3664,6 +3886,34 @@ async function bootstrap(): Promise<void> {
     return;
   }
 
+  if (cliOptions.verifyStep627) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep627Verification({
+      mainWindow,
+      engineClient: requireEngineClient(),
+      manager: requireBrowserManager(),
+      profileStore: profileStore!,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-6.2.7] PASS (trashRmCalls=${report.trashFailureGuard.rmCallsOnServiceTrashFail}/${report.trashFailureGuard.rmCallsOnUiTrashFail}, gbkHex=${report.nonUtf8EncodingGuard.gbkHexAfterUiAttempts}, tabsAfterHibernateCmdT=${report.hibernationCreateTabAndOnlineCount.tabsAfterCreateTabWhileHibernated}, onlineCount=${report.hibernationCreateTabAndOnlineCount.onlineCountBothAwake}->${report.hibernationCreateTabAndOnlineCount.onlineCountWithOneHibernated}, sleepWakeCageBOk=${report.hibernateSuspendResumeAndFaultIsolation.hibernatedCageBAutoClearedSleepGuardOnWake}, exitedBashFreshOk=${report.exitedBashReuseSkip.freshSessionEchoVerified})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-6.2.7] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
   if (cliOptions.verifyStep625) {
     if (!engineResolution.onboardingRequired && browserManager) {
       await browserManager.initializeAllCages();
@@ -3849,7 +4099,11 @@ async function bootstrap(): Promise<void> {
 app.on('before-quit', (event) => {
   if (!shuttingDown) {
     event.preventDefault();
-    void shutdownAllAndExit(0);
+    if (quitConfirmedByGuard) {
+      void shutdownAllAndExit(0);
+    } else {
+      void coordinateQuitWithRendererDraftGuard();
+    }
   }
 });
 

@@ -167,6 +167,9 @@ mem = rb["memoryAudit"]
 assert mem["withinBudget"] is True and mem["strictMaxTotalFootprintMB"] <= 2867.2
 sock = rb["socketAudit"]
 assert sock["passed"] is True
+assert sock["auditStatus"] == "collected_zero_leak", sock
+assert sock["collectionOk"] is True and len(sock["collectionErrors"]) == 0, sock
+assert sock["inspectedLiveElectronCount"] >= 2 and sock["daemonTotalIpSocketCount"] >= 1, sock
 assert len(sock["hypervisorIpSockets"]) == 0
 assert len(sock["electronEscapeSockets"]) == 0
 assert len(sock["daemonEscapeSockets"]) == 0
@@ -415,8 +418,8 @@ assert ed["engineInstalledToUserData"] and ed["all4ArtifactsPresent"] and ed["st
 assert ed["vmRunningWithoutRestart"] and ed["vmColdBootUnder2Seconds"]
 wb = sm["workbenchClosedLoop"]
 assert wb["enteredWorkbenchWithoutRestart"] and wb["webViewMountedAndLockedIndia"]
-assert wb["monacoRenderedLines"] >= 3
-assert len(wb["ptyAgyVersionOutput"]) > 0 and wb["ptyTimezoneOutput"] == "IST"
+assert wb["monacoDiagnosticsPresent"] is True and wb["monacoRenderedLines"] >= 3 and wb["monacoWorkerCount"] >= 1, wb
+assert wb["ptySameSessionEchoVerified"] is True and len(wb["ptyAgyVersionOutput"]) > 0 and wb["ptyTimezoneOutput"] == "IST", wb
 assert len(wb["rendererConsoleErrors"]) == 0
 
 print("----------------------------------------------------------------------")

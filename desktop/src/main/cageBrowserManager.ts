@@ -124,6 +124,8 @@ export interface ManagedCage {
   hibernated: boolean;
   hibernatedTabUrls: string[];
   hibernatedActiveIndex: number;
+  pendingWakeRevalidation: boolean;
+  wakePromise: Promise<void> | null;
   containerRunning: boolean;
   containerFrozen: boolean;
   containerAnchorPid: number | null;
@@ -670,6 +672,8 @@ export class CageBrowserManager {
       hibernated: false,
       hibernatedTabUrls: [],
       hibernatedActiveIndex: 0,
+      pendingWakeRevalidation: false,
+      wakePromise: null,
       containerRunning: false,
       containerFrozen: false,
       containerAnchorPid: null,
@@ -852,6 +856,7 @@ export class CageBrowserManager {
       cage.preflightStatus = 'passed';
       cage.lastPreflight = preflight;
       cage.preflightPassedAtMs = performance.now();
+      cage.pendingWakeRevalidation = false;
       cage.networkHealth = {
         state: 'healthy',
         consecutiveFailures: 0,
@@ -901,6 +906,7 @@ export class CageBrowserManager {
     cage.hibernated = false;
     cage.hibernatedTabUrls = [];
     cage.hibernatedActiveIndex = 0;
+    cage.pendingWakeRevalidation = false;
     cage.preflightStatus = 'blocked';
     cage.lastPreflight = preflight;
     cage.killSwitchEngaged = true;
@@ -1496,6 +1502,7 @@ export class CageBrowserManager {
     cage.hibernated = false;
     cage.hibernatedTabUrls = [];
     cage.hibernatedActiveIndex = 0;
+    cage.pendingWakeRevalidation = false;
     cage.preflightStatus = 'idle';
     cage.lastPreflight = null;
     cage.sessionLocked = false;
@@ -1671,11 +1678,21 @@ export class CageBrowserManager {
     makeActive = true
   ): Promise<ManagedTab> {
     const cage = this.requireCage(cageId);
-    const wasHibernated = cage.hibernated;
-    cage.hibernated = false;
-    cage.hibernatedTabUrls = [];
-    cage.hibernatedActiveIndex = 0;
-    if (wasHibernated || cage.containerFrozen) {
+    // Shared wake restoration path (`wakeCage`):
+    // When `cage.hibernated === true`, first restore ALL `hibernatedTabUrls` via `wakeCage(cageId)`
+    // (preserving `hibernatedTabUrls` intact if wake/revalidation fails), then append the new tab!
+    if (cage.hibernated) {
+      await this.wakeCage(cageId);
+      if (cage.hibernated || cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+        throw new Error(
+          `Failed waking hibernated cage '${cageId}' before tab creation (${
+            cage.lastPreflight?.code ?? 'WAKE_BLOCKED'
+          }): ${cage.lastPreflight?.reason ?? 'wake failed'}`
+        );
+      }
+      return this.createTabInternal(cage, rawUrl, makeActive);
+    }
+    if (cage.containerFrozen) {
       await this.syncContainerFreezeState(cage, 'thaw');
     }
     if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
@@ -2383,12 +2400,97 @@ export class CageBrowserManager {
   }
 
   /**
-   * Wakes a hibernated cage, thaws its headless 5-NS container via `cage.thaw` if frozen,
-   * and restores its previously open tab URLs with full CDP & proxy locks.
+   * Reconciles a deferred `pendingWakeRevalidation` marker on a cage that was hibernated
+   * across a macOS system `suspend/resume` cycle:
+   * - If `manualKillSwitchEngaged === true`: clears ONLY `'sleep_guard'` while strictly preserving `'manual'`;
+   * - Otherwise runs Pre-flight gateway revalidation (`revalidateSingleCageAfterWake`) to lift `'sleep_guard'`.
+   */
+  private async reconcilePendingWakeRevalidationForCage(cage: ManagedCage): Promise<void> {
+    if (!cage.pendingWakeRevalidation || this.powerState.suspended) {
+      return;
+    }
+    if (!cage.gateway || cage.preflightStatus !== 'passed') {
+      cage.pendingWakeRevalidation = false;
+      return;
+    }
+
+    if (cage.manualKillSwitchEngaged) {
+      const ks = await this.engineClient
+        .setKillSwitch(cage.id, false, {
+          reason: 'sleep_guard',
+          clearProtectiveLocks: false
+        })
+        .catch(() => null);
+      if (ks) {
+        this.applyKillSwitchResultToCage(cage, ks);
+      } else {
+        cage.killSwitchReasons = ['manual'];
+        cage.manualKillSwitchEngaged = true;
+        cage.killSwitchEngaged = true;
+      }
+      cage.pendingWakeRevalidation = false;
+      this.emitState();
+      return;
+    }
+
+    cage.networkHealth = {
+      ...cage.networkHealth,
+      state: 'sleep_guard_revalidating',
+      reconnecting: false
+    };
+    this.emitState();
+
+    const epochAtStart = this.powerCycleEpoch;
+    try {
+      await this.revalidateSingleCageAfterWake(cage, epochAtStart);
+      if (epochAtStart === this.powerCycleEpoch) {
+        cage.pendingWakeRevalidation = false;
+      }
+    } catch (err) {
+      if (epochAtStart === this.powerCycleEpoch) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        cage.killSwitchEngaged = true;
+        if (!cage.killSwitchReasons.includes('sleep_guard')) {
+          cage.killSwitchReasons = (
+            [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
+          ).sort();
+        }
+        cage.networkHealth = {
+          ...cage.networkHealth,
+          state: 'sleep_guard_blocked',
+          consecutiveFailures: Math.max(1, cage.networkHealth.consecutiveFailures + 1),
+          lastCheckedAt: new Date().toISOString(),
+          lastErrorCode: 'PROBE_FAILED',
+          lastErrorReason: errMsg,
+          reconnecting: false
+        };
+        cage.pendingWakeRevalidation = false;
+        this.emitState();
+      }
+    }
+  }
+
+  /**
+   * Wakes a hibernated cage, reconciles any pending post-sleep `sleep_guard` revalidation,
+   * thaws its headless 5-NS container via `cage.thaw` if frozen, and atomically restores
+   * all `hibernatedTabUrls` (preserving `hibernatedTabUrls` on failure and deduplicating retries).
    */
   public async wakeCage(cageId: CageId): Promise<void> {
     const cage = this.requireCage(cageId);
+    if (cage.wakePromise) {
+      await cage.wakePromise;
+      return;
+    }
+
     if (!cage.hibernated) {
+      if (
+        cage.pendingWakeRevalidation &&
+        !this.powerState.suspended &&
+        cage.gateway &&
+        cage.preflightStatus === 'passed'
+      ) {
+        await this.reconcilePendingWakeRevalidationForCage(cage);
+      }
       if (cage.containerFrozen) {
         await this.syncContainerFreezeState(cage, 'thaw');
         this.emitState();
@@ -2399,51 +2501,115 @@ export class CageBrowserManager {
       return;
     }
 
-    await this.syncContainerFreezeState(cage, 'thaw');
+    const job = (async () => {
+      const urlsToRestore =
+        cage.hibernatedTabUrls.length > 0
+          ? [...cage.hibernatedTabUrls]
+          : [this.getDefaultHomeUrl(cage.id)];
+      const targetActiveIdx = Math.min(
+        Math.max(0, cage.hibernatedActiveIndex),
+        urlsToRestore.length - 1
+      );
 
-    const urlsToRestore =
-      cage.hibernatedTabUrls.length > 0
-        ? [...cage.hibernatedTabUrls]
-        : [this.getDefaultHomeUrl(cage.id)];
-    const targetActiveIdx = Math.min(
-      Math.max(0, cage.hibernatedActiveIndex),
-      urlsToRestore.length - 1
-    );
+      if (
+        cage.pendingWakeRevalidation &&
+        !this.powerState.suspended &&
+        cage.gateway &&
+        cage.preflightStatus === 'passed'
+      ) {
+        await this.reconcilePendingWakeRevalidationForCage(cage);
+      }
 
-    cage.hibernated = false;
-    cage.hibernatedTabUrls = [];
-    cage.hibernatedActiveIndex = 0;
+      await this.syncContainerFreezeState(cage, 'thaw');
 
-    if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
-      const pf = await this.activateCage(cageId, urlsToRestore[targetActiveIdx]);
-      if (pf.ok && !pf.blocked && urlsToRestore.length > 1) {
-        for (let i = 0; i < urlsToRestore.length; i++) {
-          if (i !== targetActiveIdx) {
+      if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+        let pf: PreflightResult;
+        try {
+          pf = await this.activateCage(cageId, urlsToRestore[0]);
+        } catch (err) {
+          cage.hibernated = true;
+          cage.hibernatedTabUrls = urlsToRestore;
+          cage.hibernatedActiveIndex = targetActiveIdx;
+          this.emitState();
+          throw err;
+        }
+        if (!pf.ok || pf.blocked || cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+          // Activation blocked/failed: keep `hibernatedTabUrls` intact so retries never lose tabs
+          cage.hibernatedTabUrls = urlsToRestore;
+          cage.hibernatedActiveIndex = targetActiveIdx;
+          this.emitState();
+          return;
+        }
+        try {
+          for (let i = 1; i < urlsToRestore.length; i++) {
             await this.createTabInternal(cage, urlsToRestore[i], false);
           }
+        } catch (err) {
+          this.teardownCageTabs(cage);
+          cage.hibernated = true;
+          cage.hibernatedTabUrls = urlsToRestore;
+          cage.hibernatedActiveIndex = targetActiveIdx;
+          this.emitState();
+          throw err;
         }
+        const chosenAfterActivate = cage.tabs[targetActiveIdx] ?? cage.tabs[0];
+        if (chosenAfterActivate) {
+          cage.activeTabId = chosenAfterActivate.id;
+        }
+        cage.hibernated = false;
+        cage.hibernatedTabUrls = [];
+        cage.hibernatedActiveIndex = 0;
+        if (this.activeCageId === cageId) {
+          this.mountActiveTabView();
+        }
+        this.emitState();
+        this.scheduleMemoryRefresh();
+        return;
       }
-      return;
-    }
 
-    const restoredTabs: ManagedTab[] = [];
-    for (let i = 0; i < urlsToRestore.length; i++) {
-      const tab = await this.createTabInternal(
-        cage,
-        urlsToRestore[i],
-        i === targetActiveIdx
-      );
-      restoredTabs.push(tab);
+      // Ensure zero partial tabs exist before restoring so retries never create duplicate tabs
+      this.teardownCageTabs(cage);
+      const restoredTabs: ManagedTab[] = [];
+      try {
+        for (let i = 0; i < urlsToRestore.length; i++) {
+          const tab = await this.createTabInternal(
+            cage,
+            urlsToRestore[i],
+            i === targetActiveIdx
+          );
+          restoredTabs.push(tab);
+        }
+      } catch (err) {
+        this.teardownCageTabs(cage);
+        cage.hibernated = true;
+        cage.hibernatedTabUrls = urlsToRestore;
+        cage.hibernatedActiveIndex = targetActiveIdx;
+        this.emitState();
+        throw err;
+      }
+
+      cage.hibernated = false;
+      cage.hibernatedTabUrls = [];
+      cage.hibernatedActiveIndex = 0;
+      const chosen = restoredTabs[targetActiveIdx] ?? restoredTabs[0];
+      if (chosen) {
+        cage.activeTabId = chosen.id;
+      }
+      if (this.activeCageId === cageId) {
+        this.mountActiveTabView();
+      }
+      this.emitState();
+      this.scheduleMemoryRefresh();
+    })();
+
+    cage.wakePromise = job;
+    try {
+      await job;
+    } finally {
+      if (cage.wakePromise === job) {
+        cage.wakePromise = null;
+      }
     }
-    const chosen = restoredTabs[targetActiveIdx] ?? restoredTabs[0];
-    if (chosen) {
-      cage.activeTabId = chosen.id;
-    }
-    if (this.activeCageId === cageId) {
-      this.mountActiveTabView();
-    }
-    this.emitState();
-    this.scheduleMemoryRefresh();
   }
 
   public reorderTabs(
@@ -2982,6 +3148,7 @@ export class CageBrowserManager {
       this.healthMonitor.resetFailures(cage.id);
       cage.preflightStatus = 'passed';
       cage.lastPreflight = rpcRes.preflight;
+      cage.pendingWakeRevalidation = false;
       cage.networkHealth = {
         state: 'healthy',
         consecutiveFailures: 0,
@@ -3063,6 +3230,7 @@ export class CageBrowserManager {
 
       for (const cage of this.cages.values()) {
         if (cage.gateway && cage.preflightStatus === 'passed') {
+          cage.pendingWakeRevalidation = true;
           cage.killSwitchEngaged = true;
           if (!cage.killSwitchReasons.includes('sleep_guard')) {
             cage.killSwitchReasons = (
@@ -3122,103 +3290,144 @@ export class CageBrowserManager {
     this.lastResumeStartedAtMs = nowPerf;
 
     const job = (async () => {
-      this.powerState = {
-        ...this.powerState,
-        suspended: false,
-        revalidating: true,
-        lastEvent: event,
-        lastEventSource: source,
-        lastEventAt: nowIso
-      };
-
-      // Immediately hold all active non-manual cages in `sleep_guard_revalidating` & flush Chromium sockets
-      for (const cage of this.cages.values()) {
-        if (cage.gateway && cage.preflightStatus === 'passed') {
-          cage.killSwitchEngaged = true;
-          if (!cage.killSwitchReasons.includes('sleep_guard')) {
-            cage.killSwitchReasons = (
-              [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
-            ).sort();
-          }
-          if (!cage.hibernated && !cage.manualKillSwitchEngaged) {
-            cage.networkHealth = {
-              ...cage.networkHealth,
-              state: 'sleep_guard_revalidating',
-              reconnecting: false
-            };
-          }
-        }
-      }
-      this.emitState();
-
-      await Promise.all(
-        [...this.cages.values()].map((c) =>
-          c.session ? c.session.closeAllConnections().catch(() => {}) : Promise.resolve()
-        )
-      );
-
-      const daemonRes =
-        options?.daemonPayload ??
-        (await this.engineClient.powerEvent(event).catch(() => null));
-
-      if (myEpoch !== this.powerCycleEpoch) {
-        return;
-      }
-
-      if (daemonRes) {
+      try {
         this.powerState = {
           ...this.powerState,
-          seq: daemonRes.seq || this.powerState.seq,
-          lastEventAt: daemonRes.timestamp || nowIso,
-          lastClockSync: daemonRes.clock_sync ?? this.powerState.lastClockSync
+          suspended: false,
+          revalidating: true,
+          lastEvent: event,
+          lastEventSource: source,
+          lastEventAt: nowIso
         };
-        this.emitState();
-      }
 
-      // Revalidate all bound cages sequentially / deterministically while locked under `sleep_guard`
-      for (const cid of [...this.cageOrder]) {
+        // Immediately hold all active non-manual cages in `sleep_guard_revalidating` & flush Chromium sockets
+        for (const cage of this.cages.values()) {
+          if (cage.gateway && cage.preflightStatus === 'passed') {
+            cage.pendingWakeRevalidation = true;
+            cage.killSwitchEngaged = true;
+            if (!cage.killSwitchReasons.includes('sleep_guard')) {
+              cage.killSwitchReasons = (
+                [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
+              ).sort();
+            }
+            if (!cage.hibernated && !cage.manualKillSwitchEngaged) {
+              cage.networkHealth = {
+                ...cage.networkHealth,
+                state: 'sleep_guard_revalidating',
+                reconnecting: false
+              };
+            }
+          }
+        }
+        this.emitState();
+
+        await Promise.all(
+          [...this.cages.values()].map((c) =>
+            c.session ? c.session.closeAllConnections().catch(() => {}) : Promise.resolve()
+          )
+        );
+
+        const daemonRes =
+          options?.daemonPayload ??
+          (await this.engineClient.powerEvent(event).catch(() => null));
+
         if (myEpoch !== this.powerCycleEpoch) {
           return;
         }
-        const cage = this.cages.get(cid);
-        if (!cage || !cage.gateway || cage.preflightStatus !== 'passed') {
-          continue;
-        }
 
-        // CRITICAL SAFETY INVARIANT:
-        // If user explicitly enabled `manual` Kill Switch on this cage, release ONLY `sleep_guard`
-        // so `manual` physical cut remains 100% engaged (0 bytes ever sent or unlocked!).
-        if (cage.manualKillSwitchEngaged) {
-          const ks = await this.engineClient
-            .setKillSwitch(cage.id, false, {
-              reason: 'sleep_guard',
-              clearProtectiveLocks: false
-            })
-            .catch(() => null);
-          if (ks) {
-            this.applyKillSwitchResultToCage(cage, ks);
-          } else {
-            cage.killSwitchReasons = ['manual'];
-            cage.manualKillSwitchEngaged = true;
-            cage.killSwitchEngaged = true;
-          }
+        if (daemonRes) {
+          this.powerState = {
+            ...this.powerState,
+            seq: daemonRes.seq || this.powerState.seq,
+            lastEventAt: daemonRes.timestamp || nowIso,
+            lastClockSync: daemonRes.clock_sync ?? this.powerState.lastClockSync
+          };
           this.emitState();
-          continue;
         }
 
-        if (cage.hibernated) {
-          continue;
+        // Revalidate all bound cages sequentially while locked under `sleep_guard`.
+        // Each cage runs in an independent `try/catch` so a single cage error NEVER skips subsequent cages!
+        for (const cid of [...this.cageOrder]) {
+          if (myEpoch !== this.powerCycleEpoch) {
+            return;
+          }
+          const cage = this.cages.get(cid);
+          if (!cage || !cage.gateway || cage.preflightStatus !== 'passed') {
+            continue;
+          }
+
+          try {
+            // CRITICAL SAFETY INVARIANT:
+            // If user explicitly enabled `manual` Kill Switch on this cage, release ONLY `sleep_guard`
+            // so `manual` physical cut remains 100% engaged (0 bytes ever sent or unlocked!).
+            if (cage.manualKillSwitchEngaged) {
+              const ks = await this.engineClient
+                .setKillSwitch(cage.id, false, {
+                  reason: 'sleep_guard',
+                  clearProtectiveLocks: false
+                })
+                .catch(() => null);
+              if (ks) {
+                this.applyKillSwitchResultToCage(cage, ks);
+              } else {
+                cage.killSwitchReasons = ['manual'];
+                cage.manualKillSwitchEngaged = true;
+                cage.killSwitchEngaged = true;
+              }
+              cage.pendingWakeRevalidation = false;
+              this.emitState();
+              continue;
+            }
+
+            if (cage.hibernated) {
+              // Keep `pendingWakeRevalidation = true` while hibernated so waking this cage later
+              // automatically revalidates the proxy exit and lifts `sleep_guard`.
+              cage.pendingWakeRevalidation = true;
+              continue;
+            }
+
+            await this.revalidateSingleCageAfterWake(cage, myEpoch);
+            if (myEpoch === this.powerCycleEpoch) {
+              cage.pendingWakeRevalidation = false;
+            }
+          } catch (cageWakeErr) {
+            if (myEpoch !== this.powerCycleEpoch) {
+              return;
+            }
+            const errMsg =
+              cageWakeErr instanceof Error ? cageWakeErr.message : String(cageWakeErr);
+            console.warn(
+              `[gulugulu-desktop] Isolated wake revalidation error for cage '${cage.id}': ${errMsg}`
+            );
+            cage.killSwitchEngaged = true;
+            if (!cage.killSwitchReasons.includes('sleep_guard')) {
+              cage.killSwitchReasons = (
+                [...cage.killSwitchReasons, 'sleep_guard'] as KillSwitchLockReason[]
+              ).sort();
+            }
+            cage.networkHealth = {
+              ...cage.networkHealth,
+              state: 'sleep_guard_blocked',
+              consecutiveFailures: Math.max(1, cage.networkHealth.consecutiveFailures + 1),
+              lastCheckedAt: new Date().toISOString(),
+              lastErrorCode: 'PROBE_FAILED',
+              lastErrorReason: errMsg,
+              reconnecting: false
+            };
+            cage.pendingWakeRevalidation = false;
+            this.emitState();
+          }
         }
-
-        await this.revalidateSingleCageAfterWake(cage, myEpoch);
-      }
-
-      if (myEpoch === this.powerCycleEpoch) {
-        this.powerState = {
-          ...this.powerState,
-          revalidating: false
-        };
-        this.emitState();
+      } finally {
+        // Strictly reset `powerState.revalidating` ONLY when `myEpoch === this.powerCycleEpoch`,
+        // ensuring global `CageHealthMonitor` NEVER deadlocks even if a cage threw during resume!
+        if (myEpoch === this.powerCycleEpoch) {
+          this.powerState = {
+            ...this.powerState,
+            revalidating: false
+          };
+          this.emitState();
+        }
       }
     })();
 

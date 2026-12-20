@@ -57,6 +57,9 @@ import type {
   PtySessionSnapshot,
   TerminalTabPreset,
   ThemePreference,
+  UnsavedBeforeQuitAckPayload,
+  UnsavedBeforeQuitCheckEvent,
+  UnsavedBeforeQuitResponsePayload,
   UpdateCageProfileInput,
   ViewportBounds,
   WorkbenchLayoutState,
@@ -514,7 +517,29 @@ const api: GuluguluWorkbenchAPI = {
 
   // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
   reclaimEngineMemory: (): Promise<EngineReclaimMemoryResult> =>
-    ipcRenderer.invoke('engine:reclaim-memory')
+    ipcRenderer.invoke('engine:reclaim-memory'),
+
+  // Step 6.2.7: Unified Unsaved Draft Interception Before App Quit / Window Close
+  onCheckUnsavedBeforeQuit: (
+    callback: (payload: UnsavedBeforeQuitCheckEvent) => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: UnsavedBeforeQuitCheckEvent
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('workbench:check-unsaved-before-quit', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:check-unsaved-before-quit', handler);
+    };
+  },
+  ackUnsavedBeforeQuitPromptShown: (payload: UnsavedBeforeQuitAckPayload): void => {
+    ipcRenderer.send('workbench:unsaved-before-quit-ack', payload);
+  },
+  respondUnsavedBeforeQuit: (payload: UnsavedBeforeQuitResponsePayload): void => {
+    ipcRenderer.send('workbench:unsaved-before-quit-response', payload);
+  }
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

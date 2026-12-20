@@ -7182,6 +7182,150 @@ button:disabled {
 }
 
 /* =============================================================================
+   Step 6.2.7: Secondary Delete Cage Confirmation & Unified Unsaved Drafts Modal
+   ============================================================================= */
+
+.confirm-modal-overlay {
+  z-index: 320;
+}
+
+.confirm-dialog-panel {
+  max-width: 540px;
+}
+
+.confirm-dialog-body {
+  gap: 12px;
+}
+
+.confirm-lead-text {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.confirm-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.confirm-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.confirm-summary-label {
+  color: var(--text-secondary);
+}
+
+.confirm-distinction-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.confirm-distinction-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.confirm-distinction-box.safe {
+  border-color: var(--border-default);
+}
+
+.confirm-distinction-box.danger {
+  border-color: var(--shield-danger-border);
+  background: var(--shield-danger-bg);
+}
+
+.confirm-distinction-title {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.confirm-distinction-desc {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.unsaved-drafts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.unsaved-draft-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.unsaved-draft-cage {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.unsaved-draft-path {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-code);
+}
+
+.unsaved-draft-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.unsaved-draft-tag.warn {
+  background: var(--shield-warn-bg);
+  border: 1px solid var(--shield-warn-border);
+  color: var(--text-primary);
+}
+
+.unsaved-draft-tag.danger {
+  background: var(--shield-danger-bg);
+  border: 1px solid var(--shield-danger-border);
+  color: var(--shield-danger-text);
+}
+
+.confirm-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* =============================================================================
    6. Accessibility: Strictly Honor prefers-reduced-motion
    ============================================================================= */
 

@@ -82,9 +82,181 @@ interface ResolvedExistingTarget {
 export interface WorkspaceFileServiceOptions {
   profileStore: CageProfileStore;
   onFsChanged: (event: WorkspaceFsChangedEvent) => void;
+  trashItem?: (fullPath: string) => Promise<void>;
   interceptRevealInFinder?: boolean;
   debounceMs?: number;
   maxWaitMs?: number;
+}
+
+export interface InspectedTextEncodingResult {
+  isBinary: boolean;
+  isUtf8: boolean;
+  detectedEncoding: string;
+  content: string;
+}
+
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', {
+  fatal: true,
+  ignoreBOM: true
+});
+
+function isAllowedTextControlCodeUnit(codeUnit: number): boolean {
+  return codeUnit === 0x09 || codeUnit === 0x0a || codeUnit === 0x0d;
+}
+
+function tryDecodeUtf16Strict(
+  buf: Buffer,
+  encoding: 'utf-16le' | 'utf-16be',
+  hasBom: boolean
+): string | null {
+  if (buf.length < 2 || buf.length % 2 !== 0) {
+    return null;
+  }
+  const startOffset = hasBom ? 2 : 0;
+  if (!hasBom && buf.length - startOffset < 2) {
+    return null;
+  }
+  const littleEndian = encoding === 'utf-16le';
+  let zeroHighOrLowCount = 0;
+  for (let i = startOffset; i < buf.length; i += 2) {
+    const u16 = littleEndian
+      ? buf[i] | (buf[i + 1] << 8)
+      : (buf[i] << 8) | buf[i + 1];
+    if (u16 === 0x0000 || u16 === 0xfffe || u16 === 0xffff) {
+      return null;
+    }
+    if (u16 < 0x20 && !isAllowedTextControlCodeUnit(u16)) {
+      return null;
+    }
+    if ((u16 & 0xff00) === 0) {
+      zeroHighOrLowCount += 1;
+    }
+  }
+  if (!hasBom && zeroHighOrLowCount === 0) {
+    return null;
+  }
+  try {
+    const slice = hasBom ? buf.subarray(2) : buf;
+    const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+    const decoded = decoder.decode(slice);
+    if (decoded.includes('\u0000')) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function inspectWorkspaceBufferEncoding(buf: Buffer): InspectedTextEncodingResult {
+  if (buf.length === 0) {
+    return {
+      isBinary: false,
+      isUtf8: true,
+      detectedEncoding: 'UTF-8',
+      content: ''
+    };
+  }
+
+  // 1. Explicit UTF-16LE / UTF-16BE BOM check (excluding UTF-32LE `FF FE 00 00` / UTF-32BE `00 00 FE FF`)
+  const isUtf32LeBom =
+    buf.length >= 4 &&
+    buf[0] === 0xff &&
+    buf[1] === 0xfe &&
+    buf[2] === 0x00 &&
+    buf[3] === 0x00;
+  if (!isUtf32LeBom && buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    const utf16LeText = tryDecodeUtf16Strict(buf, 'utf-16le', true);
+    if (utf16LeText !== null) {
+      return {
+        isBinary: false,
+        isUtf8: false,
+        detectedEncoding: 'UTF-16LE',
+        content: utf16LeText
+      };
+    }
+  }
+
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const utf16BeText = tryDecodeUtf16Strict(buf, 'utf-16be', true);
+    if (utf16BeText !== null) {
+      return {
+        isBinary: false,
+        isUtf8: false,
+        detectedEncoding: 'UTF-16BE',
+        content: utf16BeText
+      };
+    }
+  }
+
+  // 2. NUL-byte check: distinguish BOM-less UTF-16LE/BE text from binary files (PNG, ELF, Mach-O, etc.)
+  const sniffLen = Math.min(buf.length, WORKSPACE_BINARY_SNIFF_BYTES);
+  const hasNulInSniff = sniffLen > 0 && buf.subarray(0, sniffLen).includes(0x00);
+  if (hasNulInSniff) {
+    const bomlessLe = tryDecodeUtf16Strict(buf, 'utf-16le', false);
+    if (bomlessLe !== null) {
+      return {
+        isBinary: false,
+        isUtf8: false,
+        detectedEncoding: 'UTF-16LE',
+        content: bomlessLe
+      };
+    }
+    const bomlessBe = tryDecodeUtf16Strict(buf, 'utf-16be', false);
+    if (bomlessBe !== null) {
+      return {
+        isBinary: false,
+        isUtf8: false,
+        detectedEncoding: 'UTF-16BE',
+        content: bomlessBe
+      };
+    }
+    return {
+      isBinary: true,
+      isUtf8: false,
+      detectedEncoding: 'BINARY',
+      content: ''
+    };
+  }
+
+  // 3. Strict UTF-8 validation (`fatal: true`) — NEVER silently coerce invalid UTF-8 bytes into U+FFFD!
+  try {
+    const utf8Content = STRICT_UTF8_DECODER.decode(buf);
+    return {
+      isBinary: false,
+      isUtf8: true,
+      detectedEncoding: 'UTF-8',
+      content: utf8Content
+    };
+  } catch {
+    // Fall through to legacy non-UTF-8 text detection
+  }
+
+  // 4. Lossless GBK / GB18030 / Legacy single-byte preview decoding for Read-Only Encoding Protection
+  try {
+    const gb18030Text = new TextDecoder('gb18030', { fatal: true }).decode(buf);
+    let label = 'GB18030';
+    try {
+      new TextDecoder('gbk', { fatal: true }).decode(buf);
+      label = 'GBK / GB18030';
+    } catch {
+      label = 'GB18030';
+    }
+    return {
+      isBinary: false,
+      isUtf8: false,
+      detectedEncoding: label,
+      content: gb18030Text
+    };
+  } catch {
+    const latinPreview = new TextDecoder('windows-1252').decode(buf);
+    return {
+      isBinary: false,
+      isUtf8: false,
+      detectedEncoding: '非 UTF-8 (Latin-1 / 其他编码)',
+      content: latinPreview
+    };
+  }
 }
 
 export function isRealPathInsideRoot(candidateRealPath: string, rootRealPath: string): boolean {
@@ -213,6 +385,7 @@ function resolveDeepestExistingRealPrefix(candidateAbsPath: string): string {
 export class WorkspaceFileService {
   private readonly profileStore: CageProfileStore;
   private readonly onFsChanged: (event: WorkspaceFsChangedEvent) => void;
+  private trashItemFn: (fullPath: string) => Promise<void>;
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private interceptRevealInFinder: boolean;
@@ -225,9 +398,14 @@ export class WorkspaceFileService {
   constructor(options: WorkspaceFileServiceOptions) {
     this.profileStore = options.profileStore;
     this.onFsChanged = options.onFsChanged;
+    this.trashItemFn = options.trashItem ?? ((fullPath: string) => shell.trashItem(fullPath));
     this.interceptRevealInFinder = Boolean(options.interceptRevealInFinder);
     this.debounceMs = Math.max(15, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
     this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+  }
+
+  public setTrashItemImplementation(fn?: (fullPath: string) => Promise<void>): void {
+    this.trashItemFn = fn ?? ((fullPath: string) => shell.trashItem(fullPath));
   }
 
   public setInterceptRevealInFinder(enabled: boolean): void {
@@ -1103,22 +1281,46 @@ export class WorkspaceFileService {
       );
     }
 
-    let method: 'trash' | 'rm' = 'trash';
-    try {
-      await shell.trashItem(resolved.lexicalPath);
-    } catch {
-      method = 'rm';
+    const permanentDeleteConfirmed = input.permanentDeleteConfirmed === true;
+    if (permanentDeleteConfirmed) {
       await fs.promises.rm(resolved.lexicalPath, {
         recursive: true,
         force: false
       });
+      this.emitImmediateLocalMutation(input.cageId, input.mountId, [
+        normalizedRelativePath
+      ]);
+      return {
+        ok: true,
+        deletedRelativePath: normalizedRelativePath,
+        method: 'rm',
+        trashFailed: false
+      };
+    }
+
+    try {
+      await this.trashItemFn(resolved.lexicalPath);
+    } catch (trashErr) {
+      // P0 Safety Redline: NEVER silently fall back to recursive `fs.promises.rm` when macOS Trash fails!
+      // Keep the original file/directory 100% untouched on disk and return an explicit Chinese error.
+      const rawReason =
+        trashErr instanceof Error ? trashErr.message : String(trashErr);
+      const errorMessage = `无法将「${normalizedRelativePath}」移入废纸篓（原文件/目录已完好保留，未执行任何删除）：${rawReason}`;
+      return {
+        ok: false,
+        deletedRelativePath: normalizedRelativePath,
+        trashFailed: true,
+        trashError: rawReason,
+        error: errorMessage
+      };
     }
 
     this.emitImmediateLocalMutation(input.cageId, input.mountId, [normalizedRelativePath]);
     return {
       ok: true,
       deletedRelativePath: normalizedRelativePath,
-      method
+      method: 'trash',
+      trashFailed: false
     };
   }
 
@@ -1302,27 +1504,45 @@ export class WorkspaceFileService {
       };
     }
 
-    const sniffLen = Math.min(buf.length, WORKSPACE_BINARY_SNIFF_BYTES);
-    const isBinary = sniffLen > 0 && buf.subarray(0, sniffLen).includes(0x00);
-    if (isBinary) {
+    const inspected = inspectWorkspaceBufferEncoding(buf);
+    if (inspected.isBinary) {
       return {
         content: '',
         mtimeMs,
         sizeBytes: buf.length,
         sha256: '',
         isBinary: true,
-        tooLarge: false
+        tooLarge: false,
+        detectedEncoding: 'BINARY',
+        nonUtf8ReadOnly: false
       };
     }
 
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    if (!inspected.isUtf8) {
+      const encodingWarning = `检测到非 UTF-8 文本编码（${inspected.detectedEncoding}），已自动进入只读编码保护模式，防止按 UTF-8 覆写破坏原文件字节。`;
+      return {
+        content: inspected.content,
+        mtimeMs,
+        sizeBytes: buf.length,
+        sha256,
+        isBinary: false,
+        tooLarge: false,
+        detectedEncoding: inspected.detectedEncoding,
+        nonUtf8ReadOnly: true,
+        encodingWarning
+      };
+    }
+
     return {
-      content: buf.toString('utf8'),
+      content: inspected.content,
       mtimeMs,
       sizeBytes: buf.length,
       sha256,
       isBinary: false,
-      tooLarge: false
+      tooLarge: false,
+      detectedEncoding: 'UTF-8',
+      nonUtf8ReadOnly: false
     };
   }
 
@@ -1402,14 +1622,37 @@ export class WorkspaceFileService {
       }
     }
 
-    // Optimistic Concurrency Lock Check (when force !== true and expectedSha256 is supplied)
+    // Existing disk bytes check:
+    // 1. P1 Non-UTF-8 Lossless Encoding Guard: NEVER silently overwrite an existing non-UTF-8
+    //    (GBK / GB18030 / UTF-16 / Binary) file with UTF-8 bytes unless explicitly opted in (`allowNonUtf8Overwrite === true`)!
+    // 2. Optimistic Concurrency Lock Check (when force !== true and expectedSha256 is supplied).
     const expectedSha =
       typeof input.expectedSha256 === 'string'
         ? input.expectedSha256.trim().toLowerCase()
         : '';
 
+    let existingDiskBuf: Buffer | null = null;
+    if (existingTargetStat) {
+      existingDiskBuf = fs.readFileSync(writeTargetPath);
+      if (existingDiskBuf.length > 0 && input.allowNonUtf8Overwrite !== true) {
+        const existingEncoding = inspectWorkspaceBufferEncoding(existingDiskBuf);
+        if (!existingEncoding.isUtf8) {
+          const encLabel = existingEncoding.isBinary
+            ? '二进制 / 含 NUL 字节'
+            : existingEncoding.detectedEncoding;
+          return {
+            ok: false,
+            conflict: false,
+            nonUtf8ReadOnly: true,
+            detectedEncoding: encLabel,
+            error: `已拦截写入：「${normalizedRelativePath}」原文件为非 UTF-8 编码（${encLabel}），处于只读编码保护态，禁止按 UTF-8 覆写破坏原文件字节。`
+          };
+        }
+      }
+    }
+
     if (!forceWrite && expectedSha.length > 0) {
-      if (!existingTargetStat) {
+      if (!existingTargetStat || !existingDiskBuf) {
         return {
           ok: false,
           conflict: true,
@@ -1423,15 +1666,16 @@ export class WorkspaceFileService {
         };
       }
 
-      const diskBuf = fs.readFileSync(writeTargetPath);
+      const diskBuf = existingDiskBuf;
       const diskSha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
       if (diskSha256 !== expectedSha) {
         const diskTooLarge = diskBuf.length > MAX_WORKSPACE_READ_FILE_BYTES;
-        const sniffLen = Math.min(diskBuf.length, WORKSPACE_BINARY_SNIFF_BYTES);
-        const diskIsBinary =
-          !diskTooLarge && sniffLen > 0 && diskBuf.subarray(0, sniffLen).includes(0x00);
+        const diskInspected = !diskTooLarge
+          ? inspectWorkspaceBufferEncoding(diskBuf)
+          : null;
+        const diskIsBinary = Boolean(diskInspected?.isBinary);
         const diskContent =
-          !diskTooLarge && !diskIsBinary ? diskBuf.toString('utf8') : '';
+          diskInspected && !diskInspected.isBinary ? diskInspected.content : '';
 
         return {
           ok: false,
@@ -1442,7 +1686,11 @@ export class WorkspaceFileService {
           diskSizeBytes: diskBuf.length,
           diskSha256,
           diskIsBinary,
-          diskTooLarge
+          diskTooLarge,
+          diskDetectedEncoding: diskInspected?.detectedEncoding,
+          diskNonUtf8ReadOnly: Boolean(
+            diskInspected && !diskInspected.isBinary && !diskInspected.isUtf8
+          )
         };
       }
     }

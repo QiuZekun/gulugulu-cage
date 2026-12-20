@@ -250,6 +250,7 @@ export interface EditorTabConflictState {
 }
 
 export interface EditorTabState {
+  docId: string;
   tabKey: string;
   cageId: CageId;
   mountId: string;
@@ -259,6 +260,9 @@ export interface EditorTabState {
   guestFullPath: string;
   name: string;
   readOnly: boolean;
+  nonUtf8ReadOnly: boolean;
+  detectedEncoding: string;
+  encodingWarning: string | null;
   isSymlink: boolean;
   languageId: string;
   languageBadge: string;
@@ -276,6 +280,7 @@ export interface EditorTabState {
 }
 
 export interface MonacoTabDiagnostic {
+  docId: string;
   tabKey: string;
   cageId: CageId;
   mountId: string;
@@ -284,6 +289,10 @@ export interface MonacoTabDiagnostic {
   name: string;
   languageId: string;
   contentKind: EditorTabContentKind;
+  readOnly: boolean;
+  nonUtf8ReadOnly: boolean;
+  detectedEncoding: string;
+  encodingWarning: string | null;
   isDirty: boolean;
   diskDeleted: boolean;
   hasConflict: boolean;
@@ -291,6 +300,7 @@ export interface MonacoTabDiagnostic {
   lineCount: number;
   sizeBytes: number;
   lastSavedSha256: string;
+  value: string;
 }
 
 export interface MonacoActiveDiagnostic {
@@ -298,9 +308,14 @@ export interface MonacoActiveDiagnostic {
   themeName: string;
   activeCageId: CageId;
   activeTabKey: string;
+  activeDocId: string | null;
   activeRelativePath: string | null;
   languageId: string | null;
   contentKind: EditorTabContentKind | null;
+  readOnly: boolean;
+  nonUtf8ReadOnly: boolean;
+  detectedEncoding: string | null;
+  encodingWarning: string | null;
   lineCount: number;
   value: string;
   isDirty: boolean;
@@ -322,15 +337,52 @@ export interface MonacoActiveDiagnostic {
   spawnedWorkerLabels: string[];
 }
 
+export interface DirtyDraftSummaryItem {
+  docId: string;
+  tabKey: string;
+  cageId: CageId;
+  cageName: string;
+  cageFlag: string;
+  mountId: string;
+  mountName: string;
+  relativePath: string;
+  guestFullPath: string;
+  name: string;
+  diskDeleted: boolean;
+  hasConflict: boolean;
+  readOnly: boolean;
+  nonUtf8ReadOnly: boolean;
+}
+
+export interface DirtyDraftFilter {
+  cageId?: CageId;
+  mountIds?: string[];
+}
+
+export interface SaveDirtyDraftsResult {
+  ok: boolean;
+  savedCount: number;
+  failedItems: Array<{
+    tabKey: string;
+    cageId: CageId;
+    relativePath: string;
+    reason: string;
+  }>;
+}
+
 declare global {
   interface Window {
     __guluMonacoDiagnostics?: {
       getActiveDiagnostic: () => MonacoActiveDiagnostic;
       listOpenTabs: (cageId?: CageId) => MonacoTabDiagnostic[];
+      listAllOpenTabs: () => MonacoTabDiagnostic[];
+      listDirtyDrafts: (filter?: DirtyDraftFilter) => DirtyDraftSummaryItem[];
       getLineContent: (lineNumber: number) => string | null;
       scrollToLine: (lineNumber: number) => boolean;
       focusAtPosition: (lineNumber: number, column: number) => boolean;
       replaceLineText: (lineNumber: number, newLineText: string) => boolean;
+      appendTextToTab: (tabKey: string, suffix: string) => boolean;
+      requestCloseTabByKey: (tabKey: string) => boolean;
       saveActiveTab: (force?: boolean) => Promise<boolean>;
       triggerFind: () => boolean;
       triggerReplace: () => boolean;
@@ -353,6 +405,9 @@ export interface MonacoEditorPanelHandle {
   triggerFind: () => void;
   triggerReplace: () => void;
   saveActiveTab: (options?: { force?: boolean }) => Promise<boolean>;
+  listDirtyDrafts: (filter?: DirtyDraftFilter) => DirtyDraftSummaryItem[];
+  saveDirtyDrafts: (filter?: DirtyDraftFilter) => Promise<SaveDirtyDraftsResult>;
+  discardDirtyDrafts: (filter?: DirtyDraftFilter) => number;
 }
 
 export interface MonacoEditorPanelProps {
@@ -375,11 +430,16 @@ function makeTabKey(cageId: CageId, mountId: string, relativePath: string): stri
   return `${cageId}::${mountId}::${relativePath}`;
 }
 
-function makeModelUri(cageId: CageId, mountId: string, relativePath: string): monaco.Uri {
+function makeModelUri(
+  cageId: CageId,
+  mountId: string,
+  relativePath: string,
+  docId: string
+): monaco.Uri {
   const cleanRel = relativePath.replace(/^\/+/, '');
   return monaco.Uri.from({
     scheme: 'inmemory',
-    authority: `${encodeURIComponent(cageId)}.${encodeURIComponent(mountId)}`,
+    authority: `${encodeURIComponent(cageId)}.${encodeURIComponent(mountId)}.${encodeURIComponent(docId)}`,
     path: `/${cleanRel}`
   });
 }
@@ -444,6 +504,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     const currentBoundTabKeyRef = useRef<string>('');
 
     const modelsRef = useRef<Map<string, monaco.editor.ITextModel>>(new Map());
+    const modelOwnerDocIdRef = useRef<WeakMap<monaco.editor.ITextModel, string>>(
+      new WeakMap()
+    );
+    const nextDocSeqRef = useRef<number>(1);
     const modelSubsRef = useRef<Map<string, monaco.IDisposable>>(new Map());
     const viewStatesRef = useRef<Map<string, monaco.editor.ICodeEditorViewState | null>>(
       new Map()
@@ -453,6 +517,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     const inFlightSavesRef = useRef<Map<string, { content: string }>>(new Map());
     const inFlightRenamePrefixesRef = useRef<Set<string>>(new Set());
     const openSeqByTabRef = useRef<Map<string, number>>(new Map());
+    const cagesRef = useRef<Record<CageId, CageStateSnapshot>>(cages);
+    cagesRef.current = cages;
 
     const hotReloadStatsRef = useRef<{ count: number; lastAtMs: number }>({
       count: 0,
@@ -540,30 +606,58 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
     const updateTabsForCage = useCallback(
       (cageId: CageId, updater: (prev: EditorTabState[]) => EditorTabState[]) => {
-        setTabsByCage((prevMap) => {
-          const prevList = prevMap[cageId] ?? [];
-          const nextList = updater(prevList);
-          if (nextList === prevList) {
-            return prevMap;
-          }
-          const nextMap = { ...prevMap, [cageId]: nextList };
-          tabsByCageRef.current = nextMap;
-          return nextMap;
-        });
+        const prevMap = tabsByCageRef.current;
+        const prevList = prevMap[cageId] ?? [];
+        const nextList = updater(prevList);
+        if (nextList === prevList) {
+          return;
+        }
+        const nextMap = { ...prevMap, [cageId]: nextList };
+        tabsByCageRef.current = nextMap;
+        setTabsByCage(nextMap);
       },
       []
     );
 
     const setActiveKeyForCage = useCallback((cageId: CageId, nextTabKey: string) => {
-      setActiveTabKeyByCage((prev) => {
-        if (prev[cageId] === nextTabKey) {
-          return prev;
-        }
-        const next = { ...prev, [cageId]: nextTabKey };
-        activeTabKeyByCageRef.current = next;
-        return next;
-      });
+      const prev = activeTabKeyByCageRef.current;
+      if (prev[cageId] === nextTabKey) {
+        return;
+      }
+      const next = { ...prev, [cageId]: nextTabKey };
+      activeTabKeyByCageRef.current = next;
+      setActiveTabKeyByCage(next);
     }, []);
+
+    const disposeStaleUriModelIfUnowned = useCallback(
+      (uri: monaco.Uri, currentTabKey: string, currentDocId: string) => {
+        const stale = monaco.editor.getModel(uri);
+        if (!stale || stale.isDisposed()) {
+          return;
+        }
+        for (const [k, m] of modelsRef.current.entries()) {
+          if (m === stale && k !== currentTabKey) {
+            // Strictly owned by another live tab (e.g. renamed file); NEVER dispose!
+            return;
+          }
+        }
+        const ownerDocId = modelOwnerDocIdRef.current.get(stale);
+        if (ownerDocId && ownerDocId !== currentDocId) {
+          const anyTabWithOwner = Object.values(tabsByCageRef.current).some((list) =>
+            list.some((t) => t.docId === ownerDocId && t.tabKey !== currentTabKey)
+          );
+          if (anyTabWithOwner) {
+            return;
+          }
+        }
+        try {
+          stale.dispose();
+        } catch {
+          // Ignore
+        }
+      },
+      []
+    );
 
     const disposeTabResources = useCallback((tabKey: string) => {
       openSeqByTabRef.current.delete(tabKey);
@@ -684,10 +778,19 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       ed.trigger('gulugulu-shortcut', 'editor.action.startFindReplaceAction', null);
     }, []);
 
-    const saveTabByKey = useCallback(
-      async (tabKey: string, options?: { force?: boolean }): Promise<boolean> => {
+    interface SaveTabOutcome {
+      savedToDisk: boolean;
+      cleanAfterSave: boolean;
+      error?: string;
+    }
+
+    const saveTabWithOutcome = useCallback(
+      async (
+        tabKey: string,
+        options?: { force?: boolean }
+      ): Promise<SaveTabOutcome> => {
         if (!tabKey) {
-          return false;
+          return { savedToDisk: false, cleanAfterSave: false, error: '无效的编辑器标签页' };
         }
         let targetTab: EditorTabState | undefined;
         for (const list of Object.values(tabsByCageRef.current)) {
@@ -698,30 +801,52 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           }
         }
         const model = modelsRef.current.get(tabKey);
-        if (
-          !targetTab ||
-          targetTab.contentKind !== 'text' ||
-          !model ||
-          targetTab.readOnly ||
-          targetTab.isSaving
-        ) {
-          return false;
+        if (!targetTab || targetTab.contentKind !== 'text' || !model) {
+          return {
+            savedToDisk: false,
+            cleanAfterSave: false,
+            error: '当前标签页无可保存文本内容'
+          };
+        }
+        if (targetTab.readOnly || targetTab.nonUtf8ReadOnly) {
+          const roMsg =
+            targetTab.encodingWarning ||
+            '当前文件处于只读或非 UTF-8 编码保护状态，已拦截写入以保护原文件';
+          updateTabsForCage(targetTab.cageId, (list) =>
+            list.map((t) => (t.tabKey === tabKey ? { ...t, errorMessage: roMsg } : t))
+          );
+          return { savedToDisk: false, cleanAfterSave: false, error: roMsg };
+        }
+        if (targetTab.isSaving) {
+          return {
+            savedToDisk: false,
+            cleanAfterSave: false,
+            error: '当前标签页正在保存中，请稍候重试'
+          };
         }
 
-        const forceWrite = Boolean(options?.force);
+        const forceWrite = Boolean(options?.force || targetTab.diskDeleted);
         // Clean tab with no external deletion or conflict: Cmd+S is a silent zero-side-effect no-op
         if (!forceWrite && !targetTab.isDirty && !targetTab.diskDeleted && !targetTab.conflict) {
-          return true;
+          return { savedToDisk: true, cleanAfterSave: true };
         }
 
         const contentToSave = model.getValue();
+        const modelAtStart = model;
         const versionAtStart = model.getAlternativeVersionId();
+        const docIdAtStart = targetTab.docId;
         const cageId = targetTab.cageId;
 
         inFlightSavesRef.current.set(tabKey, { content: contentToSave });
         updateTabsForCage(cageId, (list) =>
           list.map((t) => (t.tabKey === tabKey ? { ...t, isSaving: true, errorMessage: null } : t))
         );
+
+        const resolveCurrentTabKey = (): string => {
+          const cageList = tabsByCageRef.current[cageId] ?? [];
+          const byDocId = cageList.find((t) => t.docId === docIdAtStart);
+          return byDocId ? byDocId.tabKey : tabKey;
+        };
 
         try {
           const res = await window.gulugulu.workspaceWriteFile({
@@ -735,67 +860,102 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             force: forceWrite
           });
 
-          if (!res.ok && res.conflict) {
+          const resolvedKey = resolveCurrentTabKey();
+
+          if (!res.ok && 'conflict' in res && res.conflict) {
             inFlightSavesRef.current.delete(tabKey);
+            inFlightSavesRef.current.delete(resolvedKey);
             if (res.diskDeleted) {
               updateTabsForCage(cageId, (list) =>
                 list.map((t) =>
-                  t.tabKey === tabKey
+                  t.tabKey === resolvedKey
                     ? { ...t, isSaving: false, diskDeleted: true, conflict: null }
                     : t
                 )
               );
-            } else {
-              updateTabsForCage(cageId, (list) =>
-                list.map((t) =>
-                  t.tabKey === tabKey
-                    ? {
-                        ...t,
-                        isSaving: false,
-                        diskDeleted: false,
-                        conflict: {
-                          diskContent: res.diskContent,
-                          diskSha256: res.diskSha256,
-                          diskMtimeMs: res.diskMtimeMs,
-                          diskSizeBytes: res.diskSizeBytes ?? res.diskContent.length,
-                          diskIsBinary: Boolean(res.diskIsBinary),
-                          diskTooLarge: Boolean(res.diskTooLarge),
-                          detectedAtMs: Date.now(),
-                          dismissed: false
-                        }
-                      }
-                    : t
-                )
-              );
+              return {
+                savedToDisk: false,
+                cleanAfterSave: false,
+                error: '文件已被外部从磁盘删除，请确认恢复写入磁盘'
+              };
             }
-            return false;
+            updateTabsForCage(cageId, (list) =>
+              list.map((t) =>
+                t.tabKey === resolvedKey
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      diskDeleted: false,
+                      conflict: {
+                        diskContent: res.diskContent,
+                        diskSha256: res.diskSha256,
+                        diskMtimeMs: res.diskMtimeMs,
+                        diskSizeBytes: res.diskSizeBytes ?? res.diskContent.length,
+                        diskIsBinary: Boolean(res.diskIsBinary),
+                        diskTooLarge: Boolean(res.diskTooLarge),
+                        detectedAtMs: Date.now(),
+                        dismissed: false
+                      }
+                    }
+                  : t
+              )
+            );
+            return {
+              savedToDisk: false,
+              cleanAfterSave: false,
+              error: '文件存在外部修改冲突，请先在编辑器中处理冲突'
+            };
           }
 
           if (!res.ok) {
             inFlightSavesRef.current.delete(tabKey);
-            return false;
+            inFlightSavesRef.current.delete(resolvedKey);
+            const encProtected = 'nonUtf8ReadOnly' in res && Boolean(res.nonUtf8ReadOnly);
+            const errMsg =
+              'error' in res && res.error ? res.error : '写入磁盘失败';
+            updateTabsForCage(cageId, (list) =>
+              list.map((t) =>
+                t.tabKey === resolvedKey
+                  ? {
+                      ...t,
+                      isSaving: false,
+                      nonUtf8ReadOnly: encProtected || t.nonUtf8ReadOnly,
+                      detectedEncoding:
+                        'detectedEncoding' in res && res.detectedEncoding
+                          ? res.detectedEncoding
+                          : t.detectedEncoding,
+                      encodingWarning: encProtected ? errMsg : t.encodingWarning,
+                      errorMessage: errMsg
+                    }
+                  : t
+              )
+            );
+            return { savedToDisk: false, cleanAfterSave: false, error: errMsg };
           }
 
-          const curModel = modelsRef.current.get(tabKey);
-          const stillDirty = Boolean(
-            curModel &&
-              curModel.getAlternativeVersionId() !== versionAtStart &&
-              curModel.getValue() !== contentToSave
+          const curModel = modelsRef.current.get(resolvedKey);
+          // Strict alternativeVersionId guard:
+          // If the model version changed while async workspaceWriteFile was in flight,
+          // NEVER mark clean and NEVER allow "Save & Close" to close the tab and drop newly typed lines!
+          const versionChangedDuringSave = Boolean(
+            !curModel || curModel.getAlternativeVersionId() !== versionAtStart
           );
-          if (!stillDirty) {
-            savedVersionIdRef.current.set(tabKey, versionAtStart);
+          if (!versionChangedDuringSave && curModel === modelAtStart) {
+            savedVersionIdRef.current.set(resolvedKey, versionAtStart);
+          } else {
+            savedVersionIdRef.current.set(resolvedKey, -1);
           }
 
           updateTabsForCage(cageId, (list) =>
             list.map((t) =>
-              t.tabKey === tabKey
+              t.tabKey === resolvedKey
                 ? {
                     ...t,
                     lastSavedSha256: res.sha256,
                     savedContent: contentToSave,
                     mtimeMs: res.mtimeMs,
                     sizeBytes: res.sizeBytes,
-                    isDirty: stillDirty,
+                    isDirty: versionChangedDuringSave,
                     isSaving: false,
                     diskDeleted: false,
                     conflict: null,
@@ -806,20 +966,41 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           );
           // Clear inFlightSaves slightly after updating lastSavedSha256 so trailing FSEvents always match lastSavedSha256
           inFlightSavesRef.current.delete(tabKey);
+          inFlightSavesRef.current.delete(resolvedKey);
+
+          if (versionChangedDuringSave) {
+            triggerFlash(
+              'saved',
+              '⚠️ 保存期间有新输入，保留未保存状态',
+              cageId
+            );
+            return { savedToDisk: true, cleanAfterSave: false };
+          }
+
           triggerFlash('saved', '✓ 已保存', cageId);
-          return true;
+          return { savedToDisk: true, cleanAfterSave: true };
         } catch (err) {
+          const resolvedKey = resolveCurrentTabKey();
           inFlightSavesRef.current.delete(tabKey);
+          inFlightSavesRef.current.delete(resolvedKey);
           const msg = err instanceof Error ? err.message : String(err);
           updateTabsForCage(cageId, (list) =>
             list.map((t) =>
-              t.tabKey === tabKey ? { ...t, isSaving: false, errorMessage: msg } : t
+              t.tabKey === resolvedKey ? { ...t, isSaving: false, errorMessage: msg } : t
             )
           );
-          return false;
+          return { savedToDisk: false, cleanAfterSave: false, error: msg };
         }
       },
       [triggerFlash, updateTabsForCage]
+    );
+
+    const saveTabByKey = useCallback(
+      async (tabKey: string, options?: { force?: boolean }): Promise<boolean> => {
+        const outcome = await saveTabWithOutcome(tabKey, options);
+        return outcome.savedToDisk;
+      },
+      [saveTabWithOutcome]
     );
 
     const saveActiveTab = useCallback(
@@ -883,9 +1064,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             : viewStatesRef.current.get(tabKey) ?? null;
 
           if (!model || model.isDisposed()) {
-            const uri = makeModelUri(cageId, mountId, relativePath);
-            monaco.editor.getModel(uri)?.dispose();
+            const uri = makeModelUri(cageId, mountId, relativePath, tab.docId);
+            disposeStaleUriModelIfUnowned(uri, tabKey, tab.docId);
             model = monaco.editor.createModel(disk.content, tab.languageId, uri);
+            modelOwnerDocIdRef.current.set(model, tab.docId);
             modelsRef.current.set(tabKey, model);
             attachModelContentDirtyListener(tabKey, cageId, model);
           } else {
@@ -919,6 +1101,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                     mtimeMs: disk.mtimeMs,
                     lastSavedSha256: disk.sha256,
                     savedContent: disk.content,
+                    nonUtf8ReadOnly: Boolean(disk.nonUtf8ReadOnly),
+                    detectedEncoding: disk.detectedEncoding || 'UTF-8',
+                    encodingWarning: disk.encodingWarning ?? null,
                     isDirty: false,
                     diskDeleted: false,
                     conflict: null,
@@ -964,8 +1149,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         const lang = detectMonacoLanguage(file.name);
         const seq = (openSeqByTabRef.current.get(tabKey) ?? 0) + 1;
         openSeqByTabRef.current.set(tabKey, seq);
+        const docId = existingTab?.docId ?? `doc-${nextDocSeqRef.current++}`;
 
         const initialTab: EditorTabState = {
+          docId,
           tabKey,
           cageId,
           mountId,
@@ -975,6 +1162,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           guestFullPath: file.guestFullPath,
           name: file.name,
           readOnly: file.readOnly,
+          nonUtf8ReadOnly: false,
+          detectedEncoding: 'UTF-8',
+          encodingWarning: null,
           isSymlink: file.isSymlink,
           languageId: lang.languageId,
           languageBadge: lang.badge,
@@ -1012,7 +1202,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             return;
           }
           const stillOpen = (tabsByCageRef.current[cageId] ?? []).some(
-            (t) => t.tabKey === tabKey
+            (t) => t.tabKey === tabKey && t.docId === docId
           );
           if (!stillOpen) {
             return;
@@ -1021,7 +1211,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           if (readRes.tooLarge) {
             updateTabsForCage(cageId, (list) =>
               list.map((t) =>
-                t.tabKey === tabKey
+                t.tabKey === tabKey && t.docId === docId
                   ? {
                       ...t,
                       contentKind: 'too-large',
@@ -1037,7 +1227,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           if (readRes.isBinary) {
             updateTabsForCage(cageId, (list) =>
               list.map((t) =>
-                t.tabKey === tabKey
+                t.tabKey === tabKey && t.docId === docId
                   ? {
                       ...t,
                       contentKind: 'binary',
@@ -1050,19 +1240,17 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             return;
           }
 
-          const uri = makeModelUri(cageId, mountId, relativePath);
-          const staleModel = monaco.editor.getModel(uri);
-          if (staleModel) {
-            staleModel.dispose();
-          }
+          const uri = makeModelUri(cageId, mountId, relativePath, docId);
+          disposeStaleUriModelIfUnowned(uri, tabKey, docId);
           const model = monaco.editor.createModel(readRes.content, lang.languageId, uri);
+          modelOwnerDocIdRef.current.set(model, docId);
           modelsRef.current.set(tabKey, model);
           savedVersionIdRef.current.set(tabKey, model.getAlternativeVersionId());
           attachModelContentDirtyListener(tabKey, cageId, model);
 
           updateTabsForCage(cageId, (list) =>
             list.map((t) =>
-              t.tabKey === tabKey
+              t.tabKey === tabKey && t.docId === docId
                 ? {
                     ...t,
                     contentKind: 'text',
@@ -1070,6 +1258,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                     mtimeMs: readRes.mtimeMs,
                     lastSavedSha256: readRes.sha256,
                     savedContent: readRes.content,
+                    nonUtf8ReadOnly: Boolean(readRes.nonUtf8ReadOnly),
+                    detectedEncoding: readRes.detectedEncoding || 'UTF-8',
+                    encodingWarning: readRes.encodingWarning ?? null,
                     isDirty: false,
                     diskDeleted: false,
                     conflict: null,
@@ -1085,7 +1276,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           const msg = err instanceof Error ? err.message : String(err);
           updateTabsForCage(cageId, (list) =>
             list.map((t) =>
-              t.tabKey === tabKey
+              t.tabKey === tabKey && t.docId === docId
                 ? {
                     ...t,
                     contentKind: 'error',
@@ -1098,6 +1289,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       },
       [
         attachModelContentDirtyListener,
+        disposeStaleUriModelIfUnowned,
         pullNativeFocusToMonaco,
         setActiveKeyForCage,
         updateTabsForCage
@@ -1127,7 +1319,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
     const requestCloseTab = useCallback(
       (tab: EditorTabState, forceDiscard = false) => {
-        if (!forceDiscard && tab.isDirty && !tab.diskDeleted && tab.contentKind === 'text') {
+        // P1 Draft Protection: NEVER skip unsaved confirmation even when `tab.diskDeleted === true`!
+        if (!forceDiscard && tab.isDirty && tab.contentKind === 'text') {
           setActiveKeyForCage(tab.cageId, tab.tabKey);
           setPendingCloseTabKey(tab.tabKey);
           return;
@@ -1190,21 +1383,23 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
 
           if (oldTabKey !== nextTabKey) {
             const ed = editorRef.current;
-            if (ed && currentBoundTabKeyRef.current === oldTabKey) {
-              viewStatesRef.current.set(nextTabKey, ed.saveViewState());
-              currentBoundTabKeyRef.current = nextTabKey;
-            } else if (viewStatesRef.current.has(oldTabKey)) {
-              viewStatesRef.current.set(
-                nextTabKey,
-                viewStatesRef.current.get(oldTabKey) ?? null
-              );
-            }
+            const wasBoundToEditor = Boolean(
+              ed && currentBoundTabKeyRef.current === oldTabKey
+            );
+            const capturedViewState = wasBoundToEditor
+              ? ed?.saveViewState() ?? null
+              : viewStatesRef.current.get(oldTabKey) ?? null;
             viewStatesRef.current.delete(oldTabKey);
+            if (capturedViewState) {
+              viewStatesRef.current.set(nextTabKey, capturedViewState);
+            }
 
-            const savedVer = savedVersionIdRef.current.get(oldTabKey);
-            if (savedVer !== undefined) {
-              savedVersionIdRef.current.set(nextTabKey, savedVer);
-              savedVersionIdRef.current.delete(oldTabKey);
+            savedVersionIdRef.current.delete(oldTabKey);
+
+            const inFlight = inFlightSavesRef.current.get(oldTabKey);
+            if (inFlight) {
+              inFlightSavesRef.current.delete(oldTabKey);
+              inFlightSavesRef.current.set(nextTabKey, inFlight);
             }
 
             const oldSub = modelSubsRef.current.get(oldTabKey);
@@ -1213,14 +1408,37 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               oldSub.dispose();
             }
 
-            const model = modelsRef.current.get(oldTabKey);
-            if (model) {
+            const oldModel = modelsRef.current.get(oldTabKey);
+            if (oldModel && !oldModel.isDisposed()) {
               modelsRef.current.delete(oldTabKey);
-              modelsRef.current.set(nextTabKey, model);
-              if (nextLang.languageId !== tab.languageId) {
-                monaco.editor.setModelLanguage(model, nextLang.languageId);
+              const nextUri = makeModelUri(cageId, mountId, nextRel, tab.docId);
+              disposeStaleUriModelIfUnowned(nextUri, nextTabKey, tab.docId);
+              const migratedModel = monaco.editor.createModel(
+                oldModel.getValue(),
+                nextLang.languageId,
+                nextUri
+              );
+              modelOwnerDocIdRef.current.set(migratedModel, tab.docId);
+              modelsRef.current.set(nextTabKey, migratedModel);
+              savedVersionIdRef.current.set(
+                nextTabKey,
+                tab.isDirty ? -1 : migratedModel.getAlternativeVersionId()
+              );
+              if (wasBoundToEditor && ed) {
+                ed.setModel(migratedModel);
+                currentBoundTabKeyRef.current = nextTabKey;
+                if (capturedViewState) {
+                  ed.restoreViewState(capturedViewState);
+                }
               }
-              attachModelContentDirtyListener(nextTabKey, cageId, model);
+              try {
+                oldModel.dispose();
+              } catch {
+                // Ignore
+              }
+              attachModelContentDirtyListener(nextTabKey, cageId, migratedModel);
+            } else if (wasBoundToEditor) {
+              currentBoundTabKeyRef.current = nextTabKey;
             }
 
             if (activeTabKeyByCageRef.current[cageId] === oldTabKey) {
@@ -1249,7 +1467,12 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           }
         }
       },
-      [attachModelContentDirtyListener, setActiveKeyForCage, updateTabsForCage]
+      [
+        attachModelContentDirtyListener,
+        disposeStaleUriModelIfUnowned,
+        setActiveKeyForCage,
+        updateTabsForCage
+      ]
     );
 
     // Mount standalone Monaco Editor instance once & wire ResizeObserver + shortcuts
@@ -1402,7 +1625,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         });
       }
 
-      ed.updateOptions({ readOnly: activeTab.readOnly });
+      ed.updateOptions({
+        readOnly: Boolean(activeTab.readOnly || activeTab.nonUtf8ReadOnly)
+      });
 
       const container = monacoContainerRef.current;
       if (visible && codeWorkspaceVisible && container) {
@@ -1416,6 +1641,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       activeTab?.tabKey,
       activeTab?.contentKind,
       activeTab?.readOnly,
+      activeTab?.nonUtf8ReadOnly,
       activeTabKey,
       visible,
       codeWorkspaceVisible
@@ -1605,13 +1831,14 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               }
               savedVersionIdRef.current.set(tabKey, model.getAlternativeVersionId());
             } else {
-              const uri = makeModelUri(cageId, mountId, relativePath);
-              monaco.editor.getModel(uri)?.dispose();
+              const uri = makeModelUri(cageId, mountId, relativePath, latestTab.docId);
+              disposeStaleUriModelIfUnowned(uri, tabKey, latestTab.docId);
               const freshModel = monaco.editor.createModel(
                 disk.content,
                 latestTab.languageId,
                 uri
               );
+              modelOwnerDocIdRef.current.set(freshModel, latestTab.docId);
               modelsRef.current.set(tabKey, freshModel);
               savedVersionIdRef.current.set(tabKey, freshModel.getAlternativeVersionId());
               attachModelContentDirtyListener(tabKey, cageId, freshModel);
@@ -1632,6 +1859,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                       mtimeMs: disk.mtimeMs,
                       lastSavedSha256: disk.sha256,
                       savedContent: disk.content,
+                      nonUtf8ReadOnly: Boolean(disk.nonUtf8ReadOnly),
+                      detectedEncoding: disk.detectedEncoding || 'UTF-8',
+                      encodingWarning: disk.encodingWarning ?? null,
                       isDirty: false,
                       diskDeleted: false,
                       conflict: null,
@@ -1760,10 +1990,142 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       return () => {
         unsub();
       };
-    }, [attachModelContentDirtyListener, triggerFlash, updateTabsForCage]);
+    }, [
+      attachModelContentDirtyListener,
+      disposeStaleUriModelIfUnowned,
+      triggerFlash,
+      updateTabsForCage
+    ]);
 
-    // Expose read/interaction diagnostics for `--verify-step-3.3` automated verification
+    const listDirtyDrafts = useCallback((filter?: DirtyDraftFilter): DirtyDraftSummaryItem[] => {
+      const mountSet =
+        filter?.mountIds && filter.mountIds.length > 0
+          ? new Set(filter.mountIds)
+          : null;
+      const out: DirtyDraftSummaryItem[] = [];
+      for (const [cid, list] of Object.entries(tabsByCageRef.current)) {
+        if (filter?.cageId && cid !== filter.cageId) {
+          continue;
+        }
+        const cageSnap = cagesRef.current[cid];
+        const cageName = cageSnap?.profile.name ?? cid;
+        const cageFlag = cageSnap?.profile.flag ?? '🌐';
+        for (const tab of list) {
+          if (!tab.isDirty || tab.contentKind !== 'text') {
+            continue;
+          }
+          if (mountSet && !mountSet.has(tab.mountId)) {
+            continue;
+          }
+          out.push({
+            docId: tab.docId,
+            tabKey: tab.tabKey,
+            cageId: tab.cageId,
+            cageName,
+            cageFlag,
+            mountId: tab.mountId,
+            mountName: tab.mountName,
+            relativePath: tab.relativePath,
+            guestFullPath: tab.guestFullPath,
+            name: tab.name,
+            diskDeleted: tab.diskDeleted,
+            hasConflict: Boolean(tab.conflict),
+            readOnly: tab.readOnly,
+            nonUtf8ReadOnly: tab.nonUtf8ReadOnly
+          });
+        }
+      }
+      return out;
+    }, []);
+
+    const saveDirtyDrafts = useCallback(
+      async (filter?: DirtyDraftFilter): Promise<SaveDirtyDraftsResult> => {
+        const targets = listDirtyDrafts(filter);
+        let savedCount = 0;
+        const failedItems: SaveDirtyDraftsResult['failedItems'] = [];
+
+        for (const item of targets) {
+          const outcome = await saveTabWithOutcome(item.tabKey, {
+            force: item.diskDeleted
+          });
+          if (outcome.savedToDisk && outcome.cleanAfterSave) {
+            savedCount += 1;
+          } else {
+            failedItems.push({
+              tabKey: item.tabKey,
+              cageId: item.cageId,
+              relativePath: item.relativePath,
+              reason:
+                outcome.error ||
+                (!outcome.cleanAfterSave
+                  ? '保存期间检测到新输入内容，仍存在未保存更改'
+                  : '保存未成功')
+            });
+          }
+        }
+
+        // Re-verify zero remaining dirty drafts in the requested scope (e.g. if user typed during save)
+        const remainingDirty = listDirtyDrafts(filter);
+        for (const rem of remainingDirty) {
+          if (!failedItems.some((f) => f.tabKey === rem.tabKey)) {
+            failedItems.push({
+              tabKey: rem.tabKey,
+              cageId: rem.cageId,
+              relativePath: rem.relativePath,
+              reason: '保存期间检测到新未保存修改'
+            });
+          }
+        }
+
+        return {
+          ok: failedItems.length === 0,
+          savedCount,
+          failedItems
+        };
+      },
+      [listDirtyDrafts, saveTabWithOutcome]
+    );
+
+    const discardDirtyDrafts = useCallback(
+      (filter?: DirtyDraftFilter): number => {
+        const targets = listDirtyDrafts(filter);
+        for (const item of targets) {
+          closeTabImmediate(item.cageId, item.tabKey);
+        }
+        return targets.length;
+      },
+      [closeTabImmediate, listDirtyDrafts]
+    );
+
+    // Expose read/interaction diagnostics for `--verify-step-3.3` & `--verify-step-6.2.7` automated verification
     useEffect(() => {
+      const toTabDiag = (t: EditorTabState): MonacoTabDiagnostic => {
+        const m = modelsRef.current.get(t.tabKey);
+        return {
+          docId: t.docId,
+          tabKey: t.tabKey,
+          cageId: t.cageId,
+          mountId: t.mountId,
+          relativePath: t.relativePath,
+          guestFullPath: t.guestFullPath,
+          name: t.name,
+          languageId: m ? m.getLanguageId() : t.languageId,
+          contentKind: t.contentKind,
+          readOnly: t.readOnly,
+          nonUtf8ReadOnly: t.nonUtf8ReadOnly,
+          detectedEncoding: t.detectedEncoding,
+          encodingWarning: t.encodingWarning,
+          isDirty: t.isDirty,
+          diskDeleted: t.diskDeleted,
+          hasConflict: Boolean(t.conflict),
+          conflictDismissed: Boolean(t.conflict?.dismissed),
+          lineCount: m ? m.getLineCount() : 0,
+          sizeBytes: t.sizeBytes,
+          lastSavedSha256: t.lastSavedSha256,
+          value: m ? m.getValue() : ''
+        };
+      };
+
       window.__guluMonacoDiagnostics = {
         getActiveDiagnostic: (): MonacoActiveDiagnostic => {
           const ed = editorRef.current;
@@ -1793,9 +2155,14 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 : MONACO_DARK_THEME_NAME,
             activeCageId: curCid,
             activeTabKey: curKey,
+            activeDocId: curTab?.docId ?? null,
             activeRelativePath: curTab?.relativePath ?? null,
             languageId: model ? model.getLanguageId() : curTab?.languageId ?? null,
             contentKind: curTab?.contentKind ?? null,
+            readOnly: Boolean(curTab?.readOnly),
+            nonUtf8ReadOnly: Boolean(curTab?.nonUtf8ReadOnly),
+            detectedEncoding: curTab?.detectedEncoding ?? null,
+            encodingWarning: curTab?.encodingWarning ?? null,
             lineCount: model ? model.getLineCount() : 0,
             value: model ? model.getValue() : '',
             isDirty: Boolean(curTab?.isDirty),
@@ -1820,27 +2187,19 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         listOpenTabs: (cageId?: CageId): MonacoTabDiagnostic[] => {
           const cid = cageId ?? activeCageIdRef.current;
           const list = tabsByCageRef.current[cid] ?? [];
-          return list.map((t) => {
-            const m = modelsRef.current.get(t.tabKey);
-            return {
-              tabKey: t.tabKey,
-              cageId: t.cageId,
-              mountId: t.mountId,
-              relativePath: t.relativePath,
-              guestFullPath: t.guestFullPath,
-              name: t.name,
-              languageId: m ? m.getLanguageId() : t.languageId,
-              contentKind: t.contentKind,
-              isDirty: t.isDirty,
-              diskDeleted: t.diskDeleted,
-              hasConflict: Boolean(t.conflict),
-              conflictDismissed: Boolean(t.conflict?.dismissed),
-              lineCount: m ? m.getLineCount() : 0,
-              sizeBytes: t.sizeBytes,
-              lastSavedSha256: t.lastSavedSha256
-            };
-          });
+          return list.map(toTabDiag);
         },
+        listAllOpenTabs: (): MonacoTabDiagnostic[] => {
+          const all: MonacoTabDiagnostic[] = [];
+          for (const list of Object.values(tabsByCageRef.current)) {
+            for (const t of list) {
+              all.push(toTabDiag(t));
+            }
+          }
+          return all;
+        },
+        listDirtyDrafts: (filter?: DirtyDraftFilter): DirtyDraftSummaryItem[] =>
+          listDirtyDrafts(filter),
         getLineContent: (lineNumber: number): string | null => {
           const model = activeTabKeyRef.current
             ? modelsRef.current.get(activeTabKeyRef.current)
@@ -1873,6 +2232,14 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           return true;
         },
         replaceLineText: (lineNumber: number, newLineText: string): boolean => {
+          const curKey = activeTabKeyRef.current;
+          const curCid = activeCageIdRef.current;
+          const curTab = (tabsByCageRef.current[curCid] ?? []).find(
+            (t) => t.tabKey === curKey
+          );
+          if (curTab?.readOnly || curTab?.nonUtf8ReadOnly) {
+            return false;
+          }
           const ed = editorRef.current;
           const model = ed?.getModel();
           if (!ed || !model || lineNumber < 1 || lineNumber > model.getLineCount()) {
@@ -1891,6 +2258,46 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           ed.setPosition({ lineNumber, column: newLineText.length + 1 });
           return true;
         },
+        appendTextToTab: (tabKey: string, suffix: string): boolean => {
+          let foundTab: EditorTabState | undefined;
+          for (const list of Object.values(tabsByCageRef.current)) {
+            foundTab = list.find((t) => t.tabKey === tabKey);
+            if (foundTab) {
+              break;
+            }
+          }
+          if (!foundTab || foundTab.readOnly || foundTab.nonUtf8ReadOnly) {
+            return false;
+          }
+          const model = modelsRef.current.get(tabKey);
+          if (!model || model.isDisposed()) {
+            return false;
+          }
+          const lastLine = model.getLineCount();
+          const lastCol = model.getLineMaxColumn(lastLine);
+          model.pushEditOperations(
+            [],
+            [
+              {
+                range: new monaco.Range(lastLine, lastCol, lastLine, lastCol),
+                text: suffix,
+                forceMoveMarkers: true
+              }
+            ],
+            () => null
+          );
+          return true;
+        },
+        requestCloseTabByKey: (tabKey: string): boolean => {
+          for (const list of Object.values(tabsByCageRef.current)) {
+            const found = list.find((t) => t.tabKey === tabKey);
+            if (found) {
+              requestCloseTab(found);
+              return true;
+            }
+          }
+          return false;
+        },
         saveActiveTab: (force?: boolean) =>
           saveActiveTabRef.current({ force: Boolean(force) }),
         triggerFind: () => {
@@ -1906,7 +2313,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       return () => {
         delete window.__guluMonacoDiagnostics;
       };
-    }, [triggerFind, triggerReplace]);
+    }, [listDirtyDrafts, requestCloseTab, triggerFind, triggerReplace]);
 
     useImperativeHandle(
       ref,
@@ -1918,7 +2325,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         focusEditor: pullNativeFocusToMonaco,
         triggerFind,
         triggerReplace,
-        saveActiveTab
+        saveActiveTab,
+        listDirtyDrafts,
+        saveDirtyDrafts,
+        discardDirtyDrafts
       }),
       [
         openFileTab,
@@ -1928,7 +2338,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         pullNativeFocusToMonaco,
         triggerFind,
         triggerReplace,
-        saveActiveTab
+        saveActiveTab,
+        listDirtyDrafts,
+        saveDirtyDrafts,
+        discardDirtyDrafts
       ]
     );
 
@@ -2125,8 +2538,12 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               >
                 {activeTab.relativePath}
               </code>
-              {activeTab.readOnly && (
-                <span className="filetree-ro-quiet mono-text">只读</span>
+              {(activeTab.readOnly || activeTab.nonUtf8ReadOnly) && (
+                <span className="filetree-ro-quiet mono-text">
+                  {activeTab.nonUtf8ReadOnly
+                    ? `${activeTab.detectedEncoding} 只读保护`
+                    : '只读'}
+                </span>
               )}
             </div>
 
@@ -2150,6 +2567,20 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           </div>
         )}
 
+        {/* Non-UTF-8 Lossless Encoding Read-Only Protection Banner */}
+        {activeTab && activeTab.nonUtf8ReadOnly && activeTab.contentKind === 'text' && (
+          <div
+            className="monaco-inline-banner warn"
+            data-testid="monaco-encoding-banner"
+          >
+            <span className="monaco-banner-text">
+              🔒{' '}
+              {activeTab.encodingWarning ||
+                `检测到非 UTF-8 编码（${activeTab.detectedEncoding}），已进入只读编码保护模式，防止写回破坏原文件字节。`}
+            </span>
+          </div>
+        )}
+
         {/* Inline Unsaved-Close Confirmation Bar (Non-blocking, zero modal dialog) */}
         {pendingCloseTab && (
           <div
@@ -2158,10 +2589,12 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           >
             <span className="monaco-banner-text">
               📄 <code className="mono-text">{pendingCloseTab.name}</code>{' '}
-              有未保存更改，关闭前是否保存？
+              {pendingCloseTab.diskDeleted
+                ? '已从磁盘删除且含未保存草稿，关闭前是否恢复写入磁盘？'
+                : '有未保存更改，关闭前是否保存？'}
             </span>
             <div className="monaco-banner-actions">
-              {!pendingCloseTab.readOnly && (
+              {!pendingCloseTab.readOnly && !pendingCloseTab.nonUtf8ReadOnly && (
                 <button
                   type="button"
                   data-testid="monaco-close-save-btn"
@@ -2169,16 +2602,21 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                   disabled={pendingCloseTab.isSaving}
                   onClick={() => {
                     void (async () => {
-                      const ok = await saveTabByKey(pendingCloseTab.tabKey);
-                      if (ok) {
-                        closeTabImmediate(pendingCloseTab.cageId, pendingCloseTab.tabKey);
+                      const targetKey = pendingCloseTab.tabKey;
+                      const targetCageId = pendingCloseTab.cageId;
+                      const outcome = await saveTabWithOutcome(targetKey, {
+                        force: pendingCloseTab.diskDeleted
+                      });
+                      if (outcome.savedToDisk && outcome.cleanAfterSave) {
+                        closeTabImmediate(targetCageId, targetKey);
                       } else {
+                        // Never close tab if save failed OR user typed new lines while async write was in-flight!
                         setPendingCloseTabKey(null);
                       }
                     })();
                   }}
                 >
-                  保存并关闭
+                  {pendingCloseTab.diskDeleted ? '恢复写入磁盘并关闭' : '保存并关闭'}
                 </button>
               )}
               <button
@@ -2189,7 +2627,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                   closeTabImmediate(pendingCloseTab.cageId, pendingCloseTab.tabKey)
                 }
               >
-                不保存直接关闭
+                {pendingCloseTab.diskDeleted ? '放弃修改并关闭' : '不保存直接关闭'}
               </button>
               <button
                 type="button"
@@ -2221,7 +2659,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               >
                 载入磁盘最新版
               </button>
-              {!activeTab.readOnly && (
+              {!activeTab.readOnly && !activeTab.nonUtf8ReadOnly && (
                 <button
                   type="button"
                   data-testid="monaco-conflict-overwrite-btn"
@@ -2259,25 +2697,27 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             data-testid="monaco-deleted-banner"
           >
             <span className="monaco-banner-text">
-              🗑️ 文件已从磁盘删除（编辑器中仍保留当前内容）
+              🗑️ 文件已从磁盘删除（编辑器中仍保留当前{activeTab.isDirty ? '未保存草稿' : '内容'}）
             </span>
             <div className="monaco-banner-actions">
-              {!activeTab.readOnly && activeTab.contentKind === 'text' && (
-                <button
-                  type="button"
-                  data-testid="monaco-deleted-resave-btn"
-                  className="monaco-banner-btn primary"
-                  disabled={activeTab.isSaving}
-                  onClick={() => void saveTabByKey(activeTab.tabKey, { force: true })}
-                >
-                  重新保存到磁盘
-                </button>
-              )}
+              {!activeTab.readOnly &&
+                !activeTab.nonUtf8ReadOnly &&
+                activeTab.contentKind === 'text' && (
+                  <button
+                    type="button"
+                    data-testid="monaco-deleted-resave-btn"
+                    className="monaco-banner-btn primary"
+                    disabled={activeTab.isSaving}
+                    onClick={() => void saveTabByKey(activeTab.tabKey, { force: true })}
+                  >
+                    重新保存到磁盘
+                  </button>
+                )}
               <button
                 type="button"
                 data-testid="monaco-deleted-close-btn"
                 className="monaco-banner-btn danger"
-                onClick={() => closeTabImmediate(activeTab.cageId, activeTab.tabKey)}
+                onClick={() => requestCloseTab(activeTab)}
               >
                 关闭标签页
               </button>
@@ -2392,6 +2832,13 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 </span>
               )}
               <span data-testid="monaco-language-label">{activeTab.languageLabel}</span>
+              {activeTab.contentKind === 'text' && (
+                <span data-testid="monaco-encoding-label">
+                  {activeTab.nonUtf8ReadOnly
+                    ? `${activeTab.detectedEncoding} · 只读保护`
+                    : activeTab.detectedEncoding || 'UTF-8'}
+                </span>
+              )}
               <span data-testid="editor-selected-file-meta">
                 {formatFileSizeShort(activeTab.sizeBytes)}
               </span>
@@ -2416,34 +2863,38 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
               >
                 {activeTab.isSaving
                   ? '保存中…'
-                  : activeTab.diskDeleted
-                    ? '磁盘已删除'
-                    : activeTab.conflict && !activeTab.conflict.dismissed
-                      ? '外部修改冲突'
-                      : activeTab.isDirty
-                        ? '● 未保存'
-                        : '已同步'}
+                  : activeTab.nonUtf8ReadOnly
+                    ? '编码只读保护'
+                    : activeTab.diskDeleted
+                      ? '磁盘已删除'
+                      : activeTab.conflict && !activeTab.conflict.dismissed
+                        ? '外部修改冲突'
+                        : activeTab.isDirty
+                          ? '● 未保存'
+                          : '已同步'}
               </span>
-              {activeTab.contentKind === 'text' && !activeTab.readOnly && (
-                <button
-                  type="button"
-                  data-testid="monaco-save-btn"
-                  className={`monaco-save-btn ${
-                    activeTab.isDirty || activeTab.diskDeleted ? 'active' : ''
-                  }`}
-                  disabled={
-                    activeTab.isSaving || (!activeTab.isDirty && !activeTab.diskDeleted)
-                  }
-                  onClick={() =>
-                    void saveTabByKey(activeTab.tabKey, {
-                      force: activeTab.diskDeleted
-                    })
-                  }
-                  title="保存当前文件到宿主机授权目录并同步至笼内 /workspace (⌘S)"
-                >
-                  保存 ⌘S
-                </button>
-              )}
+              {activeTab.contentKind === 'text' &&
+                !activeTab.readOnly &&
+                !activeTab.nonUtf8ReadOnly && (
+                  <button
+                    type="button"
+                    data-testid="monaco-save-btn"
+                    className={`monaco-save-btn ${
+                      activeTab.isDirty || activeTab.diskDeleted ? 'active' : ''
+                    }`}
+                    disabled={
+                      activeTab.isSaving || (!activeTab.isDirty && !activeTab.diskDeleted)
+                    }
+                    onClick={() =>
+                      void saveTabByKey(activeTab.tabKey, {
+                        force: activeTab.diskDeleted
+                      })
+                    }
+                    title="保存当前文件到宿主机授权目录并同步至笼内 /workspace (⌘S)"
+                  >
+                    保存 ⌘S
+                  </button>
+                )}
             </div>
           </div>
         )}
