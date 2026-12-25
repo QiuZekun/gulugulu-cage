@@ -36,6 +36,7 @@ import {
   type CreatePtySessionInput,
   type DraftProxyProbeInput,
   type EnginePowerEventKind,
+  type EngineManifestSummary,
   type EngineReclaimMemoryResult,
   type OnboardingCompleteInput,
   type OnboardingCompleteResult,
@@ -75,11 +76,17 @@ import {
   validateAndCanonicalizeWorkspaceHostPath
 } from './cageProfileStore';
 import {
+  assertGuestPersistentDataDiskMounted,
   EngineHostClient,
   HEADLESS_IDLE_BALLOON_TARGET_MB,
   type EngineStatusSnapshot
 } from './engineHostClient';
-import { EngineOnboardingService } from './engineOnboardingService';
+import {
+  EngineOnboardingService,
+  isEnginePersistentDataDiskVersionSupported,
+  MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION,
+  parseEngineManifest
+} from './engineOnboardingService';
 import { AppUpdateService } from './appUpdateService';
 import { KeychainSecretStore } from './keychainSecretStore';
 import { ManagedMihomoService } from './managedMihomoService';
@@ -590,6 +597,8 @@ let pendingBookmarks: BookmarkPreset[] | null = null;
 let shuttingDown = false;
 let quitConfirmedByGuard = false;
 let suppressQuitExitForVerifyTest = false;
+let quitGuardAckTimeoutMs = 3500;
+let simulateQuitGuardSendFailure = false;
 let lastQuitGuardOutcome: {
   requestId: string;
   proceed: boolean;
@@ -599,6 +608,7 @@ let lastQuitGuardOutcome: {
 
 interface ActiveQuitGuardSession {
   requestId: string;
+  purpose: 'quit-app' | 'install-update';
   dirtyCount: number;
   ackTimer: NodeJS.Timeout | null;
   promise: Promise<{ proceed: boolean; dirtyCount: number; reason?: string }>;
@@ -633,6 +643,42 @@ export function setSuppressQuitExitForVerifyTest(suppress: boolean): void {
   }
 }
 
+export function setQuitGuardAckTimeoutMsForVerify(timeoutMs: number): void {
+  if (Number.isFinite(timeoutMs) && timeoutMs >= 20) {
+    quitGuardAckTimeoutMs = Math.round(timeoutMs);
+  } else {
+    quitGuardAckTimeoutMs = 3500;
+  }
+}
+
+export function setSimulateQuitGuardSendFailureForVerify(enabled: boolean): void {
+  simulateQuitGuardSendFailure = Boolean(enabled);
+}
+
+export function setEditorAndWorkspaceQuitLock(locked: boolean): void {
+  const flag = Boolean(locked);
+  browserManager?.workspaceFileService.setWriteLockedForQuitOrUpdate(flag);
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('workbench:set-editor-quit-lock', { locked: flag });
+    } catch {
+      // Ignore transient renderer IPC error while unlocking/locking
+    }
+  }
+}
+
+export function isEngineUpgradeTransactionActive(): boolean {
+  return Boolean(onboardingService?.isEngineUpgradeInProgress());
+}
+
+function assertNotInEngineUpgradeTransaction(actionLabel: string): void {
+  if (isEngineUpgradeTransactionActive()) {
+    throw new Error(
+      `ENGINE_UPGRADE_IN_PROGRESS: 无头隔离引擎正在执行安装或热升级事务，已暂时锁定「${actionLabel}」，请待升级完成后再试`
+    );
+  }
+}
+
 export function getLastQuitGuardOutcome(): {
   requestId: string;
   proceed: boolean;
@@ -642,26 +688,80 @@ export function getLastQuitGuardOutcome(): {
   return lastQuitGuardOutcome ? { ...lastQuitGuardOutcome } : null;
 }
 
+function notifyQuitGuardFailClosedAbort(params: {
+  win: BrowserWindow;
+  requestId: string;
+  purpose: 'quit-app' | 'install-update';
+  reason: string;
+}): void {
+  const { win, requestId, purpose, reason } = params;
+  const actionLabel = purpose === 'install-update' ? '安装更新并重启' : '退出应用';
+  const message = `未能确认编辑器未保存草稿状态（${reason}），为防止代码草稿丢失，已安全中止${actionLabel}。请检查编辑器保存状态后重试。`;
+  if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+    try {
+      win.webContents.send('workbench:quit-guard-aborted', {
+        requestId,
+        purpose,
+        reason,
+        message
+      });
+    } catch {
+      // Ignore notification send error when IPC channel is unhealthy
+    }
+  }
+  if (!isAnyVerifyCliMode && !win.isDestroyed()) {
+    void dialog
+      .showMessageBox(win, {
+        type: 'warning',
+        title: `已中止${actionLabel}`,
+        message: `无法读取未保存草稿状态，已安全中止${actionLabel}`,
+        detail: message,
+        buttons: ['知道了'],
+        defaultId: 0
+      })
+      .catch(() => {});
+  }
+}
+
 export async function coordinateQuitWithRendererDraftGuard(options?: {
   dryRunNoExit?: boolean;
+  purpose?: 'quit-app' | 'install-update';
+  lockEditorOnProceed?: boolean;
 }): Promise<{ proceed: boolean; dirtyCount: number; reason?: string }> {
   const dryRun = Boolean(options?.dryRunNoExit || suppressQuitExitForVerifyTest);
+  const purpose = options?.purpose ?? 'quit-app';
+  const lockEditorOnProceed = Boolean(
+    options?.lockEditorOnProceed || (!dryRun && purpose === 'quit-app')
+  );
   if (shuttingDown) {
     return { proceed: true, dirtyCount: 0, reason: 'already_shutting_down' };
   }
 
   const win = mainWindow;
-  if (
-    !win ||
-    win.isDestroyed() ||
-    win.webContents.isDestroyed() ||
-    win.webContents.isLoadingMainFrame()
-  ) {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
     if (!dryRun) {
       quitConfirmedByGuard = true;
       await shutdownAllAndExit(0);
     }
     return { proceed: true, dirtyCount: 0, reason: 'no_live_renderer' };
+  }
+
+  // P0-03 Fail-Closed Invariant:
+  // Whenever a live BrowserWindow exists, NEVER treat renderer crash, main-frame loading,
+  // IPC send failure, or renderer ack timeout as "0 dirty drafts"!
+  if (win.webContents.isCrashed() || win.webContents.isLoadingMainFrame()) {
+    const reason = win.webContents.isCrashed()
+      ? 'renderer_crashed'
+      : 'renderer_loading_main_frame';
+    const requestId = crypto.randomBytes(6).toString('hex');
+    const abortedOutcome = {
+      proceed: false,
+      dirtyCount: 0,
+      reason
+    };
+    lastQuitGuardOutcome = { requestId, ...abortedOutcome };
+    notifyQuitGuardFailClosedAbort({ win, requestId, purpose, reason });
+    return abortedOutcome;
   }
 
   if (activeQuitGuardSession) {
@@ -680,8 +780,17 @@ export async function coordinateQuitWithRendererDraftGuard(options?: {
     }
   );
 
+  const onRendererGone = () => {
+    sessionObj.settle({
+      proceed: false,
+      dirtyCount: sessionObj.dirtyCount,
+      reason: 'renderer_process_gone'
+    });
+  };
+
   const sessionObj: ActiveQuitGuardSession = {
     requestId,
+    purpose,
     dirtyCount: 0,
     ackTimer: null,
     promise,
@@ -693,6 +802,9 @@ export async function coordinateQuitWithRendererDraftGuard(options?: {
         clearTimeout(sessionObj.ackTimer);
         sessionObj.ackTimer = null;
       }
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.removeListener('render-process-gone', onRendererGone);
+      }
       activeQuitGuardSession = null;
       lastQuitGuardOutcome = {
         requestId,
@@ -702,30 +814,57 @@ export async function coordinateQuitWithRendererDraftGuard(options?: {
     }
   };
 
+  win.webContents.once('render-process-gone', onRendererGone);
+
   sessionObj.ackTimer = setTimeout(() => {
     sessionObj.settle({
-      proceed: true,
+      proceed: false,
       dirtyCount: 0,
       reason: 'renderer_ack_timeout'
     });
-  }, 1500);
+  }, quitGuardAckTimeoutMs);
   sessionObj.ackTimer.unref();
 
   activeQuitGuardSession = sessionObj;
   try {
-    win.webContents.send('workbench:check-unsaved-before-quit', { requestId });
+    if (simulateQuitGuardSendFailure) {
+      throw new Error('SIMULATED_QUIT_GUARD_IPC_SEND_FAILED');
+    }
+    win.webContents.send('workbench:check-unsaved-before-quit', {
+      requestId,
+      purpose,
+      lockEditorOnProceed
+    });
   } catch {
     sessionObj.settle({
-      proceed: true,
+      proceed: false,
       dirtyCount: 0,
       reason: 'renderer_send_failed'
     });
   }
 
   const outcome = await promise;
-  if (outcome.proceed && !dryRun) {
-    quitConfirmedByGuard = true;
-    await shutdownAllAndExit(0);
+  if (
+    !outcome.proceed &&
+    (outcome.reason === 'renderer_ack_timeout' ||
+      outcome.reason === 'renderer_send_failed' ||
+      outcome.reason === 'renderer_process_gone')
+  ) {
+    notifyQuitGuardFailClosedAbort({
+      win,
+      requestId,
+      purpose,
+      reason: outcome.reason
+    });
+  }
+  if (outcome.proceed) {
+    if (lockEditorOnProceed) {
+      setEditorAndWorkspaceQuitLock(true);
+    }
+    if (!dryRun) {
+      quitConfirmedByGuard = true;
+      await shutdownAllAndExit(0);
+    }
   }
   return outcome;
 }
@@ -1290,48 +1429,141 @@ function getUserDataDiskPath(): string {
   return path.join(app.getPath('userData'), 'cages-data.ext4');
 }
 
+function readLocalManifestFromEngineDir(engineDir: string): EngineManifestSummary | null {
+  try {
+    const manifestPath = path.join(engineDir, 'manifest.json');
+    if (fs.existsSync(manifestPath) && fs.lstatSync(manifestPath).isFile()) {
+      return parseEngineManifest(fs.readFileSync(manifestPath, 'utf8'));
+    }
+  } catch {
+    // Ignore parse error; caller validates artifacts / guest response directly
+  }
+  return null;
+}
+
 async function verifyBootedHeadlessVmHealth(
   client: EngineHostClient,
-  engineDir: string
+  engineDir: string,
+  options?: {
+    expectedManifest?: EngineManifestSummary | null;
+    requireFreshColdBoot?: boolean;
+  }
 ): Promise<EngineStatusSnapshot> {
   const rootfsPath = path.join(engineDir, 'rootfs.ext4');
   if (!fs.existsSync(rootfsPath)) {
     throw new Error(`引擎目录缺少 rootfs.ext4: ${rootfsPath}`);
   }
+  const manifestToVerify =
+    options?.expectedManifest ?? readLocalManifestFromEngineDir(engineDir);
+  if (
+    manifestToVerify &&
+    !isEnginePersistentDataDiskVersionSupported(manifestToVerify.imageVersion)
+  ) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 本地无头引擎版本 (v${manifestToVerify.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+    );
+  }
+
+  const dataDiskPath = getUserDataDiskPath();
   const vmStatus = await client.startHeadlessVM({
     engine_dir: engineDir,
     ephemeral_rootfs: true,
-    data_disk_path: getUserDataDiskPath(),
+    data_disk_path: dataDiskPath,
     balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
   });
-  if (!vmStatus.vm_running) {
-    throw new Error('无头虚拟化底座启动后未进入运行状态 (vm_running=false)');
-  }
-  const liveStatus = vmStatus.guest_status ? vmStatus : await client.getStatus(true);
-  if (!liveStatus.vm_running || liveStatus.guest_status?.ok === false) {
-    throw new Error('无头虚拟化底座 vsock 健康自检未通过');
-  }
-  if (
-    liveStatus.guest_status?.data_disk_attached === true &&
-    liveStatus.guest_status?.data_disk_mounted !== true
-  ) {
-    throw new Error(
-      `持久化用户数据盘 (/dev/vdb) 挂载失败：${String(
-        liveStatus.guest_status?.data_disk_error ?? '未知错误'
-      )}`
+
+  try {
+    if (!vmStatus.vm_running) {
+      throw new Error('无头虚拟化底座启动后未进入运行状态 (vm_running=false)');
+    }
+    if (options?.requireFreshColdBoot && vmStatus.already_running === true) {
+      throw new Error(
+        'ENGINE_STALE_VM_INSTANCE: 引擎换盘后检测到旧 VM 实例仍在运行 (already_running=true)，已拒绝将旧 VM 混充新版引擎'
+      );
+    }
+
+    const liveStatus =
+      options?.requireFreshColdBoot || !vmStatus.guest_status
+        ? await client.getStatus(true)
+        : vmStatus;
+    if (!liveStatus.vm_running || liveStatus.guest_status?.ok === false) {
+      throw new Error('无头虚拟化底座 vsock 健康自检未通过');
+    }
+
+    // P0-01: Strictly enforce `data_disk_attached === true && data_disk_mounted === true`
+    // (missing fields on legacy 0.2.0 Guest responses evaluate to false and throw ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED!).
+    assertGuestPersistentDataDiskMounted(
+      {
+        attached: liveStatus.guest_status?.data_disk_attached,
+        mounted: liveStatus.guest_status?.data_disk_mounted,
+        error: liveStatus.guest_status?.data_disk_error
+      },
+      dataDiskPath,
+      'verifyBootedHeadlessVmHealth'
     );
+
+    if (
+      liveStatus.engine_dir &&
+      path.resolve(liveStatus.engine_dir) !== path.resolve(engineDir)
+    ) {
+      throw new Error(
+        `ENGINE_DIR_MISMATCH: 运行中 VM 绑定目录 (${liveStatus.engine_dir}) 与目标引擎目录 (${engineDir}) 不一致`
+      );
+    }
+
+    if (manifestToVerify) {
+      const guestReportedVer =
+        typeof liveStatus.guest_status?.image_version === 'string'
+          ? liveStatus.guest_status.image_version.trim()
+          : '';
+      if (
+        guestReportedVer &&
+        !isEnginePersistentDataDiskVersionSupported(guestReportedVer)
+      ) {
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 运行中 Guest 报告旧版引擎 v${guestReportedVer}（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+        );
+      }
+      if (
+        (options?.requireFreshColdBoot || guestReportedVer.length > 0) &&
+        guestReportedVer !== manifestToVerify.imageVersion
+      ) {
+        throw new Error(
+          `ENGINE_VERSION_MISMATCH: 运行中 Guest 报告版本 (${
+            guestReportedVer || 'missing'
+          }) 与目标清单版本 (${manifestToVerify.imageVersion}) 不一致`
+        );
+      }
+    }
+
+    return liveStatus;
+  } catch (healthErr) {
+    // P1-02: Immediately destroy the unhealthy / incompatible VM so a faulty VM never lingers!
+    await client.stopHeadlessVM({ forceWithoutSyncError: true }).catch(() => {});
+    throw healthErr;
   }
-  return liveStatus;
 }
 
 async function ensureEngineRuntimeStarted(
   engineDir: string,
-  options?: { onboardingOverlayActive?: boolean; requireVmBoot?: boolean }
+  options?: {
+    onboardingOverlayActive?: boolean;
+    requireVmBoot?: boolean;
+    expectedManifest?: EngineManifestSummary | null;
+    requireFreshColdBoot?: boolean;
+    allowDuringEngineUpgrade?: boolean;
+  }
 ): Promise<CageBrowserManager> {
+  if (!options?.allowDuringEngineUpgrade) {
+    assertNotInEngineUpgradeTransaction('启动无头虚拟化引擎');
+  }
   if (browserManager && engineClient) {
     if (options?.requireVmBoot) {
       await browserManager.syncAllPersistedWorkspacesWithEngine().catch(() => {});
-      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir, {
+        expectedManifest: options.expectedManifest,
+        requireFreshColdBoot: options.requireFreshColdBoot
+      });
       browserManager.recordEngineBootStatus(vmStatus);
     }
     return browserManager;
@@ -1340,7 +1572,10 @@ async function ensureEngineRuntimeStarted(
     await engineRuntimeBootPromise;
     const manager = requireBrowserManager();
     if (options?.requireVmBoot && engineClient) {
-      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+      const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir, {
+        expectedManifest: options.expectedManifest,
+        requireFreshColdBoot: options.requireFreshColdBoot
+      });
       manager.recordEngineBootStatus(vmStatus);
     }
     return manager;
@@ -1378,6 +1613,7 @@ async function ensureEngineRuntimeStarted(
       verifyMode: isVerifyMode,
       healthCheckIntervalMs: cliOptions.healthCheckIntervalMs,
       initialOnboardingOverlayOpen: Boolean(options?.onboardingOverlayActive),
+      isEngineUpgradeInProgress: () => isEngineUpgradeTransactionActive(),
       getOnboardingSnapshot: () => onboardingService!.getStateSnapshot(),
       getUpdaterSnapshot: () => appUpdateService!.getStateSnapshot(),
       onStateChanged: (snapshot) => {
@@ -1412,20 +1648,25 @@ async function ensureEngineRuntimeStarted(
 
     // Boot the shared headless Linux micro-VM (~200MB idle, APFS CoW ephemeral rootfs + persistent /dev/vdb /data disk)
     if (options?.requireVmBoot) {
-      const vmStatus = await verifyBootedHeadlessVmHealth(client, engineDir);
+      const vmStatus = await verifyBootedHeadlessVmHealth(client, engineDir, {
+        expectedManifest: options.expectedManifest,
+        requireFreshColdBoot: options.requireFreshColdBoot
+      });
       manager.recordEngineBootStatus(vmStatus);
     } else if (!cliOptions.verifyStep13 && !cliOptions.verifyStep14) {
       const rootfsPath = path.join(engineDir, 'rootfs.ext4');
       if (fs.existsSync(rootfsPath)) {
         try {
-          const vmStatus = await client.startHeadlessVM({
-            ephemeral_rootfs: true,
-            data_disk_path: dataDiskPath,
-            balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+          const vmStatus = await verifyBootedHeadlessVmHealth(client, engineDir, {
+            expectedManifest: options?.expectedManifest
           });
           manager.recordEngineBootStatus(vmStatus);
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          // P0-01 / P0-02: NEVER swallow persistent data disk incompatibility or corrupted disk errors!
           if (
+            errMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') ||
+            errMsg.includes('DATA_DISK_') ||
             cliOptions.verifyStep15 ||
             cliOptions.verifyStep22Electron ||
             cliOptions.verifyStep23Electron ||
@@ -1883,6 +2124,7 @@ function registerIpcHandlers(): void {
   // Step 2.4: Multi-Session PTY Stream & Clipboard Bridge IPCs
   // ===========================================================================
   ipcMain.handle('pty:create', async (_event, input?: CreatePtySessionInput) => {
+    assertNotInEngineUpgradeTransaction('新建隔离终端 Bash');
     return requireBrowserManager().ptyManager.createSession(input ?? {});
   });
 
@@ -3017,17 +3259,34 @@ async function bootstrap(): Promise<void> {
         mainWindow.webContents.send('workbench:state-changed', getCurrentWorkbenchSnapshot());
       }
     },
-    onEngineReadyToBoot: async ({ engineDir }) => {
+    onEngineReadyToBoot: async ({ engineDir, manifest, requireFreshColdBoot }) => {
       if (browserManager && engineClient) {
         await browserManager.syncAllPersistedWorkspacesWithEngine().catch(() => {});
-        const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir);
+        const vmStatus = await verifyBootedHeadlessVmHealth(engineClient, engineDir, {
+          expectedManifest: manifest,
+          requireFreshColdBoot
+        });
         browserManager.recordEngineBootStatus(vmStatus);
         return;
       }
       await ensureEngineRuntimeStarted(engineDir, {
         onboardingOverlayActive: onboardingService?.isOnboardingActive() ?? true,
-        requireVmBoot: true
+        requireVmBoot: true,
+        expectedManifest: manifest,
+        requireFreshColdBoot,
+        allowDuringEngineUpgrade: true
       });
+    },
+    onStopEngineBeforeRollback: async () => {
+      if (browserManager) {
+        await browserManager
+          .stopHeadlessVM({ forceWithoutSyncError: true })
+          .catch(() => {});
+      } else if (engineClient) {
+        await engineClient
+          .stopHeadlessVM({ forceWithoutSyncError: true })
+          .catch(() => {});
+      }
     }
   });
 
@@ -3078,68 +3337,110 @@ async function bootstrap(): Promise<void> {
     },
     getLocalEngineManifest: () =>
       onboardingService?.getInstalledManifestSummary() ?? null,
-    runEngineUpdateInstall: async ({ manifestUrl, onProgress }) => {
+    confirmUnsavedDraftsBeforeInstall: async ({ lockEditorOnProceed }) => {
+      const guardRes = await coordinateQuitWithRendererDraftGuard({
+        dryRunNoExit: true,
+        purpose: 'install-update',
+        lockEditorOnProceed
+      });
+      return {
+        proceed: guardRes.proceed,
+        reason: guardRes.reason
+      };
+    },
+    unlockEditorAfterAbortedInstall: async () => {
+      setEditorAndWorkspaceQuitLock(false);
+    },
+    runEngineUpdateInstall: async ({ manifestUrl, signal, onProgress }) => {
       if (!onboardingService) {
         throw new Error('引擎部署服务尚未初始化');
       }
-      let shouldRestoreVmOnFailure = false;
-      const previousEngineDir = onboardingService.getActiveEngineDir();
-      if (engineClient) {
-        try {
-          const st = await engineClient.getStatus(false);
-          shouldRestoreVmOnFailure = Boolean(st.vm_running);
-        } catch {
-          shouldRestoreVmOnFailure = true;
-        }
-        try {
-          if (browserManager) {
-            await browserManager.stopHeadlessVM();
-          } else {
-            await engineClient.stopHeadlessVM();
-          }
-        } catch {
-          // Ignore if VM was already stopped
-        }
+      if (signal.aborted) {
+        throw new Error('ENGINE_UPDATE_CANCELLED: 用户在停机前已取消无头引擎更新');
       }
 
-      const resultSnap = await onboardingService.installEngineUpdateFromManifestUrl(
-        manifestUrl,
-        { onProgress }
-      );
-      if (resultSnap.progress.phase !== 'ready' || !resultSnap.installedManifest) {
-        if (shouldRestoreVmOnFailure && engineClient) {
-          const curStatus = await engineClient.getStatus(false).catch(() => null);
-          const fallbackDir = onboardingService.getActiveEngineDir() ?? previousEngineDir;
-          if (
-            !curStatus?.vm_running &&
-            fallbackDir &&
-            fs.existsSync(path.join(fallbackDir, 'rootfs.ext4'))
-          ) {
-            try {
-              const restored = await engineClient.startHeadlessVM({
-                engine_dir: fallbackDir,
-                ephemeral_rootfs: true,
-                data_disk_path: getUserDataDiskPath(),
-                balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
-              });
-              browserManager?.recordEngineBootStatus(restored);
-            } catch {
-              // Ignore VM recovery fallback error
+      onboardingService.setExternalEngineUpgradeLock(true);
+      let shouldRestoreVmOnFailure = false;
+      const previousEngineDir = onboardingService.getActiveEngineDir();
+      const restorePreviousVmIfNeeded = async (): Promise<void> => {
+        if (!shouldRestoreVmOnFailure || !engineClient) {
+          return;
+        }
+        const fallbackDir = onboardingService?.getActiveEngineDir() ?? previousEngineDir;
+        if (!fallbackDir || !fs.existsSync(path.join(fallbackDir, 'rootfs.ext4'))) {
+          return;
+        }
+        const curStatus = await engineClient.getStatus(false).catch(() => null);
+        if (
+          curStatus?.vm_running &&
+          curStatus.engine_dir &&
+          path.resolve(curStatus.engine_dir) !== path.resolve(fallbackDir)
+        ) {
+          await engineClient
+            .stopHeadlessVM({ forceWithoutSyncError: true })
+            .catch(() => {});
+        }
+        const afterStop = await engineClient.getStatus(false).catch(() => null);
+        if (!afterStop?.vm_running) {
+          try {
+            const restored = await verifyBootedHeadlessVmHealth(engineClient, fallbackDir);
+            browserManager?.recordEngineBootStatus(restored);
+          } catch {
+            // Ignore VM recovery fallback error
+          }
+        } else {
+          browserManager?.recordEngineBootStatus(afterStop);
+        }
+      };
+
+      try {
+        if (engineClient) {
+          let wasRunning = false;
+          try {
+            const st = await engineClient.getStatus(false);
+            wasRunning = Boolean(st.vm_running);
+          } catch {
+            wasRunning = false;
+          }
+          shouldRestoreVmOnFailure = wasRunning;
+          if (wasRunning) {
+            // P1-04: Do NOT swallow sync_data_disk failures!
+            // If Guest sync_data_disk fails (`abortOnSyncFailure: true`), `stopHeadlessVM` throws
+            // `DATA_DISK_SYNC_FAILED` BEFORE tearing down the VM or swapping `<userData>/engine/`!
+            if (browserManager) {
+              await browserManager.stopHeadlessVM({ abortOnSyncFailure: true });
+            } else {
+              await engineClient.stopHeadlessVM({ abortOnSyncFailure: true });
             }
-          } else if (curStatus?.vm_running) {
-            browserManager?.recordEngineBootStatus(curStatus);
           }
         }
-        if (resultSnap.progress.phase === 'idle') {
-          throw new Error('ENGINE_UPDATE_CANCELLED: 用户已取消无头引擎更新');
+
+        // P1-03: If the user clicked Cancel while `stopHeadlessVM` was executing, abort immediately
+        // BEFORE making a single HTTP manifest/archive request, and bring the previous engine back online!
+        if (signal.aborted) {
+          await restorePreviousVmIfNeeded();
+          throw new Error('ENGINE_UPDATE_CANCELLED: 用户在停机阶段已取消无头引擎更新');
         }
-        throw new Error(
-          resultSnap.progress.error ||
-            resultSnap.progress.message ||
-            '无头引擎底座更新校验未通过'
+
+        const resultSnap = await onboardingService.installEngineUpdateFromManifestUrl(
+          manifestUrl,
+          { onProgress, signal }
         );
+        if (resultSnap.progress.phase !== 'ready' || !resultSnap.installedManifest) {
+          await restorePreviousVmIfNeeded();
+          if (resultSnap.progress.phase === 'idle' || signal.aborted) {
+            throw new Error('ENGINE_UPDATE_CANCELLED: 用户已取消无头引擎更新');
+          }
+          throw new Error(
+            resultSnap.progress.error ||
+              resultSnap.progress.message ||
+              '无头引擎底座更新校验未通过'
+          );
+        }
+        return resultSnap.installedManifest;
+      } finally {
+        onboardingService.setExternalEngineUpgradeLock(false);
       }
-      return resultSnap.installedManifest;
     },
     cancelEngineUpdateDownload: async () => {
       await onboardingService?.cancelDownload();
@@ -3159,6 +3460,7 @@ async function bootstrap(): Promise<void> {
       }
     },
     onRequestGracefulQuit: async () => {
+      quitConfirmedByGuard = true;
       await shutdownAllAndExit(0);
     }
   });
@@ -3245,8 +3547,8 @@ async function bootstrap(): Promise<void> {
   mainWindow.on('closed', () => {
     if (activeQuitGuardSession) {
       activeQuitGuardSession.settle({
-        proceed: true,
-        dirtyCount: 0,
+        proceed: Boolean(quitConfirmedByGuard),
+        dirtyCount: activeQuitGuardSession.dirtyCount,
         reason: 'window_closed'
       });
     }
@@ -3283,15 +3585,29 @@ async function bootstrap(): Promise<void> {
       try {
         await ensureEngineRuntimeStarted(engineResolution.engineDir, {
           onboardingOverlayActive: true,
-          requireVmBoot: true
+          requireVmBoot: true,
+          expectedManifest: engineResolution.manifest
         });
       } catch (bootErr) {
         onboardingService.recordInitialBootFailure(bootErr);
       }
     } else {
-      await ensureEngineRuntimeStarted(engineResolution.engineDir, {
-        onboardingOverlayActive: false
-      });
+      try {
+        await ensureEngineRuntimeStarted(engineResolution.engineDir, {
+          onboardingOverlayActive: false,
+          expectedManifest: engineResolution.manifest
+        });
+      } catch (bootErr) {
+        onboardingService.recordInitialBootFailure(bootErr);
+        browserManager?.setOnboardingOverlayOpen(true);
+        if (
+          isAnyVerifyCliMode &&
+          !cliOptions.verifyStep41 &&
+          !cliOptions.verifyStep626
+        ) {
+          throw bootErr;
+        }
+      }
     }
   }
 
@@ -3896,6 +4212,8 @@ async function bootstrap(): Promise<void> {
       engineClient: requireEngineClient(),
       manager: requireBrowserManager(),
       profileStore: profileStore!,
+      appUpdateService: appUpdateService!,
+      userDataDir: resolvedUserDataDir,
       outputPath: cliOptions.verifyOutput
     });
 

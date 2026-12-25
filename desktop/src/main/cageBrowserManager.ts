@@ -80,12 +80,14 @@ import {
 } from './cageProfileStore';
 import { CagePtyManager } from './cagePtyManager';
 import {
+  assertGuestPersistentDataDiskMounted,
   HEADLESS_ACTIVE_PTY_BALLOON_TARGET_MB,
   HEADLESS_IDLE_BALLOON_TARGET_MB,
   type CageContainerStatusInfo,
   type CageGatewayEndpointInfo,
   type CageKillSwitchResult,
   type CageOpenUrlNotification,
+  type DestroyCageContainerResult,
   type EngineHostClient,
   type EnginePowerStateNotification,
   type EnsureCagePtyReadyRpcResult
@@ -147,6 +149,15 @@ export interface ManagedCage {
   lastObservedSecChUaFullVersionList: string | null;
 }
 
+export interface PendingCagePurgeRecord {
+  cageId: CageId;
+  partition: string;
+  phase: 'purging' | 'failed';
+  startedAt: string;
+  updatedAt: string;
+  lastError: string | null;
+}
+
 export interface CageBrowserManagerOptions {
   mainWindow: BrowserWindow;
   engineClient: EngineHostClient;
@@ -156,6 +167,7 @@ export interface CageBrowserManagerOptions {
   verifyMode?: boolean;
   healthCheckIntervalMs?: number;
   initialOnboardingOverlayOpen?: boolean;
+  isEngineUpgradeInProgress?: () => boolean;
   getOnboardingSnapshot?: () => OnboardingStateSnapshot;
   getUpdaterSnapshot?: () => AppUpdaterStateSnapshot;
   onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
@@ -212,6 +224,7 @@ export class CageBrowserManager {
   public readonly workspaceFileService: WorkspaceFileService;
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
+  private readonly isEngineUpgradeInProgressFn?: () => boolean;
   private readonly getOnboardingSnapshot?: () => OnboardingStateSnapshot;
   private readonly getUpdaterSnapshot?: () => AppUpdaterStateSnapshot;
   private readonly onStateChanged: (snapshot: WorkbenchStateSnapshot) => void;
@@ -228,7 +241,11 @@ export class CageBrowserManager {
   private readonly preloadBaseDir: string;
   private readonly layoutStoreFilePath: string;
   private readonly bookmarksStoreFilePath: string;
+  private readonly pendingCagePurgesFilePath: string;
   public readonly dataDiskPath: string;
+  private destroyContainerOverrideForTesting:
+    | ((cageId: CageId) => Promise<DestroyCageContainerResult>)
+    | null = null;
   private readonly unsubscribeOpenUrl: () => void;
   private readonly unsubscribePowerState: () => void;
   private readonly onNativeThemeUpdated: () => void;
@@ -324,6 +341,7 @@ export class CageBrowserManager {
       Math.round(this.ptyIdleReclaimMs * 0.75)
     );
     this.onboardingOverlayOpen = Boolean(options.initialOnboardingOverlayOpen);
+    this.isEngineUpgradeInProgressFn = options.isEngineUpgradeInProgress;
     this.getOnboardingSnapshot = options.getOnboardingSnapshot;
     this.getUpdaterSnapshot = options.getUpdaterSnapshot;
     this.onStateChanged = options.onStateChanged;
@@ -340,6 +358,10 @@ export class CageBrowserManager {
     this.preloadBaseDir = path.join(app.getPath('userData'), 'cage-session-preloads');
     this.layoutStoreFilePath = path.join(app.getPath('userData'), 'workbench-layout.json');
     this.bookmarksStoreFilePath = path.join(app.getPath('userData'), 'bookmarks.json');
+    this.pendingCagePurgesFilePath = path.join(
+      app.getPath('userData'),
+      'pending-cage-purges.json'
+    );
     this.dataDiskPath =
       options.dataDiskPath ??
       this.engineClient.getDataDiskPath() ??
@@ -455,6 +477,94 @@ export class CageBrowserManager {
 
     this.startMemoryPolling();
     this.healthMonitor.start();
+  }
+
+  private assertNotInEngineUpgrade(actionLabel: string): void {
+    if (this.isEngineUpgradeInProgressFn?.()) {
+      throw new Error(
+        `ENGINE_UPGRADE_IN_PROGRESS: 无头隔离引擎正在执行安装或热升级事务，已暂时锁定「${actionLabel}」，请待升级完成后再试`
+      );
+    }
+  }
+
+  public setDestroyContainerOverrideForTesting(
+    fn: ((cageId: CageId) => Promise<DestroyCageContainerResult>) | null
+  ): void {
+    this.destroyContainerOverrideForTesting = fn;
+  }
+
+  public getPendingCagePurges(): PendingCagePurgeRecord[] {
+    try {
+      if (!fs.existsSync(this.pendingCagePurgesFilePath)) {
+        return [];
+      }
+      const parsed = JSON.parse(
+        fs.readFileSync(this.pendingCagePurgesFilePath, 'utf8')
+      ) as unknown;
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.filter(
+        (item): item is PendingCagePurgeRecord =>
+          Boolean(
+            item &&
+              typeof item === 'object' &&
+              typeof (item as PendingCagePurgeRecord).cageId === 'string'
+          )
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private writePendingCagePurges(records: PendingCagePurgeRecord[]): void {
+    try {
+      const dir = path.dirname(this.pendingCagePurgesFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (records.length === 0) {
+        fs.rmSync(this.pendingCagePurgesFilePath, { force: true });
+        return;
+      }
+      const tmpPath = `${this.pendingCagePurgesFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(records, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      fs.renameSync(tmpPath, this.pendingCagePurgesFilePath);
+    } catch {
+      // Ignore transient disk write error during shutdown
+    }
+  }
+
+  private upsertPendingCagePurge(record: PendingCagePurgeRecord): void {
+    const existing = this.getPendingCagePurges().filter(
+      (item) => item.cageId !== record.cageId
+    );
+    existing.push(record);
+    this.writePendingCagePurges(existing);
+  }
+
+  private removePendingCagePurge(cageId: CageId): void {
+    const remaining = this.getPendingCagePurges().filter(
+      (item) => item.cageId !== cageId
+    );
+    this.writePendingCagePurges(remaining);
+  }
+
+  private async verifyLiveVmPersistentDataDisk(contextLabel: string): Promise<void> {
+    if (!this.dataDiskPath || !this.dataDiskPath.trim()) {
+      return;
+    }
+    const liveStatus = await this.engineClient.getStatus(true);
+    assertGuestPersistentDataDiskMounted(
+      {
+        attached: liveStatus.guest_status?.data_disk_attached,
+        mounted: liveStatus.guest_status?.data_disk_mounted,
+        error: liveStatus.guest_status?.data_disk_error
+      },
+      this.dataDiskPath,
+      contextLabel
+    );
   }
 
   public syncNewProfilesFromStore(): void {
@@ -777,11 +887,32 @@ export class CageBrowserManager {
     }
 
     cage.activationPromise = (async () => {
+      // P1-06: Preserve any hibernated multi-tab context (`hibernatedTabUrls` & `hibernatedActiveIndex`)
+      // across preflight checks and circuit-breaker blocks so editing a hibernated cage's proxy to an
+      // unreachable/mismatched node and later fixing + retrying restores 100% of original tabs & active tab!
+      const pendingHibernatedUrls =
+        cage.hibernatedTabUrls.length > 0 ? [...cage.hibernatedTabUrls] : null;
+      const pendingHibernatedActiveIdx = pendingHibernatedUrls
+        ? Math.min(
+            Math.max(0, cage.hibernatedActiveIndex),
+            pendingHibernatedUrls.length - 1
+          )
+        : 0;
+      const hasHibernatedRestoreContext = Boolean(
+        pendingHibernatedUrls && pendingHibernatedUrls.length > 0
+      );
+
       // Gate-before-Mount: detach any active view & sever any prior tabs before probing.
       this.teardownCageTabs(cage);
-      cage.hibernated = false;
-      cage.hibernatedTabUrls = [];
-      cage.hibernatedActiveIndex = 0;
+      if (hasHibernatedRestoreContext && pendingHibernatedUrls) {
+        cage.hibernated = true;
+        cage.hibernatedTabUrls = pendingHibernatedUrls;
+        cage.hibernatedActiveIndex = pendingHibernatedActiveIdx;
+      } else {
+        cage.hibernated = false;
+        cage.hibernatedTabUrls = [];
+        cage.hibernatedActiveIndex = 0;
+      }
       cage.sessionLocked = false;
       cage.preflightStatus = 'checking';
       if (this.activeCageId === cageId) {
@@ -875,11 +1006,41 @@ export class CageBrowserManager {
       );
       await this.syncContainerFreezeState(cage, 'thaw');
 
-      if (cage.tabs.length === 0) {
-        const openUrl = this.resolveInitialActivationUrl(cage, targetUrl);
-        await this.createTabInternal(cage, openUrl, true);
-      } else if (targetUrl) {
-        await this.navigateActiveTab(targetUrl, cageId);
+      if (hasHibernatedRestoreContext && pendingHibernatedUrls && !targetUrl) {
+        try {
+          for (let i = 0; i < pendingHibernatedUrls.length; i++) {
+            await this.createTabInternal(
+              cage,
+              pendingHibernatedUrls[i],
+              i === pendingHibernatedActiveIdx
+            );
+          }
+        } catch (restoreErr) {
+          this.teardownCageTabs(cage);
+          cage.hibernated = true;
+          cage.hibernatedTabUrls = pendingHibernatedUrls;
+          cage.hibernatedActiveIndex = pendingHibernatedActiveIdx;
+          this.emitState();
+          throw restoreErr;
+        }
+        const chosenRestored =
+          cage.tabs[pendingHibernatedActiveIdx] ?? cage.tabs[0] ?? null;
+        if (chosenRestored) {
+          cage.activeTabId = chosenRestored.id;
+        }
+        cage.hibernated = false;
+        cage.hibernatedTabUrls = [];
+        cage.hibernatedActiveIndex = 0;
+      } else {
+        cage.hibernated = false;
+        cage.hibernatedTabUrls = [];
+        cage.hibernatedActiveIndex = 0;
+        if (cage.tabs.length === 0) {
+          const openUrl = this.resolveInitialActivationUrl(cage, targetUrl);
+          await this.createTabInternal(cage, openUrl, true);
+        } else if (targetUrl) {
+          await this.navigateActiveTab(targetUrl, cageId);
+        }
       }
 
       if (this.activeCageId === cageId) {
@@ -903,9 +1064,18 @@ export class CageBrowserManager {
   ): Promise<void> {
     this.ptyManager.closeAllForCage(cage.id);
     this.teardownCageTabs(cage);
-    cage.hibernated = false;
-    cage.hibernatedTabUrls = [];
-    cage.hibernatedActiveIndex = 0;
+    if (cage.hibernatedTabUrls.length > 0) {
+      // P1-06: Preserve hibernated tab URLs & active tab index when wake/preflight is blocked!
+      cage.hibernated = true;
+      cage.hibernatedActiveIndex = Math.min(
+        Math.max(0, cage.hibernatedActiveIndex),
+        cage.hibernatedTabUrls.length - 1
+      );
+    } else {
+      cage.hibernated = false;
+      cage.hibernatedTabUrls = [];
+      cage.hibernatedActiveIndex = 0;
+    }
     cage.pendingWakeRevalidation = false;
     cage.preflightStatus = 'blocked';
     cage.lastPreflight = preflight;
@@ -1381,11 +1551,25 @@ export class CageBrowserManager {
     }
 
     if (securityCriticalChanged) {
+      const preservedHibernatedUrls =
+        cage.hibernatedTabUrls.length > 0 ? [...cage.hibernatedTabUrls] : null;
+      const preservedHibernatedActiveIdx = preservedHibernatedUrls
+        ? Math.min(
+            Math.max(0, cage.hibernatedActiveIndex),
+            preservedHibernatedUrls.length - 1
+          )
+        : 0;
+
       this.ptyManager.closeAllForCage(cage.id);
       this.teardownCageTabs(cage);
       cage.preflightStatus = 'idle';
       cage.lastPreflight = null;
       cage.sessionLocked = false;
+      if (preservedHibernatedUrls) {
+        cage.hibernated = true;
+        cage.hibernatedTabUrls = preservedHibernatedUrls;
+        cage.hibernatedActiveIndex = preservedHibernatedActiveIdx;
+      }
       if (cage.gateway) {
         const ks = await this.engineClient
           .setKillSwitch(cage.id, true, { reason: 'proxy_dropped' })
@@ -1403,7 +1587,11 @@ export class CageBrowserManager {
         this.unmountCurrentView();
         if (options.reactivateIfActive) {
           this.emitState();
-          await this.activateCage(cage.id);
+          if (cage.hibernated) {
+            await this.wakeCage(cage.id);
+          } else {
+            await this.activateCage(cage.id);
+          }
           return updated;
         }
       }
@@ -1430,27 +1618,191 @@ export class CageBrowserManager {
     });
   }
 
+  private purgeCageBrowserPartitionAndPreloadFiles(
+    cageId: CageId,
+    cage: ManagedCage | undefined
+  ): Promise<void> {
+    return (async () => {
+      const partitionName = cage?.partition ?? `persist:cage-${cageId}`;
+      const partSession = cage?.session ?? session.fromPartition(partitionName);
+
+      if (cage?.registeredPreloadScriptId) {
+        try {
+          partSession.unregisterPreloadScript(cage.registeredPreloadScriptId);
+        } catch {
+          // Ignore stale preload id
+        }
+        cage.registeredPreloadScriptId = null;
+      }
+      if (cage?.registeredSwPreloadScriptId) {
+        try {
+          partSession.unregisterPreloadScript(cage.registeredSwPreloadScriptId);
+        } catch {
+          // Ignore stale service-worker preload id
+        }
+        cage.registeredSwPreloadScriptId = null;
+      }
+      if (cage) {
+        cage.registeredPreloadSignature = null;
+      }
+
+      await partSession.closeAllConnections().catch(() => {});
+      await partSession.clearStorageData();
+      await partSession.clearCache();
+      await partSession.clearAuthCache();
+      if (typeof partSession.clearHostResolverCache === 'function') {
+        await partSession.clearHostResolverCache().catch(() => {});
+      }
+      partSession.flushStorageData();
+
+      // Remove on-disk Chromium Partition directory (`<userData>/Partitions/cage-<id>`)
+      // Strictly bounded to `<userData>/Partitions/cage-<safeId>` — NEVER touches any Mac workspace mount!
+      const safePartitionDirLeaf = partitionName.startsWith('persist:')
+        ? partitionName.slice('persist:'.length)
+        : '';
+      if (
+        safePartitionDirLeaf &&
+        /^cage-[A-Za-z0-9._-]+$/.test(safePartitionDirLeaf) &&
+        !safePartitionDirLeaf.includes('..')
+      ) {
+        const partitionsRoot = path.resolve(app.getPath('userData'), 'Partitions');
+        const partitionDir = path.resolve(partitionsRoot, safePartitionDirLeaf);
+        if (
+          partitionDir.startsWith(`${partitionsRoot}${path.sep}`) &&
+          path.basename(partitionDir) === safePartitionDirLeaf
+        ) {
+          await fs.promises
+            .rm(partitionDir, { recursive: true, force: true })
+            .catch(() => {});
+        }
+      }
+
+      // Remove generated per-cage session preload file under `<userData>/cage-session-preloads/`
+      if (/^[A-Za-z0-9._-]+$/.test(cageId) && !cageId.includes('..')) {
+        const preloadRoot = path.resolve(this.preloadBaseDir);
+        for (const candidateName of [
+          `cage-${cageId}-preload.cjs`,
+          `${cageId}-preload.cjs`,
+          `preload-${cageId}.cjs`
+        ]) {
+          const candidatePath = path.resolve(preloadRoot, candidateName);
+          if (candidatePath.startsWith(`${preloadRoot}${path.sep}`)) {
+            await fs.promises.rm(candidatePath, { force: true }).catch(() => {});
+          }
+        }
+      }
+    })();
+  }
+
   public async deleteCageProfile(
     cageId: CageId,
     options: { autoActivateNext?: boolean } = { autoActivateNext: true }
   ): Promise<boolean> {
+    this.assertNotInEngineUpgrade('删除笼子并销毁笼内持久化数据');
     const cage = this.cages.get(cageId);
+    const partitionName = cage?.partition ?? `persist:cage-${cageId}`;
+    const startedIso = new Date().toISOString();
+
+    this.upsertPendingCagePurge({
+      cageId,
+      partition: partitionName,
+      phase: 'purging',
+      startedAt: startedIso,
+      updatedAt: startedIso,
+      lastError: null
+    });
+
     if (cage) {
       this.ptyManager.closeAllForCage(cageId);
       this.teardownCageTabs(cage);
+      if (this.activeCageId === cageId) {
+        this.unmountCurrentView();
+      }
       if (cage.session) {
         await cage.session.closeAllConnections().catch(() => {});
       }
+      // Unmount VirtioFS workspace mappings in EngineHost ONLY — 100% NEVER touching Mac hostPath files!
       for (const ws of cage.profile.workspaceMounts) {
         await this.engineClient.unmountWorkspace(cageId, ws.name).catch(() => {});
       }
-      await this.engineClient
-        .destroyContainer(cageId, {
-          purgeData: true,
-          unbindGateway: false,
-          clearWorkspaces: true
-        })
-        .catch(() => {});
+    }
+
+    // P1-05: Verify Guest Linux persistent HOME (`/data/cages/<cageId>`) permanent destruction!
+    // If Guest deletion fails, NEVER silently delete `CageProfile` — record retryable purge state and throw!
+    const hasPersistentDataDiskOnHost = Boolean(
+      this.dataDiskPath && fs.existsSync(this.dataDiskPath)
+    );
+    const shouldPurgeGuestHome = Boolean(
+      this.destroyContainerOverrideForTesting ||
+        this.vmRunning ||
+        hasPersistentDataDiskOnHost
+    );
+
+    if (shouldPurgeGuestHome) {
+      let destroyRes: DestroyCageContainerResult;
+      try {
+        destroyRes = this.destroyContainerOverrideForTesting
+          ? await this.destroyContainerOverrideForTesting(cageId)
+          : await this.engineClient.destroyContainer(cageId, {
+              purgeData: true,
+              unbindGateway: false,
+              clearWorkspaces: true,
+              autoBootVmForPurge: true,
+              dataDiskPath: this.dataDiskPath
+            });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.upsertPendingCagePurge({
+          cageId,
+          partition: partitionName,
+          phase: 'failed',
+          startedAt: startedIso,
+          updatedAt: new Date().toISOString(),
+          lastError: errMsg
+        });
+        if (cage) {
+          cage.preflightStatus = 'idle';
+          cage.sessionLocked = false;
+        }
+        this.emitState();
+        throw new Error(
+          `CAGE_PURGE_FAILED: 销毁笼内 Linux 持久化 Home 目录失败（${errMsg}），已保留笼子配置与待清理记录以便安全重试`
+        );
+      }
+
+      const verifiedPurged =
+        destroyRes.ok !== false &&
+        destroyRes.purged_data === true &&
+        destroyRes.data_preserved === false &&
+        destroyRes.home_deleted_verified !== false;
+      if (!verifiedPurged) {
+        const reason = `purged_data=${String(destroyRes.purged_data)}, data_preserved=${String(
+          destroyRes.data_preserved
+        )}, home_deleted_verified=${String(destroyRes.home_deleted_verified)}`;
+        this.upsertPendingCagePurge({
+          cageId,
+          partition: partitionName,
+          phase: 'failed',
+          startedAt: startedIso,
+          updatedAt: new Date().toISOString(),
+          lastError: reason
+        });
+        if (cage) {
+          cage.preflightStatus = 'idle';
+          cage.sessionLocked = false;
+        }
+        this.emitState();
+        throw new Error(
+          `CAGE_PURGE_FAILED: Guest 未确认笼内 Linux 持久化 Home 彻底删除（${reason}），已保留笼子配置与待清理记录以便安全重试`
+        );
+      }
+    }
+
+    // P1-05: Explicitly clear & purge isolated Chromium browser partition (`persist:cage-<id>`):
+    // `clearStorageData()` + `clearCache()` + `clearAuthCache()` + `<userData>/Partitions/cage-<id>` removal!
+    await this.purgeCageBrowserPartitionAndPreloadFiles(cageId, cage);
+
+    if (cage) {
       if (cage.gateway) {
         await this.engineClient.unbindGateway(cageId).catch(() => {});
       }
@@ -1459,6 +1811,7 @@ export class CageBrowserManager {
     }
 
     const deleted = await this.profileStore.deleteProfile(cageId);
+    this.removePendingCagePurge(cageId);
 
     if (this.activeCageId === cageId) {
       this.unmountCurrentView();
@@ -2050,7 +2403,9 @@ export class CageBrowserManager {
    * the cage's bound gateway (`vsock_port`), IANA timezone, and target country UTF-8 locale.
    */
   public async startCageContainer(cageId: CageId): Promise<CageContainerStatusInfo> {
+    this.assertNotInEngineUpgrade('启动笼内 5-NS 隔离容器');
     await this.ensureCageSessionLocked(cageId);
+    await this.verifyLiveVmPersistentDataDisk('startCageContainer');
     const cage = this.requireCage(cageId);
     await this.syncAllProfileWorkspaceMountsToEngine(cage.id);
     const status = await this.engineClient.startContainer({
@@ -2070,6 +2425,7 @@ export class CageBrowserManager {
    * Virtio-Balloon at `HEADLESS_IDLE_BALLOON_TARGET_MB` whenever 0 PTY sessions are open.
    */
   public async ensureCageContainerForCli(cageId: CageId): Promise<void> {
+    this.assertNotInEngineUpgrade('准备笼内 AI CLI 隔离容器');
     const cage = this.requireCage(cageId);
     if (cage.hibernated) {
       await this.wakeCage(cageId);
@@ -2077,12 +2433,14 @@ export class CageBrowserManager {
     await this.ensureCageSessionLocked(cageId);
 
     if (this.vmRunning && cage.containerRunning && !cage.containerFrozen) {
+      await this.verifyLiveVmPersistentDataDisk('ensureCageContainerForCli:cached');
       return;
     }
 
     // When the headless micro-VM is already running and this cage's proxy gateway is already bound,
-    // start or thaw the 5-NS container directly without re-binding `upstream_proxy` on the gateway.
+    // verify `/dev/vdb` persistent data disk health first, then start or thaw the 5-NS container.
     if (this.vmRunning && cage.gateway) {
+      await this.verifyLiveVmPersistentDataDisk('ensureCageContainerForCli:fastpath');
       if (cage.containerRunning && cage.containerFrozen) {
         const thawed = await this.engineClient.thawContainer(cage.id);
         this.applyContainerStatusToCage(cage, thawed);
@@ -2143,6 +2501,7 @@ export class CageBrowserManager {
    *    `workspaceMounts`, and start or thaw the 5-Namespace isolated container.
    */
   public async ensureCageReadyForPty(cageId: CageId): Promise<EnsureCagePtyReadyRpcResult> {
+    this.assertNotInEngineUpgrade('新建隔离终端会话');
     const cage = this.requireCage(cageId);
     if (cage.hibernated) {
       await this.wakeCage(cageId);
@@ -2523,9 +2882,14 @@ export class CageBrowserManager {
       await this.syncContainerFreezeState(cage, 'thaw');
 
       if (cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
+        // Ensure hibernated restore context is stamped on `cage` so `activateCage` atomically
+        // restores all `urlsToRestore` + `targetActiveIdx` on pass, or preserves them on block!
+        cage.hibernated = true;
+        cage.hibernatedTabUrls = urlsToRestore;
+        cage.hibernatedActiveIndex = targetActiveIdx;
         let pf: PreflightResult;
         try {
-          pf = await this.activateCage(cageId, urlsToRestore[0]);
+          pf = await this.activateCage(cageId);
         } catch (err) {
           cage.hibernated = true;
           cage.hibernatedTabUrls = urlsToRestore;
@@ -2534,36 +2898,14 @@ export class CageBrowserManager {
           throw err;
         }
         if (!pf.ok || pf.blocked || cage.preflightStatus !== 'passed' || !cage.sessionLocked) {
-          // Activation blocked/failed: keep `hibernatedTabUrls` intact so retries never lose tabs
+          // P1-06: Activation blocked/failed: keep `hibernated = true`, `hibernatedTabUrls`, and
+          // `hibernatedActiveIndex` intact so fixing the proxy and retrying restores 100% of original tabs!
+          cage.hibernated = true;
           cage.hibernatedTabUrls = urlsToRestore;
           cage.hibernatedActiveIndex = targetActiveIdx;
           this.emitState();
           return;
         }
-        try {
-          for (let i = 1; i < urlsToRestore.length; i++) {
-            await this.createTabInternal(cage, urlsToRestore[i], false);
-          }
-        } catch (err) {
-          this.teardownCageTabs(cage);
-          cage.hibernated = true;
-          cage.hibernatedTabUrls = urlsToRestore;
-          cage.hibernatedActiveIndex = targetActiveIdx;
-          this.emitState();
-          throw err;
-        }
-        const chosenAfterActivate = cage.tabs[targetActiveIdx] ?? cage.tabs[0];
-        if (chosenAfterActivate) {
-          cage.activeTabId = chosenAfterActivate.id;
-        }
-        cage.hibernated = false;
-        cage.hibernatedTabUrls = [];
-        cage.hibernatedActiveIndex = 0;
-        if (this.activeCageId === cageId) {
-          this.mountActiveTabView();
-        }
-        this.emitState();
-        this.scheduleMemoryRefresh();
         return;
       }
 
@@ -3628,13 +3970,16 @@ export class CageBrowserManager {
     this.scheduleMemoryRefresh(50);
   }
 
-  public async stopHeadlessVM(): Promise<{
+  public async stopHeadlessVM(options?: {
+    forceWithoutSyncError?: boolean;
+    abortOnSyncFailure?: boolean;
+  }): Promise<{
     vm_state: string;
     vm_running: boolean;
     bound_cages_preserved: string[];
   }> {
     this.clearAutoReclaimTimers();
-    const stopped = await this.engineClient.stopHeadlessVM();
+    const stopped = await this.engineClient.stopHeadlessVM(options);
     this.recordEngineBootStatus(stopped);
     return stopped;
   }
@@ -3822,7 +4167,7 @@ export class CageBrowserManager {
           )
         : 0;
 
-      if (this.disposed) {
+      if (this.disposed || this.isEngineUpgradeInProgressFn?.()) {
         return {
           ok: true,
           vmRunning: false,
@@ -3833,7 +4178,7 @@ export class CageBrowserManager {
           reclaimedCachedMB: 0,
           balloonPulsed: false,
           trigger,
-          skippedReason: 'disposed'
+          skippedReason: this.disposed ? 'disposed' : 'engine_upgrade_in_progress'
         };
       }
 

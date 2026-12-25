@@ -288,7 +288,7 @@ RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && ! dpkg -s systemd-sysv >/dev/null 2>&1 \
     && dpkg-query -W -f='${Installed-Size}\t${Package}\t${Version}\n' | sort -nr | head -n 15 > /tmp/top-packages.txt \
     && python3 - "${ENGINE_IMAGE_VERSION}" "${KVER}" "${HEV_VERSION}" "${AGY_VERSION}" "${NODE_VERSION}" <<'PY'
-import json, subprocess, sys
+import json, os, subprocess, sys
 
 img_ver, kver, hev_ver, expected_agy_ver, expected_node_ver = sys.argv[1:6]
 
@@ -346,6 +346,11 @@ meta = {
 }
 with open("/tmp/engine-meta.json", "w", encoding="utf-8") as out:
     json.dump(meta, out, indent=2)
+os.makedirs("/etc/gulugulu", exist_ok=True)
+with open("/etc/gulugulu/engine-release.json", "w", encoding="utf-8") as rel_out:
+    json.dump({"imageVersion": img_ver, "kernelVersion": kver}, rel_out)
+    rel_out.write("\n")
+os.chmod("/etc/gulugulu/engine-release.json", 0o644)
 PY
 
 # Stage 3: Prune non-runtime files & assemble deterministic sparse rootfs.ext4 (8192M)

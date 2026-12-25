@@ -8,14 +8,15 @@ import type { AppUpdateService } from './appUpdateService';
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
 import {
+  assertGuestPersistentDataDiskMounted,
   EngineHostClient,
   HEADLESS_IDLE_BALLOON_TARGET_MB
 } from './engineHostClient';
 import {
   computeStreamingSha256,
+  EngineOnboardingService,
   parseEngineManifest,
-  verifyEngineDirectoryIntegrity,
-  type EngineOnboardingService
+  verifyEngineDirectoryIntegrity
 } from './engineOnboardingService';
 import type { ManagedMihomoService } from './managedMihomoService';
 import type { ProxyClientScanner } from './proxyClientScanner';
@@ -158,6 +159,38 @@ export interface Step626Pass1Report {
     dataDiskMountedAfterUpgrade: boolean;
     cageADataSurvivedUpgrade: boolean;
     cageBDataSurvivedUpgrade: boolean;
+  };
+  p001LegacyGuestBlocked: {
+    legacy020ManifestRejectedOnResolve: boolean;
+    legacy020OnboardingErrorCode: string | null;
+    legacyGuestEnsurePtyBlocked: boolean;
+    legacyGuestManagerPtyBlocked: boolean;
+    legacyGuestCliContainerBlocked: boolean;
+    legacyGuestExportBlocked: boolean;
+    legacyGuestImportBlocked: boolean;
+    zeroEphemeralRootfsFallbackWrites: boolean;
+  };
+  p002HeadZeroTailSentinelProtected: {
+    sha256BeforeBoot: string;
+    sha256AfterBoot: string;
+    sha256Identical100Pct: boolean;
+    createdNewDataDiskFlagFalse: boolean;
+    kernelCmdlineForbidFormatNew: boolean;
+    formattedOnBootFalse: boolean;
+    mountedFalseAndCorruptReported: boolean;
+    tailSentinelIntact: boolean;
+    cageStartRejectedFailClosed: boolean;
+  };
+  p101To04EngineUpgradeHardening: {
+    p101BashBlockedDuringUpgradeMutex: boolean;
+    p101CliBlockedDuringUpgradeMutex: boolean;
+    p101RequireFreshColdBootEnforced: boolean;
+    p102FaultyNewVmStoppedBeforeBackupRestore: boolean;
+    p102OldEngineColdBootedFreshPid: boolean;
+    p103StopPhaseCancelZeroHttpDownloads: boolean;
+    p103OldEngineRestoredAfterStopCancel: boolean;
+    p104SyncDataDiskFaultReturnedSyncedFalse: boolean;
+    p104SyncFailureAbortedUpgradeBeforeSwap: boolean;
   };
   nodePoolSurvivalThreeStates: {
     afterIdleCancel: NodePoolHealthAudit;
@@ -410,7 +443,14 @@ interface LocalEngineFeedServer {
     brokenBootArchiveHits: number;
     good021ArchiveHits: number;
     onboardingArchiveHits: number;
+    slowMutexArchiveHits: number;
+    stopCancelManifestHits: number;
+    stopCancelArchiveHits: number;
+    syncFailManifestHits: number;
+    syncFailArchiveHits: number;
   };
+  waitForSlowMutexStreamStart: () => Promise<void>;
+  releaseSlowMutexStream: () => void;
   close: () => Promise<void>;
 }
 
@@ -436,13 +476,16 @@ async function startLocalEngineFeedServer(params: {
     (baseParsed.artifacts.vmlinuz.sha256[0] === 'a' ? 'b' : 'a') +
     baseParsed.artifacts.vmlinuz.sha256.slice(1);
 
-  const cancelManifestJson = makeManifestVariant('0.2.1-cancel');
-  const badArtifactManifestJson = makeManifestVariant('0.2.1-bad-artifact', (c) => {
+  const cancelManifestJson = makeManifestVariant('0.2.2-cancel');
+  const badArtifactManifestJson = makeManifestVariant('0.2.2-bad-artifact', (c) => {
     const arts = c.artifacts as Record<string, Record<string, unknown>>;
     arts.vmlinuz.sha256 = flippedVmlinuzSha;
   });
-  const brokenBootManifestJson = makeManifestVariant('0.2.1-broken');
-  const good021ManifestJson = makeManifestVariant('0.2.1');
+  const brokenBootManifestJson = makeManifestVariant('0.2.2-broken');
+  const slowMutexManifestJson = makeManifestVariant('0.2.2-slow-mutex');
+  const stopCancelManifestJson = makeManifestVariant('0.2.2-stop-cancel');
+  const syncFailManifestJson = makeManifestVariant('0.2.2-sync-fail');
+  const good021ManifestJson = makeManifestVariant('0.2.2');
   const onboardingManifestJson = makeManifestVariant('0.2.1');
 
   const metrics = {
@@ -450,14 +493,33 @@ async function startLocalEngineFeedServer(params: {
     cancelArchiveHits: 0,
     brokenBootArchiveHits: 0,
     good021ArchiveHits: 0,
-    onboardingArchiveHits: 0
+    onboardingArchiveHits: 0,
+    slowMutexArchiveHits: 0,
+    stopCancelManifestHits: 0,
+    stopCancelArchiveHits: 0,
+    syncFailManifestHits: 0,
+    syncFailArchiveHits: 0
   };
+
+  let slowStreamStartedResolve: (() => void) | null = null;
+  const slowStreamStartedPromise = new Promise<void>((resolve) => {
+    slowStreamStartedResolve = resolve;
+  });
+  let releaseSlowStreamResolve: (() => void) | null = null;
+  const releaseSlowStreamPromise = new Promise<void>((resolve) => {
+    releaseSlowStreamResolve = resolve;
+  });
 
   const sockets = new Set<net.Socket>();
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
 
-    const serveReleaseFeed = (version: string, manifestPath: string, sha256: string) => {
+    const serveReleaseFeed = (
+      version: string,
+      manifestPath: string,
+      manifestText: string,
+      sha256: string
+    ) => {
       const host = req.headers.host || '127.0.0.1';
       const origin = `http://${host}`;
       const body = JSON.stringify({
@@ -465,15 +527,7 @@ async function startLocalEngineFeedServer(params: {
         name: 'Gulugulu Cage v1.1.0',
         body: 'Engine update verification feed',
         engineManifestUrl: `${origin}${manifestPath}`,
-        engineManifest: JSON.parse(
-          manifestPath.includes('cancel')
-            ? cancelManifestJson
-            : manifestPath.includes('bad-artifact')
-              ? badArtifactManifestJson
-              : manifestPath.includes('broken')
-                ? brokenBootManifestJson
-                : good021ManifestJson
-        ),
+        engineManifest: JSON.parse(manifestText),
         engineVersion: version,
         archiveSha256: sha256
       });
@@ -485,27 +539,66 @@ async function startLocalEngineFeedServer(params: {
     };
 
     if (urlPath === '/feeds/cancel.json') {
-      serveReleaseFeed('0.2.1-cancel', '/cancel/manifest.json', baseParsed.archive.sha256);
+      serveReleaseFeed(
+        '0.2.2-cancel',
+        '/cancel/manifest.json',
+        cancelManifestJson,
+        baseParsed.archive.sha256
+      );
       return;
     }
     if (urlPath === '/feeds/bad-artifact.json') {
       serveReleaseFeed(
-        '0.2.1-bad-artifact',
+        '0.2.2-bad-artifact',
         '/bad-artifact/manifest.json',
+        badArtifactManifestJson,
         baseParsed.archive.sha256
       );
       return;
     }
     if (urlPath === '/feeds/broken-boot.json') {
       serveReleaseFeed(
-        '0.2.1-broken',
+        '0.2.2-broken',
         '/broken-boot/manifest.json',
+        brokenBootManifestJson,
+        baseParsed.archive.sha256
+      );
+      return;
+    }
+    if (urlPath === '/feeds/slow-mutex.json') {
+      serveReleaseFeed(
+        '0.2.2-slow-mutex',
+        '/slow-mutex/manifest.json',
+        slowMutexManifestJson,
+        baseParsed.archive.sha256
+      );
+      return;
+    }
+    if (urlPath === '/feeds/stop-cancel.json') {
+      serveReleaseFeed(
+        '0.2.2-stop-cancel',
+        '/stop-cancel/manifest.json',
+        stopCancelManifestJson,
+        baseParsed.archive.sha256
+      );
+      return;
+    }
+    if (urlPath === '/feeds/sync-fail.json') {
+      serveReleaseFeed(
+        '0.2.2-sync-fail',
+        '/sync-fail/manifest.json',
+        syncFailManifestJson,
         baseParsed.archive.sha256
       );
       return;
     }
     if (urlPath === '/feeds/good-021.json') {
-      serveReleaseFeed('0.2.1', '/good-021/manifest.json', baseParsed.archive.sha256);
+      serveReleaseFeed(
+        '0.2.2',
+        '/good-021/manifest.json',
+        good021ManifestJson,
+        baseParsed.archive.sha256
+      );
       return;
     }
 
@@ -513,10 +606,18 @@ async function startLocalEngineFeedServer(params: {
       '/cancel/manifest.json': cancelManifestJson,
       '/bad-artifact/manifest.json': badArtifactManifestJson,
       '/broken-boot/manifest.json': brokenBootManifestJson,
+      '/slow-mutex/manifest.json': slowMutexManifestJson,
+      '/stop-cancel/manifest.json': stopCancelManifestJson,
+      '/sync-fail/manifest.json': syncFailManifestJson,
       '/good-021/manifest.json': good021ManifestJson,
       '/onboarding/manifest.json': onboardingManifestJson
     };
     if (manifestByPath[urlPath]) {
+      if (urlPath === '/stop-cancel/manifest.json') {
+        metrics.stopCancelManifestHits += 1;
+      } else if (urlPath === '/sync-fail/manifest.json') {
+        metrics.syncFailManifestHits += 1;
+      }
       const text = manifestByPath[urlPath];
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -527,12 +628,36 @@ async function startLocalEngineFeedServer(params: {
     }
 
     if (urlPath.endsWith(`/${baseParsed.archive.filename}`)) {
+      if (urlPath.startsWith('/slow-mutex/')) {
+        metrics.slowMutexArchiveHits += 1;
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': archiveSize,
+          ETag: `"${baseParsed.archive.sha256.slice(0, 16)}"`
+        });
+        const fd = fs.openSync(sourceArchivePath, 'r');
+        const firstChunk = Buffer.alloc(65536);
+        const nRead = fs.readSync(fd, firstChunk, 0, firstChunk.length, 0);
+        fs.closeSync(fd);
+        res.write(firstChunk.subarray(0, nRead));
+        slowStreamStartedResolve?.();
+        void releaseSlowStreamPromise.then(() => {
+          if (!res.destroyed) {
+            res.destroy();
+          }
+        });
+        return;
+      }
       if (urlPath.startsWith('/bad-artifact/')) {
         metrics.badArtifactArchiveHits += 1;
       } else if (urlPath.startsWith('/cancel/')) {
         metrics.cancelArchiveHits += 1;
       } else if (urlPath.startsWith('/broken-boot/')) {
         metrics.brokenBootArchiveHits += 1;
+      } else if (urlPath.startsWith('/stop-cancel/')) {
+        metrics.stopCancelArchiveHits += 1;
+      } else if (urlPath.startsWith('/sync-fail/')) {
+        metrics.syncFailArchiveHits += 1;
       } else if (urlPath.startsWith('/good-021/')) {
         metrics.good021ArchiveHits += 1;
       } else if (urlPath.startsWith('/onboarding/')) {
@@ -570,7 +695,12 @@ async function startLocalEngineFeedServer(params: {
   return {
     origin: `http://127.0.0.1:${addr.port}`,
     metrics,
+    waitForSlowMutexStreamStart: () => slowStreamStartedPromise,
+    releaseSlowMutexStream: () => {
+      releaseSlowStreamResolve?.();
+    },
     close: async () => {
+      releaseSlowStreamResolve?.();
       for (const s of sockets) {
         try {
           s.destroy();
@@ -662,6 +792,38 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       dataDiskMountedAfterUpgrade: false,
       cageADataSurvivedUpgrade: false,
       cageBDataSurvivedUpgrade: false
+    },
+    p001LegacyGuestBlocked: {
+      legacy020ManifestRejectedOnResolve: false,
+      legacy020OnboardingErrorCode: null,
+      legacyGuestEnsurePtyBlocked: false,
+      legacyGuestManagerPtyBlocked: false,
+      legacyGuestCliContainerBlocked: false,
+      legacyGuestExportBlocked: false,
+      legacyGuestImportBlocked: false,
+      zeroEphemeralRootfsFallbackWrites: false
+    },
+    p002HeadZeroTailSentinelProtected: {
+      sha256BeforeBoot: '',
+      sha256AfterBoot: '',
+      sha256Identical100Pct: false,
+      createdNewDataDiskFlagFalse: false,
+      kernelCmdlineForbidFormatNew: false,
+      formattedOnBootFalse: false,
+      mountedFalseAndCorruptReported: false,
+      tailSentinelIntact: false,
+      cageStartRejectedFailClosed: false
+    },
+    p101To04EngineUpgradeHardening: {
+      p101BashBlockedDuringUpgradeMutex: false,
+      p101CliBlockedDuringUpgradeMutex: false,
+      p101RequireFreshColdBootEnforced: false,
+      p102FaultyNewVmStoppedBeforeBackupRestore: false,
+      p102OldEngineColdBootedFreshPid: false,
+      p103StopPhaseCancelZeroHttpDownloads: false,
+      p103OldEngineRestoredAfterStopCancel: false,
+      p104SyncDataDiskFaultReturnedSyncedFalse: false,
+      p104SyncFailureAbortedUpgradeBeforeSwap: false
     },
     nodePoolSurvivalThreeStates: {
       afterIdleCancel: {
@@ -877,6 +1039,344 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
     }
 
     // -------------------------------------------------------------------------
+    // 1B. P0-02 Regression: Existing `cages-data.ext4` with ALL-ZERO First 256 KiB
+    //     + Precious Tail Sentinel Bytes MUST NEVER Invoke `mkfs.ext4` & Keep 100% SHA-256!
+    // -------------------------------------------------------------------------
+    const headZeroDiskPath = path.join(userDataDir, 'p002-head-zero-tail-sentinel.ext4');
+    {
+      const diskBytes = 64 * 1024 * 1024; // 64 MiB existing disk file
+      const sentinelPayload = Buffer.from(
+        `GULUGULU_P002_PRECIOUS_USER_TAIL_SENTINEL_${crypto.randomBytes(16).toString('hex')}\n`,
+        'utf8'
+      );
+      const midOffset = 32 * 1024 * 1024;
+      const tailOffset = diskBytes - 65536;
+      const fd = fs.openSync(headZeroDiskPath, 'w', 0o600);
+      // Leave first 262,144 bytes (and up to 32 MiB) 100% all-zero while placing user data in mid & tail!
+      fs.ftruncateSync(fd, diskBytes);
+      fs.writeSync(fd, sentinelPayload, 0, sentinelPayload.length, midOffset);
+      fs.writeSync(fd, sentinelPayload, 0, sentinelPayload.length, tailOffset);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+
+      const digestBefore = await computeStreamingSha256(headZeroDiskPath);
+      report.p002HeadZeroTailSentinelProtected.sha256BeforeBoot = digestBefore.sha256;
+
+      corruptTestClient = new EngineHostClient({
+        binaryPath: engineHostBinaryPath,
+        engineDir: sourceEngineDir,
+        liveMode: false,
+        dataDiskPath: headZeroDiskPath
+      });
+      await corruptTestClient.start();
+      const bootSnap = await corruptTestClient.startHeadlessVM({
+        ephemeral_rootfs: true,
+        data_disk_path: headZeroDiskPath,
+        balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+      });
+      const gs = bootSnap.guest_status;
+      const cmdline = String(bootSnap.effective_kernel_cmdline ?? '');
+      const createdNewFlagFalse = bootSnap.created_new_data_disk === false;
+      const cmdlineForbidFormat =
+        cmdline.includes('gulu.data_disk_format_new=0') &&
+        !cmdline.includes('gulu.data_disk_format_new=1');
+      const formattedFalse = gs?.data_disk_formatted_on_boot === false;
+      const mountedFalseAndCorrupt =
+        gs?.data_disk_attached === true &&
+        gs?.data_disk_mounted === false &&
+        String(gs?.data_disk_error ?? '').includes('DATA_DISK_CORRUPTED_UNRECOGNIZED');
+
+      let cageStartRejected = false;
+      try {
+        await corruptTestClient.ensurePtyReady({
+          cage_id: 'p002-head-zero-cage',
+          mock_region: 'US',
+          ephemeral_rootfs: true,
+          data_disk_path: headZeroDiskPath
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        cageStartRejected = msg.includes('DATA_DISK_NOT_MOUNTED');
+      }
+
+      await corruptTestClient.stop();
+      corruptTestClient = null;
+
+      const digestAfter = await computeStreamingSha256(headZeroDiskPath);
+      const verifyFd = fs.openSync(headZeroDiskPath, 'r');
+      const tailReadBuf = Buffer.alloc(sentinelPayload.length);
+      fs.readSync(verifyFd, tailReadBuf, 0, tailReadBuf.length, tailOffset);
+      fs.closeSync(verifyFd);
+      const tailSentinelIntact = tailReadBuf.equals(sentinelPayload);
+      fs.rmSync(headZeroDiskPath, { force: true });
+
+      report.p002HeadZeroTailSentinelProtected.sha256AfterBoot = digestAfter.sha256;
+      report.p002HeadZeroTailSentinelProtected.sha256Identical100Pct =
+        digestAfter.sha256 === digestBefore.sha256 &&
+        digestAfter.sizeBytes === digestBefore.sizeBytes;
+      report.p002HeadZeroTailSentinelProtected.createdNewDataDiskFlagFalse =
+        createdNewFlagFalse;
+      report.p002HeadZeroTailSentinelProtected.kernelCmdlineForbidFormatNew =
+        cmdlineForbidFormat;
+      report.p002HeadZeroTailSentinelProtected.formattedOnBootFalse = formattedFalse;
+      report.p002HeadZeroTailSentinelProtected.mountedFalseAndCorruptReported =
+        mountedFalseAndCorrupt;
+      report.p002HeadZeroTailSentinelProtected.tailSentinelIntact = tailSentinelIntact;
+      report.p002HeadZeroTailSentinelProtected.cageStartRejectedFailClosed =
+        cageStartRejected;
+
+      if (
+        !report.p002HeadZeroTailSentinelProtected.sha256Identical100Pct ||
+        !createdNewFlagFalse ||
+        !cmdlineForbidFormat ||
+        !formattedFalse ||
+        !mountedFalseAndCorrupt ||
+        !tailSentinelIntact ||
+        !cageStartRejected
+      ) {
+        errors.push(
+          `P0-02 Head-zero + tail-sentinel data disk protection failed: ${JSON.stringify(
+            report.p002HeadZeroTailSentinelProtected
+          )}`
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1C. P0-01 Regression: Legacy `0.2.0` Manifest & Simulated `0.2.0` Guest Response
+    //     (omitting `data_disk_attached`/`data_disk_mounted`) Blocked Across ALL Production Paths!
+    // -------------------------------------------------------------------------
+    {
+      const legacyUserDataDir = path.join(userDataDir, 'p001-legacy-020-userdata');
+      const legacyEngineDir = path.join(legacyUserDataDir, 'engine');
+      fs.mkdirSync(legacyEngineDir, { recursive: true, mode: 0o700 });
+      for (const fname of ['vmlinuz', 'initrd.img', 'rootfs.ext4']) {
+        fs.copyFileSync(
+          path.join(sourceEngineDir, fname),
+          path.join(legacyEngineDir, fname),
+          fs.constants.COPYFILE_FICLONE
+        );
+      }
+      const legacyManifest = JSON.parse(JSON.stringify(sourceManifestRaw)) as Record<
+        string,
+        unknown
+      >;
+      legacyManifest.imageVersion = '0.2.0';
+      fs.writeFileSync(
+        path.join(legacyEngineDir, 'manifest.json'),
+        JSON.stringify(legacyManifest, null, 2) + '\n',
+        'utf8'
+      );
+
+      const legacyOnboarding = new EngineOnboardingService({
+        userDataDir: legacyUserDataDir,
+        repoRoot,
+        engineHostBinaryPath,
+        isPackaged: true,
+        hasExplicitRepoRoot: false
+      });
+      const legacyRes = await legacyOnboarding.initializeAndResolveEngine();
+      const legacySnap = legacyOnboarding.getStateSnapshot();
+      report.p001LegacyGuestBlocked.legacy020ManifestRejectedOnResolve =
+        legacyRes.installed === false &&
+        legacyRes.incompatibleLegacyEngine === true &&
+        legacyRes.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED' &&
+        legacySnap.onboardingRequired === true &&
+        legacySnap.onboardingActive === true;
+      report.p001LegacyGuestBlocked.legacy020OnboardingErrorCode =
+        legacySnap.progress.errorCode ?? null;
+      fs.rmSync(legacyUserDataDir, { recursive: true, force: true });
+
+      // Simulate true legacy 0.2.0 Guest RPC payloads omitting `data_disk_attached` and `data_disk_mounted`
+      const manager = ctx.getBrowserManager();
+      const profileStore = ctx.getProfileStore();
+      if (!manager || !profileStore) {
+        throw new Error('BrowserManager or ProfileStore missing in pass1');
+      }
+      const firstProfileId =
+        profileStore.listProfiles()[0]?.id ??
+        (
+          await manager.createCageProfile({
+            id: 'p001-probe-cage',
+            name: 'P001 Probe',
+            countryCode: 'IN',
+            timezone: 'Asia/Kolkata',
+            locale: 'en-IN',
+            acceptLanguage: 'en-IN,en;q=0.9',
+            startUrl: 'http://whoami.cage.test/inspect',
+            proxy: { mode: 'single', protocol: 'mock', host: 'in', port: 0 }
+          })
+        ).id;
+      await manager.activateCage(firstProfileId);
+
+      const origCall = engineClient.call.bind(engineClient);
+      let rpcForwardedToRealContainerCreate = 0;
+      (engineClient as unknown as { call: typeof engineClient.call }).call = (async (
+        method: string,
+        rpcParams?: Record<string, unknown>,
+        timeoutMs?: number
+      ) => {
+        if (method === 'engine.status') {
+          const realSt = (await origCall(
+            method,
+            rpcParams,
+            timeoutMs
+          )) as Record<string, unknown>;
+          const clonedGuest = {
+            ...((realSt.guest_status as Record<string, unknown>) ?? {})
+          };
+          // Legacy 0.2.0 Guest omitted both `data_disk_attached` and `data_disk_mounted`!
+          delete clonedGuest.data_disk_attached;
+          delete clonedGuest.data_disk_mounted;
+          return {
+            ...realSt,
+            guest_status: clonedGuest
+          };
+        }
+        if (method === 'cage.ensure_pty_ready') {
+          // Simulate legacy host/guest response omitting `data_disk_attached` & `data_disk_mounted`
+          // WITHOUT touching the real VM so zero files are written to rootfs!
+          return {
+            ok: true,
+            cage_id: String(rpcParams?.cage_id ?? firstProfileId),
+            pty_socket_path: engineClient.ptySocketPath,
+            pty_vsock_port: 5002,
+            vm_cold_booted: false,
+            container_cold_started: false,
+            container_thawed: false,
+            default_cwd: '/tmp',
+            home_dir: '/tmp',
+            container: {
+              ok: true,
+              cage_id: String(rpcParams?.cage_id ?? firstProfileId),
+              running: true,
+              frozen: 0,
+              is_frozen: false
+            },
+            workspace_mounts: []
+          };
+        }
+        if (method === 'cage.start_container') {
+          rpcForwardedToRealContainerCreate += 1;
+        }
+        if (method === 'cage.export_state') {
+          return {
+            ok: true,
+            cage_id: String(rpcParams?.cage_id ?? firstProfileId),
+            vm_running: true,
+            machine_id: null,
+            home_exists: false,
+            included_file_count: 0,
+            included_files: [],
+            skipped_large_files: [],
+            archive_size_bytes: 0,
+            home_tar_gz_b64: ''
+          };
+        }
+        if (method === 'cage.import_state') {
+          return {
+            ok: true,
+            cage_id: String(rpcParams?.cage_id ?? firstProfileId),
+            vm_running: true,
+            machine_id: null,
+            container_stopped: true,
+            restored_file_count: 0,
+            restored_files: [],
+            restored_bytes: 0
+          };
+        }
+        return origCall(method, rpcParams, timeoutMs);
+      }) as typeof engineClient.call;
+
+      const caughtUnsupported = async (fn: () => Promise<unknown>): Promise<boolean> => {
+        try {
+          await fn();
+          return false;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return msg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED');
+        }
+      };
+
+      try {
+        // Direct helper check on undefined fields
+        let directHelperBlocked = false;
+        try {
+          assertGuestPersistentDataDiskMounted({}, dataDiskPath, 'p001-direct');
+        } catch (e) {
+          directHelperBlocked = String(e).includes(
+            'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+          );
+        }
+
+        report.p001LegacyGuestBlocked.legacyGuestEnsurePtyBlocked =
+          directHelperBlocked &&
+          (await caughtUnsupported(() =>
+            engineClient.ensurePtyReady({
+              cage_id: 'p001-legacy-probe',
+              mock_region: 'IN',
+              data_disk_path: dataDiskPath
+            })
+          ));
+        report.p001LegacyGuestBlocked.legacyGuestManagerPtyBlocked =
+          await caughtUnsupported(() => manager.ensureCageReadyForPty(firstProfileId));
+        report.p001LegacyGuestBlocked.legacyGuestCliContainerBlocked =
+          await caughtUnsupported(() =>
+            manager.ensureCageContainerForCli(firstProfileId)
+          );
+        report.p001LegacyGuestBlocked.legacyGuestExportBlocked =
+          await caughtUnsupported(() =>
+            engineClient.exportCageState(firstProfileId, {
+              dataDiskPath
+            })
+          );
+        report.p001LegacyGuestBlocked.legacyGuestImportBlocked =
+          await caughtUnsupported(() =>
+            engineClient.importCageState({
+              cage_id: firstProfileId,
+              data_disk_path: dataDiskPath
+            })
+          );
+      } finally {
+        (engineClient as unknown as { call: typeof engineClient.call }).call = origCall;
+      }
+
+      // Confirm zero fallback writes landed on `/data/cages/p001-legacy-probe`
+      const probeCheck = await engineClient.execInCage({
+        cage_id: cageAExpect.cageId,
+        argv: [
+          '/usr/bin/python3',
+          '-S',
+          '-c',
+          'import os; print("ABSENT" if not os.path.exists("/data/cages/p001-legacy-probe") else "PRESENT")'
+        ],
+        timeout_s: 8
+      });
+      report.p001LegacyGuestBlocked.zeroEphemeralRootfsFallbackWrites =
+        rpcForwardedToRealContainerCreate === 0 &&
+        probeCheck.exit_code === 0 &&
+        probeCheck.stdout.trim() === 'ABSENT';
+
+      if (
+        !report.p001LegacyGuestBlocked.legacy020ManifestRejectedOnResolve ||
+        report.p001LegacyGuestBlocked.legacy020OnboardingErrorCode !==
+          'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED' ||
+        !report.p001LegacyGuestBlocked.legacyGuestEnsurePtyBlocked ||
+        !report.p001LegacyGuestBlocked.legacyGuestManagerPtyBlocked ||
+        !report.p001LegacyGuestBlocked.legacyGuestCliContainerBlocked ||
+        !report.p001LegacyGuestBlocked.legacyGuestExportBlocked ||
+        !report.p001LegacyGuestBlocked.legacyGuestImportBlocked ||
+        !report.p001LegacyGuestBlocked.zeroEphemeralRootfsFallbackWrites
+      ) {
+        errors.push(
+          `P0-01 legacy 0.2.0 Guest block verification failed: ${JSON.stringify(
+            report.p001LegacyGuestBlocked
+          )}`
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
     // 2. Seed Proxy Node Pool via real Renderer IPC before Engine Upgrade tests
     // -------------------------------------------------------------------------
     const sampleLinks = [
@@ -911,7 +1411,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       let cancelPromise: Promise<unknown> | null = null;
 
       onboardingService.setEngineBootHookOverrideForTesting(async ({ manifest }) => {
-        if (manifest.imageVersion === '0.2.1-cancel') {
+        if (manifest.imageVersion === '0.2.2-cancel') {
           bootHookCallsForCancelled021 += 1;
         }
       });
@@ -964,9 +1464,9 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         onboardingPhaseAfterCancel: obAfterCancel.progress.phase,
         updaterCurrentEngineVersionAfterCancel: upAfterCancel.currentEngineVersion,
         uiMatchesDisk100Pct:
-          diskManifestAfterCancel.imageVersion === '0.2.0' &&
-          obAfterCancel.installedManifest?.imageVersion === '0.2.0' &&
-          upAfterCancel.currentEngineVersion === '0.2.0' &&
+          diskManifestAfterCancel.imageVersion === '0.2.1' &&
+          obAfterCancel.installedManifest?.imageVersion === '0.2.1' &&
+          upAfterCancel.currentEngineVersion === '0.2.1' &&
           obAfterCancel.progress.phase === 'idle' &&
           upAfterCancel.progress.phase !== 'up-to-date'
       };
@@ -1052,15 +1552,186 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
     }
 
     // -------------------------------------------------------------------------
-    // 5. Scenario 2: New Engine (0.2.1-broken) Boot Failure -> True Rollback to 0.2.0 + `error` Node Pool Survival
+    // 4B. P1-01, P1-03 & P1-04 Hardening Regressions (Mutex, Stop-Phase Cancel, Sync Fault)
+    // -------------------------------------------------------------------------
+    {
+      const manager = ctx.getBrowserManager()!;
+      const activeId = manager.getActiveCageId() || 'p001-probe-cage';
+
+      // (a) P1-01: Active engine upgrade mutex blocks opening Bash PTY & CLI container!
+      appUpdateService.updateSettings({
+        customFeedUrl: `${feedServer.origin}/feeds/slow-mutex.json`
+      });
+      await appUpdateService.checkForUpdates({ silent: false });
+      const slowUpgradePromise = appUpdateService.installEngineUpdate();
+      await feedServer.waitForSlowMutexStreamStart();
+
+      let bashBlockedByMutex = false;
+      try {
+        await mainWindow.webContents.executeJavaScript(
+          `window.gulugulu.ptyCreate({ preset: 'bash', cols: 80, rows: 24 })`,
+          true
+        );
+      } catch (err) {
+        bashBlockedByMutex = String(err).includes('ENGINE_UPGRADE_IN_PROGRESS');
+      }
+      let cliBlockedByMutex = false;
+      try {
+        await manager.ensureCageContainerForCli(activeId);
+      } catch (err) {
+        cliBlockedByMutex = String(err).includes('ENGINE_UPGRADE_IN_PROGRESS');
+      }
+      await appUpdateService.cancelActiveDownload();
+      feedServer.releaseSlowMutexStream();
+      await slowUpgradePromise;
+
+      report.p101To04EngineUpgradeHardening.p101BashBlockedDuringUpgradeMutex =
+        bashBlockedByMutex;
+      report.p101To04EngineUpgradeHardening.p101CliBlockedDuringUpgradeMutex =
+        cliBlockedByMutex;
+
+      // Ensure baseline 0.2.1 VM is running before P1-03 stop-phase cancel test
+      const preStopSt = await engineClient.getStatus(false);
+      if (!preStopSt.vm_running) {
+        const bootedBase = await engineClient.startHeadlessVM({
+          engine_dir: path.join(userDataDir, 'engine'),
+          ephemeral_rootfs: true,
+          data_disk_path: dataDiskPath,
+          balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+        });
+        manager.recordEngineBootStatus(bootedBase);
+      }
+
+      // (b) P1-03: Clicking Cancel WHILE VM is stopping achieves 0 HTTP downloads & restores old VM!
+      const origManagerStopVm = manager.stopHeadlessVM.bind(manager);
+      let delayedStopEnteredResolve: (() => void) | null = null;
+      const delayedStopEntered = new Promise<void>((resolve) => {
+        delayedStopEnteredResolve = resolve;
+      });
+      let interceptOnce = true;
+      (
+        manager as unknown as { stopHeadlessVM: typeof manager.stopHeadlessVM }
+      ).stopHeadlessVM = (async (opts) => {
+        if (interceptOnce) {
+          interceptOnce = false;
+          delayedStopEnteredResolve?.();
+          await sleep(180);
+        }
+        return origManagerStopVm(opts);
+      }) as typeof manager.stopHeadlessVM;
+
+      try {
+        appUpdateService.updateSettings({
+          customFeedUrl: `${feedServer.origin}/feeds/stop-cancel.json`
+        });
+        await appUpdateService.checkForUpdates({ silent: false });
+        const stopCancelInstallPromise = appUpdateService.installEngineUpdate();
+        await delayedStopEntered;
+        // Cancel DURING VM shutdown before download pipeline even starts!
+        await appUpdateService.cancelActiveDownload();
+        await stopCancelInstallPromise;
+      } finally {
+        (
+          manager as unknown as { stopHeadlessVM: typeof manager.stopHeadlessVM }
+        ).stopHeadlessVM = origManagerStopVm;
+      }
+
+      const afterStopCancelSt = await engineClient.getStatus(true);
+      report.p101To04EngineUpgradeHardening.p103StopPhaseCancelZeroHttpDownloads =
+        feedServer.metrics.stopCancelManifestHits === 0 &&
+        feedServer.metrics.stopCancelArchiveHits === 0;
+      report.p101To04EngineUpgradeHardening.p103OldEngineRestoredAfterStopCancel =
+        Boolean(afterStopCancelSt.vm_running) &&
+        afterStopCancelSt.guest_status?.data_disk_mounted === true;
+
+      // (c) P1-04: Injected `sync_data_disk` failure returns `synced: false` & aborts engine upgrade before swap!
+      await engineClient.configureSyncFaultForTesting({
+        error: 'INJECTED_ENOSPC_EIO_SYNC_FAULT'
+      });
+      try {
+        const rawSyncRes = await engineClient.syncDataDisk(false, { strict: false });
+        let strictSyncThrew = false;
+        try {
+          await engineClient.syncDataDisk(false, { strict: true });
+        } catch (syncErr) {
+          strictSyncThrew = String(syncErr).includes('DATA_DISK_SYNC_FAILED');
+        }
+        report.p101To04EngineUpgradeHardening.p104SyncDataDiskFaultReturnedSyncedFalse =
+          rawSyncRes.ok === false &&
+          rawSyncRes.synced === false &&
+          String(rawSyncRes.error ?? '').includes('INJECTED_ENOSPC_EIO_SYNC_FAULT') &&
+          strictSyncThrew;
+
+        appUpdateService.updateSettings({
+          customFeedUrl: `${feedServer.origin}/feeds/sync-fail.json`
+        });
+        await appUpdateService.checkForUpdates({ silent: false });
+        const syncFailUpSnap = await appUpdateService.installEngineUpdate();
+        const diskVerAfterSyncAbort = parseEngineManifest(
+          fs.readFileSync(path.join(userDataDir, 'engine', 'manifest.json'), 'utf8')
+        ).imageVersion;
+        const stWhileSyncAborted = await engineClient.getStatus(false);
+
+        report.p101To04EngineUpgradeHardening.p104SyncFailureAbortedUpgradeBeforeSwap =
+          syncFailUpSnap.progress.phase === 'error' &&
+          String(syncFailUpSnap.progress.error ?? '').includes('DATA_DISK_SYNC_FAILED') &&
+          feedServer.metrics.syncFailArchiveHits === 0 &&
+          diskVerAfterSyncAbort === '0.2.1' &&
+          Boolean(stWhileSyncAborted.vm_running);
+      } finally {
+        await engineClient
+          .configureSyncFaultForTesting({ error: null, holdBusyFd: false })
+          .catch(() => {});
+      }
+
+      const cleanSyncAfterClear = await engineClient.syncDataDisk(false, {
+        strict: true
+      });
+      if (cleanSyncAfterClear.synced !== true) {
+        errors.push(
+          `Expected syncDataDisk to succeed after clearing fault, got ${JSON.stringify(
+            cleanSyncAfterClear
+          )}`
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Scenario 2 + P1-02: New Engine (0.2.2-broken) Running VM Fails Health Check ->
+    //    Stops Faulty New VM First, Atomically Restores Backup 0.2.1, Cold-Boots Fresh Old VM
     // -------------------------------------------------------------------------
     {
       let prevBackupExistedDuringNewBoot = false;
       let persistedStateUncommittedDuringNewBoot = false;
+      let sawRequireFreshColdBootTrue = false;
+      let faultyNewVmPid: number | null = null;
+      let faultyNewBootId: string | null = null;
+      let stopBeforeRollbackCalledWhileBackupPresent = false;
+      let faultyVmStoppedBeforeSwapBack = false;
+
+      onboardingService.setEngineStopBeforeRollbackOverrideForTesting(async () => {
+        const entriesAtStop = fs.readdirSync(userDataDir);
+        const backupStillHeld = entriesAtStop.some((n) => n.startsWith('engine.prev-'));
+        const activeManifestAtStop = parseEngineManifest(
+          fs.readFileSync(path.join(userDataDir, 'engine', 'manifest.json'), 'utf8')
+        );
+        const stBeforeStop = await engineClient.getStatus(false);
+        await engineClient
+          .stopHeadlessVM({ forceWithoutSyncError: true })
+          .catch(() => {});
+        const stAfterStop = await engineClient.getStatus(false);
+        stopBeforeRollbackCalledWhileBackupPresent =
+          backupStillHeld && activeManifestAtStop.imageVersion === '0.2.2-broken';
+        faultyVmStoppedBeforeSwapBack =
+          stBeforeStop.vm_running === true &&
+          stAfterStop.vm_running === false &&
+          stAfterStop.vm_state === 'stopped';
+      });
 
       onboardingService.setEngineBootHookOverrideForTesting(
-        async ({ engineDir, manifest }) => {
-          if (manifest.imageVersion === '0.2.1-broken') {
+        async ({ engineDir, manifest, requireFreshColdBoot }) => {
+          if (manifest.imageVersion === '0.2.2-broken') {
+            sawRequireFreshColdBootTrue = requireFreshColdBoot === true;
             const entries = fs.readdirSync(userDataDir);
             prevBackupExistedDuringNewBoot = entries.some((name) =>
               name.startsWith('engine.prev-')
@@ -1072,20 +1743,39 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
                 })
               : null;
             persistedStateUncommittedDuringNewBoot =
-              persistedJson?.installedImageVersion !== '0.2.1-broken';
-            throw new Error('Simulated VZ kernel boot failure on v0.2.1-broken');
+              persistedJson?.installedImageVersion !== '0.2.2-broken';
+
+            // P1-02: Actually boot the faulty new VM so `vm_running === true` when health check fails!
+            const faultyBoot = await engineClient.startHeadlessVM({
+              engine_dir: engineDir,
+              ephemeral_rootfs: true,
+              data_disk_path: dataDiskPath,
+              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+            });
+            faultyNewVmPid =
+              typeof faultyBoot.phys_footprint?.vm_service_pid === 'number'
+                ? faultyBoot.phys_footprint.vm_service_pid
+                : null;
+            faultyNewBootId = faultyBoot.boot_instance_id ?? null;
+            throw new Error(
+              'Simulated post-boot health verification failure on running v0.2.2-broken VM'
+            );
           }
 
-          // For rollback target 0.2.0: delegate to real headless VM boot + /dev/vdb mount check!
+          // For rollback target 0.2.1: delegate to real headless VM cold-boot + /dev/vdb mount check!
           const booted = await engineClient.startHeadlessVM({
             engine_dir: engineDir,
             ephemeral_rootfs: true,
             data_disk_path: dataDiskPath,
             balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
           });
-          if (!booted.vm_running || booted.guest_status?.data_disk_mounted !== true) {
+          if (
+            !booted.vm_running ||
+            booted.already_running === true ||
+            booted.guest_status?.data_disk_mounted !== true
+          ) {
             throw new Error(
-              `Rollback 0.2.0 VM failed health check: ${JSON.stringify(booted)}`
+              `Rollback 0.2.1 VM failed cold-boot health check: ${JSON.stringify(booted)}`
             );
           }
           ctx.getBrowserManager()?.recordEngineBootStatus(booted);
@@ -1101,6 +1791,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         rollbackUpSnap = await appUpdateService.installEngineUpdate();
       } finally {
         onboardingService.setEngineBootHookOverrideForTesting(null);
+        onboardingService.setEngineStopBeforeRollbackOverrideForTesting(null);
       }
 
       const diskManifestAfterRollback = parseEngineManifest(
@@ -1115,6 +1806,35 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
             n === 'engine-staging'
         );
       const statusAfterRollback = await engineClient.getStatus(true);
+      const rolledBackVmPid =
+        typeof statusAfterRollback.phys_footprint?.vm_service_pid === 'number'
+          ? statusAfterRollback.phys_footprint.vm_service_pid
+          : null;
+
+      const rolledBackBootId = statusAfterRollback.boot_instance_id ?? null;
+
+      report.p101To04EngineUpgradeHardening.p101RequireFreshColdBootEnforced =
+        sawRequireFreshColdBootTrue;
+      report.p101To04EngineUpgradeHardening.p102FaultyNewVmStoppedBeforeBackupRestore =
+        stopBeforeRollbackCalledWhileBackupPresent &&
+        faultyVmStoppedBeforeSwapBack;
+      report.p101To04EngineUpgradeHardening.p102OldEngineColdBootedFreshPid =
+        faultyNewVmPid !== null &&
+        rolledBackVmPid !== null &&
+        rolledBackVmPid !== faultyNewVmPid &&
+        faultyNewBootId !== null &&
+        rolledBackBootId !== null &&
+        rolledBackBootId !== faultyNewBootId &&
+        statusAfterRollback.vm_running === true &&
+        statusAfterRollback.guest_status?.image_version === '0.2.1';
+
+      if (!Object.values(report.p101To04EngineUpgradeHardening).every(Boolean)) {
+        errors.push(
+          `P1-01..P1-04 engine upgrade hardening checks failed: ${JSON.stringify(
+            report.p101To04EngineUpgradeHardening
+          )}`
+        );
+      }
 
       // Re-start Cage A & B containers on rolled-back 0.2.0 VM and verify /dev/vdb data survived!
       await engineClient.ensurePtyReady({
@@ -1163,7 +1883,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         !prevBackupExistedDuringNewBoot ||
         !persistedStateUncommittedDuringNewBoot ||
         rollbackUpSnap.progress.errorCode !== 'ENGINE_BOOT_FAILED_ROLLED_BACK' ||
-        diskManifestAfterRollback.imageVersion !== '0.2.0' ||
+        diskManifestAfterRollback.imageVersion !== '0.2.1' ||
         leftoverBackupOrBrokenDirs.length > 0 ||
         !statusAfterRollback.vm_running ||
         statusAfterRollback.guest_status?.data_disk_mounted !== true ||
@@ -1244,15 +1964,16 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       };
 
       if (
-        upgradedSnap.currentEngineVersion !== '0.2.1' ||
-        diskManifestAfterUpgrade.imageVersion !== '0.2.1' ||
+        upgradedSnap.currentEngineVersion !== '0.2.2' ||
+        diskManifestAfterUpgrade.imageVersion !== '0.2.2' ||
+        statusAfterUpgrade.guest_status?.image_version !== '0.2.2' ||
         !statusAfterUpgrade.vm_running ||
         statusAfterUpgrade.guest_status?.data_disk_mounted !== true ||
         !checkAUpgrade.ok ||
         !checkBUpgrade.ok
       ) {
         errors.push(
-          `Hot upgrade 0.2.0 -> 0.2.1 failed: ${JSON.stringify(report.hotUpgradeTo021)}`
+          `Hot upgrade 0.2.1 -> 0.2.2 failed: ${JSON.stringify(report.hotUpgradeTo021)}`
         );
       }
 

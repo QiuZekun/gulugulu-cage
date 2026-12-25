@@ -389,6 +389,7 @@ export class WorkspaceFileService {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private interceptRevealInFinder: boolean;
+  private writeLockedForQuitOrUpdate = false;
   private disposed = false;
 
   private activeWatchedCageId: CageId | null = null;
@@ -410,6 +411,22 @@ export class WorkspaceFileService {
 
   public setInterceptRevealInFinder(enabled: boolean): void {
     this.interceptRevealInFinder = Boolean(enabled);
+  }
+
+  public setWriteLockedForQuitOrUpdate(locked: boolean): void {
+    this.writeLockedForQuitOrUpdate = Boolean(locked);
+  }
+
+  public isWriteLockedForQuitOrUpdate(): boolean {
+    return this.writeLockedForQuitOrUpdate;
+  }
+
+  private assertNotWriteLocked(): void {
+    if (this.writeLockedForQuitOrUpdate) {
+      throw new Error(
+        'EDITOR_WRITE_LOCKED: 正在执行应用退出或原位升级，已锁定文件写入以保护数据完整'
+      );
+    }
   }
 
   public getInterceptedFinderReveals(): InterceptedFinderRevealRecord[] {
@@ -1088,6 +1105,7 @@ export class WorkspaceFileService {
   }
 
   public createFile(input: WorkspaceFsCreateInput): WorkspaceFsEntry {
+    this.assertNotWriteLocked();
     const { mountRootRealPath } = this.requireAuthorizedMount(
       input.cageId,
       input.mountId,
@@ -1122,6 +1140,7 @@ export class WorkspaceFileService {
   }
 
   public createDir(input: WorkspaceFsCreateInput): WorkspaceFsEntry {
+    this.assertNotWriteLocked();
     const { mountRootRealPath } = this.requireAuthorizedMount(
       input.cageId,
       input.mountId,
@@ -1154,6 +1173,7 @@ export class WorkspaceFileService {
   }
 
   public renameEntry(input: WorkspaceFsRenameInput): WorkspaceFsEntry {
+    this.assertNotWriteLocked();
     const { mountRootRealPath } = this.requireAuthorizedMount(
       input.cageId,
       input.mountId,
@@ -1261,6 +1281,7 @@ export class WorkspaceFileService {
   public async deleteEntry(
     input: WorkspaceFsDeleteInput
   ): Promise<WorkspaceFsDeleteResult> {
+    this.assertNotWriteLocked();
     const { mountRootRealPath } = this.requireAuthorizedMount(
       input.cageId,
       input.mountId,
@@ -1546,7 +1567,53 @@ export class WorkspaceFileService {
     };
   }
 
+  private buildExistingFileConflictResult(params: {
+    diskBuf: Buffer;
+    mtimeMs: number;
+    code: 'EEXIST' | 'SHA256_MISMATCH';
+    recreatedOnDisk?: boolean;
+    error?: string;
+  }): WorkspaceFsWriteFileResult {
+    const { diskBuf, mtimeMs, code, recreatedOnDisk, error } = params;
+    const diskSha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
+    const diskTooLarge = diskBuf.length > MAX_WORKSPACE_READ_FILE_BYTES;
+    const diskInspected = !diskTooLarge
+      ? inspectWorkspaceBufferEncoding(diskBuf)
+      : null;
+    const diskIsBinary = Boolean(diskInspected?.isBinary);
+    const diskContent =
+      diskInspected && !diskInspected.isBinary ? diskInspected.content : '';
+
+    return {
+      ok: false,
+      conflict: true,
+      code,
+      ...(recreatedOnDisk ? { recreatedOnDisk: true } : {}),
+      diskDeleted: false,
+      diskContent,
+      diskMtimeMs: Math.round(mtimeMs),
+      diskSizeBytes: diskBuf.length,
+      diskSha256,
+      diskIsBinary,
+      diskTooLarge,
+      diskDetectedEncoding: diskInspected?.detectedEncoding,
+      diskNonUtf8ReadOnly: Boolean(
+        diskInspected && !diskInspected.isBinary && !diskInspected.isUtf8
+      ),
+      ...(error ? { error } : {})
+    };
+  }
+
   public writeFile(input: WorkspaceFsWriteFileInput): WorkspaceFsWriteFileResult {
+    if (this.writeLockedForQuitOrUpdate) {
+      return {
+        ok: false,
+        conflict: false,
+        nonUtf8ReadOnly: false,
+        editorLocked: true,
+        error: '正在执行应用退出或原位升级，编辑器已锁定禁止新写入'
+      };
+    }
     if (!input || typeof input.content !== 'string') {
       throw new Error('File content must be a string');
     }
@@ -1565,11 +1632,13 @@ export class WorkspaceFileService {
       { allowEmpty: false }
     );
 
-    const forceWrite = input.force === true;
+    const createIfMissing = input.createIfMissing === true;
+    const forceOverwrite =
+      !createIfMissing && (input.forceOverwrite === true || input.force === true);
     const { targetLexicalPath } = this.ensureParentDirStrict(
       mountRootRealPath,
       segments,
-      forceWrite
+      createIfMissing || forceOverwrite
     );
 
     let existingLstat: fs.Stats | null = null;
@@ -1612,7 +1681,7 @@ export class WorkspaceFileService {
         existingTargetStat = existingLstat;
       }
 
-      if (existingTargetStat) {
+      if (existingTargetStat && !createIfMissing) {
         if (existingTargetStat.isDirectory()) {
           throw new Error(`'${normalizedRelativePath}' is a directory, not a file`);
         }
@@ -1622,10 +1691,121 @@ export class WorkspaceFileService {
       }
     }
 
+    // P0-04 Exclusive Restore Guard (`createIfMissing: true` -> `O_CREAT | O_EXCL` / `'wx'`):
+    // When restoring a file previously deleted from disk (`diskDeleted=true`), NEVER overwrite or
+    // truncate any externally recreated same-named entry!
+    if (createIfMissing) {
+      if (existingLstat !== null) {
+        const eexistMsg = `磁盘上已存在外部新建的同名文件「${normalizedRelativePath}」(EEXIST)，已阻止覆盖并完整保留外部新文件`;
+        if (existingTargetStat && existingTargetStat.isFile()) {
+          const recreatedBuf = fs.readFileSync(writeTargetPath);
+          return this.buildExistingFileConflictResult({
+            diskBuf: recreatedBuf,
+            mtimeMs: existingTargetStat.mtimeMs,
+            code: 'EEXIST',
+            recreatedOnDisk: true,
+            error: eexistMsg
+          });
+        }
+        return {
+          ok: false,
+          conflict: true,
+          code: 'EEXIST',
+          recreatedOnDisk: true,
+          diskDeleted: false,
+          diskContent: '',
+          diskMtimeMs: Math.round(existingLstat.mtimeMs),
+          diskSizeBytes: 0,
+          diskSha256: '',
+          diskIsBinary: false,
+          diskTooLarge: false,
+          error: eexistMsg
+        };
+      }
+
+      const writeDir = path.dirname(targetLexicalPath);
+      if (!isRealPathInsideRoot(writeDir, mountRootRealPath)) {
+        throw new Error(
+          'Security violation: write directory escapes authorized workspace root'
+        );
+      }
+
+      let exclFd: number | null = null;
+      try {
+        // Kernel-level `O_CREAT | O_EXCL | O_WRONLY` ('wx'): atomically fails with EEXIST on any TOCTOU race!
+        exclFd = fs.openSync(targetLexicalPath, 'wx', 0o644);
+        if (writeBuf.length > 0) {
+          fs.writeSync(exclFd, writeBuf, 0, writeBuf.length, 0);
+        }
+        fs.fchmodSync(exclFd, 0o644);
+        fs.fsyncSync(exclFd);
+        fs.closeSync(exclFd);
+        exclFd = null;
+      } catch (err) {
+        if (exclFd !== null) {
+          try {
+            fs.closeSync(exclFd);
+          } catch {
+            // Ignore close error
+          }
+          exclFd = null;
+        }
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          const eexistMsg = `磁盘上已存在外部新建的同名文件「${normalizedRelativePath}」(EEXIST)，已阻止覆盖并完整保留外部新文件`;
+          try {
+            const racedLstat = fs.lstatSync(targetLexicalPath);
+            if (racedLstat.isFile()) {
+              const racedReal = fs.realpathSync(targetLexicalPath);
+              if (isRealPathInsideRoot(racedReal, mountRootRealPath)) {
+                const recreatedBuf = fs.readFileSync(racedReal);
+                return this.buildExistingFileConflictResult({
+                  diskBuf: recreatedBuf,
+                  mtimeMs: racedLstat.mtimeMs,
+                  code: 'EEXIST',
+                  recreatedOnDisk: true,
+                  error: eexistMsg
+                });
+              }
+            }
+          } catch {
+            // Fall back to empty conflict metadata if raced entry cannot be read as regular file
+          }
+          return {
+            ok: false,
+            conflict: true,
+            code: 'EEXIST',
+            recreatedOnDisk: true,
+            diskDeleted: false,
+            diskContent: '',
+            diskMtimeMs: 0,
+            diskSizeBytes: 0,
+            diskSha256: '',
+            diskIsBinary: false,
+            diskTooLarge: false,
+            error: eexistMsg
+          };
+        }
+        throw err;
+      }
+
+      const afterCreatedStat = fs.statSync(targetLexicalPath);
+      const createdSha256 = crypto.createHash('sha256').update(writeBuf).digest('hex');
+      this.emitImmediateLocalMutation(input.cageId, input.mountId, [
+        normalizedRelativePath
+      ]);
+      return {
+        ok: true,
+        conflict: false,
+        mtimeMs: Math.round(afterCreatedStat.mtimeMs),
+        sizeBytes: writeBuf.length,
+        sha256: createdSha256
+      };
+    }
+
     // Existing disk bytes check:
     // 1. P1 Non-UTF-8 Lossless Encoding Guard: NEVER silently overwrite an existing non-UTF-8
     //    (GBK / GB18030 / UTF-16 / Binary) file with UTF-8 bytes unless explicitly opted in (`allowNonUtf8Overwrite === true`)!
-    // 2. Optimistic Concurrency Lock Check (when force !== true and expectedSha256 is supplied).
+    // 2. Optimistic Concurrency Lock Check (when forceOverwrite !== true and expectedSha256 is supplied).
     const expectedSha =
       typeof input.expectedSha256 === 'string'
         ? input.expectedSha256.trim().toLowerCase()
@@ -1651,11 +1831,12 @@ export class WorkspaceFileService {
       }
     }
 
-    if (!forceWrite && expectedSha.length > 0) {
+    if (!forceOverwrite && expectedSha.length > 0) {
       if (!existingTargetStat || !existingDiskBuf) {
         return {
           ok: false,
           conflict: true,
+          code: 'DISK_DELETED',
           diskDeleted: true,
           diskContent: '',
           diskMtimeMs: 0,
@@ -1669,29 +1850,11 @@ export class WorkspaceFileService {
       const diskBuf = existingDiskBuf;
       const diskSha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
       if (diskSha256 !== expectedSha) {
-        const diskTooLarge = diskBuf.length > MAX_WORKSPACE_READ_FILE_BYTES;
-        const diskInspected = !diskTooLarge
-          ? inspectWorkspaceBufferEncoding(diskBuf)
-          : null;
-        const diskIsBinary = Boolean(diskInspected?.isBinary);
-        const diskContent =
-          diskInspected && !diskInspected.isBinary ? diskInspected.content : '';
-
-        return {
-          ok: false,
-          conflict: true,
-          diskDeleted: false,
-          diskContent,
-          diskMtimeMs: Math.round(existingTargetStat.mtimeMs),
-          diskSizeBytes: diskBuf.length,
-          diskSha256,
-          diskIsBinary,
-          diskTooLarge,
-          diskDetectedEncoding: diskInspected?.detectedEncoding,
-          diskNonUtf8ReadOnly: Boolean(
-            diskInspected && !diskInspected.isBinary && !diskInspected.isUtf8
-          )
-        };
+        return this.buildExistingFileConflictResult({
+          diskBuf,
+          mtimeMs: existingTargetStat.mtimeMs,
+          code: 'SHA256_MISMATCH'
+        });
       }
     }
 

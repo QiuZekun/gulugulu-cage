@@ -232,6 +232,7 @@ export interface DestroyCageContainerResult {
   destroyed: boolean;
   was_frozen?: boolean;
   purged_data: boolean;
+  home_deleted_verified?: boolean;
   data_preserved: boolean;
   cgroup_removed?: boolean;
   netns_removed?: boolean;
@@ -282,6 +283,8 @@ export interface CageExportStateRpcResult {
   ok: boolean;
   cage_id: string;
   vm_running?: boolean;
+  data_disk_attached?: boolean | null;
+  data_disk_mounted?: boolean | null;
   data_exists: boolean;
   machine_id: string | null;
   home_tar_gz_b64: string;
@@ -306,6 +309,8 @@ export interface CageImportStateRpcResult {
   ok: boolean;
   cage_id: string;
   vm_running?: boolean;
+  data_disk_attached?: boolean | null;
+  data_disk_mounted?: boolean | null;
   machine_id: string | null;
   container_stopped: boolean;
   restored_file_count: number;
@@ -357,6 +362,8 @@ export interface EnsureCagePtyReadyRpcResult {
   cold_boot_seconds?: number | null;
   container_cold_started: boolean;
   container_thawed: boolean;
+  data_disk_attached?: boolean | null;
+  data_disk_mounted?: boolean | null;
   default_cwd: string;
   home_dir: string;
   container: CageContainerStatusInfo;
@@ -404,6 +411,10 @@ export interface EngineStatusSnapshot {
   } | null;
   guest_status?: {
     ok?: boolean;
+    image_version?: string | null;
+    built_image_version?: string | null;
+    boot_id?: string | null;
+    kernel?: string;
     active_pty_sessions?: number;
     user_procs?: number;
     data_disk_attached?: boolean;
@@ -419,6 +430,11 @@ export interface EngineStatusSnapshot {
   engine_dir: string;
   data_disk_path?: string | null;
   ephemeral_rootfs_path?: string | null;
+  already_running?: boolean;
+  boot_instance_id?: string | null;
+  manifest_image_version?: string | null;
+  created_new_data_disk?: boolean;
+  effective_kernel_cmdline?: string | null;
   vm_state: string;
   vm_running: boolean;
   cold_boot_seconds?: number | null;
@@ -468,6 +484,46 @@ interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+/**
+ * P0-01 Invariant:
+ * Whenever `dataDiskPath` is configured on the host (100% of production/workbench paths),
+ * Guest MUST explicitly return `data_disk_attached === true && data_disk_mounted === true`.
+ * Missing/undefined fields (such as legacy v1.1.0 `0.2.0` Guest responses) evaluate to `false`
+ * and throw `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED` immediately, blocking any silent fallback
+ * onto ephemeral `rootfs`.
+ */
+export function assertGuestPersistentDataDiskMounted(
+  guestDisk: {
+    attached?: boolean | null;
+    mounted?: boolean | null;
+    error?: string | null;
+  } | null | undefined,
+  dataDiskPath: string | null | undefined,
+  contextLabel = 'engine'
+): void {
+  if (!dataDiskPath || !dataDiskPath.trim()) {
+    return;
+  }
+  const attached = guestDisk?.attached === true;
+  const mounted = guestDisk?.mounted === true;
+  if (!attached) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 检测到无头引擎未返回 /dev/vdb 持久化数据盘挂载支持（${contextLabel}: attached=${String(
+        guestDisk?.attached
+      )}, mounted=${String(
+        guestDisk?.mounted
+      )}），为防止笼内 HOME 与登录凭证落入临时 rootfs 丢失，请一键升级引擎至 v0.2.1+`
+    );
+  }
+  if (!mounted) {
+    throw new Error(
+      `DATA_DISK_NOT_MOUNTED: 持久化用户数据盘 (/dev/vdb) 挂载失败（${contextLabel}: ${String(
+        guestDisk?.error ?? '未知错误'
+      )}），已阻断静默降级至临时盘`
+    );
+  }
 }
 
 export class EngineHostClient {
@@ -865,7 +921,10 @@ export class EngineHostClient {
     return this.call<EngineStatusSnapshot>('engine.start', rpcParams, 20000);
   }
 
-  public async syncDataDisk(prepareShutdown = false): Promise<{
+  public async syncDataDisk(
+    prepareShutdown = false,
+    options?: { strict?: boolean }
+  ): Promise<{
     ok: boolean;
     synced?: boolean;
     data_disk_attached?: boolean;
@@ -877,8 +936,29 @@ export class EngineHostClient {
   }> {
     return this.call(
       'engine.sync_data_disk',
-      { prepare_shutdown: Boolean(prepareShutdown) },
+      {
+        prepare_shutdown: Boolean(prepareShutdown),
+        ...(options?.strict !== undefined ? { strict: Boolean(options.strict) } : {})
+      },
       10000
+    );
+  }
+
+  public async configureSyncFaultForTesting(params: {
+    error?: string | null;
+    holdBusyFd?: boolean;
+  }): Promise<{
+    ok: boolean;
+    fault_reason: string | null;
+    holding_busy_fd: boolean;
+  }> {
+    return this.call(
+      'engine.test_configure_sync_fault',
+      {
+        error: params.error ?? null,
+        hold_busy_fd: Boolean(params.holdBusyFd)
+      },
+      8000
     );
   }
 
@@ -919,12 +999,26 @@ export class EngineHostClient {
     );
   }
 
-  public async stopHeadlessVM(): Promise<{
+  public async stopHeadlessVM(options?: {
+    forceWithoutSyncError?: boolean;
+    abortOnSyncFailure?: boolean;
+  }): Promise<{
     vm_state: string;
     vm_running: boolean;
     bound_cages_preserved: string[];
   }> {
-    return this.call('engine.stop', {}, 15000);
+    return this.call(
+      'engine.stop',
+      {
+        ...(options?.forceWithoutSyncError !== undefined
+          ? { force_without_sync_error: Boolean(options.forceWithoutSyncError) }
+          : {}),
+        ...(options?.abortOnSyncFailure !== undefined
+          ? { abort_on_sync_failure: Boolean(options.abortOnSyncFailure) }
+          : {})
+      },
+      15000
+    );
   }
 
   public async sampleMemoryFootprint(params: {
@@ -1249,8 +1343,15 @@ export class EngineHostClient {
 
   public async destroyContainer(
     cageId: string,
-    options: { purgeData?: boolean; unbindGateway?: boolean; clearWorkspaces?: boolean } = {}
+    options: {
+      purgeData?: boolean;
+      unbindGateway?: boolean;
+      clearWorkspaces?: boolean;
+      autoBootVmForPurge?: boolean;
+      dataDiskPath?: string;
+    } = {}
   ): Promise<DestroyCageContainerResult> {
+    const effectiveDataDisk = options.dataDiskPath ?? this.options.dataDiskPath;
     return this.call<DestroyCageContainerResult>(
       'cage.destroy_container',
       {
@@ -1259,9 +1360,13 @@ export class EngineHostClient {
         unbind_gateway: Boolean(options.unbindGateway),
         ...(options.clearWorkspaces !== undefined
           ? { clear_workspaces: Boolean(options.clearWorkspaces) }
-          : {})
+          : {}),
+        ...(options.autoBootVmForPurge !== undefined
+          ? { auto_boot_vm_for_purge: Boolean(options.autoBootVmForPurge) }
+          : {}),
+        ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
       },
-      15000
+      25000
     );
   }
 
@@ -1307,7 +1412,7 @@ export class EngineHostClient {
     options?: { autoBootVm?: boolean; ephemeralRootfs?: boolean; dataDiskPath?: string }
   ): Promise<CageExportStateRpcResult> {
     const effectiveDataDisk = options?.dataDiskPath ?? this.options.dataDiskPath;
-    return this.call<CageExportStateRpcResult>(
+    const res = await this.call<CageExportStateRpcResult>(
       'cage.export_state',
       {
         cage_id: cageId,
@@ -1319,13 +1424,24 @@ export class EngineHostClient {
       },
       30000
     );
+    if (effectiveDataDisk && res.vm_running !== false) {
+      assertGuestPersistentDataDiskMounted(
+        {
+          attached: res.data_disk_attached,
+          mounted: res.data_disk_mounted
+        },
+        effectiveDataDisk,
+        'exportCageState'
+      );
+    }
+    return res;
   }
 
   public async importCageState(
     params: CageImportStateRpcParams
   ): Promise<CageImportStateRpcResult> {
     const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
-    return this.call<CageImportStateRpcResult>(
+    const res = await this.call<CageImportStateRpcResult>(
       'cage.import_state',
       {
         cage_id: params.cage_id,
@@ -1344,6 +1460,17 @@ export class EngineHostClient {
       },
       30000
     );
+    if (effectiveDataDisk) {
+      assertGuestPersistentDataDiskMounted(
+        {
+          attached: res.data_disk_attached,
+          mounted: res.data_disk_mounted
+        },
+        effectiveDataDisk,
+        'importCageState'
+      );
+    }
+    return res;
   }
 
   public async ensurePtyReady(
@@ -1359,6 +1486,16 @@ export class EngineHostClient {
       rpcParams,
       30000
     );
+    if (effectiveDataDisk) {
+      assertGuestPersistentDataDiskMounted(
+        {
+          attached: res.data_disk_attached,
+          mounted: res.data_disk_mounted
+        },
+        effectiveDataDisk,
+        'ensurePtyReady'
+      );
+    }
     if (res.pty_socket_path) {
       this.ptySocketPath = res.pty_socket_path;
     }

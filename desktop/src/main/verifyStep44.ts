@@ -286,11 +286,28 @@ function isHostPidAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0);
-    return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return code === 'EPERM';
   }
+  // Guard against un-reaped zombie ('Z') processes where `kill(pid, 0)` still returns 0
+  try {
+    const ps = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    if (ps.status !== 0) {
+      return false;
+    }
+    const stat = (ps.stdout || '').trim().toUpperCase();
+    if (!stat || stat.startsWith('Z')) {
+      return false;
+    }
+  } catch {
+    // Fall back to `kill(pid, 0)` result if `/bin/ps` is unavailable
+  }
+  return true;
 }
 
 /**
@@ -302,9 +319,13 @@ function isHostPidAlive(pid: number): boolean {
 export function collectIpSocketsForPid(
   pid: number | null,
   label: string,
-  options?: { lsofPath?: string }
+  options?: {
+    lsofPath?: string;
+    isPidAliveFn?: (pid: number) => boolean;
+  }
 ): PidSocketCollectionResult {
   const lsofBin = options?.lsofPath ?? '/usr/sbin/lsof';
+  const checkPidAlive = options?.isPidAliveFn ?? isHostPidAlive;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
     return {
       ok: false,
@@ -317,7 +338,7 @@ export function collectIpSocketsForPid(
     };
   }
 
-  if (!isHostPidAlive(pid)) {
+  if (!checkPidAlive(pid)) {
     return {
       ok: false,
       outcome: 'pid_missing',
@@ -352,6 +373,17 @@ export function collectIpSocketsForPid(
     stdio: ['ignore', 'pipe', 'pipe']
   });
   if (fdProbe.error || fdProbe.signal || fdProbe.status !== 0) {
+    if (!checkPidAlive(pid)) {
+      return {
+        ok: false,
+        outcome: 'pid_missing',
+        pid,
+        label,
+        fdCount: 0,
+        sockets: [],
+        error: `${label}: PID ${pid} exited during lsof FD table probe`
+      };
+    }
     return {
       ok: false,
       outcome: 'collection_failed',
@@ -374,12 +406,12 @@ export function collectIpSocketsForPid(
   if (fdRows.length === 0) {
     return {
       ok: false,
-      outcome: 'collection_failed',
+      outcome: !checkPidAlive(pid) ? 'pid_missing' : 'collection_failed',
       pid,
       label,
       fdCount: 0,
       sockets: [],
-      error: `${label}: lsof returned 0 FD entries for live PID ${pid}`
+      error: `${label}: lsof returned 0 FD entries for PID ${pid}`
     };
   }
 
@@ -392,7 +424,7 @@ export function collectIpSocketsForPid(
   if (ipProbe.error || ipProbe.signal) {
     return {
       ok: false,
-      outcome: 'collection_failed',
+      outcome: !checkPidAlive(pid) ? 'pid_missing' : 'collection_failed',
       pid,
       label,
       fdCount: fdRows.length,
@@ -403,10 +435,45 @@ export function collectIpSocketsForPid(
     };
   }
 
+  const ipStderr = (ipProbe.stderr || '').trim();
   const ipRows = (ipProbe.stdout || '')
     .split(/\r?\n/)
     .map((ln) => ln.trim())
     .filter((ln) => ln.length > 0 && !ln.startsWith('COMMAND'));
+
+  // P1-07 Fail-Closed Invariant:
+  // When `lsof -a -p <pid> -i` returns non-zero (e.g. exit code 1), NEVER treat it as `collected_zero_leak`
+  // unless we BOTH confirm:
+  //   1. Target PID is STILL alive right after `ipProbe` (did NOT vanish between Step 1 and Step 2!);
+  //   2. `stderr` has zero error output!
+  const pidStillAliveAfterIpProbe = checkPidAlive(pid);
+  if (!pidStillAliveAfterIpProbe) {
+    return {
+      ok: false,
+      outcome: 'pid_missing',
+      pid,
+      label,
+      fdCount: fdRows.length,
+      sockets: [],
+      error: `${label}: PID ${pid} disappeared during second-pass lsof -i probe (status=${String(
+        ipProbe.status
+      )})`
+    };
+  }
+
+  if (ipStderr.length > 0) {
+    return {
+      ok: false,
+      outcome: 'collection_failed',
+      pid,
+      label,
+      fdCount: fdRows.length,
+      sockets: [],
+      error: `${label}: lsof -i reported stderr error for PID ${pid} (status=${String(
+        ipProbe.status
+      )}, stderr=${ipStderr})`
+    };
+  }
 
   if (ipProbe.status === 0) {
     return {
@@ -420,7 +487,8 @@ export function collectIpSocketsForPid(
     };
   }
 
-  // On macOS, `lsof -a -p <live_pid> -i` exits with code 1 and empty stdout when the live PID has 0 IP sockets.
+  // On macOS, `lsof -w -b -nP -a -p <live_pid> -i` exits with code 1, empty stdout, and empty stderr
+  // strictly when the verified-still-alive PID legitimately has 0 IP sockets.
   if (ipProbe.status === 1 && ipRows.length === 0) {
     return {
       ok: true,
@@ -440,9 +508,7 @@ export function collectIpSocketsForPid(
     label,
     fdCount: fdRows.length,
     sockets: [],
-    error: `${label}: unexpected lsof -i exit status ${String(ipProbe.status)} (stderr=${(
-      ipProbe.stderr || ''
-    ).trim()})`
+    error: `${label}: unexpected lsof -i exit status ${String(ipProbe.status)} (stderr=${ipStderr})`
   };
 }
 

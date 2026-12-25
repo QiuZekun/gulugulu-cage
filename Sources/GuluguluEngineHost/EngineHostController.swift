@@ -312,6 +312,8 @@ final class EngineHostController {
     private var activeDataDiskURL: URL?
     private var activeRootfsURL: URL?
     private var ephemeralRootfsTempURL: URL?
+    private var activeBootInstanceID: String?
+    private var activeManifestImageVersion: String?
 
     private var lastColdBootSeconds: Double?
     private var lastPingRttMs: Double?
@@ -444,13 +446,20 @@ final class EngineHostController {
 
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
-                await vsockClient.requestGuestShutdown(on: vm)
+                if let syncErr = await vsockClient.requestGuestShutdownBestEffort(on: vm) {
+                    fputs(
+                        "[gulugulu-engine-host] ERROR: sync_data_disk failed during daemon gracefulShutdown: \(syncErr.localizedDescription)\n",
+                        stderr
+                    )
+                }
                 await waitForGuestCleanPoweroff(vm)
             }
             await manager.stop()
         }
         vmManager = nil
         activeRootfsURL = nil
+        activeBootInstanceID = nil
+        activeManifestImageVersion = nil
         desiredBalloonTargetMB = nil
         cachedVmReusableBytes = 0
         cleanupEphemeralRootfs()
@@ -497,7 +506,7 @@ final class EngineHostController {
             return (try await handleEngineStart(params: params), false)
 
         case "engine.stop":
-            return (try await handleEngineStop(), false)
+            return (try await handleEngineStop(params: params), false)
 
         case "engine.set_balloon":
             return (try await handleSetBalloon(params: params), false)
@@ -526,11 +535,31 @@ final class EngineHostController {
         case "engine.sync_data_disk":
             let vm = try requireRunningVM()
             let prepareShutdown = (params["prepare_shutdown"] as? Bool) ?? false
-            let res = try await vsockClient.syncGuestDataDisk(
-                prepareForShutdown: prepareShutdown,
+            let strict = (params["strict"] as? Bool) ?? false
+            let res: GuestSyncDataDiskResponse
+            if strict {
+                res = try await vsockClient.syncGuestDataDisk(
+                    prepareForShutdown: prepareShutdown,
+                    on: vm
+                )
+            } else {
+                res = try await vsockClient.querySyncGuestDataDisk(
+                    prepareForShutdown: prepareShutdown,
+                    on: vm
+                )
+            }
+            return (try Self.encodeToJSONObject(res), false)
+
+        case "engine.test_configure_sync_fault":
+            let vm = try requireRunningVM()
+            let errReason = params["error"] as? String
+            let holdBusy = (params["hold_busy_fd"] as? Bool) ?? false
+            let res = try await vsockClient.configureGuestSyncFaultForTesting(
+                errorReason: errReason,
+                holdBusyFD: holdBusy,
                 on: vm
             )
-            return (try Self.encodeToJSONObject(res), false)
+            return (res, false)
 
         case "mock_proxy.control":
             return (try handleMockProxyControl(params: params), false)
@@ -673,6 +702,49 @@ final class EngineHostController {
         return try await startTask.value.dict
     }
 
+    private static func sanitizeCmdlineTokenValue(_ raw: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        let filteredScalars = raw.unicodeScalars.filter { allowed.contains($0) }
+        return String(String.UnicodeScalarView(filteredScalars))
+    }
+
+    private static func readManifestImageVersion(in engineDir: URL) -> String? {
+        let manifestURL = engineDir.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ver = (obj["imageVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ver.isEmpty
+        else {
+            return nil
+        }
+        return ver
+    }
+
+    /// P0-01 Invariant:
+    /// Whenever a persistent user data disk (`data_disk_path`) is configured on the host,
+    /// Guest MUST report `data_disk_attached == true && data_disk_mounted == true` (missing fields = false).
+    /// Legacy v0.2.0 images (missing fields / unattached) throw `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`;
+    /// corrupted/unmounted disks throw `DATA_DISK_NOT_MOUNTED`. NEVER allow silent fallback to ephemeral rootfs!
+    private func requireHealthyPersistentDataDiskIfConfigured(
+        on vm: VZVirtualMachine
+    ) async throws -> GuestStatusResponse? {
+        guard let dataDiskURL = self.activeDataDiskURL ?? self.options.dataDiskURL else {
+            return nil
+        }
+        let gs = try await vsockClient.ping(on: vm).value
+        if gs.data_disk_attached != true {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Host configured persistent data disk (\(dataDiskURL.path)), but guest engine did not report data_disk_attached=true (attached=\(String(describing: gs.data_disk_attached)), mounted=\(String(describing: gs.data_disk_mounted))). Upgrade headless engine image to v0.2.1+."
+            )
+        }
+        if gs.data_disk_mounted != true {
+            throw EngineHostRPCError.engineStateError(
+                "DATA_DISK_NOT_MOUNTED: Persistent user data disk /dev/vdb (\(dataDiskURL.path)) is attached but not mounted at /data (\(gs.data_disk_error ?? "unknown error")); refusing to fall back to ephemeral rootfs"
+            )
+        }
+        return gs
+    }
+
     private func performEngineColdBoot(params: [String: Any]) async throws -> [String: Any] {
 
         let dir: URL
@@ -687,6 +759,8 @@ final class EngineHostController {
         let requestedMemMB = Self.extractUInt64(from: params["memory_mb"]) ?? options.memoryMB
         let useEphemeralRootfs = (params["ephemeral_rootfs"] as? Bool) ?? options.ephemeralRootfs
         let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
+        let bootInstanceID = UUID().uuidString.lowercased()
+        let manifestImageVersion = Self.readManifestImageVersion(in: dir)
 
         var cfg = EngineVMConfiguration.defaultEngine(
             baseDirectory: dir,
@@ -696,6 +770,14 @@ final class EngineHostController {
             memorySizeMB: requestedMemMB,
             enableGraphics: false
         )
+        var extraCmdlineParts = ["gulu.boot_id=\(bootInstanceID)"]
+        if let manifestImageVersion {
+            let cleanVer = Self.sanitizeCmdlineTokenValue(manifestImageVersion)
+            if !cleanVer.isEmpty {
+                extraCmdlineParts.append("gulu.manifest_ver=\(cleanVer)")
+            }
+        }
+        cfg.kernelCommandLine = "\(cfg.kernelCommandLine) \(extraCmdlineParts.joined(separator: " "))"
 
         cleanupEphemeralRootfs()
         if useEphemeralRootfs {
@@ -752,6 +834,8 @@ final class EngineHostController {
             )
             self.lastColdBootSeconds = ready.coldBootSeconds
             self.lastPingRttMs = ready.handshakeRttMs
+            self.activeBootInstanceID = bootInstanceID
+            self.activeManifestImageVersion = manifestImageVersion
 
             self.cachedVmReusableBytes = 0
             if let initialBalloonMB = Self.extractUInt64(from: params["balloon_target_mb"]) {
@@ -773,17 +857,38 @@ final class EngineHostController {
             await manager.stop()
             self.vmManager = nil
             self.activeRootfsURL = nil
+            self.activeBootInstanceID = nil
+            self.activeManifestImageVersion = nil
             cleanupEphemeralRootfs()
             throw error
         }
     }
 
-    private func handleEngineStop() async throws -> [String: Any] {
+    private func handleEngineStop(params: [String: Any] = [:]) async throws -> [String: Any] {
         guard !vmTransitionInProgress else {
             throw EngineHostRPCError.engineStateError("Engine VM lifecycle transition is already in progress")
         }
         vmTransitionInProgress = true
         defer { vmTransitionInProgress = false }
+
+        let forceWithoutSyncError = (params["force_without_sync_error"] as? Bool) ?? false
+        let abortOnSyncFailure = (params["abort_on_sync_failure"] as? Bool) ?? false
+
+        var syncFailureToThrow: Error? = nil
+        if let manager = vmManager,
+           let vm = manager.virtualMachine,
+           manager.stateDescription == "running",
+           !forceWithoutSyncError {
+            do {
+                _ = try await vsockClient.syncGuestDataDisk(prepareForShutdown: true, on: vm)
+            } catch {
+                if abortOnSyncFailure {
+                    // P1-04: Preserve running VM & abort upgrade disk swap immediately when sync_data_disk fails!
+                    throw EngineHostRPCError.engineStateError(error.localizedDescription)
+                }
+                syncFailureToThrow = error
+            }
+        }
 
         ptyBridgeServer?.severAllActiveSessions()
         vsockClient.closePersistentConnections()
@@ -792,13 +897,16 @@ final class EngineHostController {
 
         if let manager = vmManager {
             if let vm = manager.virtualMachine, manager.stateDescription == "running" {
-                await vsockClient.requestGuestShutdown(on: vm)
+                struct ShutdownAck: Decodable, Sendable { let ok: Bool }
+                _ = try? await vsockClient.request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
                 await waitForGuestCleanPoweroff(vm)
             }
             await manager.stop()
         }
         vmManager = nil
         activeRootfsURL = nil
+        activeBootInstanceID = nil
+        activeManifestImageVersion = nil
         desiredBalloonTargetMB = nil
         cachedVmReusableBytes = 0
         cleanupEphemeralRootfs()
@@ -807,6 +915,10 @@ final class EngineHostController {
         activeContainerCages.removeAll()
         guestContainerStatuses.removeAll()
         markAllWorkspacesGuestUnmounted()
+
+        if let syncFailureToThrow {
+            throw EngineHostRPCError.engineStateError(syncFailureToThrow.localizedDescription)
+        }
 
         return [
             "vm_state": "stopped",
@@ -1697,6 +1809,7 @@ final class EngineHostController {
 
     private func handleSetupNetns(params: [String: Any]) async throws -> Any {
         let vm = try requireRunningVM()
+        _ = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
 
         let requestedIDs: [String]
         if let singleID = params["cage_id"] as? String, !singleID.isEmpty {
@@ -1745,6 +1858,7 @@ final class EngineHostController {
 
     private func handleStartContainer(params: [String: Any]) async throws -> [String: Any] {
         let vm = try requireRunningVM()
+        _ = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
         guard let rawCageID = params["cage_id"] as? String,
               !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
@@ -1933,7 +2047,6 @@ final class EngineHostController {
     }
 
     private func handleDestroyContainer(params: [String: Any]) async throws -> [String: Any] {
-        let vm = try requireRunningVM()
         guard let rawCageID = params["cage_id"] as? String,
               !rawCageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
@@ -1943,12 +2056,43 @@ final class EngineHostController {
         let purgeData = (params["purge_data"] as? Bool) ?? false
         let unbindGateway = (params["unbind_gateway"] as? Bool) ?? false
         let clearWorkspaces = (params["clear_workspaces"] as? Bool) ?? purgeData
+        let autoBootForPurge = (params["auto_boot_vm_for_purge"] as? Bool) ?? purgeData
+        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
+
+        if let inflightBoot = activeEngineStartTask {
+            _ = try await inflightBoot.value
+        }
+
+        if purgeData,
+           autoBootForPurge,
+           (vmManager == nil || vmManager?.stateDescription != "running" || vmManager?.virtualMachine == nil),
+           let diskURL = resolvedDataDiskURL,
+           FileManager.default.fileExists(atPath: diskURL.path) {
+            let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
+            _ = try await handleEngineStart(params: [
+                "ephemeral_rootfs": useEphemeral,
+                "data_disk_path": diskURL.path,
+                "balloon_target_mb": 448
+            ])
+        }
+
+        let vm = try requireRunningVM()
+        if purgeData {
+            _ = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
+        }
 
         let resp = try await vsockClient.destroyCageContainer(
             cageID: cageID,
             purgeData: purgeData,
             on: vm
         )
+        if purgeData {
+            guard resp.purged_data && !resp.data_preserved && resp.home_deleted_verified != false else {
+                throw EngineHostRPCError.engineStateError(
+                    "CAGE_HOME_PURGE_FAILED: Guest failed to confirm permanent deletion of /data/cages/\(cageID) (purged_data=\(resp.purged_data), data_preserved=\(resp.data_preserved), home_deleted_verified=\(String(describing: resp.home_deleted_verified)))"
+                )
+            }
+        }
         proxyMux.revokeOAuthLoopbackCallbacks(forCage: cageID)
         initializedNetnsCages.remove(cageID)
         guestNetStatuses.removeValue(forKey: cageID)
@@ -2034,9 +2178,12 @@ final class EngineHostController {
             ]
         }
 
+        let verifiedDiskStatus = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
         let exported = try await vsockClient.exportCageState(cageID: cageID, on: vm)
         var dict = (try Self.encodeToJSONObject(exported) as? [String: Any]) ?? [:]
         dict["vm_running"] = true
+        dict["data_disk_attached"] = verifiedDiskStatus?.data_disk_attached ?? NSNull()
+        dict["data_disk_mounted"] = verifiedDiskStatus?.data_disk_mounted ?? NSNull()
         if dict["machine_id"] == nil {
             dict["machine_id"] = NSNull()
         }
@@ -2090,6 +2237,7 @@ final class EngineHostController {
         }
 
         let vm = try requireRunningVM()
+        let verifiedDiskStatus = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
 
         let imported = try await vsockClient.importCageState(
             cageID: cageID,
@@ -2120,6 +2268,8 @@ final class EngineHostController {
 
         var dict = (try Self.encodeToJSONObject(imported) as? [String: Any]) ?? [:]
         dict["vm_running"] = true
+        dict["data_disk_attached"] = verifiedDiskStatus?.data_disk_attached ?? NSNull()
+        dict["data_disk_mounted"] = verifiedDiskStatus?.data_disk_mounted ?? NSNull()
         if dict["machine_id"] == nil {
             dict["machine_id"] = NSNull()
         }
@@ -2475,6 +2625,7 @@ final class EngineHostController {
         }
 
         let vm = try requireRunningVM()
+        let verifiedDiskStatus = try await requireHealthyPersistentDataDiskIfConfigured(on: vm)
 
         // 3. Ensure same-origin unified proxy gateway is bound for `cageID`
         let hasExplicitProxy = (params["upstream_proxy"] as? String)?
@@ -2560,6 +2711,8 @@ final class EngineHostController {
             "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),
             "container_cold_started": containerColdStarted,
             "container_thawed": containerThawed,
+            "data_disk_attached": verifiedDiskStatus?.data_disk_attached ?? NSNull(),
+            "data_disk_mounted": verifiedDiskStatus?.data_disk_mounted ?? NSNull(),
             "default_cwd": resolveDefaultPtyCwd(forCage: cageID),
             "home_dir": "/data/cages/\(cageID)/home",
             "container": finalContainerDict,
@@ -3069,6 +3222,10 @@ final class EngineHostController {
             "engine_dir": activeEngineDir.path,
             "data_disk_path": activeDataDiskURL?.path ?? NSNull(),
             "ephemeral_rootfs_path": ephemeralRootfsTempURL?.path ?? NSNull(),
+            "boot_instance_id": (isRunning ? activeBootInstanceID : nil) ?? NSNull(),
+            "manifest_image_version": (isRunning ? activeManifestImageVersion : nil) ?? NSNull(),
+            "created_new_data_disk": vmManager?.createdNewDataDiskOnBuild ?? false,
+            "effective_kernel_cmdline": vmManager?.effectiveKernelCommandLine ?? NSNull(),
             "vm_state": stateDesc,
             "vm_running": isRunning,
             "cold_boot_seconds": lastColdBootSeconds ?? NSNull(),

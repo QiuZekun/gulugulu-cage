@@ -30,6 +30,40 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_ENGINE_MANIFEST_URL =
   'https://github.com/QiuZekun/gulugulu-cage/releases/latest/download/manifest.json';
 
+export const MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION = '0.2.1';
+
+/**
+ * Checks whether an engine image version (`imageVersion` in `manifest.json`) supports
+ * persistent `/dev/vdb` (`/data`) user data disk mounting (`>= 0.2.1`).
+ * Pre-0.2.1 images (such as v1.1.0's `0.2.0`) MUST be rejected with `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`.
+ */
+export function isEnginePersistentDataDiskVersionSupported(rawVersion: string): boolean {
+  const cleaned = String(rawVersion ?? '')
+    .trim()
+    .replace(/^[vV]/, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned);
+  if (!match) {
+    return false;
+  }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return false;
+  }
+  if (major !== 0) {
+    return major > 0;
+  }
+  if (minor !== 2) {
+    return minor > 2;
+  }
+  return patch >= 1;
+}
+
 export const RECOMMENDED_FREE_DISK_BYTES = 3 * 1024 * 1024 * 1024; // 3.0 GiB
 const STREAM_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB streaming buffer (zero OOM on 2.0 GiB rootfs)
 const HTTP_CONNECT_IDLE_TIMEOUT_MS = 30000;
@@ -64,6 +98,8 @@ export interface EngineResolutionResult {
   source: EngineResolutionSource;
   manifest: EngineManifestSummary | null;
   onboardingRequired: boolean;
+  incompatibleLegacyEngine?: boolean;
+  errorCode?: string | null;
 }
 
 export interface EngineOnboardingServiceOptions {
@@ -81,7 +117,9 @@ export interface EngineOnboardingServiceOptions {
     engineDir: string;
     manifest: EngineManifestSummary;
     source: EngineResolutionSource;
+    requireFreshColdBoot?: boolean;
   }) => Promise<void>;
+  onStopEngineBeforeRollback?: () => Promise<void>;
 }
 
 function isSafeArtifactBasename(name: string): boolean {
@@ -887,6 +925,8 @@ export class EngineOnboardingService {
   private engineFilesVerified = false;
   private engineReady = false;
   private commitInProgress = false;
+  private engineUpgradeInProgress = false;
+  private externalEngineUpgradeLock = false;
   private engineSource: EngineResolutionSource = 'none';
   private activeEngineDir: string | null = null;
   private installedManifest: EngineManifestSummary | null = null;
@@ -897,8 +937,10 @@ export class EngineOnboardingService {
         engineDir: string;
         manifest: EngineManifestSummary;
         source: EngineResolutionSource;
+        requireFreshColdBoot?: boolean;
       }) => Promise<void>)
     | null = null;
+  private stopBeforeRollbackOverrideForTesting: (() => Promise<void>) | null = null;
 
   private progress: OnboardingProgressPayload;
   private lastProgressEmitMs = 0;
@@ -1048,6 +1090,21 @@ export class EngineOnboardingService {
     if (this.options.explicitEngineDir) {
       const check = await verifyEngineDirectoryIntegrity(this.options.explicitEngineDir);
       if (check.ok && check.manifest) {
+        if (!isEnginePersistentDataDiskVersionSupported(check.manifest.imageVersion)) {
+          this.installedManifest = check.manifest;
+          this.recordIncompatibleDataDiskEngine(
+            `指定引擎目录版本 v${check.manifest.imageVersion} 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+          );
+          return {
+            installed: false,
+            engineDir: null,
+            source: 'none',
+            manifest: check.manifest,
+            onboardingRequired: true,
+            incompatibleLegacyEngine: true,
+            errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+          };
+        }
         this.engineFilesVerified = true;
         this.engineInstalled = true;
         this.engineReady = true;
@@ -1071,6 +1128,23 @@ export class EngineOnboardingService {
     // Priority 2: Persistent <userData>/engine/
     const userEngineCheck = await verifyEngineDirectoryIntegrity(this.userDataEngineDir);
     if (userEngineCheck.ok && userEngineCheck.manifest) {
+      if (!isEnginePersistentDataDiskVersionSupported(userEngineCheck.manifest.imageVersion)) {
+        // P0-01: Block legacy < 0.2.1 engine from silently booting with ephemeral /data on rootfs!
+        this.installedManifest = userEngineCheck.manifest;
+        this.recordIncompatibleDataDiskEngine(
+          `本地旧版引擎 (v${userEngineCheck.manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+        );
+        return {
+          installed: false,
+          engineDir: null,
+          source: 'none',
+          manifest: userEngineCheck.manifest,
+          onboardingRequired: true,
+          incompatibleLegacyEngine: true,
+          errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+        };
+      }
+
       this.engineFilesVerified = true;
       this.engineInstalled = true;
       this.engineReady = true;
@@ -1118,6 +1192,21 @@ export class EngineOnboardingService {
       const repoEngineDir = path.join(this.options.repoRoot, '.build', 'engine');
       const repoCheck = await verifyEngineDirectoryIntegrity(repoEngineDir);
       if (repoCheck.ok && repoCheck.manifest) {
+        if (!isEnginePersistentDataDiskVersionSupported(repoCheck.manifest.imageVersion)) {
+          this.installedManifest = repoCheck.manifest;
+          this.recordIncompatibleDataDiskEngine(
+            `本地开发缓存引擎 (v${repoCheck.manifest.imageVersion}) 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+          );
+          return {
+            installed: false,
+            engineDir: null,
+            source: 'none',
+            manifest: repoCheck.manifest,
+            onboardingRequired: true,
+            incompatibleLegacyEngine: true,
+            errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+          };
+        }
         this.engineFilesVerified = true;
         this.engineInstalled = true;
         this.engineReady = true;
@@ -1192,18 +1281,75 @@ export class EngineOnboardingService {
           engineDir: string;
           manifest: EngineManifestSummary;
           source: EngineResolutionSource;
+          requireFreshColdBoot?: boolean;
         }) => Promise<void>)
       | null
   ): void {
     this.bootOverrideForTesting = fn;
   }
 
+  public setEngineStopBeforeRollbackOverrideForTesting(
+    fn: (() => Promise<void>) | null
+  ): void {
+    this.stopBeforeRollbackOverrideForTesting = fn;
+  }
+
   public isCommitInProgress(): boolean {
     return this.commitInProgress;
   }
 
+  public isEngineUpgradeInProgress(): boolean {
+    return this.engineUpgradeInProgress || this.externalEngineUpgradeLock;
+  }
+
+  public setExternalEngineUpgradeLock(locked: boolean): void {
+    this.externalEngineUpgradeLock = Boolean(locked);
+  }
+
+  public recordIncompatibleDataDiskEngine(errOrDetail?: unknown): OnboardingStateSnapshot {
+    const rawDetail =
+      errOrDetail instanceof Error
+        ? errOrDetail.message
+        : typeof errOrDetail === 'string' && errOrDetail.trim()
+          ? errOrDetail.trim()
+          : '当前无头引擎版本不支持 /dev/vdb 持久化数据盘挂载';
+    const cleanDetail = rawDetail.replace(
+      /^ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED:\s*/,
+      ''
+    );
+    const fullError = `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: ${cleanDetail}`;
+    this.engineFilesVerified = false;
+    this.engineInstalled = false;
+    this.engineReady = false;
+    this.activeEngineDir = null;
+    this.engineSource = 'none';
+    this.onboardingRequired = true;
+    this.onboardingActive = true;
+    this.onboardingCompleted = false;
+    this.persistState();
+    this.emitProgress(
+      {
+        phase: 'error',
+        downloadedBytes: 0,
+        percent: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        canResume: false,
+        canRetryBoot: false,
+        errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED',
+        error: fullError,
+        message: `检测到旧版引擎不支持持久化数据盘保护（${cleanDetail}），已阻断写入临时盘，请点击下方按钮一键升级引擎至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
+      },
+      true
+    );
+    return this.emitStateSnapshot();
+  }
+
   public recordInitialBootFailure(err: unknown): OnboardingStateSnapshot {
     const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
+      return this.recordIncompatibleDataDiskEngine(rawMsg);
+    }
     this.engineFilesVerified = true;
     this.engineInstalled = false;
     this.engineReady = false;
@@ -1228,6 +1374,7 @@ export class EngineOnboardingService {
     engineDir: string;
     manifest: EngineManifestSummary;
     source: EngineResolutionSource;
+    requireFreshColdBoot?: boolean;
   }): Promise<void> {
     if (this.bootOverrideForTesting) {
       await this.bootOverrideForTesting(params);
@@ -1235,6 +1382,16 @@ export class EngineOnboardingService {
     }
     if (this.options.onEngineReadyToBoot) {
       await this.options.onEngineReadyToBoot(params);
+    }
+  }
+
+  private async invokeStopEngineBeforeRollback(): Promise<void> {
+    if (this.stopBeforeRollbackOverrideForTesting) {
+      await this.stopBeforeRollbackOverrideForTesting();
+      return;
+    }
+    if (this.options.onStopEngineBeforeRollback) {
+      await this.options.onStopEngineBeforeRollback();
     }
   }
 
@@ -1651,6 +1808,7 @@ export class EngineOnboardingService {
     manifestUrl: string,
     options?: {
       onProgress?: (progress: OnboardingProgressPayload) => void;
+      signal?: AbortSignal;
     }
   ): Promise<OnboardingStateSnapshot> {
     if (this.activeTaskPromise) {
@@ -1658,7 +1816,7 @@ export class EngineOnboardingService {
     }
     const normalizedUrl = normalizeManifestEndpointUrl(manifestUrl);
     this.transientProgressObserver = options?.onProgress ?? null;
-    const task = this.runDownloadAndInstallPipeline(normalizedUrl);
+    const task = this.runDownloadAndInstallPipeline(normalizedUrl, options?.signal);
     this.activeTaskPromise = task;
     try {
       return await task;
@@ -1727,10 +1885,16 @@ export class EngineOnboardingService {
     }
 
     const manifest = verify.manifest;
+    if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
+      return this.recordIncompatibleDataDiskEngine(
+        `本地引擎版本 v${manifest.imageVersion} 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+      );
+    }
     const source: EngineResolutionSource =
       this.engineSource !== 'none' ? this.engineSource : 'userdata-engine';
     this.engineFilesVerified = true;
     this.commitInProgress = true;
+    this.engineUpgradeInProgress = true;
     try {
       this.emitProgress(
         {
@@ -1829,6 +1993,7 @@ export class EngineOnboardingService {
       return this.getStateSnapshot();
     } finally {
       this.commitInProgress = false;
+      this.engineUpgradeInProgress = false;
     }
   }
 
@@ -1865,11 +2030,34 @@ export class EngineOnboardingService {
   }
 
   private async runDownloadAndInstallPipeline(
-    explicitManifestUrl?: string
+    explicitManifestUrl?: string,
+    externalSignal?: AbortSignal
   ): Promise<OnboardingStateSnapshot> {
     const abortController = new AbortController();
     this.activeAbortController = abortController;
-    this.pendingAbortReason = null;
+    this.pendingAbortReason = (externalSignal?.aborted ? 'cancel' : null) as
+      | 'pause'
+      | 'cancel'
+      | null;
+    this.engineUpgradeInProgress = true;
+
+    let detachExternalAbort: (() => void) | null = null;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        abortController.abort();
+      } else {
+        const onExtAbort = () => {
+          if (!this.pendingAbortReason) {
+            this.pendingAbortReason = 'cancel';
+          }
+          abortController.abort();
+        };
+        externalSignal.addEventListener('abort', onExtAbort, { once: true });
+        detachExternalAbort = () => {
+          externalSignal.removeEventListener('abort', onExtAbort);
+        };
+      }
+    }
 
     let partPath = '';
     let partMetaPath = '';
@@ -1877,6 +2065,9 @@ export class EngineOnboardingService {
     let archiveDownloadCompleted = false;
 
     try {
+      if (this.isAbortOrCancelRequested(abortController.signal)) {
+        throw new Error('ABORTED');
+      }
       this.emitProgress(
         {
           phase: 'checking',
@@ -1930,6 +2121,11 @@ export class EngineOnboardingService {
       );
       const rawManifestObj = JSON.parse(bodyText) as Record<string, unknown>;
       const manifest = parseEngineManifest(rawManifestObj);
+      if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 目标引擎清单版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持，请升级至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
+        );
+      }
       expectedArchiveBytes = manifest.archive.sizeBytes;
       const archiveUrl = resolveArchiveUrlFromManifest(manifest, requestedManifestUrl);
 
@@ -2030,7 +2226,8 @@ export class EngineOnboardingService {
       const existingBytes =
         partPath && fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
 
-      if (this.pendingAbortReason === 'pause' && !archiveDownloadCompleted) {
+      const abortReason = this.pendingAbortReason as 'pause' | 'cancel' | null;
+      if (abortReason === 'pause' && !archiveDownloadCompleted) {
         const total = expectedArchiveBytes || this.progress.totalBytes;
         const pct =
           total > 0 ? Math.min(99, Math.round((existingBytes / total) * 100)) : 0;
@@ -2098,6 +2295,34 @@ export class EngineOnboardingService {
             canRetryBoot: false,
             imageVersion: this.installedManifest?.imageVersion ?? null,
             errorCode: code,
+            error: rawMsg,
+            message: cleanMsg
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      if (rawMsg.startsWith('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED:')) {
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.cleanupStagingDirectory();
+        const cleanMsg = rawMsg.replace(
+          /^ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED:\s*/,
+          ''
+        );
+        this.emitProgress(
+          {
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: false,
+            errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED',
             error: rawMsg,
             message: cleanMsg
           },
@@ -2195,10 +2420,12 @@ export class EngineOnboardingService {
       );
       return this.getStateSnapshot();
     } finally {
+      detachExternalAbort?.();
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }
       this.pendingAbortReason = null;
+      this.engineUpgradeInProgress = false;
     }
   }
 
@@ -2502,6 +2729,7 @@ export class EngineOnboardingService {
     const abortController = new AbortController();
     this.activeAbortController = abortController;
     this.pendingAbortReason = null;
+    this.engineUpgradeInProgress = true;
 
     try {
       this.emitProgress(
@@ -2538,6 +2766,11 @@ export class EngineOnboardingService {
           fs.readFileSync(manifestPath, 'utf8')
         ) as Record<string, unknown>;
         const manifest = parseEngineManifest(rawManifestObj);
+        if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
+          throw new Error(
+            `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+          );
+        }
 
         const hasExtractedArtifacts =
           fs.existsSync(path.join(dirPath, manifest.artifacts.vmlinuz.filename)) &&
@@ -2582,6 +2815,11 @@ export class EngineOnboardingService {
         fs.readFileSync(manifestPath, 'utf8')
       ) as Record<string, unknown>;
       const manifest = parseEngineManifest(rawManifestObj);
+      if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎包版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+        );
+      }
       return await this.importArchiveWithManifest(
         archivePath,
         manifest,
@@ -2634,6 +2872,7 @@ export class EngineOnboardingService {
         this.activeAbortController = null;
       }
       this.pendingAbortReason = null;
+      this.engineUpgradeInProgress = false;
     }
   }
 
@@ -3007,13 +3246,18 @@ export class EngineOnboardingService {
         await this.invokeEngineReadyToBoot({
           engineDir: this.userDataEngineDir,
           manifest,
-          source
+          source,
+          requireFreshColdBoot: true
         });
       } catch (bootErr) {
         const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
 
         if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
-          // Transactional Upgrade Rollback:
+          // P1-02 Transactional Upgrade Rollback:
+          // 0. FIRST stop & destroy any faulty running new VM BEFORE restoring prevBackupDir
+          //    so `startHeadlessVM` on the restored engine executes a genuine fresh cold boot!
+          await this.invokeStopEngineBeforeRollback().catch(() => {});
+
           // 1. Evict faulty new engine directory
           const brokenTempDir = `${this.userDataEngineDir}.broken-${backupNonce}`;
           try {
@@ -3044,34 +3288,46 @@ export class EngineOnboardingService {
             // Keep prevSnapshot.installedManifest
           }
 
+          const restoredCompatible = Boolean(
+            restoredManifest &&
+              isEnginePersistentDataDiskVersionSupported(restoredManifest.imageVersion)
+          );
           this.engineFilesVerified =
-            Boolean(restoredManifest) || prevSnapshot.engineFilesVerified;
+            restoredCompatible &&
+            (Boolean(restoredManifest) || prevSnapshot.engineFilesVerified);
           this.engineInstalled =
-            prevSnapshot.engineInstalled || Boolean(restoredManifest);
+            restoredCompatible &&
+            (prevSnapshot.engineInstalled || Boolean(restoredManifest));
           this.engineReady = false;
-          this.activeEngineDir = prevSnapshot.activeEngineDir ?? this.userDataEngineDir;
-          this.engineSource =
-            prevSnapshot.engineSource !== 'none'
+          this.activeEngineDir = restoredCompatible
+            ? prevSnapshot.activeEngineDir ?? this.userDataEngineDir
+            : null;
+          this.engineSource = restoredCompatible
+            ? prevSnapshot.engineSource !== 'none'
               ? prevSnapshot.engineSource
-              : 'userdata-engine';
+              : 'userdata-engine'
+            : 'none';
           this.installedManifest = restoredManifest;
           this.persistState();
           this.cleanupStagingDirectory();
 
-          // 4. Reboot restored previous engine and confirm it genuinely boots cleanly
+          // 4. Cold-boot restored previous engine (when >= 0.2.1 compatible) and confirm it genuinely boots cleanly
           let rollbackRebootErr: string | null = null;
-          if (restoredManifest) {
+          if (restoredManifest && restoredCompatible) {
             try {
               await this.invokeEngineReadyToBoot({
                 engineDir: this.userDataEngineDir,
                 manifest: restoredManifest,
-                source: this.engineSource
+                source: this.engineSource,
+                requireFreshColdBoot: true
               });
               this.engineReady = true;
             } catch (rbErr) {
               rollbackRebootErr =
                 rbErr instanceof Error ? rbErr.message : String(rbErr);
             }
+          } else if (restoredManifest && !restoredCompatible) {
+            rollbackRebootErr = `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 旧版引擎 v${restoredManifest.imageVersion} 不支持 /dev/vdb 持久化数据盘`;
           }
 
           if (rollbackRebootErr) {
@@ -3085,9 +3341,23 @@ export class EngineOnboardingService {
           );
         }
 
-        // First-time fresh install boot failure: preserve verified files in <userData>/engine
+        // First-time fresh install boot failure: stop any faulty running VM, preserve verified files in <userData>/engine
         // so user can retry booting in-place without re-downloading 230+ MB, and NEVER claim ready!
+        await this.invokeStopEngineBeforeRollback().catch(() => {});
         this.cleanupStagingDirectory();
+        if (bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
+          this.engineFilesVerified = false;
+          this.engineInstalled = false;
+          this.engineReady = false;
+          this.activeEngineDir = null;
+          this.engineSource = 'none';
+          this.installedManifest = manifest;
+          throw new Error(
+            bootMsg.startsWith('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED:')
+              ? bootMsg
+              : `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: ${bootMsg}`
+          );
+        }
         this.engineFilesVerified = true;
         this.engineInstalled = false;
         this.engineReady = false;

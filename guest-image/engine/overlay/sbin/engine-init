@@ -54,10 +54,24 @@ status = {
     "mounted": False,
     "device": None,
     "fstype": None,
+    "format_authorized": False,
     "formatted_on_boot": False,
     "fsck_rc": None,
     "error": None,
 }
+
+cmdline_tokens: list[str] = []
+try:
+    with open("/proc/cmdline", "r", encoding="utf-8") as cf:
+        cmdline_tokens = cf.read().strip().split()
+except OSError:
+    cmdline_tokens = []
+
+allow_format_new = (
+    "gulu.data_disk_format_new=1" in cmdline_tokens
+    and "gulu.data_disk_format_new=0" not in cmdline_tokens
+)
+status["format_authorized"] = allow_format_new
 
 def is_block_device(path: str) -> bool:
     try:
@@ -92,16 +106,26 @@ if is_block_device(DEV):
             fstype = "ext4"
 
     if not fstype:
-        is_blank = False
+        is_head_zero = False
+        is_tail_zero = False
         try:
-            with open(DEV, "rb") as df:
-                head = df.read(262144)
-            is_blank = len(head) > 0 and all(b == 0 for b in head)
+            fd = os.open(DEV, os.O_RDONLY)
+            try:
+                head = os.read(fd, 262144)
+                is_head_zero = len(head) > 0 and all(b == 0 for b in head)
+                end_off = os.lseek(fd, 0, os.SEEK_END)
+                if end_off > 0:
+                    tail_off = max(0, end_off - 262144)
+                    os.lseek(fd, tail_off, os.SEEK_SET)
+                    tail = os.read(fd, min(262144, end_off - tail_off))
+                    is_tail_zero = len(tail) > 0 and all(b == 0 for b in tail)
+            finally:
+                os.close(fd)
         except OSError as exc:
             status["error"] = f"failed reading {DEV}: {exc}"
 
         if status["error"] is None:
-            if is_blank:
+            if allow_format_new and is_head_zero and is_tail_zero:
                 mk = subprocess.run(
                     ["mkfs.ext4", "-F", "-q", "-L", "gulu-data", "-m", "0", DEV],
                     capture_output=True,
@@ -115,13 +139,22 @@ if is_block_device(DEV):
                     status["fstype"] = "ext4"
                     status["formatted_on_boot"] = True
                     status["fsck_rc"] = 0
-            else:
-                fsck = subprocess.run(["e2fsck", "-p", DEV], capture_output=True, text=True)
-                status["fsck_rc"] = int(fsck.returncode)
-                detail = ((fsck.stderr or "") + " " + (fsck.stdout or "")).strip()
+            elif not allow_format_new:
+                # P0-02 Fail-Closed Invariant:
+                # Existing host data disk file (gulu.data_disk_format_new=0) lacks a recognizable ext4 superblock.
+                # NEVER run mkfs.ext4 and NEVER open /dev/vdb read-write so 100% of original disk bytes stay intact!
+                ro_fsck = subprocess.run(["e2fsck", "-n", DEV], capture_output=True, text=True)
+                status["fsck_rc"] = int(ro_fsck.returncode)
+                detail = ((ro_fsck.stderr or "") + " " + (ro_fsck.stdout or "")).strip()
                 status["error"] = (
-                    f"corrupted or unrecognized superblock on {DEV} "
-                    f"(e2fsck rc={fsck.returncode}): {detail}"
+                    f"DATA_DISK_CORRUPTED_UNRECOGNIZED: existing persistent data disk {DEV} "
+                    f"has no valid ext4 superblock (gulu.data_disk_format_new=0, head_zero={is_head_zero}, "
+                    f"tail_zero={is_tail_zero}, e2fsck -n rc={ro_fsck.returncode}): {detail}"
+                )
+            else:
+                status["error"] = (
+                    f"DATA_DISK_NON_EMPTY_UNRECOGNIZED: refusing mkfs.ext4 on non-blank {DEV} "
+                    f"(head_zero={is_head_zero}, tail_zero={is_tail_zero})"
                 )
     elif fstype in ("ext4", "ext3", "ext2"):
         status["fstype"] = fstype

@@ -39,10 +39,13 @@ public struct EngineVMConfiguration: Sendable {
     }
 
     /// Ensures the persistent user data disk file exists as an owner-only (`0600`) APFS sparse image (`8 GiB` default).
+    /// Returns `true` ONLY when the file did NOT exist prior to this call and was newly created & `ftruncate`d here
+    /// (sole trust source authorizing `gulu.data_disk_format_new=1` in Guest `engine-init`).
+    @discardableResult
     public static func ensureSparseDataDiskFile(
         at url: URL,
         sizeBytes: UInt64 = defaultDataDiskSizeBytes
-    ) throws {
+    ) throws -> Bool {
         let standardizedURL = url.standardizedFileURL
         let parentURL = standardizedURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: parentURL.path) {
@@ -66,28 +69,13 @@ public struct EngineVMConfiguration: Sendable {
                     "Persistent data disk path is not a regular file: \(standardizedURL.path)"
                 )
             }
-            if st.st_size <= 0 {
-                let fd = Darwin.open(standardizedURL.path, O_RDWR)
-                guard fd >= 0 else {
-                    throw EngineVMError.invalidDataDisk(
-                        "Failed opening empty persistent data disk at \(standardizedURL.path) (errno=\(errno))"
-                    )
-                }
-                defer { Darwin.close(fd) }
-                guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
-                    throw EngineVMError.invalidDataDisk(
-                        "fchmod(0600) failed on \(standardizedURL.path) (errno=\(errno))"
-                    )
-                }
-                guard Darwin.ftruncate(fd, off_t(sizeBytes)) == 0 else {
-                    throw EngineVMError.invalidDataDisk(
-                        "ftruncate(\(sizeBytes)) failed on \(standardizedURL.path) (errno=\(errno))"
-                    )
-                }
-            } else {
-                _ = Darwin.chmod(standardizedURL.path, mode_t(0o600))
+            guard st.st_size > 0 else {
+                throw EngineVMError.invalidDataDisk(
+                    "DATA_DISK_CORRUPTED_EMPTY: Existing persistent data disk at \(standardizedURL.path) is 0 bytes; refusing automatic ftruncate/reformat"
+                )
             }
-            return
+            _ = Darwin.chmod(standardizedURL.path, mode_t(0o600))
+            return false
         }
 
         guard errno == ENOENT else {
@@ -121,6 +109,7 @@ public struct EngineVMConfiguration: Sendable {
                 "ftruncate(\(sizeBytes)) failed on \(standardizedURL.path) (errno=\(err))"
             )
         }
+        return true
     }
 
     /// Clamps requested vCPU count to the host's active logical core count and Virtualization.framework bounds.
@@ -229,6 +218,8 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
     @Published public private(set) var configuredDirectorySharingDeviceCount: Int = 0
     @Published public private(set) var configuredStorageDeviceCount: Int = 0
     @Published public private(set) var configuredDataDiskURL: URL? = nil
+    @Published public private(set) var createdNewDataDiskOnBuild: Bool = false
+    @Published public private(set) var effectiveKernelCommandLine: String = ""
     @Published public private(set) var targetBalloonMemoryMB: UInt64 = 0
     @Published public private(set) var consoleLines: [String] = []
 
@@ -267,9 +258,55 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         )
         self.configuredMemorySizeMB = vzConfig.memorySize / (1024 * 1024)
 
+        // Virtio block rootfs (/dev/vda) + optional persistent user data disk (/dev/vdb).
+        // P0-02 Host-Trusted Format Authorization: resolve/create `dataDiskURL` BEFORE setting kernel cmdline
+        // so `gulu.data_disk_format_new=1` is passed ONLY when `dataDiskURL` did NOT exist prior to this boot.
+        let diskAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: config.rootfsURL,
+            readOnly: false
+        )
+        var storageDevices: [VZStorageDeviceConfiguration] = [
+            VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
+        ]
+        var createdNewDataDisk = false
+        if let rawDataDiskURL = config.dataDiskURL {
+            let cleanDataDiskURL = rawDataDiskURL.standardizedFileURL
+            createdNewDataDisk = try EngineVMConfiguration.ensureSparseDataDiskFile(at: cleanDataDiskURL)
+            do {
+                let dataDiskAttachment = try VZDiskImageStorageDeviceAttachment(
+                    url: cleanDataDiskURL,
+                    readOnly: false
+                )
+                storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: dataDiskAttachment))
+                self.configuredDataDiskURL = cleanDataDiskURL
+            } catch {
+                if createdNewDataDisk {
+                    _ = Darwin.unlink(cleanDataDiskURL.path)
+                }
+                throw error
+            }
+        } else {
+            self.configuredDataDiskURL = nil
+        }
+        self.createdNewDataDiskOnBuild = createdNewDataDisk
+        vzConfig.storageDevices = storageDevices
+        self.configuredStorageDeviceCount = vzConfig.storageDevices.count
+
+        var cmdlineTokens = config.kernelCommandLine
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+            .filter { !$0.hasPrefix("gulu.data_disk_format_new=") }
+        if config.dataDiskURL != nil {
+            cmdlineTokens.append(
+                createdNewDataDisk ? "gulu.data_disk_format_new=1" : "gulu.data_disk_format_new=0"
+            )
+        }
+        let resolvedCmdline = cmdlineTokens.joined(separator: " ")
+        self.effectiveKernelCommandLine = resolvedCmdline
+
         let bootLoader = VZLinuxBootLoader(kernelURL: config.kernelURL)
         bootLoader.initialRamdiskURL = config.initrdURL
-        bootLoader.commandLine = config.kernelCommandLine
+        bootLoader.commandLine = resolvedCmdline
         vzConfig.bootLoader = bootLoader
 
         // Core security baseline: ZERO network devices (no NAT, no bridged NIC)
@@ -289,29 +326,6 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         )
         vzConfig.serialPorts = [serialPort]
         installConsoleReader(pipe: outPipe)
-
-        // Virtio block rootfs (/dev/vda) + optional persistent user data disk (/dev/vdb)
-        let diskAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: config.rootfsURL,
-            readOnly: false
-        )
-        var storageDevices: [VZStorageDeviceConfiguration] = [
-            VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)
-        ]
-        if let rawDataDiskURL = config.dataDiskURL {
-            let cleanDataDiskURL = rawDataDiskURL.standardizedFileURL
-            try EngineVMConfiguration.ensureSparseDataDiskFile(at: cleanDataDiskURL)
-            let dataDiskAttachment = try VZDiskImageStorageDeviceAttachment(
-                url: cleanDataDiskURL,
-                readOnly: false
-            )
-            storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: dataDiskAttachment))
-            self.configuredDataDiskURL = cleanDataDiskURL
-        } else {
-            self.configuredDataDiskURL = nil
-        }
-        vzConfig.storageDevices = storageDevices
-        self.configuredStorageDeviceCount = vzConfig.storageDevices.count
 
         // Virtio socket bus (sole host <-> guest communication channel)
         vzConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]

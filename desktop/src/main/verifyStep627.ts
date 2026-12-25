@@ -1,16 +1,26 @@
-import { shell, type BrowserWindow, type WebContents } from 'electron';
+import { session, shell, type BrowserWindow, type WebContents } from 'electron';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import type net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { MOCK_INSPECT_URL, MOCK_JSON_URL } from '../shared/types';
+import {
+  DETACHED_ATOMIC_SWAP_SCRIPT,
+  type AppUpdateService
+} from './appUpdateService';
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
 import type { EngineHostClient } from './engineHostClient';
 import {
+  coordinateQuitWithRendererDraftGuard,
   getLastQuitGuardOutcome,
   queueNextCageContextMenuActionForVerify,
   queueNextWorkspaceContextMenuActionForVerify,
+  setQuitGuardAckTimeoutMsForVerify,
+  setSimulateQuitGuardSendFailureForVerify,
   setSuppressQuitExitForVerifyTest
 } from './index';
 import { collectIpSocketsForPid } from './verifyStep44';
@@ -103,6 +113,36 @@ export interface Step627VerificationReport {
     missingBinaryRejected: boolean;
     liveDaemonSocketsCollected: boolean;
     liveHypervisorZeroSocketsVerified: boolean;
+    vanishedDuringSecondPassReturnedPidMissing: boolean;
+    stderrDuringSecondPassReturnedCollectionFailed: boolean;
+  };
+  p003AppUpdateAndQuitTimeoutGuards: {
+    updateClickInterceptedFgAndBgDrafts: boolean;
+    updateSaveFailureBlockedSwapAndZeroDmgDownloads: boolean;
+    updateCancelAbortedWithZeroSwapHelperScripts: boolean;
+    quitAckTimeoutFailedClosedWithoutQuitting: boolean;
+    quitSendFailureFailedClosedWithoutQuitting: boolean;
+    quitAbortedBannerRenderedInUi: boolean;
+    lsregisterAsyncBackgroundSubshellVerified: boolean;
+  };
+  p004SaveAllExternalRecreatedFile: {
+    serviceCreateIfMissingReturnedEexist: boolean;
+    quitSaveAllAbortedOnExternalRecreatedFile: boolean;
+    externalRecreatedFileBytesPreserved100Pct: boolean;
+    editorDraftPreservedAndMarkedConflict: boolean;
+  };
+  p105DeleteCageFullPurgeAndMacSafety: {
+    guestPurgeFailureBlockedSilentProfileDeletion: boolean;
+    pendingPurgeRetryRecordPersistedOnFailure: boolean;
+    macWorkspaceSourceFilePreserved100Pct: boolean;
+    partitionDirAndCookiesPurgedZeroRemaining: boolean;
+    linuxHomeMarkerPurgedOnReopen: boolean;
+  };
+  p106HibernatedProxyEditPreservesTabs: {
+    hibernatedWithThreeTabsAndSecondActive: boolean;
+    badProxyWakeBlockedWhilePreservingHibernatedContext: boolean;
+    validProxyRetryRestoredAllThreeTabsInOrder: boolean;
+    originalSecondActiveTabRestored: boolean;
   };
   errors: string[];
 }
@@ -160,9 +200,19 @@ export async function runStep627Verification(params: {
   engineClient: EngineHostClient;
   manager: CageBrowserManager;
   profileStore: CageProfileStore;
+  appUpdateService: AppUpdateService;
+  userDataDir: string;
   outputPath?: string;
 }): Promise<Step627VerificationReport> {
-  const { mainWindow, engineClient, manager, profileStore, outputPath } = params;
+  const {
+    mainWindow,
+    engineClient,
+    manager,
+    profileStore,
+    appUpdateService,
+    userDataDir,
+    outputPath
+  } = params;
   const errors: string[] = [];
 
   const report: Step627VerificationReport = {
@@ -252,7 +302,37 @@ export async function runStep627Verification(params: {
       deadPidRejected: false,
       missingBinaryRejected: false,
       liveDaemonSocketsCollected: false,
-      liveHypervisorZeroSocketsVerified: false
+      liveHypervisorZeroSocketsVerified: false,
+      vanishedDuringSecondPassReturnedPidMissing: false,
+      stderrDuringSecondPassReturnedCollectionFailed: false
+    },
+    p003AppUpdateAndQuitTimeoutGuards: {
+      updateClickInterceptedFgAndBgDrafts: false,
+      updateSaveFailureBlockedSwapAndZeroDmgDownloads: false,
+      updateCancelAbortedWithZeroSwapHelperScripts: false,
+      quitAckTimeoutFailedClosedWithoutQuitting: false,
+      quitSendFailureFailedClosedWithoutQuitting: false,
+      quitAbortedBannerRenderedInUi: false,
+      lsregisterAsyncBackgroundSubshellVerified: false
+    },
+    p004SaveAllExternalRecreatedFile: {
+      serviceCreateIfMissingReturnedEexist: false,
+      quitSaveAllAbortedOnExternalRecreatedFile: false,
+      externalRecreatedFileBytesPreserved100Pct: false,
+      editorDraftPreservedAndMarkedConflict: false
+    },
+    p105DeleteCageFullPurgeAndMacSafety: {
+      guestPurgeFailureBlockedSilentProfileDeletion: false,
+      pendingPurgeRetryRecordPersistedOnFailure: false,
+      macWorkspaceSourceFilePreserved100Pct: false,
+      partitionDirAndCookiesPurgedZeroRemaining: false,
+      linuxHomeMarkerPurgedOnReopen: false
+    },
+    p106HibernatedProxyEditPreservesTabs: {
+      hibernatedWithThreeTabsAndSecondActive: false,
+      badProxyWakeBlockedWhilePreservingHibernatedContext: false,
+      validProxyRetryRestoredAllThreeTabsInOrder: false,
+      originalSecondActiveTabRestored: false
     },
     errors
   };
@@ -1808,15 +1888,844 @@ export async function runStep627Verification(params: {
       liveHypervisorZeroSocketsVerified:
         liveVmRes.ok &&
         liveVmRes.outcome === 'collected_zero_leak' &&
-        liveVmRes.sockets.length === 0
+        liveVmRes.sockets.length === 0,
+      vanishedDuringSecondPassReturnedPidMissing: false,
+      stderrDuringSecondPassReturnedCollectionFailed: false
     };
+
+    // P1-07a: Simulate Step 1 FD probe succeeding on a real live PID, then PID vanishing during Step 2 `lsof -i`!
+    const lsofKillWrapperPath = path.join(wsRoot, 'lsof-kill-on-second-pass.sh');
+    const victimPid = Number(
+      execFileSync(
+        '/bin/sh',
+        ['-c', '/bin/sleep 20 </dev/null >/dev/null 2>&1 & echo $!'],
+        { encoding: 'utf8' }
+      ).trim()
+    );
+    try {
+      fs.writeFileSync(
+        lsofKillWrapperPath,
+        [
+          '#!/bin/sh',
+          'for arg in "$@"; do',
+          '  if [ "$arg" = "-i" ]; then',
+          `    kill -9 ${victimPid} 2>/dev/null || true`,
+          '    /bin/sleep 0.05',
+          '    exec /usr/sbin/lsof "$@"',
+          '  fi',
+          'done',
+          'exec /usr/sbin/lsof "$@"'
+        ].join('\n') + '\n',
+        { encoding: 'utf8', mode: 0o755 }
+      );
+      const vanishRes = collectIpSocketsForPid(
+        victimPid,
+        'test:p107-vanished-second-pass',
+        { lsofPath: lsofKillWrapperPath }
+      );
+      report.socketAuditTriStateSelfTest.vanishedDuringSecondPassReturnedPidMissing =
+        vanishRes.ok === false && vanishRes.outcome === 'pid_missing';
+    } finally {
+      try {
+        process.kill(victimPid, 'SIGKILL');
+      } catch {
+        // Already reaped
+      }
+    }
+
+    // P1-07b: Simulate Step 1 FD probe succeeding, then Step 2 `lsof -i` exiting 1 with stderr error on a live PID!
+    const lsofStderrWrapperPath = path.join(wsRoot, 'lsof-stderr-on-second-pass.sh');
+    fs.writeFileSync(
+      lsofStderrWrapperPath,
+      [
+        '#!/bin/sh',
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "-i" ]; then',
+        '    echo "lsof: status error on socket table: Permission denied" >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        'exec /usr/sbin/lsof "$@"'
+      ].join('\n') + '\n',
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    const stderrSecondPassRes = collectIpSocketsForPid(
+      process.pid,
+      'test:p107-stderr-second-pass',
+      { lsofPath: lsofStderrWrapperPath }
+    );
+    report.socketAuditTriStateSelfTest.stderrDuringSecondPassReturnedCollectionFailed =
+      stderrSecondPassRes.ok === false &&
+      stderrSecondPassRes.outcome === 'collection_failed';
 
     if (!Object.values(report.socketAuditTriStateSelfTest).every(Boolean)) {
       errors.push(
-        `Socket audit 3-state self-test failed: ${JSON.stringify(
+        `Socket audit 3-state + P1-07 self-test failed: ${JSON.stringify(
           report.socketAuditTriStateSelfTest
         )}`
       );
+    }
+
+    // =========================================================================
+    // 10. P0-03 & lsregister Guard: In-Place App Update Unsaved-Draft Interception
+    //     + Fail-Closed Quit Timeout / IPC Send Error Protection
+    // =========================================================================
+    {
+      // Verify lsregister is placed inside an asynchronous detached subshell `&` before `/usr/bin/open`
+      const lsregIdx = DETACHED_ATOMIC_SWAP_SCRIPT.indexOf('lsregister -f "$TARGET_APP"');
+      const openIdx = DETACHED_ATOMIC_SWAP_SCRIPT.indexOf('/usr/bin/open $OPEN_FLAGS "$TARGET_APP"');
+      const lsregLine =
+        DETACHED_ATOMIC_SWAP_SCRIPT.split('\n').find((ln) =>
+          ln.includes('lsregister -f "$TARGET_APP"')
+        ) ?? '';
+      report.p003AppUpdateAndQuitTimeoutGuards.lsregisterAsyncBackgroundSubshellVerified =
+        lsregIdx > 0 &&
+        openIdx > lsregIdx &&
+        lsregLine.trim().startsWith('(') &&
+        lsregLine.trim().endsWith('&');
+
+      // Prepare foreground Cage A dirty draft + background Cage B dirty draft
+      const fgUpdPath = path.join(dirA, 'p003-fg-draft.ts');
+      const bgUpdPath = path.join(dirB, 'p003-bg-draft.ts');
+      fs.writeFileSync(fgUpdPath, 'export const fg = 1;\n', 'utf8');
+      fs.writeFileSync(bgUpdPath, 'export const bg = 1;\n', 'utf8');
+
+      // Open & dirty background Cage B file first
+      manager.switchCage(cageBId);
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="cage-switch-${cageBId}"][aria-selected="true"]') && document.querySelector('[data-testid="filetree-root-refresh-proj-b"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'Cage B filetree mounted for p003');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-root-refresh-proj-b"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-bg-draft.ts"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-bg-draft.ts in Cage B');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-bg-draft.ts"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const d = window.__guluMonacoDiagnostics?.getActiveDiagnostic?.();
+            return Boolean(d && d.activeRelativePath === 'p003-bg-draft.ts' && d.contentKind === 'text' && d.lineCount > 0);
+          })()`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-bg-draft.ts open');
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.replaceLineText(1, 'export const bg = "DIRTY_BG_P003";'); true;`,
+        true
+      );
+      // Create external conflict on `p003-bg-draft.ts` so Save All fails
+      fs.writeFileSync(bgUpdPath, 'export const bg = "EXTERNAL_CONFLICT_P003";\n', 'utf8');
+
+      // Switch to Cage A (foreground) and open & dirty `p003-fg-draft.ts`
+      manager.switchCage(cageAId);
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="cage-switch-${cageAId}"][aria-selected="true"]') && document.querySelector('[data-testid="filetree-root-refresh-proj-a"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'Cage A filetree mounted for p003');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-root-refresh-proj-a"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-fg-draft.ts"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-fg-draft.ts in Cage A');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-fg-draft.ts"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const d = window.__guluMonacoDiagnostics?.getActiveDiagnostic?.();
+            return Boolean(d && d.activeRelativePath === 'p003-fg-draft.ts' && d.contentKind === 'text' && d.lineCount > 0);
+          })()`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-fg-draft.ts open');
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.replaceLineText(1, 'export const fg = "DIRTY_FG_P003";'); true;`,
+        true
+      );
+
+      // Start tiny local App Update feed server serving v9.9.9
+      let dmgDownloadHits = 0;
+      const updSockets = new Set<net.Socket>();
+      const fakeDmgPayload = Buffer.from('FAKE_DMG_PAYLOAD_SHOULD_NEVER_DOWNLOAD');
+      const fakeDmgSha = crypto.createHash('sha256').update(fakeDmgPayload).digest('hex');
+      const updServer = http.createServer((req, res) => {
+        const u = (req.url || '/').split('?')[0];
+        const host = req.headers.host || '127.0.0.1';
+        if (u === '/releases/latest') {
+          const body = JSON.stringify({
+            tag_name: 'v9.9.9',
+            name: 'Gulugulu Cage v9.9.9',
+            body: 'P0-03 Draft Guard Verification Release',
+            published_at: '2026-12-25T00:00:00Z',
+            assets: [
+              {
+                name: 'Gulugulu-Cage-9.9.9-arm64.dmg',
+                size: fakeDmgPayload.length,
+                browser_download_url: `http://${host}/assets/Gulugulu-Cage-9.9.9-arm64.dmg`
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                size: 128,
+                browser_download_url: `http://${host}/assets/SHA256SUMS.txt`
+              }
+            ]
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(body);
+          return;
+        }
+        if (u === '/assets/Gulugulu-Cage-9.9.9-arm64.dmg') {
+          dmgDownloadHits += 1;
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          res.end(fakeDmgPayload);
+          return;
+        }
+        if (u === '/assets/SHA256SUMS.txt') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end(`${fakeDmgSha}  Gulugulu-Cage-9.9.9-arm64.dmg\n`);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      updServer.on('connection', (s) => {
+        updSockets.add(s);
+        s.on('close', () => updSockets.delete(s));
+      });
+      await new Promise<void>((resolve) => updServer.listen(0, '127.0.0.1', () => resolve()));
+      const updPort = (updServer.address() as net.AddressInfo).port;
+
+      try {
+        appUpdateService.updateSettings({
+          customFeedUrl: `http://127.0.0.1:${updPort}/releases/latest`
+        });
+        await appUpdateService.checkForUpdates({ silent: false });
+
+        // Open Settings popover & click real `[data-testid="updater-install-app-btn"]` button!
+        mainWindow.webContents.send('updater:menu-check-for-updates');
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="updater-install-app-btn"]'))`,
+            true
+          )) as boolean;
+        }, 4000, 'updater-install-app-btn visible');
+
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="updater-install-app-btn"]')?.click(); true;`,
+          true
+        );
+
+        const installModalInfo = await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `(() => {
+              const m = document.querySelector('[data-testid="unsaved-drafts-guard-modal"][data-guard-kind="install-update"]');
+              if (!m) return null;
+              const fgRow = m.querySelector('[data-testid="unsaved-draft-item"][data-rel-path="p003-fg-draft.ts"]');
+              const bgRow = m.querySelector('[data-testid="unsaved-draft-item"][data-rel-path="p003-bg-draft.ts"]');
+              return fgRow && bgRow ? { hasBoth: true, bgText: bgRow.textContent || '' } : null;
+            })()`,
+            true
+          )) as { hasBoth: boolean; bgText: string } | null;
+        }, 5000, 'install-update unsaved drafts guard modal');
+
+        report.p003AppUpdateAndQuitTimeoutGuards.updateClickInterceptedFgAndBgDrafts =
+          installModalInfo.hasBoth && installModalInfo.bgText.includes('后台笼');
+
+        // Click "保存全部并继续" -> must fail on background conflict, spawn 0 swap scripts & 0 DMG downloads!
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="unsaved-guard-save-all-btn"]')?.click(); true;`,
+          true
+        );
+        const updSaveErr = await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `document.querySelector('[data-testid="unsaved-guard-error-banner"]')?.textContent || null`,
+            true
+          )) as string | null;
+        }, 5000, 'install-update save failure error banner');
+
+        const countSwapScripts = (): number => {
+          const updDir = path.join(userDataDir, 'updates');
+          if (!fs.existsSync(updDir)) return 0;
+          return fs
+            .readdirSync(updDir)
+            .filter((n) => n.startsWith('apply-update-') && n.endsWith('.sh')).length;
+        };
+
+        report.p003AppUpdateAndQuitTimeoutGuards.updateSaveFailureBlockedSwapAndZeroDmgDownloads =
+          updSaveErr.includes('p003-bg-draft.ts') &&
+          dmgDownloadHits === 0 &&
+          countSwapScripts() === 0 &&
+          !mainWindow.isDestroyed();
+
+        // Click "取消" -> aborts app update cleanly without downloading or spawning helper
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="unsaved-guard-cancel-btn"]')?.click(); true;`,
+          true
+        );
+        await waitForCondition(async () => {
+          const st = appUpdateService.getStateSnapshot();
+          return st.progress.errorCode === 'UPDATE_ABORTED_UNSAVED_DRAFTS' ? true : null;
+        }, 4000, 'updater aborted on unsaved drafts');
+
+        report.p003AppUpdateAndQuitTimeoutGuards.updateCancelAbortedWithZeroSwapHelperScripts =
+          dmgDownloadHits === 0 && countSwapScripts() === 0 && !mainWindow.isDestroyed();
+      } finally {
+        appUpdateService.updateSettings({ customFeedUrl: '' });
+        for (const s of updSockets) {
+          try {
+            s.destroy();
+          } catch {
+            // Ignore
+          }
+        }
+        await new Promise<void>((resolve) => updServer.close(() => resolve()));
+      }
+
+      // Now test Fail-Closed `⌘Q` when Renderer Ack Times Out & when IPC Send Fails!
+      setSuppressQuitExitForVerifyTest(true);
+      const origWcSend = mainWindow.webContents.send.bind(mainWindow.webContents);
+      try {
+        // (1) Simulate hung/unresponsive renderer ignoring `workbench:check-unsaved-before-quit`
+        setQuitGuardAckTimeoutMsForVerify(120);
+        mainWindow.webContents.send = ((channel: string, ...args: unknown[]) => {
+          if (channel === 'workbench:check-unsaved-before-quit') {
+            return; // Drop check message so renderer never acks within timeout!
+          }
+          return origWcSend(channel, ...args);
+        }) as typeof mainWindow.webContents.send;
+
+        const timeoutOutcome = await coordinateQuitWithRendererDraftGuard({
+          dryRunNoExit: true
+        });
+        mainWindow.webContents.send = origWcSend;
+
+        const bannerVisible = await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="quit-guard-aborted-banner"]'))`,
+            true
+          )) as boolean;
+        }, 3000, 'quit-guard-aborted-banner shown on fail-closed timeout');
+
+        // Dismiss banner
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="quit-guard-aborted-dismiss-btn"]')?.click(); true;`,
+          true
+        );
+
+        // (2) Simulate IPC `webContents.send` throwing an exception
+        setSimulateQuitGuardSendFailureForVerify(true);
+        const sendFailOutcome = await coordinateQuitWithRendererDraftGuard({
+          dryRunNoExit: true
+        });
+        setSimulateQuitGuardSendFailureForVerify(false);
+
+        const dirtyCountStillAlive = (await mainWindow.webContents.executeJavaScript(
+          `window.__guluMonacoDiagnostics.listDirtyDrafts().length`,
+          true
+        )) as number;
+
+        report.p003AppUpdateAndQuitTimeoutGuards.quitAckTimeoutFailedClosedWithoutQuitting =
+          timeoutOutcome.proceed === false &&
+          timeoutOutcome.reason === 'renderer_ack_timeout' &&
+          !mainWindow.isDestroyed();
+        report.p003AppUpdateAndQuitTimeoutGuards.quitSendFailureFailedClosedWithoutQuitting =
+          sendFailOutcome.proceed === false &&
+          sendFailOutcome.reason === 'renderer_send_failed' &&
+          dirtyCountStillAlive >= 1 &&
+          !mainWindow.isDestroyed();
+        report.p003AppUpdateAndQuitTimeoutGuards.quitAbortedBannerRenderedInUi =
+          bannerVisible;
+      } finally {
+        mainWindow.webContents.send = origWcSend;
+        setQuitGuardAckTimeoutMsForVerify(3500);
+        setSimulateQuitGuardSendFailureForVerify(false);
+        setSuppressQuitExitForVerifyTest(false);
+      }
+
+      // Clean up P0-03 dirty drafts before P0-04 test
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.saveActiveTab()`,
+        true
+      );
+      manager.switchCage(cageBId);
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.requestCloseTabByKey(${JSON.stringify(
+          `${cageBId}::${mountBId}::p003-bg-draft.ts`
+        )}); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="monaco-close-discard-btn"]'))`,
+          true
+        )) as boolean;
+      }, 3000, 'discard p003-bg-draft.ts');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="monaco-close-discard-btn"]')?.click(); true;`,
+        true
+      );
+
+      if (!Object.values(report.p003AppUpdateAndQuitTimeoutGuards).every(Boolean)) {
+        errors.push(
+          `P0-03 App update & quit timeout draft guards failed: ${JSON.stringify(
+            report.p003AppUpdateAndQuitTimeoutGuards
+          )}`
+        );
+      }
+    }
+
+    // =========================================================================
+    // 11. P0-04 Regression: 4-Step "Save All & Continue" on `diskDeleted=true` Tab
+    //     When External Process Recreated a Same-Name File (`O_CREAT | O_EXCL` / `EEXIST`)
+    // =========================================================================
+    {
+      // Direct service test: `createIfMissing: true` against an existing file MUST return `EEXIST` without overwriting
+      const svcDirectPath = path.join(dirB, 'p004-svc-direct.ts');
+      const externalProtectedContent =
+        'export const externalNew = "EXTERNAL_RECREATED_NEW_FILE_BYTES_100PCT_INTACT";\n';
+      fs.writeFileSync(svcDirectPath, externalProtectedContent, 'utf8');
+      const svcCreateRes = manager.workspaceFileService.writeFile({
+        cageId: cageBId,
+        mountId: mountBId,
+        relativePath: 'p004-svc-direct.ts',
+        content: 'SHOULD_NEVER_OVERWRITE\n',
+        createIfMissing: true
+      });
+      report.p004SaveAllExternalRecreatedFile.serviceCreateIfMissingReturnedEexist =
+        !svcCreateRes.ok &&
+        'conflict' in svcCreateRes &&
+        svcCreateRes.conflict === true &&
+        svcCreateRes.code === 'EEXIST' &&
+        fs.readFileSync(svcDirectPath, 'utf8') === externalProtectedContent;
+
+      // Full 4-Step UI Combination Reproduction:
+      // Step 1: Open `p004-recreated.ts` in Cage B & edit to unsaved draft
+      const p004Path = path.join(dirB, 'p004-recreated.ts');
+      fs.writeFileSync(p004Path, 'export const step = "v1-original";\n', 'utf8');
+      manager.switchCage(cageBId);
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="cage-switch-${cageBId}"][aria-selected="true"]') && document.querySelector('[data-testid="filetree-root-refresh-proj-b"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'Cage B filetree mounted for p004');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-root-refresh-proj-b"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="filetree-node"][data-rel-path="p004-recreated.ts"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'p004-recreated.ts in Cage B');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-node"][data-rel-path="p004-recreated.ts"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const d = window.__guluMonacoDiagnostics?.getActiveDiagnostic?.();
+            return Boolean(d && d.activeRelativePath === 'p004-recreated.ts' && d.contentKind === 'text' && d.lineCount > 0);
+          })()`,
+          true
+        )) as boolean;
+      }, 4000, 'p004-recreated.ts open');
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.replaceLineText(1, 'export const step = "v2-unsaved-editor-draft";'); true;`,
+        true
+      );
+
+      // Step 2: Externally delete `p004-recreated.ts` so tab is marked `diskDeleted = true`, then switch to Cage A (backgrounding Cage B!)
+      fs.unlinkSync(p004Path);
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(window.__guluMonacoDiagnostics?.getActiveDiagnostic?.()?.diskDeleted)`,
+          true
+        )) as boolean;
+      }, 5000, 'p004-recreated.ts marked diskDeleted=true');
+      manager.switchCage(cageAId);
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="cage-switch-${cageAId}"]')?.getAttribute('aria-selected') === 'true'`,
+          true
+        )) as boolean;
+      }, 3000, 'switched to Cage A so Cage B watcher paused');
+
+      // Step 3: External process recreates `p004-recreated.ts` on disk with brand-new content while Cage B is in background (`diskDeleted=true` still held on Cage B tab!)
+      fs.writeFileSync(p004Path, externalProtectedContent, 'utf8');
+
+      // Step 4: Trigger `⌘Q` (`mainWindow.close()`) and click "保存全部并继续" -> MUST hit `EEXIST`, keep external bytes 100%, keep editor draft, and abort quit!
+      setSuppressQuitExitForVerifyTest(true);
+      try {
+        mainWindow.close();
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="unsaved-drafts-guard-modal"][data-guard-kind="quit-app"]'))`,
+            true
+          )) as boolean;
+        }, 4000, 'quit-app modal for P0-04');
+
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="unsaved-guard-save-all-btn"]')?.click(); true;`,
+          true
+        );
+
+        const p004ErrText = await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `document.querySelector('[data-testid="unsaved-guard-error-banner"]')?.textContent || null`,
+            true
+          )) as string | null;
+        }, 5000, 'EEXIST error banner in unsaved-guard modal');
+
+        report.p004SaveAllExternalRecreatedFile.quitSaveAllAbortedOnExternalRecreatedFile =
+          !mainWindow.isDestroyed() &&
+          p004ErrText.includes('p004-recreated.ts') &&
+          p004ErrText.includes('EEXIST');
+        report.p004SaveAllExternalRecreatedFile.externalRecreatedFileBytesPreserved100Pct =
+          fs.readFileSync(p004Path, 'utf8') === externalProtectedContent;
+
+        // Cancel quit modal and inspect Cage B tab state
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="unsaved-guard-cancel-btn"]')?.click(); true;`,
+          true
+        );
+        await waitForCondition(async () => {
+          const out = getLastQuitGuardOutcome();
+          return out && out.proceed === false ? true : null;
+        }, 4000, 'quit aborted after P0-04 conflict');
+
+        const tabInspect = (await mainWindow.webContents.executeJavaScript(
+          `(() => {
+            const tabs = window.__guluMonacoDiagnostics.listOpenTabs(${JSON.stringify(
+              cageBId
+            )});
+            const t = tabs.find((x) => x.relativePath === 'p004-recreated.ts');
+            return t ? { value: t.value, hasConflict: Boolean(t.hasConflict), isDirty: Boolean(t.isDirty) } : null;
+          })()`,
+          true
+        )) as { value: string; hasConflict: boolean; isDirty: boolean } | null;
+
+        report.p004SaveAllExternalRecreatedFile.editorDraftPreservedAndMarkedConflict =
+          Boolean(
+            tabInspect &&
+              tabInspect.hasConflict &&
+              tabInspect.isDirty &&
+              tabInspect.value.includes('v2-unsaved-editor-draft')
+          );
+      } finally {
+        setSuppressQuitExitForVerifyTest(false);
+      }
+
+      // Discard P0-04 test tab cleanly
+      manager.switchCage(cageBId);
+      await mainWindow.webContents.executeJavaScript(
+        `window.__guluMonacoDiagnostics.requestCloseTabByKey(${JSON.stringify(
+          `${cageBId}::${mountBId}::p004-recreated.ts`
+        )}); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="monaco-close-discard-btn"]'))`,
+          true
+        )) as boolean;
+      }, 3000, 'discard p004-recreated.ts');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="monaco-close-discard-btn"]')?.click(); true;`,
+        true
+      );
+      manager.switchCage(cageAId);
+
+      if (!Object.values(report.p004SaveAllExternalRecreatedFile).every(Boolean)) {
+        errors.push(
+          `P0-04 Save-All external recreated file guard failed: ${JSON.stringify(
+            report.p004SaveAllExternalRecreatedFile
+          )}`
+        );
+      }
+    }
+
+    // =========================================================================
+    // 12. P1-05 Regression: Delete Cage Permanently Destroys Browser Partition Cookies
+    //     & Linux Persistent HOME Marker While Preserving Host Mac Workspace Files 100%
+    // =========================================================================
+    {
+      const purgeCageId = 'cage-purge-627';
+      const dirPurgeMac = path.join(wsRoot, 'proj-purge-mac');
+      fs.mkdirSync(dirPurgeMac, { recursive: true, mode: 0o700 });
+      const macKeepFile = path.join(dirPurgeMac, 'precious-mac-source.ts');
+      const macKeepContent = 'export const keepOnMacForever = 2026;\n';
+      fs.writeFileSync(macKeepFile, macKeepContent, 'utf8');
+
+      await manager.createCageProfile({
+        id: purgeCageId,
+        name: 'Purge Audit Cage',
+        countryCode: 'IN',
+        timezone: 'Asia/Kolkata',
+        locale: 'en-IN',
+        acceptLanguage: 'en-IN,en;q=0.9',
+        startUrl: MOCK_INSPECT_URL,
+        proxy: { mode: 'single', protocol: 'mock', host: 'in', port: 0 },
+        workspaceMounts: [{ name: 'proj-purge', hostPath: dirPurgeMac, readOnly: false }]
+      });
+      await manager.activateCage(purgeCageId, MOCK_INSPECT_URL);
+
+      const purgePartition = `persist:cage-${purgeCageId}`;
+      const purgeSes = session.fromPartition(purgePartition);
+      await purgeSes.cookies.set({
+        url: 'http://whoami.cage.test/',
+        name: 'SID_GOOGLE_AUTH_627',
+        value: 'SUPER_SECRET_SESSION_COOKIE_627',
+        path: '/',
+        expirationDate: Math.floor(Date.now() / 1000) + 86400
+      });
+      purgeSes.flushStorageData();
+      const cookiesBeforePurge = await purgeSes.cookies.get({
+        name: 'SID_GOOGLE_AUTH_627'
+      });
+      if (cookiesBeforePurge.length !== 1) {
+        throw new Error('Failed seeding test cookie in persist:cage-cage-purge-627');
+      }
+
+      // Boot Linux container & write secret marker inside `/data/cages/cage-purge-627/home`
+      await manager.ensureCageReadyForPty(purgeCageId);
+      const writeMarkerRes = await engineClient.execInCage({
+        cage_id: purgeCageId,
+        argv: [
+          '/bin/sh',
+          '-c',
+          'printf "LINUX_HOME_SECRET_MARKER_627\\n" > "$HOME/.cage-home-secret-627" && sync'
+        ],
+        timeout_s: 8
+      });
+      if (!writeMarkerRes.ok || writeMarkerRes.exit_code !== 0) {
+        throw new Error('Failed writing Linux HOME marker before cage deletion');
+      }
+
+      // First verify Guest HOME deletion failure blocks silent profile removal & records retry ledger!
+      manager.setDestroyContainerOverrideForTesting(async () => {
+        throw new Error('Simulated Guest /data/cages EBUSY purge failure');
+      });
+      let purgeFailureCaught = false;
+      try {
+        await manager.deleteCageProfile(purgeCageId, { autoActivateNext: false });
+      } catch (err) {
+        purgeFailureCaught = String(err).includes('CAGE_PURGE_FAILED');
+      } finally {
+        manager.setDestroyContainerOverrideForTesting(null);
+      }
+
+      const pendingAfterFail = manager.getPendingCagePurges();
+      report.p105DeleteCageFullPurgeAndMacSafety.guestPurgeFailureBlockedSilentProfileDeletion =
+        purgeFailureCaught && Boolean(profileStore.getProfile(purgeCageId));
+      report.p105DeleteCageFullPurgeAndMacSafety.pendingPurgeRetryRecordPersistedOnFailure =
+        pendingAfterFail.some(
+          (r) => r.cageId === purgeCageId && r.phase === 'failed'
+        );
+
+      // Now execute real permanent deletion of `cage-purge-627`!
+      await manager.deleteCageProfile(purgeCageId, { autoActivateNext: false });
+
+      const partitionDiskDir = path.join(
+        userDataDir,
+        'Partitions',
+        `cage-${purgeCageId}`
+      );
+      const partitionDirRemoved = !fs.existsSync(partitionDiskDir);
+      const pendingCleared = !manager
+        .getPendingCagePurges()
+        .some((r) => r.cageId === purgeCageId);
+
+      report.p105DeleteCageFullPurgeAndMacSafety.macWorkspaceSourceFilePreserved100Pct =
+        fs.existsSync(macKeepFile) &&
+        fs.readFileSync(macKeepFile, 'utf8') === macKeepContent;
+
+      // Recreate & reopen a cage with the EXACT SAME ID `cage-purge-627` to verify 0 leftover cookies & 0 leftover Linux HOME marker!
+      await manager.createCageProfile({
+        id: purgeCageId,
+        name: 'Purge Audit Reopened',
+        countryCode: 'IN',
+        timezone: 'Asia/Kolkata',
+        locale: 'en-IN',
+        acceptLanguage: 'en-IN,en;q=0.9',
+        startUrl: MOCK_INSPECT_URL,
+        proxy: { mode: 'single', protocol: 'mock', host: 'in', port: 0 }
+      });
+      await manager.activateCage(purgeCageId, MOCK_INSPECT_URL);
+      const reopenedSes = session.fromPartition(purgePartition);
+      const cookiesAfterReopen = await reopenedSes.cookies.get({
+        name: 'SID_GOOGLE_AUTH_627'
+      });
+
+      await manager.ensureCageReadyForPty(purgeCageId);
+      const checkMarkerAfterReopen = await engineClient.execInCage({
+        cage_id: purgeCageId,
+        argv: [
+          '/bin/sh',
+          '-c',
+          'test ! -e "$HOME/.cage-home-secret-627" && echo "PURGED_CLEAN"'
+        ],
+        timeout_s: 8
+      });
+
+      report.p105DeleteCageFullPurgeAndMacSafety.partitionDirAndCookiesPurgedZeroRemaining =
+        partitionDirRemoved && pendingCleared && cookiesAfterReopen.length === 0;
+      report.p105DeleteCageFullPurgeAndMacSafety.linuxHomeMarkerPurgedOnReopen =
+        checkMarkerAfterReopen.exit_code === 0 &&
+        checkMarkerAfterReopen.stdout.trim() === 'PURGED_CLEAN';
+
+      await manager.deleteCageProfile(purgeCageId, { autoActivateNext: false });
+
+      if (!Object.values(report.p105DeleteCageFullPurgeAndMacSafety).every(Boolean)) {
+        errors.push(
+          `P1-05 Delete-cage full partition & Linux HOME purge failed: ${JSON.stringify(
+            report.p105DeleteCageFullPurgeAndMacSafety
+          )}`
+        );
+      }
+    }
+
+    // =========================================================================
+    // 13. P1-06 Regression: Hibernated Cage (3 Tabs, Tab #2 Active) -> Edit to Bad Proxy ->
+    //     Preflight Fails -> Edit Back to Valid Proxy & Retry -> 100% of 3 Tabs & Active Tab #2 Restored!
+    // =========================================================================
+    {
+      const hibProxyCageId = 'cage-hib-proxy-627';
+      await manager.createCageProfile({
+        id: hibProxyCageId,
+        name: 'Hibernated Proxy Guard',
+        countryCode: 'IN',
+        timezone: 'Asia/Kolkata',
+        locale: 'en-IN',
+        acceptLanguage: 'en-IN,en;q=0.9',
+        startUrl: `${MOCK_INSPECT_URL}?tab=alpha`,
+        proxy: { mode: 'single', protocol: 'mock', host: 'in', port: 0 }
+      });
+      await manager.activateCage(hibProxyCageId, `${MOCK_INSPECT_URL}?tab=alpha`);
+      manager.switchCage(hibProxyCageId);
+
+      const tabBeta = await manager.createTab(
+        hibProxyCageId,
+        `${MOCK_INSPECT_URL}?tab=beta`,
+        true
+      );
+      await manager.createTab(
+        hibProxyCageId,
+        `${MOCK_INSPECT_URL}?tab=gamma`,
+        false
+      );
+      // Explicitly ensure Tab #2 (`?tab=beta`, index 1) is the active tab before hibernating!
+      manager.switchTab(tabBeta.id, hibProxyCageId);
+
+      await manager.hibernateCage(hibProxyCageId);
+      const snapAfterHib = manager.getSnapshot().cages[hibProxyCageId];
+      report.p106HibernatedProxyEditPreservesTabs.hibernatedWithThreeTabsAndSecondActive =
+        Boolean(
+          snapAfterHib &&
+            snapAfterHib.hibernated === true &&
+            snapAfterHib.hibernatedTabCount === 3 &&
+            manager.getManagedCage(hibProxyCageId).hibernatedActiveIndex === 1
+        );
+
+      // Edit hibernated cage proxy to a mismatched/broken proxy (`mock://us` on `IN` cage) -> triggers preflight failure!
+      await manager.updateCageProfile(
+        {
+          id: hibProxyCageId,
+          proxy: { mode: 'single', protocol: 'mock', host: 'us', port: 0 }
+        },
+        { reactivateIfActive: true }
+      );
+      const snapAfterBadProxy = manager.getSnapshot().cages[hibProxyCageId];
+      report.p106HibernatedProxyEditPreservesTabs.badProxyWakeBlockedWhilePreservingHibernatedContext =
+        Boolean(
+          snapAfterBadProxy &&
+            snapAfterBadProxy.preflightStatus === 'blocked' &&
+            snapAfterBadProxy.hibernated === true &&
+            snapAfterBadProxy.hibernatedTabCount === 3 &&
+            manager.getManagedCage(hibProxyCageId).hibernatedActiveIndex === 1
+        );
+
+      // Also test editing to unreachable `socks5://127.0.0.1:1` and calling `wakeCage` directly -> still preserves 3 tabs!
+      await manager.updateCageProfile(
+        {
+          id: hibProxyCageId,
+          proxy: { mode: 'single', protocol: 'socks5', host: '127.0.0.1', port: 1 }
+        },
+        { reactivateIfActive: false }
+      );
+      await manager.wakeCage(hibProxyCageId);
+      const snapAfterUnreachableWake = manager.getSnapshot().cages[hibProxyCageId];
+      if (
+        !snapAfterUnreachableWake ||
+        snapAfterUnreachableWake.preflightStatus !== 'blocked' ||
+        snapAfterUnreachableWake.hibernated !== true ||
+        snapAfterUnreachableWake.hibernatedTabCount !== 3
+      ) {
+        report.p106HibernatedProxyEditPreservesTabs.badProxyWakeBlockedWhilePreservingHibernatedContext =
+          false;
+      }
+
+      // Now edit proxy back to valid India proxy (`mock://in`) and retry preflight!
+      await manager.updateCageProfile(
+        {
+          id: hibProxyCageId,
+          proxy: { mode: 'single', protocol: 'mock', host: 'in', port: 0 }
+        },
+        { reactivateIfActive: false }
+      );
+      await manager.activateCage(hibProxyCageId);
+
+      const snapRestored = manager.getSnapshot().cages[hibProxyCageId];
+      const restoredUrls = (snapRestored?.tabs ?? []).map((t) => t.url);
+      const activeRestoredTab = (snapRestored?.tabs ?? []).find(
+        (t) => t.id === snapRestored?.activeTabId
+      );
+
+      report.p106HibernatedProxyEditPreservesTabs.validProxyRetryRestoredAllThreeTabsInOrder =
+        Boolean(
+          snapRestored &&
+            snapRestored.preflightStatus === 'passed' &&
+            snapRestored.hibernated === false &&
+            restoredUrls.length === 3 &&
+            restoredUrls[0].endsWith('?tab=alpha') &&
+            restoredUrls[1].endsWith('?tab=beta') &&
+            restoredUrls[2].endsWith('?tab=gamma')
+        );
+      report.p106HibernatedProxyEditPreservesTabs.originalSecondActiveTabRestored =
+        Boolean(activeRestoredTab && activeRestoredTab.url.endsWith('?tab=beta'));
+
+      await manager.deleteCageProfile(hibProxyCageId, { autoActivateNext: false });
+
+      if (!Object.values(report.p106HibernatedProxyEditPreservesTabs).every(Boolean)) {
+        errors.push(
+          `P1-06 Hibernated proxy edit tab preservation failed: ${JSON.stringify(
+            report.p106HibernatedProxyEditPreservesTabs
+          )}`
+        );
+      }
     }
   } catch (err) {
     errors.push(err instanceof Error ? err.stack || err.message : String(err));
