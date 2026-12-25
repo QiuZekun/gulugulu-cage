@@ -14,10 +14,12 @@ import {
   HEADLESS_IDLE_BALLOON_TARGET_MB
 } from './engineHostClient';
 import {
+  computeEngineDirectoryArtifactsSha256,
   computeStreamingSha256,
   EngineOnboardingService,
   parseEngineManifest,
   readTrustedEngineIdentities,
+  resolveVerifiedEngineArtifactDigests,
   TRUSTED_ENGINE_IDENTITIES_FILENAME,
   verifyEngineDirectoryIntegrity
 } from './engineOnboardingService';
@@ -225,6 +227,20 @@ export interface Step626Pass1Report {
     p002Spoofed021HeadZeroDiskSha256Unchanged100Pct: boolean;
     p002Genuine022FirstBootWroteTrustedIdentityRecord: boolean;
     p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot: boolean;
+  };
+  rc4CanonicalArtifactPathSeal: {
+    nonCanonicalKernelInitrdRootfsManifestsRejected: boolean;
+    mixedDirTrustCachePrewarmedForRootfsNew: boolean;
+    electronPreflightAndStartRejectedBeforeBoot: boolean;
+    onboardingResolveAndOfflineImportRejected: boolean;
+    swiftRawDisklessAndDataDiskStartRejectedBeforeBoot: boolean;
+    dataDiskStartRpcCalls: number;
+    disklessVmBoots: number;
+    dataDiskAttachedVmBoots: number;
+    totalVmBoots: number;
+    userDiskSha256Before: string;
+    userDiskSha256After: string;
+    userDiskSha256Unchanged100Pct: boolean;
   };
   nodePoolSurvivalThreeStates: {
     afterIdleCancel: NodePoolHealthAudit;
@@ -972,6 +988,20 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       p002Spoofed021HeadZeroDiskSha256Unchanged100Pct: false,
       p002Genuine022FirstBootWroteTrustedIdentityRecord: false,
       p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot: false
+    },
+    rc4CanonicalArtifactPathSeal: {
+      nonCanonicalKernelInitrdRootfsManifestsRejected: false,
+      mixedDirTrustCachePrewarmedForRootfsNew: false,
+      electronPreflightAndStartRejectedBeforeBoot: false,
+      onboardingResolveAndOfflineImportRejected: false,
+      swiftRawDisklessAndDataDiskStartRejectedBeforeBoot: false,
+      dataDiskStartRpcCalls: -1,
+      disklessVmBoots: -1,
+      dataDiskAttachedVmBoots: -1,
+      totalVmBoots: -1,
+      userDiskSha256Before: '',
+      userDiskSha256After: '',
+      userDiskSha256Unchanged100Pct: false
     },
     nodePoolSurvivalThreeStates: {
       afterIdleCancel: {
@@ -1899,6 +1929,296 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             firstBootOk;
           report.rc3FinalSealP101AndP002.p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot =
             secondColdBootDirectHitOk;
+
+          // (2c) RC4 Final P0-02 Canonical-Path Seal (Mixed-Directory Confusion Regression):
+          //      Place OLD `0.2.1` `rootfs.ext4` alongside ALREADY-TRUST-CACHED genuine `0.2.2` `rootfs-new.ext4`
+          //      in the same directory, with `manifest.json` (`imageVersion: "0.2.2"`) pointing `artifacts.rootfs.filename`
+          //      at `"rootfs-new.ext4"`. Verify BOTH Electron and Swift reject BEFORE diskless preflight / VM start:
+          //      `dataDiskStartRpcCalls === 0`, `data_disk_attached_vm_boots === 0`, and user disk SHA-256 100% unchanged!
+          {
+            const mixedUserData = path.join(rc3WorkRoot, 'p002-rc4-mixed-userdata');
+            const mixedEngineDir = path.join(rc3WorkRoot, 'p002-rc4-mixed-engine');
+            fs.mkdirSync(mixedUserData, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(mixedEngineDir, { recursive: true, mode: 0o700 });
+
+            // Pre-warm `<mixedUserData>/trusted-engine-identities.json` with the authentic 0.2.2 trust record from (2b)!
+            const mixedTrustJsonPath = path.join(
+              mixedUserData,
+              TRUSTED_ENGINE_IDENTITIES_FILENAME
+            );
+            fs.copyFileSync(trustJsonPath, mixedTrustJsonPath);
+            fs.chmodSync(mixedTrustJsonPath, 0o600);
+            const prewarmedStore = readTrustedEngineIdentities(mixedTrustJsonPath);
+            const expected022IdentityKey = `${sourceManifest.artifacts.vmlinuz.sha256.toLowerCase()}:${sourceManifest.artifacts.initrd.sha256.toLowerCase()}:${sourceManifest.artifacts.rootfs.sha256.toLowerCase()}`;
+            const prewarmedHit = prewarmedStore.entries[expected022IdentityKey];
+
+            // Populate `mixedEngineDir`:
+            // - `vmlinuz` & `initrd.img`: genuine 0.2.2
+            // - `rootfs.ext4`: OLD 0.2.1 (`spoofed021EngineDir/rootfs.ext4`, which VM boot would actually load!)
+            // - `rootfs-new.ext4`: GENUINE 0.2.2 (`sourceEngineDir/rootfs.ext4`, matching `prewarmedHit`!)
+            fs.copyFileSync(
+              path.join(sourceEngineDir, 'vmlinuz'),
+              path.join(mixedEngineDir, 'vmlinuz'),
+              fs.constants.COPYFILE_FICLONE
+            );
+            fs.copyFileSync(
+              path.join(sourceEngineDir, 'initrd.img'),
+              path.join(mixedEngineDir, 'initrd.img'),
+              fs.constants.COPYFILE_FICLONE
+            );
+            fs.copyFileSync(
+              path.join(spoofed021EngineDir, 'rootfs.ext4'),
+              path.join(mixedEngineDir, 'rootfs.ext4'),
+              fs.constants.COPYFILE_FICLONE
+            );
+            fs.copyFileSync(
+              path.join(sourceEngineDir, 'rootfs.ext4'),
+              path.join(mixedEngineDir, 'rootfs-new.ext4'),
+              fs.constants.COPYFILE_FICLONE
+            );
+
+            const mixedManifestRaw = JSON.parse(
+              JSON.stringify(sourceManifestRaw)
+            ) as Record<string, unknown>;
+            mixedManifestRaw.imageVersion = '0.2.2';
+            (
+              (mixedManifestRaw.artifacts as Record<string, Record<string, unknown>>)
+                .rootfs
+            ).filename = 'rootfs-new.ext4';
+            fs.writeFileSync(
+              path.join(mixedEngineDir, 'manifest.json'),
+              JSON.stringify(mixedManifestRaw, null, 2) + '\n',
+              'utf8'
+            );
+
+            // 1. Unit-check all 3 components reject non-canonical custom filenames with ENGINE_MANIFEST_NONCANONICAL_ARTIFACT
+            const checkManifestThrowsNonCanonical = (
+              mutate: (arts: Record<string, Record<string, unknown>>) => void
+            ): boolean => {
+              const clone = JSON.parse(JSON.stringify(sourceManifestRaw)) as Record<
+                string,
+                unknown
+              >;
+              clone.imageVersion = '0.2.2';
+              mutate(clone.artifacts as Record<string, Record<string, unknown>>);
+              try {
+                parseEngineManifest(clone);
+                return false;
+              } catch (err) {
+                return String(err).includes('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT');
+              }
+            };
+            const nonCanonicalAll3Rejected =
+              checkManifestThrowsNonCanonical((a) => {
+                a.vmlinuz.filename = 'vmlinuz-0.2.2';
+              }) &&
+              checkManifestThrowsNonCanonical((a) => {
+                a.initrd.filename = 'initrd-0.2.2.img';
+              }) &&
+              checkManifestThrowsNonCanonical((a) => {
+                a.rootfs.filename = 'rootfs-new.ext4';
+              }) &&
+              checkManifestThrowsNonCanonical((a) => {
+                a.rootfs.filename = 'rootfs-0.2.2.ext4';
+              });
+
+            // 2. Verify canonical fixed-path digest helper strictly hashes `rootfs.ext4` (0.2.1), NEVER `rootfs-new.ext4` (0.2.2)!
+            const canonicalMixedDigests =
+              await computeEngineDirectoryArtifactsSha256(mixedEngineDir);
+            const spoof021ManifestParsed = parseEngineManifest(
+              fs.readFileSync(path.join(spoofed021EngineDir, 'manifest.json'), 'utf8')
+            );
+            const trustCachePrewarmedAndCanonicalHashLocked =
+              Boolean(prewarmedHit) &&
+              prewarmedHit.builtImageVersion === '0.2.2' &&
+              canonicalMixedDigests.rootfs.sha256 ===
+                spoof021ManifestParsed.artifacts.rootfs.sha256 &&
+              canonicalMixedDigests.rootfs.sha256 !==
+                sourceManifest.artifacts.rootfs.sha256 &&
+              canonicalMixedDigests.identityKey !== expected022IdentityKey;
+
+            const diskBeforeMixed = await computeStreamingSha256(rc3ProtectedDiskPath);
+
+            // 3. Electron `verifyEngineDirectoryIntegrity`, `resolveVerifiedEngineArtifactDigests`, & `EngineOnboardingService`
+            const mixedIntegrity = await verifyEngineDirectoryIntegrity(mixedEngineDir);
+            let resolveDigestsRejected = false;
+            try {
+              await resolveVerifiedEngineArtifactDigests(mixedEngineDir);
+            } catch (err) {
+              resolveDigestsRejected = String(err).includes(
+                'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+              );
+            }
+
+            const mixedExplicitOb = new EngineOnboardingService({
+              userDataDir: path.join(rc3WorkRoot, 'p002-rc4-explicit-ob'),
+              repoRoot,
+              engineHostBinaryPath,
+              isPackaged: true,
+              hasExplicitRepoRoot: false,
+              explicitEngineDir: mixedEngineDir
+            });
+            const mixedExplicitRes = await mixedExplicitOb.initializeAndResolveEngine();
+
+            let mixedImportBootHookCalls = 0;
+            const mixedImportOb = new EngineOnboardingService({
+              userDataDir: path.join(rc3WorkRoot, 'p002-rc4-import-ob'),
+              repoRoot,
+              engineHostBinaryPath,
+              isPackaged: true,
+              hasExplicitRepoRoot: false,
+              onEngineReadyToBoot: async () => {
+                mixedImportBootHookCalls += 1;
+              }
+            });
+            const mixedImportSnap = await mixedImportOb.importOfflineEngine({
+              directoryPath: mixedEngineDir
+            });
+
+            const onboardingRejectedOk =
+              mixedExplicitRes.installed === false &&
+              mixedExplicitRes.errorCode === 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT' &&
+              mixedImportBootHookCalls === 0 &&
+              mixedImportSnap.engineInstalled === false &&
+              mixedImportSnap.engineReady === false &&
+              mixedImportSnap.progress.errorCode ===
+                'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT';
+
+            // 4. Live Electron `EngineHostClient` + Raw Swift `EngineHostController` (`engine.start`) assertions
+            const mixedClient = new EngineHostClient({
+              binaryPath: engineHostBinaryPath,
+              engineDir: mixedEngineDir,
+              liveMode: false,
+              dataDiskPath: rc3ProtectedDiskPath,
+              userDataDir: mixedUserData
+            });
+            let electronPreflightRejected = false;
+            let electronStartRejected = false;
+            let swiftRawDisklessRejected = false;
+            let swiftRawDataDiskRejected = false;
+            let mixedDataDiskStartRpcCalls = -1;
+            let mixedDisklessVmBoots = -1;
+            let mixedDataDiskAttachedVmBoots = -1;
+            let mixedTotalVmBoots = -1;
+            let mixedVmStillStopped = false;
+
+            try {
+              await mixedClient.start();
+
+              try {
+                await mixedClient.ensureEngineIdentityPreflighted(mixedEngineDir, {
+                  expectedManifestVersion: '0.2.2',
+                  dataDiskPath: rc3ProtectedDiskPath,
+                  contextLabel: 'rc4-mixed-preflight'
+                });
+              } catch (err) {
+                electronPreflightRejected = String(err).includes(
+                  'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+                );
+              }
+
+              try {
+                await mixedClient.startHeadlessVM({
+                  engine_dir: mixedEngineDir,
+                  ephemeral_rootfs: true,
+                  data_disk_path: rc3ProtectedDiskPath,
+                  balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                });
+              } catch (err) {
+                electronStartRejected = String(err).includes(
+                  'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+                );
+              }
+
+              // Bypass TypeScript directly to Swift daemon: (i) diskless preflight mode
+              try {
+                await mixedClient.call(
+                  'engine.start',
+                  {
+                    engine_dir: mixedEngineDir,
+                    ephemeral_rootfs: true,
+                    data_disk_path: null,
+                    diskless_preflight: true,
+                    balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                  },
+                  10000
+                );
+              } catch (rawDisklessErr) {
+                swiftRawDisklessRejected = String(rawDisklessErr).includes(
+                  'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+                );
+              }
+
+              // Bypass TypeScript directly to Swift daemon: (ii) persistent data-disk mode WITH pre-warmed trusted_identity_key!
+              try {
+                await mixedClient.call(
+                  'engine.start',
+                  {
+                    engine_dir: mixedEngineDir,
+                    ephemeral_rootfs: true,
+                    data_disk_path: rc3ProtectedDiskPath,
+                    trusted_identity_key: expected022IdentityKey,
+                    balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                  },
+                  10000
+                );
+              } catch (rawDataDiskErr) {
+                swiftRawDataDiskRejected = String(rawDataDiskErr).includes(
+                  'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+                );
+              }
+
+              const mixedSt = await mixedClient.getStatus(false);
+              mixedDataDiskStartRpcCalls =
+                mixedClient.preflightMetrics.dataDiskStartRpcCalls;
+              mixedDisklessVmBoots = mixedSt.diskless_vm_boots ?? -1;
+              mixedDataDiskAttachedVmBoots = mixedSt.data_disk_attached_vm_boots ?? -1;
+              mixedTotalVmBoots = mixedSt.total_vm_boots ?? -1;
+              mixedVmStillStopped =
+                mixedSt.vm_running === false &&
+                mixedSt.vm_state === 'stopped' &&
+                mixedClient.preflightMetrics.trustCacheHits === 0 &&
+                mixedClient.preflightMetrics.disklessPreflightBoots === 0;
+            } finally {
+              await mixedClient.stop().catch(() => {});
+            }
+
+            const diskAfterMixed = await computeStreamingSha256(rc3ProtectedDiskPath);
+            const mixedTailFd = fs.openSync(rc3ProtectedDiskPath, 'r');
+            const mixedTailBuf = Buffer.alloc(rc3TailSentinel.length);
+            fs.readSync(mixedTailFd, mixedTailBuf, 0, mixedTailBuf.length, rc3TailOffset);
+            fs.closeSync(mixedTailFd);
+            const diskUnchanged100Pct =
+              diskBeforeMixed.sha256 === rc3DiskDigestInitial.sha256 &&
+              diskAfterMixed.sha256 === diskBeforeMixed.sha256 &&
+              diskAfterMixed.sizeBytes === diskBeforeMixed.sizeBytes &&
+              mixedTailBuf.equals(rc3TailSentinel);
+
+            report.rc4CanonicalArtifactPathSeal = {
+              nonCanonicalKernelInitrdRootfsManifestsRejected: nonCanonicalAll3Rejected,
+              mixedDirTrustCachePrewarmedForRootfsNew:
+                trustCachePrewarmedAndCanonicalHashLocked,
+              electronPreflightAndStartRejectedBeforeBoot:
+                mixedIntegrity.ok === false &&
+                String(mixedIntegrity.error ?? '').includes(
+                  'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+                ) &&
+                resolveDigestsRejected &&
+                electronPreflightRejected &&
+                electronStartRejected &&
+                mixedVmStillStopped,
+              onboardingResolveAndOfflineImportRejected: onboardingRejectedOk,
+              swiftRawDisklessAndDataDiskStartRejectedBeforeBoot:
+                swiftRawDisklessRejected && swiftRawDataDiskRejected,
+              dataDiskStartRpcCalls: mixedDataDiskStartRpcCalls,
+              disklessVmBoots: mixedDisklessVmBoots,
+              dataDiskAttachedVmBoots: mixedDataDiskAttachedVmBoots,
+              totalVmBoots: mixedTotalVmBoots,
+              userDiskSha256Before: diskBeforeMixed.sha256,
+              userDiskSha256After: diskAfterMixed.sha256,
+              userDiskSha256Unchanged100Pct: diskUnchanged100Pct
+            };
+          }
         }
       } finally {
         fs.rmSync(rc3WorkRoot, { recursive: true, force: true });
@@ -1911,7 +2231,26 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
           )}`
         );
       }
-      console.log('[verify-step-6.2.6] pass1 stage 1B-RC3 (P1-01 & P0-02 seal) complete');
+      {
+        const rc4 = report.rc4CanonicalArtifactPathSeal;
+        if (
+          !rc4.nonCanonicalKernelInitrdRootfsManifestsRejected ||
+          !rc4.mixedDirTrustCachePrewarmedForRootfsNew ||
+          !rc4.electronPreflightAndStartRejectedBeforeBoot ||
+          !rc4.onboardingResolveAndOfflineImportRejected ||
+          !rc4.swiftRawDisklessAndDataDiskStartRejectedBeforeBoot ||
+          rc4.dataDiskStartRpcCalls !== 0 ||
+          rc4.disklessVmBoots !== 0 ||
+          rc4.dataDiskAttachedVmBoots !== 0 ||
+          rc4.totalVmBoots !== 0 ||
+          !rc4.userDiskSha256Unchanged100Pct
+        ) {
+          errors.push(
+            `RC4 Canonical Artifact Path Seal assertions failed: ${JSON.stringify(rc4)}`
+          );
+        }
+      }
+      console.log('[verify-step-6.2.6] pass1 stage 1B-RC3/RC4 (P1-01 & P0-02 canonical seal) complete');
     }
 
     // -------------------------------------------------------------------------

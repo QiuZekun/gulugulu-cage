@@ -86,6 +86,12 @@ const TAR_BLOCK_SIZE = 512;
 const SAFE_BASENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
 
+export const CANONICAL_ENGINE_ARTIFACT_FILENAMES = {
+  vmlinuz: 'vmlinuz',
+  initrd: 'initrd.img',
+  rootfs: 'rootfs.ext4'
+} as const;
+
 interface PersistedOnboardingDiskState {
   schemaVersion: 1;
   onboardingCompleted: boolean;
@@ -145,12 +151,28 @@ function isSafeArtifactBasename(name: string): boolean {
   );
 }
 
-function parseArtifactEntry(raw: unknown, label: string): EngineArtifactManifestEntry {
+function parseArtifactEntry(
+  raw: unknown,
+  label: string,
+  expectedCanonicalFilename?: string
+): EngineArtifactManifestEntry {
   if (!raw || typeof raw !== 'object') {
     throw new Error(`引擎清单缺少 ${label} 字段`);
   }
   const obj = raw as Record<string, unknown>;
-  const filename = String(obj.filename ?? '').trim();
+  const rawFilename =
+    typeof obj.filename === 'string' ? obj.filename : String(obj.filename ?? '');
+  if (expectedCanonicalFilename !== undefined) {
+    if (rawFilename !== expectedCanonicalFilename) {
+      throw new Error(
+        `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: 引擎清单 ${label}.filename 必须严格为规范固定名 '${expectedCanonicalFilename}'（实际为 '${rawFilename}'）`
+      );
+    }
+  }
+  const filename =
+    expectedCanonicalFilename !== undefined
+      ? expectedCanonicalFilename
+      : rawFilename.trim();
   if (!isSafeArtifactBasename(filename)) {
     throw new Error(`引擎清单 ${label}.filename 非法: '${filename}'`);
   }
@@ -182,6 +204,28 @@ function parseArtifactEntry(raw: unknown, label: string): EngineArtifactManifest
   };
 }
 
+function parseCanonicalBootArtifactEntry(
+  artifactsObj: Record<string, unknown>,
+  candidateKeys: readonly string[],
+  label: string,
+  canonicalFilename: string
+): EngineArtifactManifestEntry {
+  const presentKeys = candidateKeys.filter((k) => artifactsObj[k] !== undefined);
+  if (presentKeys.length === 0) {
+    throw new Error(`引擎清单缺少 ${label} 字段`);
+  }
+  if (presentKeys.length > 1) {
+    throw new Error(
+      `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: 引擎清单 ${label} 存在重复别名字段 (${presentKeys.join(', ')})`
+    );
+  }
+  return parseArtifactEntry(
+    artifactsObj[presentKeys[0]],
+    label,
+    canonicalFilename
+  );
+}
+
 export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
   const parsed =
     typeof rawInput === 'string' ? (JSON.parse(rawInput) as unknown) : rawInput;
@@ -207,14 +251,23 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
     throw new Error('manifest.json 缺少 artifacts 字段');
   }
 
-  const vmlinuz = parseArtifactEntry(artifactsObj.vmlinuz, 'artifacts.vmlinuz');
-  const initrd = parseArtifactEntry(
-    artifactsObj.initrd ?? artifactsObj['initrd.img'],
-    'artifacts.initrd'
+  const vmlinuz = parseCanonicalBootArtifactEntry(
+    artifactsObj,
+    ['vmlinuz', 'kernel'],
+    'artifacts.vmlinuz',
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz
   );
-  const rootfs = parseArtifactEntry(
-    artifactsObj.rootfs ?? artifactsObj['rootfs.ext4'],
-    'artifacts.rootfs'
+  const initrd = parseCanonicalBootArtifactEntry(
+    artifactsObj,
+    ['initrd', 'initrd.img'],
+    'artifacts.initrd',
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd
+  );
+  const rootfs = parseCanonicalBootArtifactEntry(
+    artifactsObj,
+    ['rootfs', 'rootfs.ext4'],
+    'artifacts.rootfs',
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs
   );
 
   const rawComponents = rec.components;
@@ -416,6 +469,56 @@ async function resolveOrComputeRegularFileDigest(filePath: string): Promise<{
   };
 }
 
+/**
+ * Computes SHA-256 digests and BigInt `lstat` witnesses strictly from the canonical fixed boot paths
+ * (`<engineDir>/vmlinuz`, `<engineDir>/initrd.img`, `<engineDir>/rootfs.ext4`), guaranteeing 100%
+ * path identity between Host digest verification and `EngineVMManager` VM boot loading.
+ */
+export async function computeEngineDirectoryArtifactsSha256(
+  rawEngineDir: string
+): Promise<{
+  engineDir: string;
+  identityKey: string;
+  vmlinuz: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  initrd: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  rootfs: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  statWitness: EngineDirStatWitness;
+}> {
+  const cleanEngineDir = path.resolve(rawEngineDir);
+  if (!fs.existsSync(cleanEngineDir)) {
+    throw new Error(`引擎目录不存在: ${cleanEngineDir}`);
+  }
+  const dirSt = fs.lstatSync(cleanEngineDir);
+  if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) {
+    throw new Error(`引擎目录不是合法普通目录: ${cleanEngineDir}`);
+  }
+
+  const vmlinuz = await resolveOrComputeRegularFileDigest(
+    path.join(cleanEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz)
+  );
+  const initrd = await resolveOrComputeRegularFileDigest(
+    path.join(cleanEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd)
+  );
+  const rootfs = await resolveOrComputeRegularFileDigest(
+    path.join(cleanEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs)
+  );
+  const identityKey = `${vmlinuz.sha256}:${initrd.sha256}:${rootfs.sha256}`;
+
+  return {
+    engineDir: cleanEngineDir,
+    identityKey,
+    vmlinuz,
+    initrd,
+    rootfs,
+    statWitness: {
+      engineDir: cleanEngineDir,
+      vmlinuz: vmlinuz.witness,
+      initrd: initrd.witness,
+      rootfs: rootfs.witness
+    }
+  };
+}
+
 export async function resolveVerifiedEngineArtifactDigests(
   rawEngineDir: string
 ): Promise<VerifiedEngineArtifactDigests> {
@@ -449,45 +552,56 @@ export async function resolveVerifiedEngineArtifactDigests(
     );
   }
 
-  const checkOne = async (
-    entry: EngineArtifactManifestEntry
-  ): Promise<{ sha256: string; sizeBytes: number; witness: ArtifactStatWitness }> => {
-    const filePath = path.join(cleanEngineDir, entry.filename);
-    const res = await resolveOrComputeRegularFileDigest(filePath);
-    if (res.sizeBytes !== entry.sizeBytes) {
+  const computed = await computeEngineDirectoryArtifactsSha256(cleanEngineDir);
+  const assertMatchesManifest = (
+    canonicalName: string,
+    actual: { sha256: string; sizeBytes: number },
+    expected: EngineArtifactManifestEntry
+  ): void => {
+    if (expected.filename !== canonicalName) {
       throw new Error(
-        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${entry.filename} 大小与清单不符（期望 ${entry.sizeBytes}，实际 ${res.sizeBytes}）`
+        `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: 引擎清单组件文件名必须严格为 '${canonicalName}'（实际为 '${expected.filename}'）`
       );
     }
-    if (res.sha256 !== entry.sha256.toLowerCase()) {
+    if (actual.sizeBytes !== expected.sizeBytes) {
       throw new Error(
-        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${entry.filename} SHA-256 与清单不符（期望 ${entry.sha256.slice(
+        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${canonicalName} 大小与清单不符（期望 ${expected.sizeBytes}，实际 ${actual.sizeBytes}）`
+      );
+    }
+    if (actual.sha256 !== expected.sha256.toLowerCase()) {
+      throw new Error(
+        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${canonicalName} SHA-256 与清单不符（期望 ${expected.sha256.slice(
           0,
           12
-        )}…，实际 ${res.sha256.slice(0, 12)}…）`
+        )}…，实际 ${actual.sha256.slice(0, 12)}…）`
       );
     }
-    return res;
   };
 
-  const vmlinuz = await checkOne(manifest.artifacts.vmlinuz);
-  const initrd = await checkOne(manifest.artifacts.initrd);
-  const rootfs = await checkOne(manifest.artifacts.rootfs);
-  const identityKey = `${vmlinuz.sha256}:${initrd.sha256}:${rootfs.sha256}`;
+  assertMatchesManifest(
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz,
+    computed.vmlinuz,
+    manifest.artifacts.vmlinuz
+  );
+  assertMatchesManifest(
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd,
+    computed.initrd,
+    manifest.artifacts.initrd
+  );
+  assertMatchesManifest(
+    CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs,
+    computed.rootfs,
+    manifest.artifacts.rootfs
+  );
 
   return {
     engineDir: cleanEngineDir,
     manifest,
-    identityKey,
-    vmlinuz,
-    initrd,
-    rootfs,
-    statWitness: {
-      engineDir: cleanEngineDir,
-      vmlinuz: vmlinuz.witness,
-      initrd: initrd.witness,
-      rootfs: rootfs.witness
-    }
+    identityKey: computed.identityKey,
+    vmlinuz: computed.vmlinuz,
+    initrd: computed.initrd,
+    rootfs: computed.rootfs,
+    statWitness: computed.statWitness
   };
 }
 
@@ -638,21 +752,40 @@ export async function verifyEngineDirectoryIntegrity(
     }
 
     const manifest = parseEngineManifest(fs.readFileSync(manifestPath, 'utf8'));
-    const requiredEntries = [
-      manifest.artifacts.vmlinuz,
-      manifest.artifacts.initrd,
-      manifest.artifacts.rootfs
+    const requiredEntries: Array<{
+      canonicalFilename: string;
+      entry: EngineArtifactManifestEntry;
+    }> = [
+      {
+        canonicalFilename: CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz,
+        entry: manifest.artifacts.vmlinuz
+      },
+      {
+        canonicalFilename: CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd,
+        entry: manifest.artifacts.initrd
+      },
+      {
+        canonicalFilename: CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs,
+        entry: manifest.artifacts.rootfs
+      }
     ];
 
-    // Fast 0.1ms lstat size & regular-file precheck before streaming SHA-256
+    // Fast 0.1ms lstat size & regular-file precheck before streaming SHA-256 (strictly canonical fixed paths)
     let totalExpectedBytes = 0;
-    for (const item of requiredEntries) {
-      const targetPath = path.join(engineDir, item.filename);
+    for (const { canonicalFilename, entry: item } of requiredEntries) {
+      if (item.filename !== canonicalFilename) {
+        return {
+          ok: false,
+          manifest: null,
+          error: `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: 引擎清单组件文件名必须严格为 '${canonicalFilename}'（实际为 '${item.filename}'）`
+        };
+      }
+      const targetPath = path.join(engineDir, canonicalFilename);
       if (!fs.existsSync(targetPath)) {
         return {
           ok: false,
           manifest: null,
-          error: `缺少核心引擎组件 ${item.filename}`
+          error: `缺少核心引擎组件 ${canonicalFilename}`
         };
       }
       const st = fs.lstatSync(targetPath);
@@ -660,23 +793,23 @@ export async function verifyEngineDirectoryIntegrity(
         return {
           ok: false,
           manifest: null,
-          error: `引擎组件 ${item.filename} 非普通文件或存在软链接异常`
+          error: `引擎组件 ${canonicalFilename} 非普通文件或存在软链接异常`
         };
       }
       if (st.size !== item.sizeBytes) {
         return {
           ok: false,
           manifest: null,
-          error: `引擎组件 ${item.filename} 字节数不匹配（期望 ${item.sizeBytes}，实际 ${st.size}）`
+          error: `引擎组件 ${canonicalFilename} 字节数不匹配（期望 ${item.sizeBytes}，实际 ${st.size}）`
         };
       }
       totalExpectedBytes += item.sizeBytes;
     }
 
-    // Full streaming SHA-256 verification across all 3 bootable artifacts
+    // Full streaming SHA-256 verification across all 3 canonical bootable artifacts
     let cumulativeVerified = 0;
-    for (const item of requiredEntries) {
-      const targetPath = path.join(engineDir, item.filename);
+    for (const { canonicalFilename, entry: item } of requiredEntries) {
+      const targetPath = path.join(engineDir, canonicalFilename);
       const preWitness = captureRegularFileStatWitness(targetPath);
       const baseBeforeFile = cumulativeVerified;
       const actual = await computeStreamingSha256(targetPath, {
@@ -685,7 +818,7 @@ export async function verifyEngineDirectoryIntegrity(
           options?.onProgressBytes?.(
             baseBeforeFile + fileBytes,
             totalExpectedBytes,
-            item.filename
+            canonicalFilename
           );
         }
       });
@@ -694,14 +827,14 @@ export async function verifyEngineDirectoryIntegrity(
         return {
           ok: false,
           manifest: null,
-          error: `引擎组件 ${item.filename} 读取字节数不匹配（期望 ${item.sizeBytes}，实际 ${actual.sizeBytes}）`
+          error: `引擎组件 ${canonicalFilename} 读取字节数不匹配（期望 ${item.sizeBytes}，实际 ${actual.sizeBytes}）`
         };
       }
       if (actual.sha256 !== item.sha256.toLowerCase()) {
         return {
           ok: false,
           manifest: null,
-          error: `引擎组件 ${item.filename} SHA-256 校验失败（期望 ${item.sha256.slice(0, 12)}…，实际 ${actual.sha256.slice(0, 12)}…）`
+          error: `引擎组件 ${canonicalFilename} SHA-256 校验失败（期望 ${item.sha256.slice(0, 12)}…，实际 ${actual.sha256.slice(0, 12)}…）`
         };
       }
       const postWitness = captureRegularFileStatWitness(targetPath);
@@ -1441,6 +1574,18 @@ export class EngineOnboardingService {
     // Priority 1: Explicit --engine-dir <dir>
     if (this.options.explicitEngineDir) {
       const check = await verifyEngineDirectoryIntegrity(this.options.explicitEngineDir);
+      if (!check.ok && check.error?.startsWith('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:')) {
+        this.recordInitialBootFailure(check.error);
+        return {
+          installed: false,
+          engineDir: null,
+          source: 'none',
+          manifest: null,
+          onboardingRequired: true,
+          incompatibleLegacyEngine: true,
+          errorCode: 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+        };
+      }
       if (check.ok && check.manifest) {
         if (!isEnginePersistentDataDiskVersionSupported(check.manifest.imageVersion)) {
           this.installedManifest = check.manifest;
@@ -1481,6 +1626,21 @@ export class EngineOnboardingService {
 
     // Priority 2: Persistent <userData>/engine/
     const userEngineCheck = await verifyEngineDirectoryIntegrity(this.userDataEngineDir);
+    if (
+      !userEngineCheck.ok &&
+      userEngineCheck.error?.startsWith('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:')
+    ) {
+      this.recordInitialBootFailure(userEngineCheck.error);
+      return {
+        installed: false,
+        engineDir: null,
+        source: 'none',
+        manifest: null,
+        onboardingRequired: true,
+        incompatibleLegacyEngine: true,
+        errorCode: 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+      };
+    }
     if (userEngineCheck.ok && userEngineCheck.manifest) {
       if (!isEnginePersistentDataDiskVersionSupported(userEngineCheck.manifest.imageVersion)) {
         // P0-02: Block missing imageVersion or < 0.2.2 engine BEFORE starting VM or mounting real /dev/vdb!
@@ -1705,6 +1865,38 @@ export class EngineOnboardingService {
 
   public recordInitialBootFailure(err: unknown): OnboardingStateSnapshot {
     const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.includes('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT')) {
+      const cleanDetail = rawMsg.replace(
+        /^.*ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:\s*/,
+        ''
+      );
+      const fullError = `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: ${cleanDetail}`;
+      this.engineFilesVerified = false;
+      this.engineInstalled = false;
+      this.engineReady = false;
+      this.activeEngineDir = null;
+      this.engineSource = 'none';
+      this.onboardingRequired = true;
+      this.onboardingActive = true;
+      this.onboardingCompleted = false;
+      this.persistState();
+      this.emitProgress(
+        {
+          phase: 'error',
+          downloadedBytes: 0,
+          percent: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume: false,
+          canRetryBoot: false,
+          errorCode: 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT',
+          error: fullError,
+          message: `检测到非法引擎清单组件文件名（${cleanDetail}），已在无盘预检与挂载用户数据盘前直接拒绝`
+        },
+        true
+      );
+      return this.emitStateSnapshot();
+    }
     if (rawMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
       return this.recordIncompatibleDataDiskEngine(rawMsg);
     }
@@ -2257,6 +2449,9 @@ export class EngineOnboardingService {
     const targetDir = this.activeEngineDir ?? this.userDataEngineDir;
     const verify = await verifyEngineDirectoryIntegrity(targetDir);
     if (!verify.ok || !verify.manifest) {
+      if (verify.error?.startsWith('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:')) {
+        return this.recordInitialBootFailure(verify.error);
+      }
       this.engineFilesVerified = false;
       this.engineInstalled = false;
       this.engineReady = false;
@@ -2365,6 +2560,7 @@ export class EngineOnboardingService {
     } catch (bootErr) {
       const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
       if (
+        bootMsg.includes('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT') ||
         bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') ||
         bootMsg.includes('ENGINE_VERSION_MISMATCH')
       ) {
@@ -2705,6 +2901,34 @@ export class EngineOnboardingService {
             canRetryBoot: false,
             imageVersion: this.installedManifest?.imageVersion ?? null,
             errorCode: code,
+            error: rawMsg,
+            message: cleanMsg
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+
+      if (rawMsg.startsWith('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:')) {
+        if (partPath || partMetaPath) {
+          this.cleanupPartFiles(partPath, partMetaPath);
+        }
+        this.cleanupStagingDirectory();
+        const cleanMsg = rawMsg.replace(
+          /^ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:\s*/,
+          ''
+        );
+        this.emitProgress(
+          {
+            phase: 'error',
+            downloadedBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            resumedFromBytes: 0,
+            canResume: false,
+            canRetryBoot: false,
+            errorCode: 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT',
             error: rawMsg,
             message: cleanMsg
           },
@@ -3185,9 +3409,9 @@ export class EngineOnboardingService {
         }
 
         const hasExtractedArtifacts =
-          fs.existsSync(path.join(dirPath, manifest.artifacts.vmlinuz.filename)) &&
-          fs.existsSync(path.join(dirPath, manifest.artifacts.initrd.filename)) &&
-          fs.existsSync(path.join(dirPath, manifest.artifacts.rootfs.filename));
+          fs.existsSync(path.join(dirPath, CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz)) &&
+          fs.existsSync(path.join(dirPath, CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd)) &&
+          fs.existsSync(path.join(dirPath, CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs));
         const candidateArchive = path.join(dirPath, manifest.archive.filename);
 
         if (!hasExtractedArtifacts && fs.existsSync(candidateArchive)) {
@@ -3376,24 +3600,24 @@ export class EngineOnboardingService {
         true
       );
 
-      const requiredEntries = [
-        manifest.artifacts.vmlinuz,
-        manifest.artifacts.initrd,
-        manifest.artifacts.rootfs
+      const requiredCanonicalNames = [
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz,
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd,
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs
       ];
-      for (const item of requiredEntries) {
+      for (const canonicalName of requiredCanonicalNames) {
         if (signal.aborted) {
           throw new Error('ABORTED');
         }
-        const srcFile = path.join(sourceDir, item.filename);
+        const srcFile = path.join(sourceDir, canonicalName);
         if (!fs.existsSync(srcFile)) {
-          throw new Error(`所选目录缺少核心引擎文件: ${item.filename}`);
+          throw new Error(`所选目录缺少核心引擎文件: ${canonicalName}`);
         }
         const srcStat = fs.lstatSync(srcFile);
         if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
-          throw new Error(`所选目录中的 ${item.filename} 不是合法普通文件`);
+          throw new Error(`所选目录中的 ${canonicalName} 不是合法普通文件`);
         }
-        const dstFile = path.join(stagingExtractDir, item.filename);
+        const dstFile = path.join(stagingExtractDir, canonicalName);
         try {
           fs.copyFileSync(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
         } catch {
@@ -3447,9 +3671,9 @@ export class EngineOnboardingService {
       );
 
       const allowedFilenames = [
-        manifest.artifacts.vmlinuz.filename,
-        manifest.artifacts.initrd.filename,
-        manifest.artifacts.rootfs.filename,
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz,
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd,
+        CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs,
         'manifest.json'
       ];
 
@@ -3549,6 +3773,9 @@ export class EngineOnboardingService {
     }
 
     if (!artifactVerify.ok) {
+      if (artifactVerify.error?.startsWith('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT:')) {
+        throw new Error(artifactVerify.error);
+      }
       throw new Error(
         `ARTIFACT_SHA256_MISMATCH: 解压后核心组件校验未通过：${artifactVerify.error ?? '未知错误'}`
       );
@@ -3566,9 +3793,9 @@ export class EngineOnboardingService {
     }
 
     for (const item of [
-      manifest.artifacts.vmlinuz.filename,
-      manifest.artifacts.initrd.filename,
-      manifest.artifacts.rootfs.filename,
+      CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz,
+      CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd,
+      CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs,
       'manifest.json'
     ]) {
       fs.chmodSync(path.join(stagingExtractDir, item), 0o644);
@@ -3794,11 +4021,14 @@ export class EngineOnboardingService {
             stopErr instanceof Error ? stopErr.message : String(stopErr);
         }
         this.cleanupStagingDirectory();
+        const isNonCanonicalArtifact = bootMsg.includes(
+          'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+        );
         const isIdentityUnsupported = bootMsg.includes(
           'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
         );
         const isIdentityMismatch = bootMsg.includes('ENGINE_VERSION_MISMATCH');
-        if (isIdentityUnsupported || isIdentityMismatch) {
+        if (isNonCanonicalArtifact || isIdentityUnsupported || isIdentityMismatch) {
           if (freshStopErrMsg) {
             this.engineFilesVerified = false;
             this.engineInstalled = false;
@@ -3824,9 +4054,11 @@ export class EngineOnboardingService {
           this.onboardingActive = true;
           this.onboardingCompleted = false;
           this.persistState();
-          const codePrefix = isIdentityUnsupported
-            ? 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
-            : 'ENGINE_VERSION_MISMATCH';
+          const codePrefix = isNonCanonicalArtifact
+            ? 'ENGINE_MANIFEST_NONCANONICAL_ARTIFACT'
+            : isIdentityUnsupported
+              ? 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+              : 'ENGINE_VERSION_MISMATCH';
           throw new Error(
             bootMsg.startsWith(`${codePrefix}:`)
               ? bootMsg

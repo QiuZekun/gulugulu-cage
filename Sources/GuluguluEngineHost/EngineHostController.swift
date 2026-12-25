@@ -709,11 +709,6 @@ final class EngineHostController {
             .appendingPathComponent("trusted-engine-identities.json")
     }
 
-    private static func isSafeSingleFilename(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !trimmed.contains("/") && !trimmed.contains("\\") && trimmed != "." && trimmed != ".."
-    }
-
     private static func readRegularFileStatWitness(at url: URL) throws -> (
         sizeBytes: UInt64,
         dev: String,
@@ -772,16 +767,169 @@ final class EngineHostController {
             ctimeNs == actual.ctimeNs
     }
 
+    private struct CanonicalManifestArtifactSpec {
+        let filename: String
+        let sizeBytes: UInt64
+        let sha256: String
+    }
+
+    private struct VerifiedCanonicalManifestArtifacts {
+        let vmlinuz: CanonicalManifestArtifactSpec
+        let initrd: CanonicalManifestArtifactSpec
+        let rootfs: CanonicalManifestArtifactSpec
+    }
+
+    private static func isValidSha256Hex(_ raw: String) -> Bool {
+        guard raw.count == 64 else {
+            return false
+        }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            ("0"..."9").contains(scalar) || ("a"..."f").contains(scalar)
+        }
+    }
+
+    /// Strictly validates `manifest.json` bootable artifact declarations so that:
+    /// - `kernel` (`vmlinuz` / `kernel`) filename MUST equal `"vmlinuz"` (`EngineVMConfiguration.canonicalKernelFilename`)
+    /// - `initrd` (`initrd` / `initrd.img`) filename MUST equal `"initrd.img"` (`EngineVMConfiguration.canonicalInitrdFilename`)
+    /// - `rootfs` (`rootfs` / `rootfs.ext4`) filename MUST equal `"rootfs.ext4"` (`EngineVMConfiguration.canonicalRootfsFilename`)
+    /// Any custom or non-canonical filename immediately throws `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT`,
+    /// guaranteeing 100% path identity with `EngineVMConfiguration.defaultEngine` (`EngineVMManager`).
+    @discardableResult
+    private static func validateManifestCanonicalArtifacts(
+        in engineDir: URL,
+        requireManifest: Bool
+    ) throws -> VerifiedCanonicalManifestArtifacts? {
+        let cleanDir = engineDir.standardizedFileURL
+        let manifestURL = cleanDir.appendingPathComponent("manifest.json")
+        var manifestSt = Darwin.stat()
+        guard Darwin.lstat(manifestURL.path, &manifestSt) == 0 else {
+            if requireManifest {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Missing or unreadable manifest.json at \(manifestURL.path)."
+                )
+            }
+            return nil
+        }
+        guard (manifestSt.st_mode & S_IFMT) == S_IFREG,
+              manifestSt.st_size > 0,
+              manifestSt.st_size <= 1024 * 1024
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Invalid or non-regular manifest.json at \(manifestURL.path)."
+            )
+        }
+
+        guard let mData = try? Data(contentsOf: manifestURL),
+              let mObj = (try? JSONSerialization.jsonObject(with: mData)) as? [String: Any]
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Malformed JSON in manifest.json at \(manifestURL.path)."
+            )
+        }
+
+        guard let arts = mObj["artifacts"] as? [String: Any] else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest at \(manifestURL.path) is missing required artifacts dictionary."
+            )
+        }
+
+        func requireCanonicalEntry(
+            keys: [String],
+            label: String,
+            expectedFilename: String
+        ) throws -> CanonicalManifestArtifactSpec {
+            let presentKeys = keys.filter { key in
+                guard let val = arts[key] else { return false }
+                return !(val is NSNull)
+            }
+            guard !presentKeys.isEmpty else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest at \(manifestURL.path) is missing required \(label) entry."
+                )
+            }
+            guard presentKeys.count == 1 else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest at \(manifestURL.path) contains duplicate alias keys for \(label) (\(presentKeys.joined(separator: ", ")))."
+                )
+            }
+            guard let entryDict = arts[presentKeys[0]] as? [String: Any],
+                  let rawFilename = entryDict["filename"] as? String
+            else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest \(label).filename at \(manifestURL.path) is missing or not a string."
+                )
+            }
+            guard rawFilename == expectedFilename else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest \(label).filename must strictly equal canonical '\(expectedFilename)' (got '\(rawFilename)'); refusing to load engine from \(cleanDir.path)."
+                )
+            }
+            guard let sizeBytes = Self.extractUInt64(from: entryDict["sizeBytes"]),
+                  sizeBytes > 0
+            else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest \(label).sizeBytes at \(manifestURL.path) is missing or invalid."
+                )
+            }
+            let sha = (entryDict["sha256"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            guard Self.isValidSha256Hex(sha) else {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: Engine manifest \(label).sha256 at \(manifestURL.path) is not a valid 64-character SHA-256 hex digest."
+                )
+            }
+            return CanonicalManifestArtifactSpec(
+                filename: expectedFilename,
+                sizeBytes: sizeBytes,
+                sha256: sha
+            )
+        }
+
+        let vmlinuz = try requireCanonicalEntry(
+            keys: ["vmlinuz", "kernel"],
+            label: "artifacts.vmlinuz",
+            expectedFilename: EngineVMConfiguration.canonicalKernelFilename
+        )
+        let initrd = try requireCanonicalEntry(
+            keys: ["initrd", "initrd.img"],
+            label: "artifacts.initrd",
+            expectedFilename: EngineVMConfiguration.canonicalInitrdFilename
+        )
+        let rootfs = try requireCanonicalEntry(
+            keys: ["rootfs", "rootfs.ext4"],
+            label: "artifacts.rootfs",
+            expectedFilename: EngineVMConfiguration.canonicalRootfsFilename
+        )
+
+        return VerifiedCanonicalManifestArtifacts(
+            vmlinuz: vmlinuz,
+            initrd: initrd,
+            rootfs: rootfs
+        )
+    }
+
     /// P0-02 Defense-in-Depth Hypervisor Interlock:
-    /// Strictly forbids building or booting a VM with `dataDiskURL` (/dev/vdb) unless the actual on-disk
-    /// (`vmlinuz`, `initrd.img`, `rootfs.ext4`) artifact triplet is bound in `trusted-engine-identities.json`
-    /// to a diskless-preflight-verified `builtImageVersion >= 0.2.2` matching `manifest.json`.
+    /// Strictly forbids building or booting a VM with `dataDiskURL` (/dev/vdb) unless `manifest.json`
+    /// strictly declares canonical artifact filenames (`vmlinuz`, `initrd.img`, `rootfs.ext4`) AND
+    /// the exact same canonical on-disk files loaded by `EngineVMManager` are bound in
+    /// `trusted-engine-identities.json` to a diskless-preflight-verified `builtImageVersion >= 0.2.2`
+    /// matching `manifest.json`.
     private func verifyTrustedEngineIdentityBeforeDataDiskAttach(
         engineDir: URL,
         dataDiskURL: URL,
         expectedManifestVersion: String,
         explicitIdentityKey: String?
     ) throws {
+        guard let manifestArtifacts = try Self.validateManifestCanonicalArtifacts(
+            in: engineDir,
+            requireManifest: true
+        ) else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Missing valid manifest.json in \(engineDir.path); refusing to attach \(dataDiskURL.path)."
+            )
+        }
+
         let trustURL = effectiveTrustedIdentitiesURL(forDataDisk: dataDiskURL)
         var trustSt = Darwin.stat()
         guard Darwin.lstat(trustURL.path, &trustSt) == 0,
@@ -804,39 +952,29 @@ final class EngineHostController {
             )
         }
 
-        let manifestURL = engineDir.appendingPathComponent("manifest.json")
-        var vmlinuzName = "vmlinuz"
-        var initrdName = "initrd.img"
-        var rootfsName = "rootfs.ext4"
-        if let mData = try? Data(contentsOf: manifestURL),
-           let mObj = (try? JSONSerialization.jsonObject(with: mData)) as? [String: Any],
-           let arts = mObj["artifacts"] as? [String: Any] {
-            if let v = (arts["vmlinuz"] as? [String: Any])?["filename"] as? String, Self.isSafeSingleFilename(v) {
-                vmlinuzName = v.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if let i = ((arts["initrd"] as? [String: Any]) ?? (arts["initrd.img"] as? [String: Any]))?["filename"] as? String,
-               Self.isSafeSingleFilename(i) {
-                initrdName = i.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if let r = ((arts["rootfs"] as? [String: Any]) ?? (arts["rootfs.ext4"] as? [String: Any]))?["filename"] as? String,
-               Self.isSafeSingleFilename(r) {
-                rootfsName = r.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-
         let cleanDir = engineDir.standardizedFileURL
-        let vURL = cleanDir.appendingPathComponent(vmlinuzName)
-        let iURL = cleanDir.appendingPathComponent(initrdName)
-        let rURL = cleanDir.appendingPathComponent(rootfsName)
+        let vURL = cleanDir.appendingPathComponent(EngineVMConfiguration.canonicalKernelFilename)
+        let iURL = cleanDir.appendingPathComponent(EngineVMConfiguration.canonicalInitrdFilename)
+        let rURL = cleanDir.appendingPathComponent(EngineVMConfiguration.canonicalRootfsFilename)
 
         let vStat = try Self.readRegularFileStatWitness(at: vURL)
         let iStat = try Self.readRegularFileStatWitness(at: iURL)
         let rStat = try Self.readRegularFileStatWitness(at: rURL)
 
+        guard vStat.sizeBytes == manifestArtifacts.vmlinuz.sizeBytes,
+              iStat.sizeBytes == manifestArtifacts.initrd.sizeBytes,
+              rStat.sizeBytes == manifestArtifacts.rootfs.sizeBytes
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ARTIFACT_SHA256_MISMATCH: Canonical on-disk engine artifact sizes in \(cleanDir.path) do not match manifest.json; refusing to attach \(dataDiskURL.path)."
+            )
+        }
+
         var matchedEntry: [String: Any]? = nil
         let cleanExplicitKey = explicitIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let expectedManifestKey = "\(manifestArtifacts.vmlinuz.sha256):\(manifestArtifacts.initrd.sha256):\(manifestArtifacts.rootfs.sha256)"
 
-        // Fast path (<0.05ms): verify exact BigInt lstat witness recorded by verified diskless preflight
+        // Fast path (<0.05ms): verify exact BigInt lstat witness recorded by verified diskless preflight on canonical URLs
         let candidateKeys: [String]
         if let cleanExplicitKey, !cleanExplicitKey.isEmpty, entries[cleanExplicitKey] != nil {
             candidateKeys = [cleanExplicitKey]
@@ -844,10 +982,14 @@ final class EngineHostController {
             candidateKeys = Array(entries.keys)
         }
         for k in candidateKeys {
-            guard let cand = entries[k],
+            guard k.lowercased() == expectedManifestKey,
+                  let cand = entries[k],
                   let witness = cand["lastStatWitness"] as? [String: Any],
                   let wDir = witness["engineDir"] as? String,
                   URL(fileURLWithPath: wDir).standardizedFileURL.path == cleanDir.path,
+                  (cand["vmlinuzSha256"] as? String)?.lowercased() == manifestArtifacts.vmlinuz.sha256,
+                  (cand["initrdSha256"] as? String)?.lowercased() == manifestArtifacts.initrd.sha256,
+                  (cand["rootfsSha256"] as? String)?.lowercased() == manifestArtifacts.rootfs.sha256,
                   Self.extractUInt64(from: cand["vmlinuzSizeBytes"]) == vStat.sizeBytes,
                   Self.extractUInt64(from: cand["initrdSizeBytes"]) == iStat.sizeBytes,
                   Self.extractUInt64(from: cand["rootfsSizeBytes"]) == rStat.sizeBytes,
@@ -861,7 +1003,7 @@ final class EngineHostController {
             break
         }
 
-        // Fallback cryptographic path: stream-hash all 3 actual files on disk via CryptoKit SHA-256
+        // Fallback cryptographic path: stream-hash all 3 canonical files on disk via CryptoKit SHA-256
         if matchedEntry == nil {
             let vDigest: (sizeBytes: UInt64, sha256: String)
             let iDigest: (sizeBytes: UInt64, sha256: String)
@@ -872,13 +1014,18 @@ final class EngineHostController {
                 rDigest = try EngineImageManifest.computeFileDigest(at: rURL)
             } catch {
                 throw EngineHostRPCError.engineStateError(
-                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Failed computing on-disk engine artifact SHA-256 before attaching \(dataDiskURL.path): \(error.localizedDescription)"
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Failed computing canonical on-disk engine artifact SHA-256 before attaching \(dataDiskURL.path): \(error.localizedDescription)"
                 )
             }
             let actualKey = "\(vDigest.sha256.lowercased()):\(iDigest.sha256.lowercased()):\(rDigest.sha256.lowercased())"
+            guard actualKey == expectedManifestKey else {
+                throw EngineHostRPCError.engineStateError(
+                    "ARTIFACT_SHA256_MISMATCH: Canonical on-disk engine artifact SHA-256 triplet in \(cleanDir.path) does not match manifest.json; refusing to attach \(dataDiskURL.path)."
+                )
+            }
             if let cleanExplicitKey, !cleanExplicitKey.isEmpty, cleanExplicitKey != actualKey {
                 throw EngineHostRPCError.engineStateError(
-                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: On-disk engine artifact SHA-256 triplet does not match supplied trusted_identity_key; refusing to attach \(dataDiskURL.path)."
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Canonical on-disk engine artifact SHA-256 triplet does not match supplied trusted_identity_key; refusing to attach \(dataDiskURL.path)."
                 )
             }
             if let cand = entries[actualKey],
@@ -1058,21 +1205,27 @@ final class EngineHostController {
 
         let dir: URL
         if let customDir = params["engine_dir"] as? String, !customDir.isEmpty {
-            dir = URL(fileURLWithPath: customDir, isDirectory: true)
+            dir = URL(fileURLWithPath: customDir, isDirectory: true).standardizedFileURL
         } else {
-            dir = options.engineDir
+            dir = options.engineDir.standardizedFileURL
         }
-        self.activeEngineDir = dir
 
         let requestedCPUs = Self.extractInt(from: params["cpu_count"]) ?? options.cpuCount
         let requestedMemMB = Self.extractUInt64(from: params["memory_mb"]) ?? options.memoryMB
         let useEphemeralRootfs = (params["ephemeral_rootfs"] as? Bool) ?? options.ephemeralRootfs
         let (resolvedDataDiskURL, isDisklessPreflight) = resolveDataDiskURLForBoot(from: params)
         let bootInstanceID = UUID().uuidString.lowercased()
+
+        // P0-02 Canonical Artifact Path Gate: Reject non-canonical manifest artifact filenames
+        // BEFORE BOTH diskless preflight and persistent data-disk boots so verification path === boot path!
+        try Self.validateManifestCanonicalArtifacts(
+            in: dir,
+            requireManifest: resolvedDataDiskURL != nil
+        )
         let manifestImageVersion = Self.readManifestImageVersion(in: dir)
 
         // P0-02 Pre-Boot & Trusted Identity Gate: Refuse to build or start VM with a real persistent user data disk (/dev/vdb)
-        // unless manifest.json carries imageVersion >= 0.2.2 AND on-disk artifacts passed diskless identity preflight!
+        // unless manifest.json carries imageVersion >= 0.2.2 AND on-disk canonical artifacts passed diskless identity preflight!
         if let dataDiskURL = resolvedDataDiskURL {
             guard let verifiedManifestVer = manifestImageVersion,
                   Self.isPersistentDataDiskEngineVersionSupported(verifiedManifestVer) else {
@@ -1088,6 +1241,7 @@ final class EngineHostController {
                 explicitIdentityKey: params["trusted_identity_key"] as? String
             )
         }
+        self.activeEngineDir = dir
 
         var cfg = EngineVMConfiguration.defaultEngine(
             baseDirectory: dir,

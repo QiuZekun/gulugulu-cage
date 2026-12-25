@@ -1491,7 +1491,13 @@ function readLocalManifestFromEngineDir(engineDir: string): EngineManifestSummar
     if (fs.existsSync(manifestPath) && fs.lstatSync(manifestPath).isFile()) {
       return parseEngineManifest(fs.readFileSync(manifestPath, 'utf8'));
     }
-  } catch {
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.includes('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT')
+    ) {
+      throw err;
+    }
     // Ignore parse error; caller validates artifacts / guest response directly
   }
   return null;
@@ -1778,6 +1784,7 @@ async function ensureEngineRuntimeStarted(
           const errMsg = err instanceof Error ? err.message : String(err);
           // P0-01 / P0-02 / P1-01: NEVER swallow persistent data disk incompatibility, identity mismatch, or corrupted disk errors!
           if (
+            errMsg.includes('ENGINE_MANIFEST_NONCANONICAL_ARTIFACT') ||
             errMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') ||
             errMsg.includes('ENGINE_VERSION_MISMATCH') ||
             errMsg.includes('ENGINE_STOP_BEFORE_ROLLBACK_FAILED') ||

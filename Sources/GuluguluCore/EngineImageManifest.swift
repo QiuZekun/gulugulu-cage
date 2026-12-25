@@ -173,31 +173,54 @@ public struct EngineImageManifest: Sendable, Codable, Equatable {
         guard headless else {
             throw EngineManifestVerificationError.notHeadlessImage
         }
-        var entries: [EngineArtifactDigest] = [
-            artifacts.vmlinuz,
-            artifacts.initrd,
-            artifacts.rootfs
-        ]
-        if includeArchive {
-            entries.append(archive)
+        guard artifacts.vmlinuz.filename == EngineVMConfiguration.canonicalKernelFilename else {
+            throw EngineManifestVerificationError.nonCanonicalArtifactFilename(
+                component: "artifacts.vmlinuz",
+                expected: EngineVMConfiguration.canonicalKernelFilename,
+                actual: artifacts.vmlinuz.filename
+            )
+        }
+        guard artifacts.initrd.filename == EngineVMConfiguration.canonicalInitrdFilename else {
+            throw EngineManifestVerificationError.nonCanonicalArtifactFilename(
+                component: "artifacts.initrd",
+                expected: EngineVMConfiguration.canonicalInitrdFilename,
+                actual: artifacts.initrd.filename
+            )
+        }
+        guard artifacts.rootfs.filename == EngineVMConfiguration.canonicalRootfsFilename else {
+            throw EngineManifestVerificationError.nonCanonicalArtifactFilename(
+                component: "artifacts.rootfs",
+                expected: EngineVMConfiguration.canonicalRootfsFilename,
+                actual: artifacts.rootfs.filename
+            )
         }
 
-        for expected in entries {
-            let fileURL = directory.appendingPathComponent(expected.filename)
+        let cleanDir = directory.standardizedFileURL
+        var entries: [(canonicalName: String, expected: EngineArtifactDigest)] = [
+            (EngineVMConfiguration.canonicalKernelFilename, artifacts.vmlinuz),
+            (EngineVMConfiguration.canonicalInitrdFilename, artifacts.initrd),
+            (EngineVMConfiguration.canonicalRootfsFilename, artifacts.rootfs)
+        ]
+        if includeArchive {
+            entries.append((archive.filename, archive))
+        }
+
+        for (canonicalName, expected) in entries {
+            let fileURL = cleanDir.appendingPathComponent(canonicalName)
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 throw EngineManifestVerificationError.missingFile(fileURL.path)
             }
             let actual = try Self.computeFileDigest(at: fileURL)
             if actual.sizeBytes != expected.sizeBytes {
                 throw EngineManifestVerificationError.sizeMismatch(
-                    filename: expected.filename,
+                    filename: canonicalName,
                     expected: expected.sizeBytes,
                     actual: actual.sizeBytes
                 )
             }
             if actual.sha256.lowercased() != expected.sha256.lowercased() {
                 throw EngineManifestVerificationError.sha256Mismatch(
-                    filename: expected.filename,
+                    filename: canonicalName,
                     expected: expected.sha256,
                     actual: actual.sha256
                 )
@@ -208,6 +231,7 @@ public struct EngineImageManifest: Sendable, Codable, Equatable {
 
 public enum EngineManifestVerificationError: Error, LocalizedError {
     case notHeadlessImage
+    case nonCanonicalArtifactFilename(component: String, expected: String, actual: String)
     case missingFile(String)
     case sourceDigestMismatch(expected: String, actual: String)
     case sizeMismatch(filename: String, expected: UInt64, actual: UInt64)
@@ -217,6 +241,8 @@ public enum EngineManifestVerificationError: Error, LocalizedError {
         switch self {
         case .notHeadlessImage:
             return "Engine manifest is not marked headless=true"
+        case .nonCanonicalArtifactFilename(let component, let expected, let actual):
+            return "ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: \(component).filename must strictly equal '\(expected)' (got '\(actual)')"
         case .missingFile(let path):
             return "Missing engine artifact at \(path)"
         case .sourceDigestMismatch(let expected, let actual):
