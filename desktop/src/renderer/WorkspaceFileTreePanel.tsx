@@ -11,11 +11,18 @@ import type {
   WorkspaceTreeContextAction
 } from '../shared/types';
 import {
+  IconAlertTriangle,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCross,
+  IconEdit,
   IconExternal,
   IconFile,
   IconFilePlus,
   IconFolder,
   IconFolderPlus,
+  IconLink,
   IconRefresh
 } from './Icons';
 
@@ -1007,7 +1014,7 @@ export function WorkspaceFileTreePanel(
           onMouseDown={(e) => e.preventDefault()}
           title="确认新建 (Enter)"
         >
-          ✓
+          <IconCheck size={12} />
         </button>
         <button
           type="button"
@@ -1018,7 +1025,7 @@ export function WorkspaceFileTreePanel(
           onClick={() => setInlineCreate(null)}
           title="取消 (Esc)"
         >
-          ✕
+          <IconCross size={12} />
         </button>
       </form>
     );
@@ -1138,7 +1145,7 @@ export function WorkspaceFileTreePanel(
                     onMouseDown={(e) => e.preventDefault()}
                     title="确认重命名 (Enter)"
                   >
-                    ✓
+                    <IconCheck size={12} />
                   </button>
                   <button
                     type="button"
@@ -1149,7 +1156,7 @@ export function WorkspaceFileTreePanel(
                     onClick={() => setInlineRename(null)}
                     title="取消重命名 (Esc)"
                   >
-                    ✕
+                    <IconCross size={12} />
                   </button>
                 </form>
               ) : (
@@ -1198,7 +1205,13 @@ export function WorkspaceFileTreePanel(
                   }`}
                 >
                   <span className="filetree-chevron">
-                    {isDir ? (isExpanded ? '▾' : '▸') : ''}
+                    {isDir ? (
+                      isExpanded ? (
+                        <IconChevronDown size={10} />
+                      ) : (
+                        <IconChevronRight size={10} />
+                      )
+                    ) : null}
                   </span>
                   <span className="filetree-node-icon">
                     {resolveEntryGlyph(entry, isExpanded)}
@@ -1206,7 +1219,7 @@ export function WorkspaceFileTreePanel(
                   <span className="filetree-node-name mono-text">{entry.name}</span>
                   {entry.isSymlink && (
                     <span className="filetree-symlink-tag" title="符号链接 (已通过沙盒边界校验)">
-                      ↗
+                      <IconLink size={10.5} />
                     </span>
                   )}
 
@@ -1253,7 +1266,7 @@ export function WorkspaceFileTreePanel(
                         onClick={() => startInlineRename(cageId, mount.id, entry)}
                         title="重命名"
                       >
-                        ✎
+                        <IconEdit size={11.5} />
                       </button>
                     )}
                     <button
@@ -1277,7 +1290,7 @@ export function WorkspaceFileTreePanel(
                         }
                         title="删除（移入废纸篓）"
                       >
-                        ×
+                        <IconCross size={11} />
                       </button>
                     )}
                   </div>
@@ -1343,7 +1356,7 @@ export function WorkspaceFileTreePanel(
             onClick={() => setTreeError(null)}
             aria-label="关闭提示"
           >
-            ×
+            <IconCross size={11} />
           </button>
         </div>
       )}
@@ -1364,7 +1377,7 @@ export function WorkspaceFileTreePanel(
             {pendingDelete.trashFailed ? (
               <div className="filetree-delete-confirm-text">
                 <div>
-                  ⚠️ <strong>移入废纸篓失败</strong>，原{pendingDelete.kind === 'directory' ? '文件夹' : '文件'}已保留。是否<strong>永久删除</strong>？
+                  <IconAlertTriangle size={13} className="gc-tone-warn" /> <strong>移入废纸篓失败</strong>，原{pendingDelete.kind === 'directory' ? '文件夹' : '文件'}已保留。是否<strong>永久删除</strong>？
                 </div>
                 <div>
                   笼子：<code className="mono-text">{pendingDelete.cageLabel}</code> · 项目：
@@ -1464,7 +1477,11 @@ export function WorkspaceFileTreePanel(
                     title={`${ws.name} · 笼内映射 /workspace/${ws.name}\n宿主机路径: ${ws.hostPath}`}
                   >
                     <span className="filetree-chevron">
-                      {isRootExpanded ? '▾' : '▸'}
+                      {isRootExpanded ? (
+                        <IconChevronDown size={10} />
+                      ) : (
+                        <IconChevronRight size={10} />
+                      )}
                     </span>
                     <span className="filetree-folder-icon">
                       <IconFolder size={13.5} open={isRootExpanded} />

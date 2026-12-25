@@ -28,9 +28,13 @@ import {
   type WorkspaceLayoutMode
 } from '../shared/types';
 import {
+  IconAlertTriangle,
   IconChevronDown,
+  IconCross,
   IconRefresh,
   IconShield,
+  IconSpinner,
+  IconTerminalPrompt,
   IconTrash,
   IconUpgradeArrow
 } from './Icons';
@@ -53,20 +57,20 @@ const DEFAULT_CLI_TOOLS_SNAPSHOT: CageCliToolStatus[] = AI_CLI_TOOLS.map((def) =
 
 const MENU_CLI_TOOL_IDS: readonly AiCliToolId[] = ['agy', 'claude', 'codex'] as const;
 
-function resolveTabPresetGlyph(preset: TerminalTabPreset): string {
+function resolveTabPresetGlyph(preset: TerminalTabPreset): React.ReactNode {
   if (isAiCliToolId(preset)) {
     return AI_CLI_TOOLS_BY_ID[preset].icon;
   }
-  return '❯_';
+  return <IconTerminalPrompt size={12} />;
 }
 
 const XTERM_DARK_THEME: ITheme = {
-  background: '#0a0c10',
-  foreground: '#e6edf6',
-  cursor: '#3b82f6',
-  cursorAccent: '#0a0c10',
-  selectionBackground: 'rgba(59, 130, 246, 0.30)',
-  black: '#1c2230',
+  background: '#0f1013',
+  foreground: '#e6e6ee',
+  cursor: '#a7a9ff',
+  cursorAccent: '#0f1013',
+  selectionBackground: 'rgba(129, 133, 255, 0.30)',
+  black: '#1f2026',
   red: '#f87171',
   green: '#34d399',
   yellow: '#fbbf24',
@@ -86,11 +90,11 @@ const XTERM_DARK_THEME: ITheme = {
 
 const XTERM_LIGHT_THEME: ITheme = {
   background: '#ffffff',
-  foreground: '#0f172a',
-  cursor: '#2563eb',
+  foreground: '#17171f',
+  cursor: '#5154e3',
   cursorAccent: '#ffffff',
-  selectionBackground: 'rgba(37, 99, 235, 0.18)',
-  black: '#0f172a',
+  selectionBackground: 'rgba(81, 84, 227, 0.18)',
+  black: '#17171f',
   red: '#dc2626',
   green: '#059669',
   yellow: '#d97706',
@@ -1419,14 +1423,15 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                         void handleCloseTab(tab.cageId, tab.sessionId);
                       }}
                     >
-                      ×
+                      <IconCross size={11} />
                     </button>
                   </div>
                 );
               })}
               {isSpawning && (
                 <span className="terminal-spawning-chip" data-testid="terminal-spawning-indicator">
-                  ◌ 连接隔离终端…
+                  <IconSpinner size={11} />
+                  <span>连接隔离终端…</span>
                 </span>
               )}
             </div>
@@ -1505,7 +1510,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
               title="切回网页全屏 (⌘J)"
               aria-label="切回网页全屏"
             >
-              ×
+              <IconCross size={11} />
             </button>
           </div>
         </div>
@@ -1668,7 +1673,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   title="在当前笼子内新建隔离 bash 登录终端"
                 >
                   <span className="ai-cli-tool-glyph bash" aria-hidden="true">
-                    ❯_
+                    <IconTerminalPrompt size={14} />
                   </span>
                   <span className="ai-cli-tool-copy">
                     <span className="ai-cli-tool-name mono-text">bash</span>
@@ -1684,7 +1689,10 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
 
         {activeError && (
           <div className="terminal-error-banner" data-testid="terminal-error-banner">
-            <span>⚠️ {activeError}</span>
+            <span className="gc-with-icon">
+              <IconAlertTriangle size={13} className="gc-tone-warn" />
+              <span>{activeError}</span>
+            </span>
             {activeCage && (
               <button
                 type="button"

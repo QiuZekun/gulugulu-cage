@@ -14,14 +14,20 @@ import type {
   WorkbenchStateSnapshot
 } from '../shared/types';
 import {
+  BookmarkGlyph,
+  IconBroom,
   IconCheck,
+  IconCheckCircle,
+  IconChevronDown,
+  IconChevronRight,
   IconCross,
   IconEdit,
   IconKillSwitch,
   IconRefresh,
   IconShield,
   IconShieldAlert,
-  IconTrash
+  IconTrash,
+  IconXCircle
 } from './Icons';
 
 export type SixDimItemStatus = 'pending' | 'checking' | 'passed' | 'failed';
@@ -258,7 +264,12 @@ export function PreflightSecurityVisualizer({
               {isBlocked
                 ? `已拦截「${cage.profile.flag} ${cage.profile.name}」启动 · 0 脏流量出网`
                 : isPassedHold
-                  ? '🛡️ 锁区校验通过 · 安全放行'
+                  ? (
+                      <span className="gc-with-icon">
+                        <IconShield size={15} className="gc-tone-ok" />
+                        <span>锁区校验通过 · 安全放行</span>
+                      </span>
+                    )
                   : `正在核验「${cage.profile.flag} ${cage.profile.name}」六维锁区安全态势`}
             </h2>
             <p className="pfv-subtitle">
@@ -935,7 +946,7 @@ export function WorkbenchSettingsPopover({
             title="关闭全局设置"
             aria-label="关闭全局设置"
           >
-            ×
+            <IconCross size={11} />
           </button>
           <button
             type="button"
@@ -1236,7 +1247,7 @@ export function WorkbenchSettingsPopover({
               className="settings-verify-toast err mono-text"
               data-testid="settings-egress-nic-error"
             >
-              ✕ {nicError}
+              <IconXCircle size={12.5} className="gc-tone-danger" /> {nicError}
             </div>
           )}
 
@@ -1447,7 +1458,7 @@ export function WorkbenchSettingsPopover({
                     data-testid={`settings-bookmark-item-${bm.id}`}
                   >
                     <div className="settings-bookmark-info">
-                      <span className="settings-bookmark-icon">{bm.icon}</span>
+                      <span className="settings-bookmark-icon"><BookmarkGlyph icon={bm.icon} size={12} /></span>
                       <span className="settings-bookmark-label">{bm.label}</span>
                       <span className="settings-bookmark-url mono-text" title={bm.url}>
                         {bm.url}
@@ -1518,7 +1529,14 @@ export function WorkbenchSettingsPopover({
                     : '无头底座当前待命，暂无闲置缓存需要释放'
                 }
               >
-                {reclaimingMemory ? '释放中…' : '🧹 一键释放闲置缓存'}
+                {reclaimingMemory ? (
+                  '释放中…'
+                ) : (
+                  <span className="gc-with-icon">
+                    <IconBroom size={12.5} />
+                    <span>一键释放闲置缓存</span>
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1538,7 +1556,10 @@ export function WorkbenchSettingsPopover({
                   onOpenFullGuideModal();
                 }}
               >
-                🛡️ 防改区三原则
+                <span className="gc-with-icon">
+                  <IconShield size={12.5} />
+                  <span>防改区三原则</span>
+                </span>
               </button>
             </div>
           </div>
@@ -1586,9 +1607,14 @@ export function WorkbenchSettingsPopover({
               className={`settings-verify-toast mono-text ${verifyResult.ok ? 'ok' : 'err'}`}
               data-testid="settings-verify-result"
             >
+              {verifyResult.ok ? (
+                <IconCheckCircle size={12.5} className="gc-tone-ok" />
+              ) : (
+                <IconXCircle size={12.5} className="gc-tone-danger" />
+              )}{' '}
               {verifyResult.ok
-                ? `✓ SHA-256 校验通过 · vmlinuz / initrd / rootfs 签名完整 (${verifyResult.elapsedMs} ms)`
-                : `✕ 校验异常: ${verifyResult.error ?? '未知错误'}`}
+                ? `SHA-256 校验通过 · vmlinuz / initrd / rootfs 签名完整 (${verifyResult.elapsedMs} ms)`
+                : `校验异常: ${verifyResult.error ?? '未知错误'}`}
             </div>
           )}
         </div>
@@ -1664,7 +1690,11 @@ export function WorkbenchSettingsPopover({
                 {updater?.customFeedUrl ? '（已启用自定义源）' : ''}
               </span>
               <span className="updater-disclosure-chevron">
-                {feedSectionExpanded ? '▾' : '▸'}
+                {feedSectionExpanded ? (
+                  <IconChevronDown size={10} />
+                ) : (
+                  <IconChevronRight size={10} />
+                )}
               </span>
             </button>
 
@@ -1849,7 +1879,8 @@ export function WorkbenchSettingsPopover({
                 className="settings-verify-toast ok mono-text"
                 data-testid="updater-status-toast"
               >
-                ✓ {updater?.progress.message}
+                <IconCheckCircle size={12.5} className="gc-tone-ok" />{' '}
+                {updater?.progress.message}
               </div>
             )}
 
@@ -1858,7 +1889,8 @@ export function WorkbenchSettingsPopover({
               className="settings-verify-toast err mono-text"
               data-testid="updater-status-toast"
             >
-              ✕ {updater.progress.message}
+              <IconXCircle size={12.5} className="gc-tone-danger" />{' '}
+              {updater.progress.message}
             </div>
           )}
         </div>

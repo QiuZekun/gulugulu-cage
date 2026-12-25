@@ -19,6 +19,30 @@ import {
   type ThemeMode,
   type WorkbenchStateSnapshot
 } from '../shared/types';
+import {
+  IconAlertTriangle,
+  IconBrandMark,
+  IconCheck,
+  IconCheckCircle,
+  IconChevronDown,
+  IconChevronRight,
+  IconCross,
+  IconDownload,
+  IconFolder,
+  IconMoon,
+  IconPackage,
+  IconPause,
+  IconPlay,
+  IconRefresh,
+  IconSearch,
+  IconShield,
+  IconShieldAlert,
+  IconSparkle,
+  IconSpinner,
+  IconSun,
+  IconXCircle,
+  IconZap
+} from './Icons';
 
 export function formatBytesHuman(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -94,7 +118,9 @@ export function AntiDriftPrinciplesCard({
     >
       <div className="anti-drift-header">
         <div className="anti-drift-title-row">
-          <span className="anti-drift-shield">🛡️</span>
+          <span className="anti-drift-shield">
+            <IconShield size={18} />
+          </span>
           <div>
             <h3 className="anti-drift-heading">Google 账号防改区三原则（新手必读）</h3>
             <p className="anti-drift-subtitle">
@@ -177,7 +203,9 @@ export function EngineAndGuideModal({
         }}
       >
         <div className="modal-header">
-          <h3>🛡️ Google 账号防改区指南 & 内置引擎状态</h3>
+          <h3>
+            <span className="gc-with-icon"><IconShield size={15} /><span>Google 账号防改区指南 & 内置引擎状态</span></span>
+          </h3>
           <button
             type="button"
             className="modal-close-btn"
@@ -185,7 +213,7 @@ export function EngineAndGuideModal({
             onClick={onClose}
             aria-label="关闭"
           >
-            ×
+            <IconCross size={11} />
           </button>
         </div>
 
@@ -209,7 +237,11 @@ export function EngineAndGuideModal({
                 disabled={verifying}
                 onClick={() => void handleReverify()}
               >
-                {verifying ? '🔄 正在校验 SHA-256…' : '🔍 重新校验引擎完整性'}
+                {verifying ? (
+                  <span className="gc-with-icon"><IconSpinner size={12} /><span>正在校验 SHA-256…</span></span>
+                ) : (
+                  <span className="gc-with-icon"><IconSearch size={12} /><span>重新校验引擎完整性</span></span>
+                )}
               </button>
             </div>
 
@@ -255,13 +287,13 @@ export function EngineAndGuideModal({
               >
                 {verifyResult.ok ? (
                   <>
-                    ✅ <strong>完整性校验 100% 通过：</strong>
+                    <IconCheckCircle size={13} className="gc-tone-ok" /> <strong>完整性校验 100% 通过：</strong>
                     <code>vmlinuz</code>、<code>initrd.img</code>、<code>rootfs.ext4</code> 全部
                     SHA-256 签名一致（耗时 {verifyResult.elapsedMs} ms）
                   </>
                 ) : (
                   <>
-                    🚨 <strong>完整性校验异常：</strong>
+                    <IconShieldAlert size={13} className="gc-tone-danger" /> <strong>完整性校验异常：</strong>
                     {verifyResult.error ?? '未知错误'}
                   </>
                 )}
@@ -591,16 +623,16 @@ export function OnboardingWizard({
       {/* Native macOS hiddenInset Draggable Window Titlebar */}
       <header className="onboarding-titlebar">
         <div className="onboarding-brand">
-          <span className="brand-glyph">◈</span>
+          <IconBrandMark size={20} className="brand-glyph" />
           <span className="brand-wordmark">Gulugulu Cage</span>
         </div>
 
         <div className="onboarding-stepper" data-testid="onboarding-stepper">
           <div className={`step-pill ${activeStep === 1 ? 'active' : 'done'}`}>
-            <span className="step-num">{activeStep > 1 ? '✓' : '1'}</span>
+            <span className="step-num">{activeStep > 1 ? <IconCheck size={11} /> : '1'}</span>
             <span>部署内置隔离引擎</span>
           </div>
-          <span className="step-arrow">→</span>
+          <span className="step-arrow"><IconChevronRight size={10} /></span>
           <div className={`step-pill ${activeStep === 2 ? 'active' : ''}`}>
             <span className="step-num">2</span>
             <span>防改区三原则与首个笼子</span>
@@ -616,7 +648,7 @@ export function OnboardingWizard({
             title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
             aria-label="切换主题"
           >
-            {theme === 'dark' ? '☀' : '☾'}
+            {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
           </button>
         </div>
       </header>
@@ -650,7 +682,11 @@ export function OnboardingWizard({
                   disabled={recheckingEnv || isBusyInstalling}
                   onClick={() => void handleRecheckEnv()}
                 >
-                  {recheckingEnv ? '检测中…' : '↻ 重新检测'}
+                  {recheckingEnv ? (
+                    '检测中…'
+                  ) : (
+                    <span className="gc-with-icon"><IconRefresh size={12} /><span>重新检测</span></span>
+                  )}
                 </button>
               </div>
 
@@ -662,7 +698,13 @@ export function OnboardingWizard({
                     data-check-ok={String(item.ok)}
                     className={`env-check-item ${item.ok ? 'ok' : 'fail'}`}
                   >
-                    <div className="env-check-icon">{item.ok ? '✅' : '❌'}</div>
+                    <div className="env-check-icon">
+                      {item.ok ? (
+                        <IconCheckCircle size={16} className="gc-tone-ok" />
+                      ) : (
+                        <IconXCircle size={16} className="gc-tone-danger" />
+                      )}
+                    </div>
                     <div className="env-check-body">
                       <div className="env-check-title">{item.title}</div>
                       <div className="env-check-summary">{item.summary}</div>
@@ -730,7 +772,7 @@ export function OnboardingWizard({
                         className="resume-tag"
                         data-testid="onboarding-resumed-badge"
                       >
-                        ⚡ 已从 {formatBytesHuman(progress.resumedFromBytes)} 处断点续传
+                        <IconZap size={11} /> 已从 {formatBytesHuman(progress.resumedFromBytes)} 处断点续传
                       </span>
                     )}
 
@@ -752,7 +794,9 @@ export function OnboardingWizard({
                   className="onboarding-error-banner"
                   data-testid="onboarding-error-banner"
                 >
-                  <div className="err-title">⚠️ {progress.message}</div>
+                  <div className="err-title">
+                    <IconAlertTriangle size={13} className="gc-tone-warn" /> {progress.message}
+                  </div>
                   {progress.error !== progress.message && (
                     <div className="err-detail mono-text">{progress.error}</div>
                   )}
@@ -769,7 +813,8 @@ export function OnboardingWizard({
                       data-testid="onboarding-pause-download-btn"
                       onClick={handlePauseDownload}
                     >
-                      ⏸ 暂停下载（保留进度）
+                      <IconPause size={12} />
+                      <span>暂停下载（保留进度）</span>
                     </button>
                     <button
                       type="button"
@@ -777,7 +822,7 @@ export function OnboardingWizard({
                       data-testid="onboarding-cancel-download-btn"
                       onClick={handleCancelDownload}
                     >
-                      ✕ 取消并清理
+                      <span className="gc-with-icon"><IconCross size={12} /><span>取消并清理</span></span>
                     </button>
                   </>
                 ) : isCommittingOrBootingEngine ? (
@@ -787,7 +832,7 @@ export function OnboardingWizard({
                     disabled
                     data-testid="onboarding-starting-engine-busy-btn"
                   >
-                    🔄 引擎文件已校验，正在启动虚拟化底座…
+                    <span className="gc-with-icon"><IconSpinner size={13} /><span>引擎文件已校验，正在启动虚拟化底座…</span></span>
                   </button>
                 ) : isCancellableVerifyOrExtract ? (
                   <>
@@ -797,7 +842,7 @@ export function OnboardingWizard({
                       disabled
                       data-testid="onboarding-installing-busy-btn"
                     >
-                      🔄 正在自动校验并解压引擎，请稍候…
+                      <span className="gc-with-icon"><IconSpinner size={13} /><span>正在自动校验并解压引擎，请稍候…</span></span>
                     </button>
                     <button
                       type="button"
@@ -805,7 +850,7 @@ export function OnboardingWizard({
                       data-testid="onboarding-cancel-download-btn"
                       onClick={handleCancelDownload}
                     >
-                      ✕ 取消并清理
+                      <span className="gc-with-icon"><IconCross size={12} /><span>取消并清理</span></span>
                     </button>
                   </>
                 ) : canRetryBootInPlace ? (
@@ -817,7 +862,7 @@ export function OnboardingWizard({
                       disabled={!envCheck.allPassed}
                       onClick={handleRetryBootInPlace}
                     >
-                      🔄 重试启动虚拟化引擎（免重新下载）
+                      <span className="gc-with-icon"><IconRefresh size={13} /><span>重试启动虚拟化引擎（免重新下载）</span></span>
                     </button>
                     <button
                       type="button"
@@ -838,7 +883,7 @@ export function OnboardingWizard({
                       disabled={!envCheck.allPassed}
                       onClick={handleStartOrResumeDownload}
                     >
-                      ▶️ 继续下载（断点续传）
+                      <span className="gc-with-icon"><IconPlay size={12} /><span>继续下载（断点续传）</span></span>
                     </button>
                     <button
                       type="button"
@@ -846,7 +891,7 @@ export function OnboardingWizard({
                       data-testid="onboarding-cancel-download-btn"
                       onClick={handleCancelDownload}
                     >
-                      ✕ 取消并重新开始
+                      <span className="gc-with-icon"><IconCross size={12} /><span>取消并重新开始</span></span>
                     </button>
                   </>
                 ) : progress.phase === 'error' ? (
@@ -857,7 +902,7 @@ export function OnboardingWizard({
                     disabled={!envCheck.allPassed}
                     onClick={handleStartOrResumeDownload}
                   >
-                    🔄 重新下载并安全校验
+                    <span className="gc-with-icon"><IconRefresh size={13} /><span>重新下载并安全校验</span></span>
                   </button>
                 ) : (
                   <button
@@ -867,7 +912,7 @@ export function OnboardingWizard({
                     disabled={!envCheck.allPassed}
                     onClick={handleStartOrResumeDownload}
                   >
-                    🚀 一键下载并部署隔离引擎（~230 MB）
+                    <span className="gc-with-icon"><IconDownload size={14} /><span>一键下载并部署隔离引擎（~230 MB）</span></span>
                   </button>
                 )}
               </div>
@@ -886,7 +931,7 @@ export function OnboardingWizard({
                     disabled={isBusyInstalling}
                     onClick={() => void handlePickAndImportArchive()}
                   >
-                    📦 导入本地离线包 (.tar.zst)
+                    <span className="gc-with-icon"><IconPackage size={12} /><span>导入本地离线包 (.tar.zst)</span></span>
                   </button>
                   <button
                     type="button"
@@ -895,7 +940,7 @@ export function OnboardingWizard({
                     disabled={isBusyInstalling}
                     onClick={() => void handlePickAndImportDirectory()}
                   >
-                    📂 选择本地引擎目录
+                    <span className="gc-with-icon"><IconFolder open size={12} /><span>选择本地引擎目录</span></span>
                   </button>
                 </div>
 
@@ -905,7 +950,11 @@ export function OnboardingWizard({
                   data-testid="onboarding-custom-mirror-toggle"
                   onClick={() => setMirrorExpanded((prev) => !prev)}
                 >
-                  {mirrorExpanded ? '▾ 收起自定义下载源' : '▸ 自定义下载源 / 国内加速镜像地址'}
+                  {mirrorExpanded ? (
+                    <span className="gc-with-icon"><IconChevronDown size={10} /><span>收起自定义下载源</span></span>
+                  ) : (
+                    <span className="gc-with-icon"><IconChevronRight size={10} /><span>自定义下载源 / 国内加速镜像地址</span></span>
+                  )}
                 </button>
               </div>
 
@@ -962,7 +1011,9 @@ export function OnboardingWizard({
              ================================================================= */
           <div className="onboarding-container" data-testid="onboarding-first-cage-stage">
             <div className="engine-ready-banner" data-testid="onboarding-engine-ready-banner">
-              <span className="ready-check">✅</span>
+              <span className="ready-check">
+                <IconCheckCircle size={18} className="gc-tone-ok" />
+              </span>
               <div>
                 <strong>
                   内置无头隔离引擎已部署并自动启动就绪（v
@@ -1063,7 +1114,11 @@ export function OnboardingWizard({
                       disabled={testingProxy || submittingCage}
                       onClick={() => void handleTestFirstCageProxy()}
                     >
-                      {testingProxy ? '🔄 测速验区中…' : '⚡ 先测速 & 验证出口国家'}
+                      {testingProxy ? (
+                        <span className="gc-with-icon"><IconSpinner size={12} /><span>测速验区中…</span></span>
+                      ) : (
+                        <span className="gc-with-icon"><IconZap size={12} /><span>先测速 &amp; 验证出口国家</span></span>
+                      )}
                     </button>
                   </div>
 
@@ -1181,15 +1236,15 @@ export function OnboardingWizard({
                     >
                       {preflightResult.ok ? (
                         <>
-                          ✅ <strong>锁区预检通过：</strong>出口国家{' '}
+                          <IconCheckCircle size={13} className="gc-tone-ok" /> <strong>锁区预检通过：</strong>出口国家{' '}
                           <code>{preflightResult.actualCountry}</code> 与目标国{' '}
                           <code>{preflightResult.expectedCountry}</code> 一致 · 出口 IP{' '}
-                          <code>{preflightResult.exitIp}</code> · ⚡{' '}
+                          <code>{preflightResult.exitIp}</code> · <IconZap size={11} />{' '}
                           {preflightResult.latencyMs?.toFixed(1)} ms
                         </>
                       ) : (
                         <>
-                          🚨 <strong>锁区熔断拦截（{preflightResult.code}）：</strong>
+                          <IconShieldAlert size={13} className="gc-tone-danger" /> <strong>锁区熔断拦截（{preflightResult.code}）：</strong>
                           {preflightResult.reason}
                         </>
                       )}
@@ -1212,7 +1267,7 @@ export function OnboardingWizard({
                       disabled={submittingCage}
                       onClick={() => void handleStartWithDemoCages()}
                     >
-                      ✨ 暂未准备代理？先体验离线演示笼子
+                      <span className="gc-with-icon"><IconSparkle size={12} /><span>暂未准备代理？先体验离线演示笼子</span></span>
                     </button>
                   )}
 
@@ -1222,9 +1277,11 @@ export function OnboardingWizard({
                     data-testid="onboarding-create-first-cage-btn"
                     disabled={submittingCage}
                   >
-                    {submittingCage
-                      ? '🔄 正在校验出口并启动锁区笼子…'
-                      : '🛡️ 测试代理 & 创建首个锁区笼子'}
+                    {submittingCage ? (
+                      <span className="gc-with-icon"><IconSpinner size={13} /><span>正在校验出口并启动锁区笼子…</span></span>
+                    ) : (
+                      <span className="gc-with-icon"><IconShield size={13} /><span>测试代理 &amp; 创建首个锁区笼子</span></span>
+                    )}
                   </button>
                 </div>
               </form>

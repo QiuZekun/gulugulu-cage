@@ -4,6 +4,15 @@ import CssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker&inlin
 import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker&inline';
 import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker&inline';
 import TsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker&inline';
+import {
+  IconAlertTriangle,
+  IconCross,
+  IconExternal,
+  IconFileText,
+  IconLock,
+  IconTrash,
+  IconXCircle
+} from './Icons';
 import React, {
   forwardRef,
   useCallback,
@@ -104,18 +113,28 @@ function ensureMonacoEnvironmentBootstrapped(): void {
     inherit: true,
     rules: [],
     colors: {
-      'editor.background': '#0a0c10',
-      'editorGutter.background': '#0a0c10',
-      'editor.lineHighlightBackground': '#12161f',
-      'editor.selectionBackground': '#3b82f63d',
-      'editor.inactiveSelectionBackground': '#3b82f61f',
-      'editorLineNumber.foreground': '#5a667d',
-      'editorLineNumber.activeForeground': '#cbd5e1',
-      'editorCursor.foreground': '#60a5fa',
-      'editorWidget.background': '#11151e',
-      'editorWidget.border': '#252d3d',
-      'input.background': '#080a0e',
-      'input.border': '#252d3d'
+      'editor.background': '#0f1013',
+      'editorGutter.background': '#0f1013',
+      'editor.lineHighlightBackground': '#16171c',
+      'editor.lineHighlightBorder': '#16171c',
+      'editor.selectionBackground': '#5b5ef047',
+      'editor.inactiveSelectionBackground': '#5b5ef024',
+      'editorLineNumber.foreground': '#555767',
+      'editorLineNumber.activeForeground': '#d4d4dd',
+      'editorCursor.foreground': '#a7a9ff',
+      'editorIndentGuide.background1': '#ffffff10',
+      'editorIndentGuide.activeBackground1': '#ffffff26',
+      'editorWidget.background': '#18191d',
+      'editorWidget.border': '#2a2b33',
+      'editorSuggestWidget.background': '#18191d',
+      'editorSuggestWidget.border': '#2a2b33',
+      'editorSuggestWidget.selectedBackground': '#5b5ef033',
+      'scrollbarSlider.background': '#ffffff14',
+      'scrollbarSlider.hoverBackground': '#ffffff24',
+      'scrollbarSlider.activeBackground': '#ffffff33',
+      'input.background': '#0b0c0f',
+      'input.border': '#2a2b33',
+      'focusBorder': '#8185ff9e'
     }
   });
 
@@ -126,16 +145,26 @@ function ensureMonacoEnvironmentBootstrapped(): void {
     colors: {
       'editor.background': '#ffffff',
       'editorGutter.background': '#ffffff',
-      'editor.lineHighlightBackground': '#f3f5f8',
-      'editor.selectionBackground': '#2563eb29',
-      'editor.inactiveSelectionBackground': '#2563eb14',
-      'editorLineNumber.foreground': '#8a97ab',
-      'editorLineNumber.activeForeground': '#1e293b',
-      'editorCursor.foreground': '#2563eb',
+      'editor.lineHighlightBackground': '#f6f6f9',
+      'editor.lineHighlightBorder': '#f6f6f9',
+      'editor.selectionBackground': '#5154e32e',
+      'editor.inactiveSelectionBackground': '#5154e317',
+      'editorLineNumber.foreground': '#a0a1b0',
+      'editorLineNumber.activeForeground': '#17171f',
+      'editorCursor.foreground': '#5154e3',
+      'editorIndentGuide.background1': '#18182c12',
+      'editorIndentGuide.activeBackground1': '#18182c2b',
       'editorWidget.background': '#ffffff',
-      'editorWidget.border': '#d5dce6',
-      'input.background': '#f7f8fa',
-      'input.border': '#d5dce6'
+      'editorWidget.border': '#dcdce4',
+      'editorSuggestWidget.background': '#ffffff',
+      'editorSuggestWidget.border': '#dcdce4',
+      'editorSuggestWidget.selectedBackground': '#5154e31f',
+      'scrollbarSlider.background': '#18182c1a',
+      'scrollbarSlider.hoverBackground': '#18182c2b',
+      'scrollbarSlider.activeBackground': '#18182c3d',
+      'input.background': '#f7f7f9',
+      'input.border': '#dcdce4',
+      'focusBorder': '#5154e380'
     }
   });
 }
@@ -971,7 +1000,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           if (versionChangedDuringSave) {
             triggerFlash(
               'saved',
-              '⚠️ 保存期间有新输入，保留未保存状态',
+              '保存期间有新输入，保留未保存状态',
               cageId
             );
             return { savedToDisk: true, cleanAfterSave: false };
@@ -2510,7 +2539,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                           requestCloseTab(tab);
                         }}
                       >
-                        ×
+                        <IconCross size={11} />
                       </button>
                     </div>
                   );
@@ -2561,7 +2590,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 }
                 title="在 macOS Finder 中定位此文件"
               >
-                ↗ Finder
+                <span className="gc-with-icon">
+                  <IconExternal size={11} />
+                  <span>Finder</span>
+                </span>
               </button>
             </div>
           </div>
@@ -2574,7 +2606,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             data-testid="monaco-encoding-banner"
           >
             <span className="monaco-banner-text">
-              🔒{' '}
+              <IconLock size={12} className="gc-tone-warn" />{' '}
               {activeTab.encodingWarning ||
                 `检测到非 UTF-8 编码（${activeTab.detectedEncoding}），已进入只读编码保护模式，防止写回破坏原文件字节。`}
             </span>
@@ -2588,7 +2620,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             data-testid="monaco-close-confirm-bar"
           >
             <span className="monaco-banner-text">
-              📄 <code className="mono-text">{pendingCloseTab.name}</code>{' '}
+              <IconFileText size={12.5} className="gc-tone-warn" />{' '}
+              <code className="mono-text">{pendingCloseTab.name}</code>{' '}
               {pendingCloseTab.diskDeleted
                 ? '已从磁盘删除且含未保存草稿，关闭前是否恢复写入磁盘？'
                 : '有未保存更改，关闭前是否保存？'}
@@ -2648,7 +2681,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             data-testid="monaco-conflict-banner"
           >
             <span className="monaco-banner-text">
-              ⚠️ 此文件已被外部修改（如笼内 <code>agy</code>），当前编辑器有未保存更改
+              <IconAlertTriangle size={13} className="gc-tone-warn" /> 此文件已被外部修改（如笼内 <code>agy</code>），当前编辑器有未保存更改
             </span>
             <div className="monaco-banner-actions">
               <button
@@ -2697,7 +2730,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             data-testid="monaco-deleted-banner"
           >
             <span className="monaco-banner-text">
-              🗑️ 文件已从磁盘删除（编辑器中仍保留当前{activeTab.isDirty ? '未保存草稿' : '内容'}）
+              <IconTrash size={12.5} className="gc-tone-danger" /> 文件已从磁盘删除（编辑器中仍保留当前{activeTab.isDirty ? '未保存草稿' : '内容'}）
             </span>
             <div className="monaco-banner-actions">
               {!activeTab.readOnly &&
@@ -2728,7 +2761,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         {/* Write / Read Error Alert */}
         {activeTab && activeTab.errorMessage && activeTab.contentKind === 'text' && (
           <div className="monaco-inline-banner deleted" data-testid="monaco-error-banner">
-            <span className="monaco-banner-text">❌ {activeTab.errorMessage}</span>
+            <span className="monaco-banner-text">
+              <IconXCircle size={13} className="gc-tone-danger" /> {activeTab.errorMessage}
+            </span>
             <div className="monaco-banner-actions">
               <button
                 type="button"

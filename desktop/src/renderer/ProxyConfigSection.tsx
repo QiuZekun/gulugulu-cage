@@ -26,6 +26,17 @@ import {
   stripLeadingFlagEmoji,
   type ProxyUiTab
 } from './ProxyNodePoolPanel';
+import {
+  IconAlertTriangle,
+  IconArrowDown,
+  IconArrowRight,
+  IconCheckCircle,
+  IconKey,
+  IconLightbulb,
+  IconSpinner,
+  IconXCircle,
+  IconZap
+} from './Icons';
 
 export const KEYCHAIN_UNLOCK_COMMAND =
   'security unlock-keychain ~/Library/Keychains/login.keychain-db';
@@ -301,7 +312,7 @@ export function evaluateChainProxyGuard(
     return {
       kind: 'same-entry-server',
       probeErrorHint:
-        '💡 排查建议：当前两跳指向同一入口服务器，极可能已被服务端拦截自连回环；建议点击上方「改用此出口单节点」直接测试。'
+        '排查建议：当前两跳指向同一入口服务器，极可能已被服务端拦截自连回环；建议点击上方「改用此出口单节点」直接测试。'
     };
   }
 
@@ -314,7 +325,7 @@ export function evaluateChainProxyGuard(
     return {
       kind: 'double-vless-vision',
       probeErrorHint:
-        '💡 排查建议：双层 VLESS Vision 嵌套常触发 TLS 握手中断（curl exit=35 / 超时）；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立住宅 SOCKS5 / HTTP 代理。'
+        '排查建议：双层 VLESS Vision 嵌套常触发 TLS 握手中断（curl exit=35 / 超时）；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立住宅 SOCKS5 / HTTP 代理。'
     };
   }
 
@@ -331,7 +342,7 @@ export function evaluateChainProxyGuard(
     return {
       kind: 'same-source',
       probeErrorHint:
-        '💡 排查建议：同订阅节点串联可能被机场防火墙阻断内部互连；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立静态住宅代理。'
+        '排查建议：同订阅节点串联可能被机场防火墙阻断内部互连；建议点击上方「改用此出口单节点」，或将第 2 跳换为独立静态住宅代理。'
     };
   }
 
@@ -479,7 +490,7 @@ export function KeychainLockedGuideCard({
     >
       <div className="keychain-guide-head">
         <span className="keychain-guide-title">
-          🔐 macOS 登录钥匙串当前处于锁定状态（错误码 -25308）
+          <IconKey size={13} className="gc-tone-warn" /> macOS 登录钥匙串当前处于锁定状态（错误码 -25308）
         </span>
       </div>
       <p className="keychain-guide-desc">
@@ -577,7 +588,7 @@ function HopPoolNodeSelector({
           role="alert"
         >
           <span>
-            ⚠️ {deletedWarningMessage}
+            <IconAlertTriangle size={13} className="gc-tone-warn" /> {deletedWarningMessage}
             {savedNodeName
               ? `（原记录：${savedNodeName}${
                   savedNodeProtocol ? ` · ${formatProtocolDisplay(savedNodeProtocol)}` : ''
@@ -872,7 +883,7 @@ export function ProxyConfigSection({
       }
       if (form.exitNodeName) {
         const proto = formatProtocolDisplay(form.exitNodeProtocol);
-        return `[⚠️ ${stripLeadingFlagEmoji(form.exitNodeName)} (${proto})]`;
+        return `[已删除 ${stripLeadingFlagEmoji(form.exitNodeName)} (${proto})]`;
       }
       return '[请从节点池选择出口]';
     }
@@ -901,7 +912,7 @@ export function ProxyConfigSection({
       }
       if (form.relayNodeName) {
         const proto = formatProtocolDisplay(form.relayNodeProtocol);
-        return `[⚠️ ${stripLeadingFlagEmoji(form.relayNodeName)} (${proto})]`;
+        return `[已删除 ${stripLeadingFlagEmoji(form.relayNodeName)} (${proto})]`;
       }
       return '[请选择中转节点]';
     }
@@ -1167,7 +1178,7 @@ export function ProxyConfigSection({
                   </div>
                   <div className="form-field">
                     <label className="form-sublabel">
-                      出口密码（🔐 macOS Keychain 加密托管）
+                      出口密码（<IconKey size={11} /> macOS Keychain 加密托管）
                     </label>
                     <input
                       type="password"
@@ -1178,7 +1189,7 @@ export function ProxyConfigSection({
                       onChange={(e) => onPatchForm({ password: e.target.value })}
                       placeholder={
                         form.hasSavedKeychainPassword
-                          ? '🔐 已托管于 macOS Keychain（留空保持原密码）'
+                          ? '已托管于 macOS Keychain（留空保持原密码）'
                           : '输入出口密码（永不写入 profiles.json）'
                       }
                     />
@@ -1357,7 +1368,7 @@ export function ProxyConfigSection({
                   </div>
                   <div className="form-field">
                     <label className="form-sublabel">
-                      中转密码（🔐 独立 Keychain 托管）
+                      中转密码（<IconKey size={11} /> 独立 Keychain 托管）
                     </label>
                     <input
                       type="password"
@@ -1370,7 +1381,7 @@ export function ProxyConfigSection({
                       }
                       placeholder={
                         form.hasSavedRelayKeychainPassword
-                          ? '🔐 已托管于 Keychain（留空保持原密码）'
+                          ? '已托管于 Keychain（留空保持原密码）'
                           : '免密留空，有密仅写 Keychain'
                       }
                     />
@@ -1398,7 +1409,10 @@ export function ProxyConfigSection({
           </div>
 
           <div className="chain-hop-connector" aria-hidden="true">
-            <span>↓ 经第 1 跳加密隧道拨号至最终出口</span>
+            <span className="gc-with-icon">
+              <IconArrowDown size={12} />
+              <span>经第 1 跳加密隧道拨号至最终出口</span>
+            </span>
           </div>
 
           <div className="chain-hop-block" data-testid="modal-exit-hop">
@@ -1547,7 +1561,7 @@ export function ProxyConfigSection({
                   </div>
                   <div className="form-field">
                     <label className="form-sublabel">
-                      出口密码（🔐 macOS Keychain 加密托管）
+                      出口密码（<IconKey size={11} /> macOS Keychain 加密托管）
                     </label>
                     <input
                       type="password"
@@ -1558,7 +1572,7 @@ export function ProxyConfigSection({
                       onChange={(e) => onPatchForm({ password: e.target.value })}
                       placeholder={
                         form.hasSavedKeychainPassword
-                          ? '🔐 已托管于 macOS Keychain（留空保持原密码）'
+                          ? '已托管于 macOS Keychain（留空保持原密码）'
                           : '输入出口密码（永不写入 profiles.json）'
                       }
                     />
@@ -1596,23 +1610,33 @@ export function ProxyConfigSection({
           {form.proxyMode === 'chain' ? (
             <>
               <span className="topo-node">Cage</span>
-              <span className="topo-arrow">→</span>
+              <span className="topo-arrow">
+                <IconArrowRight size={11} />
+              </span>
               <span className="topo-node">{renderRelayPreviewToken()}</span>
-              <span className="topo-arrow">→</span>
+              <span className="topo-arrow">
+                <IconArrowRight size={11} />
+              </span>
               <span className="topo-node topo-node-exit">
                 {renderExitPreviewToken()}
               </span>
-              <span className="topo-arrow">→</span>
+              <span className="topo-arrow">
+                <IconArrowRight size={11} />
+              </span>
               <span className="topo-node">目标网站</span>
             </>
           ) : (
             <>
               <span className="topo-node">Cage</span>
-              <span className="topo-arrow">→</span>
+              <span className="topo-arrow">
+                <IconArrowRight size={11} />
+              </span>
               <span className="topo-node topo-node-exit">
                 {renderExitPreviewToken()}
               </span>
-              <span className="topo-arrow">→</span>
+              <span className="topo-arrow">
+                <IconArrowRight size={11} />
+              </span>
               <span className="topo-node">目标网站</span>
             </>
           )}
@@ -1625,9 +1649,17 @@ export function ProxyConfigSection({
           disabled={modalTesting || modalSaving}
           onClick={onAutoDetect}
         >
-          {modalTesting
-            ? '🔄 正在探测节点与时区…'
-            : '⚡ 检测节点并自动匹配地区与时区'}
+          {modalTesting ? (
+            <span className="gc-with-icon">
+              <IconSpinner size={12} />
+              <span>正在探测节点与时区…</span>
+            </span>
+          ) : (
+            <span className="gc-with-icon">
+              <IconZap size={12} />
+              <span>检测节点并自动匹配地区与时区</span>
+            </span>
+          )}
         </button>
       </div>
 
@@ -1641,17 +1673,17 @@ export function ProxyConfigSection({
           <span className="chain-guard-tip-text">
             {chainGuardWarning.kind === 'same-entry-server' && (
               <>
-                ⚠️ 中转与出口指向同一入口服务器，服务端通常会拦截自连回环导致检测失败。如该出口节点本身已是机场中转落地，建议直接改用「单节点」模式。
+                <IconAlertTriangle size={13} className="gc-tone-warn" /> 中转与出口指向同一入口服务器，服务端通常会拦截自连回环导致检测失败。如该出口节点本身已是机场中转落地，建议直接改用「单节点」模式。
               </>
             )}
             {chainGuardWarning.kind === 'double-vless-vision' && (
               <>
-                ⚠️ 中转与出口均为 VLESS Vision (<code>xtls-rprx-vision</code>) 协议，双层 Vision 嵌套易导致 TLS 握手超时断连；建议直接用该出口的「单节点」，或将第 2 跳改为独立静态住宅 SOCKS5 / HTTP 代理。
+                <IconAlertTriangle size={13} className="gc-tone-warn" /> 中转与出口均为 VLESS Vision (<code>xtls-rprx-vision</code>) 协议，双层 Vision 嵌套易导致 TLS 握手超时断连；建议直接用该出口的「单节点」，或将第 2 跳改为独立静态住宅 SOCKS5 / HTTP 代理。
               </>
             )}
             {chainGuardWarning.kind === 'same-source' && (
               <>
-                ⚠️ 中转与出口来自同一订阅来源，部分机场会拦截节点间内部互连；若检测超时，建议直接改用「单节点」，或将第 2 跳改为独立静态住宅代理。
+                <IconAlertTriangle size={13} className="gc-tone-warn" /> 中转与出口来自同一订阅来源，部分机场会拦截节点间内部互连；若检测超时，建议直接改用「单节点」，或将第 2 跳改为独立静态住宅代理。
               </>
             )}
           </span>
@@ -1675,7 +1707,7 @@ export function ProxyConfigSection({
           >
             {modalProbeResult.ok ? (
               <>
-                ✅ <strong>节点连通正常：</strong>出口 IP{' '}
+                <IconCheckCircle size={13} className="gc-tone-ok" /> <strong>节点连通正常：</strong>出口 IP{' '}
                 <code>{modalProbeResult.exitIp}</code> ·{' '}
                 {countryCodeToFlag(modalProbeResult.actualCountry)}{' '}
                 <code>{modalProbeResult.actualCountry}</code>
@@ -1686,12 +1718,12 @@ export function ProxyConfigSection({
                       modalProbeResult.actualCountry ?? 'US'
                     ).timezone}
                 </code>{' '}
-                · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · ⚡{' '}
+                · {modalProbeResult.org || modalProbeResult.asn || 'Verified'} · <IconZap size={11} />{' '}
                 {modalProbeResult.latencyMs?.toFixed(1)} ms
               </>
             ) : (
               <>
-                🚨 <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
+                <IconXCircle size={13} className="gc-tone-danger" /> <strong>节点检测未通过（{modalProbeResult.code}）：</strong>
                 {modalProbeResult.reason}
               </>
             )}
@@ -1703,7 +1735,7 @@ export function ProxyConfigSection({
                 className="chain-probe-error-hint"
                 data-testid="modal-chain-probe-error-hint"
               >
-                {chainGuardWarning.probeErrorHint}
+                <IconLightbulb size={13} className="gc-tone-warn" /> {chainGuardWarning.probeErrorHint}
               </div>
             )}
         </>

@@ -7,6 +7,11 @@ import type {
   CageSyncStatusSnapshot,
   WorkbenchStateSnapshot
 } from '../shared/types';
+import {
+  IconCloud,
+  IconCross,
+  IconPackage
+} from './Icons';
 
 export interface CageSyncModalProps {
   open: boolean;
@@ -493,7 +498,7 @@ export function CageSyncModal({
   const isCustomDir = status?.syncMode === 'custom' && Boolean(status?.customSyncDir);
   const syncTargetLabel = isCustomDir
     ? status?.customSyncDir ?? ''
-    : '☁️ iCloud Drive · Gulugulu Cage Sync';
+    : 'iCloud Drive · Gulugulu Cage Sync';
 
   return (
     <div
@@ -532,7 +537,7 @@ export function CageSyncModal({
             onClick={onClose}
             aria-label="关闭云端同步与备份迁移弹窗"
           >
-            ×
+            <IconCross size={11} />
           </button>
         </div>
 
@@ -547,6 +552,11 @@ export function CageSyncModal({
                   data-testid="cage-sync-target-label"
                   title={status?.activeSyncDir ?? ''}
                 >
+                  {!isCustomDir && (
+                    <>
+                      <IconCloud size={12} />{' '}
+                    </>
+                  )}
                   {syncTargetLabel}
                 </span>
                 {status && status.syncMode === 'icloud' && !status.iCloudAvailable && (
@@ -970,7 +980,10 @@ export function CageSyncModal({
               disabled={Boolean(busyActionKey)}
               onClick={() => void handleOpenOfflineImportDialog()}
             >
-              📦 离线导入 .gulucage 文件
+              <span className="gc-with-icon">
+                <IconPackage size={12} />
+                <span>离线导入 .gulucage 文件</span>
+              </span>
             </button>
 
             <div className="modal-footer-right">
