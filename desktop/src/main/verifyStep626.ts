@@ -21,6 +21,7 @@ import {
   readTrustedEngineIdentities,
   resolveVerifiedEngineArtifactDigests,
   TRUSTED_ENGINE_IDENTITIES_FILENAME,
+  TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
   verifyEngineDirectoryIntegrity
 } from './engineOnboardingService';
 import type { ManagedMihomoService } from './managedMihomoService';
@@ -241,6 +242,11 @@ export interface Step626Pass1Report {
     userDiskSha256Before: string;
     userDiskSha256After: string;
     userDiskSha256Unchanged100Pct: boolean;
+    poisonedSchemaV1IgnoredByElectronAndSwift: boolean;
+    poisonedSchemaV1TriggeredDisklessPreflightAndRejected: boolean;
+    poisonedSchemaV1DataDiskStartRpcCalls: number;
+    poisonedSchemaV1DataDiskAttachedVmBoots: number;
+    poisonedSchemaV1UserDiskSha256Unchanged100Pct: boolean;
   };
   nodePoolSurvivalThreeStates: {
     afterIdleCancel: NodePoolHealthAudit;
@@ -1001,7 +1007,12 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       totalVmBoots: -1,
       userDiskSha256Before: '',
       userDiskSha256After: '',
-      userDiskSha256Unchanged100Pct: false
+      userDiskSha256Unchanged100Pct: false,
+      poisonedSchemaV1IgnoredByElectronAndSwift: false,
+      poisonedSchemaV1TriggeredDisklessPreflightAndRejected: false,
+      poisonedSchemaV1DataDiskStartRpcCalls: -1,
+      poisonedSchemaV1DataDiskAttachedVmBoots: -1,
+      poisonedSchemaV1UserDiskSha256Unchanged100Pct: false
     },
     nodePoolSurvivalThreeStates: {
       afterIdleCancel: {
@@ -1877,6 +1888,12 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
               ? `0${(trustStat.mode & 0o777).toString(8)}`
               : '';
 
+            const trustRawParsed = fs.existsSync(trustJsonPath)
+              ? (JSON.parse(fs.readFileSync(trustJsonPath, 'utf8')) as {
+                  schemaVersion?: unknown;
+                })
+              : null;
+
             firstBootOk =
               snap1.vm_running === true &&
               st1.guest_status?.data_disk_attached === true &&
@@ -1887,6 +1904,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
               st1.total_vm_boots === 2 &&
               boot1Client.preflightMetrics.disklessPreflightBoots === 1 &&
               trustMode === '0600' &&
+              trustRawParsed?.schemaVersion === TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION &&
+              trustStore.schemaVersion === TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION &&
               trustEntries.length === 1 &&
               trustEntries[0].builtImageVersion === '0.2.2';
           } finally {
@@ -2194,6 +2213,142 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
               diskAfterMixed.sizeBytes === diskBeforeMixed.sizeBytes &&
               mixedTailBuf.equals(rc3TailSentinel);
 
+            // (2d) RC4 Poisoned Legacy RC3 `schemaVersion: 1` Trust Record Invalidation Regression:
+            //      Pre-write a forged `schemaVersion: 1` `trusted-engine-identities.json` that falsely binds
+            //      the canonical old `0.2.1` `rootfs.ext4` (`spoofed021EngineDir`) SHA-256 triplet + statWitness
+            //      to `builtImageVersion: "0.2.2"`. Verify BOTH Swift and Electron reject/ignore `schemaVersion: 1`,
+            //      Electron forces fresh diskless preflight and blocks the `0.2.1` image, `dataDiskStartRpcCalls === 0`,
+            //      `data_disk_attached_vm_boots === 0`, and user disk SHA-256 remains 100% unchanged!
+            const poisonedV1UserData = path.join(
+              rc3WorkRoot,
+              'p002-rc4-poisoned-v1-userdata'
+            );
+            fs.mkdirSync(poisonedV1UserData, { recursive: true, mode: 0o700 });
+            const poisonedV1TrustPath = path.join(
+              poisonedV1UserData,
+              TRUSTED_ENGINE_IDENTITIES_FILENAME
+            );
+            const spoof021CanonicalDigests =
+              await computeEngineDirectoryArtifactsSha256(spoofed021EngineDir);
+            const forgedLegacyV1Store = {
+              schemaVersion: 1,
+              entries: {
+                [spoof021CanonicalDigests.identityKey]: {
+                  identityKey: spoof021CanonicalDigests.identityKey,
+                  vmlinuzSha256: spoof021CanonicalDigests.vmlinuz.sha256,
+                  vmlinuzSizeBytes: spoof021CanonicalDigests.vmlinuz.sizeBytes,
+                  initrdSha256: spoof021CanonicalDigests.initrd.sha256,
+                  initrdSizeBytes: spoof021CanonicalDigests.initrd.sizeBytes,
+                  rootfsSha256: spoof021CanonicalDigests.rootfs.sha256,
+                  rootfsSizeBytes: spoof021CanonicalDigests.rootfs.sizeBytes,
+                  builtImageVersion: '0.2.2',
+                  verifiedAt: '2026-12-25T00:00:00.000Z',
+                  lastStatWitness: spoof021CanonicalDigests.statWitness
+                }
+              }
+            };
+            fs.writeFileSync(
+              poisonedV1TrustPath,
+              JSON.stringify(forgedLegacyV1Store, null, 2) + '\n',
+              { encoding: 'utf8', mode: 0o600 }
+            );
+            fs.chmodSync(poisonedV1TrustPath, 0o600);
+
+            const parsedPoisonedV1 = readTrustedEngineIdentities(poisonedV1TrustPath);
+            const electronReaderIgnoredV1 =
+              TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION === 2 &&
+              parsedPoisonedV1.schemaVersion === 2 &&
+              Object.keys(parsedPoisonedV1.entries).length === 0;
+
+            const diskBeforeV1Poison =
+              await computeStreamingSha256(rc3ProtectedDiskPath);
+
+            const poisonV1Client = new EngineHostClient({
+              binaryPath: engineHostBinaryPath,
+              engineDir: spoofed021EngineDir,
+              liveMode: false,
+              dataDiskPath: rc3ProtectedDiskPath,
+              userDataDir: poisonedV1UserData
+            });
+            let swiftRejectedSchemaV1 = false;
+            let swiftBootsAfterRawCall = -1;
+            let electronRejectedOld021AfterPreflight = false;
+            let poisonV1DataDiskStartRpcCalls = -1;
+            let poisonV1DataDiskAttachedVmBoots = -1;
+            let poisonV1TriggeredDisklessPreflight = false;
+
+            try {
+              await poisonV1Client.start();
+
+              // 1. Direct raw JSON-RPC `engine.start` to Swift daemon WITH `trusted_identity_key` while
+              //    `schemaVersion: 1` `trusted-engine-identities.json` is on disk -> Swift MUST reject `schemaVersion != 2`!
+              try {
+                await poisonV1Client.call(
+                  'engine.start',
+                  {
+                    engine_dir: spoofed021EngineDir,
+                    ephemeral_rootfs: true,
+                    data_disk_path: rc3ProtectedDiskPath,
+                    trusted_identity_key: spoof021CanonicalDigests.identityKey,
+                    balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                  },
+                  10000
+                );
+              } catch (rawV1Err) {
+                const msg = String(rawV1Err);
+                swiftRejectedSchemaV1 =
+                  msg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') &&
+                  msg.includes('schemaVersion');
+              }
+              const stAfterRawSwiftV1 = await poisonV1Client.getStatus(false);
+              swiftBootsAfterRawCall = stAfterRawSwiftV1.total_vm_boots ?? -1;
+
+              // 2. Electron `startHeadlessVM` -> MUST ignore `schemaVersion: 1` (`trustCacheHits === 0`),
+              //    force a fresh diskless preflight boot (`disklessPreflightBoots === 1`), measure Guest `0.2.1`,
+              //    and reject BEFORE sending any data-disk `engine.start` RPC!
+              try {
+                await poisonV1Client.startHeadlessVM({
+                  engine_dir: spoofed021EngineDir,
+                  ephemeral_rootfs: true,
+                  data_disk_path: rc3ProtectedDiskPath,
+                  balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                });
+              } catch (tsV1Err) {
+                const msg = String(tsV1Err);
+                electronRejectedOld021AfterPreflight =
+                  msg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') &&
+                  msg.includes('0.2.1');
+              }
+
+              const stAfterTsV1 = await poisonV1Client.getStatus(false);
+              poisonV1DataDiskStartRpcCalls =
+                poisonV1Client.preflightMetrics.dataDiskStartRpcCalls;
+              poisonV1DataDiskAttachedVmBoots =
+                stAfterTsV1.data_disk_attached_vm_boots ?? -1;
+              poisonV1TriggeredDisklessPreflight =
+                poisonV1Client.preflightMetrics.trustCacheHits === 0 &&
+                poisonV1Client.preflightMetrics.disklessPreflightBoots === 1 &&
+                poisonV1Client.preflightMetrics.disklessPreflightRejections === 1 &&
+                stAfterTsV1.diskless_vm_boots === 1 &&
+                stAfterTsV1.data_disk_attached_vm_boots === 0 &&
+                stAfterTsV1.vm_running === false &&
+                stAfterTsV1.vm_state === 'stopped';
+            } finally {
+              await poisonV1Client.stop().catch(() => {});
+            }
+
+            const diskAfterV1Poison =
+              await computeStreamingSha256(rc3ProtectedDiskPath);
+            const v1TailFd = fs.openSync(rc3ProtectedDiskPath, 'r');
+            const v1TailBuf = Buffer.alloc(rc3TailSentinel.length);
+            fs.readSync(v1TailFd, v1TailBuf, 0, v1TailBuf.length, rc3TailOffset);
+            fs.closeSync(v1TailFd);
+            const v1DiskUnchanged100Pct =
+              diskBeforeV1Poison.sha256 === rc3DiskDigestInitial.sha256 &&
+              diskAfterV1Poison.sha256 === diskBeforeV1Poison.sha256 &&
+              diskAfterV1Poison.sizeBytes === diskBeforeV1Poison.sizeBytes &&
+              v1TailBuf.equals(rc3TailSentinel);
+
             report.rc4CanonicalArtifactPathSeal = {
               nonCanonicalKernelInitrdRootfsManifestsRejected: nonCanonicalAll3Rejected,
               mixedDirTrustCachePrewarmedForRootfsNew:
@@ -2216,7 +2371,18 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
               totalVmBoots: mixedTotalVmBoots,
               userDiskSha256Before: diskBeforeMixed.sha256,
               userDiskSha256After: diskAfterMixed.sha256,
-              userDiskSha256Unchanged100Pct: diskUnchanged100Pct
+              userDiskSha256Unchanged100Pct: diskUnchanged100Pct,
+              poisonedSchemaV1IgnoredByElectronAndSwift:
+                electronReaderIgnoredV1 &&
+                swiftRejectedSchemaV1 &&
+                swiftBootsAfterRawCall === 0,
+              poisonedSchemaV1TriggeredDisklessPreflightAndRejected:
+                electronRejectedOld021AfterPreflight &&
+                poisonV1TriggeredDisklessPreflight,
+              poisonedSchemaV1DataDiskStartRpcCalls: poisonV1DataDiskStartRpcCalls,
+              poisonedSchemaV1DataDiskAttachedVmBoots:
+                poisonV1DataDiskAttachedVmBoots,
+              poisonedSchemaV1UserDiskSha256Unchanged100Pct: v1DiskUnchanged100Pct
             };
           }
         }
@@ -2243,7 +2409,12 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
           rc4.disklessVmBoots !== 0 ||
           rc4.dataDiskAttachedVmBoots !== 0 ||
           rc4.totalVmBoots !== 0 ||
-          !rc4.userDiskSha256Unchanged100Pct
+          !rc4.userDiskSha256Unchanged100Pct ||
+          !rc4.poisonedSchemaV1IgnoredByElectronAndSwift ||
+          !rc4.poisonedSchemaV1TriggeredDisklessPreflightAndRejected ||
+          rc4.poisonedSchemaV1DataDiskStartRpcCalls !== 0 ||
+          rc4.poisonedSchemaV1DataDiskAttachedVmBoots !== 0 ||
+          !rc4.poisonedSchemaV1UserDiskSha256Unchanged100Pct
         ) {
           errors.push(
             `RC4 Canonical Artifact Path Seal assertions failed: ${JSON.stringify(rc4)}`

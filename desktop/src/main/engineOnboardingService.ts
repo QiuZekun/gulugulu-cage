@@ -358,6 +358,7 @@ export interface VerifiedEngineArtifactDigests {
 }
 
 export const TRUSTED_ENGINE_IDENTITIES_FILENAME = 'trusted-engine-identities.json';
+export const TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION = 2 as const;
 
 export interface TrustedEngineIdentityEntry {
   identityKey: string;
@@ -373,7 +374,7 @@ export interface TrustedEngineIdentityEntry {
 }
 
 export interface TrustedEngineIdentityStoreFile {
-  schemaVersion: 1;
+  schemaVersion: typeof TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION;
   entries: Record<string, TrustedEngineIdentityEntry>;
 }
 
@@ -608,7 +609,10 @@ export async function resolveVerifiedEngineArtifactDigests(
 export function readTrustedEngineIdentities(
   storeFilePath: string
 ): TrustedEngineIdentityStoreFile {
-  const empty: TrustedEngineIdentityStoreFile = { schemaVersion: 1, entries: {} };
+  const empty: TrustedEngineIdentityStoreFile = {
+    schemaVersion: TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
+    entries: {}
+  };
   try {
     if (!storeFilePath || !fs.existsSync(storeFilePath)) {
       return empty;
@@ -617,10 +621,17 @@ export function readTrustedEngineIdentities(
     if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 4 * 1024 * 1024) {
       return empty;
     }
-    const parsed = JSON.parse(fs.readFileSync(storeFilePath, 'utf8')) as Partial<
-      TrustedEngineIdentityStoreFile
-    >;
-    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1) {
+    const parsed = JSON.parse(fs.readFileSync(storeFilePath, 'utf8')) as {
+      schemaVersion?: unknown;
+      entries?: unknown;
+    };
+    // Strictly accept ONLY schemaVersion === 2; any legacy RC3 schemaVersion: 1 or other version
+    // is treated as expired/invalidated so canonical-path diskless identity preflight must re-run.
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.schemaVersion !== TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION
+    ) {
       return empty;
     }
     const rawEntries = parsed.entries;
@@ -674,7 +685,10 @@ export function readTrustedEngineIdentities(
           : {})
       };
     }
-    return { schemaVersion: 1, entries: validEntries };
+    return {
+      schemaVersion: TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
+      entries: validEntries
+    };
   } catch {
     return empty;
   }
@@ -704,7 +718,7 @@ export function writeTrustedEngineIdentity(
     trimmedEntries[item.identityKey] = item;
   }
   const payload: TrustedEngineIdentityStoreFile = {
-    schemaVersion: 1,
+    schemaVersion: TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
     entries: trimmedEntries
   };
 

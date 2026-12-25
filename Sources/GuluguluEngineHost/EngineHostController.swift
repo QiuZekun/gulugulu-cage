@@ -909,12 +909,31 @@ final class EngineHostController {
         )
     }
 
+    private static let trustedEngineIdentitiesSchemaVersion: Int = 2
+
+    private static func extractStrictJsonInt(from raw: Any?) -> Int? {
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID()
+        else {
+            return nil
+        }
+        let dbl = num.doubleValue
+        guard dbl.isFinite,
+              dbl == dbl.rounded(.towardZero),
+              dbl >= Double(Int.min),
+              dbl <= Double(Int.max)
+        else {
+            return nil
+        }
+        return num.intValue
+    }
+
     /// P0-02 Defense-in-Depth Hypervisor Interlock:
     /// Strictly forbids building or booting a VM with `dataDiskURL` (/dev/vdb) unless `manifest.json`
     /// strictly declares canonical artifact filenames (`vmlinuz`, `initrd.img`, `rootfs.ext4`) AND
     /// the exact same canonical on-disk files loaded by `EngineVMManager` are bound in
-    /// `trusted-engine-identities.json` to a diskless-preflight-verified `builtImageVersion >= 0.2.2`
-    /// matching `manifest.json`.
+    /// `trusted-engine-identities.json` (`schemaVersion == 2`) to a diskless-preflight-verified
+    /// `builtImageVersion >= 0.2.2` matching `manifest.json`.
     private func verifyTrustedEngineIdentityBeforeDataDiskAttach(
         engineDir: URL,
         dataDiskURL: URL,
@@ -943,8 +962,22 @@ final class EngineHostController {
         }
 
         guard let trustData = try? Data(contentsOf: trustURL),
-              let trustRoot = (try? JSONSerialization.jsonObject(with: trustData)) as? [String: Any],
-              let entries = trustRoot["entries"] as? [String: [String: Any]],
+              let trustRoot = (try? JSONSerialization.jsonObject(with: trustData)) as? [String: Any]
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to attach persistent user data disk (\(dataDiskURL.path)) because \(trustURL.lastPathComponent) is unreadable or malformed JSON."
+            )
+        }
+
+        let actualSchemaVersion = Self.extractStrictJsonInt(from: trustRoot["schemaVersion"])
+        guard actualSchemaVersion == Self.trustedEngineIdentitiesSchemaVersion else {
+            let verDesc = actualSchemaVersion.map(String.init) ?? String(describing: trustRoot["schemaVersion"] ?? "missing")
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to attach persistent user data disk (\(dataDiskURL.path)) because \(trustURL.lastPathComponent) has unsupported schemaVersion (\(verDesc); required \(Self.trustedEngineIdentitiesSchemaVersion))."
+            )
+        }
+
+        guard let entries = trustRoot["entries"] as? [String: [String: Any]],
               !entries.isEmpty
         else {
             throw EngineHostRPCError.engineStateError(

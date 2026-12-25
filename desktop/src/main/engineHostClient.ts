@@ -15,6 +15,7 @@ import {
   CANONICAL_ENGINE_ARTIFACT_FILENAMES,
   MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION,
   TRUSTED_ENGINE_IDENTITIES_FILENAME,
+  TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
   captureRegularFileStatWitness,
   isEnginePersistentDataDiskVersionSupported,
   parseEngineManifest,
@@ -1140,7 +1141,10 @@ export class EngineHostClient {
       }
 
       const store = readTrustedEngineIdentities(this.trustedIdentitiesPath);
-      const existing = store.entries[resolved.identityKey];
+      const existing =
+        store.schemaVersion === TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION
+          ? store.entries[resolved.identityKey]
+          : undefined;
       if (existing) {
         const cachedVer = existing.builtImageVersion.trim();
         if (!isEnginePersistentDataDiskVersionSupported(cachedVer)) {
