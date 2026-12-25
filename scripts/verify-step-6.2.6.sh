@@ -364,6 +364,24 @@ assert all(p1hard.values()), p1hard
 rc3 = p1["rc3FinalSealP101AndP002"]
 assert all(rc3.values()), rc3
 
+rc4 = p1["rc4CanonicalArtifactPathSeal"]
+assert rc4["nonCanonicalKernelInitrdRootfsManifestsRejected"] is True, rc4
+assert rc4["mixedDirTrustCachePrewarmedForRootfsNew"] is True, rc4
+assert rc4["electronPreflightAndStartRejectedBeforeBoot"] is True, rc4
+assert rc4["onboardingResolveAndOfflineImportRejected"] is True, rc4
+assert rc4["swiftRawDisklessAndDataDiskStartRejectedBeforeBoot"] is True, rc4
+assert rc4["dataDiskStartRpcCalls"] == 0, rc4
+assert rc4["disklessVmBoots"] == 0, rc4
+assert rc4["dataDiskAttachedVmBoots"] == 0, rc4
+assert rc4["totalVmBoots"] == 0, rc4
+assert rc4["userDiskSha256Before"] == rc4["userDiskSha256After"], rc4
+assert rc4["userDiskSha256Unchanged100Pct"] is True, rc4
+assert rc4["poisonedSchemaV1IgnoredByElectronAndSwift"] is True, rc4
+assert rc4["poisonedSchemaV1TriggeredDisklessPreflightAndRejected"] is True, rc4
+assert rc4["poisonedSchemaV1DataDiskStartRpcCalls"] == 0, rc4
+assert rc4["poisonedSchemaV1DataDiskAttachedVmBoots"] == 0, rc4
+assert rc4["poisonedSchemaV1UserDiskSha256Unchanged100Pct"] is True, rc4
+
 assert np["afterIdleCancel"]["ok"] is True, np
 assert np["afterErrorRollback"]["ok"] is True, np
 assert np["afterReadyUpgrade"]["ok"] is True, np
@@ -425,6 +443,15 @@ print(
     f"p002Spoof021ZeroMounts={rc3['p002Spoofed021DataDiskAttachedBootsStrictlyZero']} | "
     f"p002SpoofSha100Pct={rc3['p002Spoofed021HeadZeroDiskSha256Unchanged100Pct']} | "
     f"p002ColdTrustHit0ExtraBoot={rc3['p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot'] and cr['secondColdBootTrustedCacheHitZeroDisklessBoots']}"
+)
+print(
+    f" 10. RC4 Canonical Path Seal (P0-02): electronRejected={rc4['electronPreflightAndStartRejectedBeforeBoot']} | "
+    f"swiftRejected={rc4['swiftRawDisklessAndDataDiskStartRejectedBeforeBoot']} | "
+    f"schemaV1Invalidated={rc4['poisonedSchemaV1IgnoredByElectronAndSwift'] and rc4['poisonedSchemaV1TriggeredDisklessPreflightAndRejected']} "
+    f"(v1RpcCalls={rc4['poisonedSchemaV1DataDiskStartRpcCalls']}, v1DataDiskBoots={rc4['poisonedSchemaV1DataDiskAttachedVmBoots']}) | "
+    f"dataDiskStartRpcCalls={rc4['dataDiskStartRpcCalls']} | "
+    f"data_disk_attached_vm_boots={rc4['dataDiskAttachedVmBoots']} | "
+    f"diskSha256Unchanged={rc4['userDiskSha256Unchanged100Pct'] and rc4['poisonedSchemaV1UserDiskSha256Unchanged100Pct']} ({rc4['userDiskSha256After'][:12]}…)"
 )
 print("----------------------------------------------------------------------")
 PY

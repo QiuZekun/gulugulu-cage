@@ -12,10 +12,13 @@ import type {
   PreflightResult
 } from '../shared/types';
 import {
+  CANONICAL_ENGINE_ARTIFACT_FILENAMES,
   MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION,
   TRUSTED_ENGINE_IDENTITIES_FILENAME,
+  TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION,
   captureRegularFileStatWitness,
   isEnginePersistentDataDiskVersionSupported,
+  parseEngineManifest,
   readTrustedEngineIdentities,
   resolveVerifiedEngineArtifactDigests,
   writeTrustedEngineIdentity,
@@ -578,6 +581,7 @@ export function assertEngineDirManifestSupportsPersistentDataDisk(
   }
   const manifestPath = path.join(resolvedDir, 'manifest.json');
   let rawImageVersion = '';
+  let parsedManifestObj: Record<string, unknown> | null = null;
   try {
     if (
       !fs.existsSync(manifestPath) ||
@@ -590,8 +594,11 @@ export function assertEngineDirManifestSupportsPersistentDataDisk(
       string,
       unknown
     >;
-    if (parsed && typeof parsed === 'object' && typeof parsed.imageVersion === 'string') {
-      rawImageVersion = parsed.imageVersion.trim();
+    if (parsed && typeof parsed === 'object') {
+      parsedManifestObj = parsed;
+      if (typeof parsed.imageVersion === 'string') {
+        rawImageVersion = parsed.imageVersion.trim();
+      }
     }
   } catch {
     throw new Error(
@@ -613,6 +620,10 @@ export function assertEngineDirManifestSupportsPersistentDataDisk(
       `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 引擎清单版本 (${label}) 低于最低持久化数据盘安全版本 v0.2.2 (${contextLabel})，已在启动 VM 挂载真实数据盘前拦截`
     );
   }
+
+  // Strictly enforce canonical boot artifact names ('vmlinuz', 'initrd.img', 'rootfs.ext4')
+  // before any trust-cache lookup or VM start (`ENGINE_MANIFEST_NONCANONICAL_ARTIFACT`).
+  parseEngineManifest(parsedManifestObj);
 }
 
 export class EngineHostClient {
@@ -1078,6 +1089,18 @@ export class EngineHostClient {
       );
 
       const resolved = await resolveVerifiedEngineArtifactDigests(targetEngineDir);
+      if (
+        resolved.manifest.artifacts.vmlinuz.filename !==
+          CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz ||
+        resolved.manifest.artifacts.initrd.filename !==
+          CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd ||
+        resolved.manifest.artifacts.rootfs.filename !==
+          CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs
+      ) {
+        throw new Error(
+          `ENGINE_MANIFEST_NONCANONICAL_ARTIFACT: 目标引擎目录 (${targetEngineDir}) 清单包含非规范组件文件名`
+        );
+      }
       const expectedVersion = (
         options?.expectedManifestVersion ?? resolved.manifest.imageVersion
       ).trim();
@@ -1094,8 +1117,34 @@ export class EngineHostClient {
         );
       }
 
+      const canonicalWitness: EngineDirStatWitness = {
+        engineDir: targetEngineDir,
+        vmlinuz: captureRegularFileStatWitness(
+          path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz)
+        ).witness,
+        initrd: captureRegularFileStatWitness(
+          path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd)
+        ).witness,
+        rootfs: captureRegularFileStatWitness(
+          path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs)
+        ).witness
+      };
+      if (
+        !EngineHostClient.isSameEngineDirStatWitness(
+          resolved.statWitness,
+          canonicalWitness
+        )
+      ) {
+        throw new Error(
+          `ARTIFACT_SHA256_MISMATCH: 引擎组件规范路径文件见证与校验快照不一致 (${targetEngineDir})`
+        );
+      }
+
       const store = readTrustedEngineIdentities(this.trustedIdentitiesPath);
-      const existing = store.entries[resolved.identityKey];
+      const existing =
+        store.schemaVersion === TRUSTED_ENGINE_IDENTITIES_SCHEMA_VERSION
+          ? store.entries[resolved.identityKey]
+          : undefined;
       if (existing) {
         const cachedVer = existing.builtImageVersion.trim();
         if (!isEnginePersistentDataDiskVersionSupported(cachedVer)) {
@@ -1115,12 +1164,12 @@ export class EngineHostClient {
         if (
           !EngineHostClient.isSameEngineDirStatWitness(
             existing.lastStatWitness,
-            resolved.statWitness
+            canonicalWitness
           )
         ) {
           writeTrustedEngineIdentity(this.trustedIdentitiesPath, {
             ...existing,
-            lastStatWitness: resolved.statWitness
+            lastStatWitness: canonicalWitness
           });
         }
         this.preflightMetrics.trustCacheHits += 1;
@@ -1250,15 +1299,15 @@ export class EngineHostClient {
         );
       }
 
-      // TOCTOU verification: ensure none of the 3 on-disk files mutated while the ~0.6s preflight VM ran!
+      // TOCTOU verification: ensure none of the 3 canonical on-disk files mutated while the ~0.6s preflight VM ran!
       const postV = captureRegularFileStatWitness(
-        path.join(targetEngineDir, resolved.manifest.artifacts.vmlinuz.filename)
+        path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.vmlinuz)
       );
       const postI = captureRegularFileStatWitness(
-        path.join(targetEngineDir, resolved.manifest.artifacts.initrd.filename)
+        path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.initrd)
       );
       const postR = captureRegularFileStatWitness(
-        path.join(targetEngineDir, resolved.manifest.artifacts.rootfs.filename)
+        path.join(targetEngineDir, CANONICAL_ENGINE_ARTIFACT_FILENAMES.rootfs)
       );
       const postWitness: EngineDirStatWitness = {
         engineDir: targetEngineDir,

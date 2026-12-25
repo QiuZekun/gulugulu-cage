@@ -3,6 +3,10 @@ import Foundation
 @preconcurrency import Virtualization
 
 public struct EngineVMConfiguration: Sendable {
+    public static let canonicalKernelFilename: String = "vmlinuz"
+    public static let canonicalInitrdFilename: String = "initrd.img"
+    public static let canonicalRootfsFilename: String = "rootfs.ext4"
+
     public static let defaultEngineCPUCount: Int = 4
     public static let defaultEngineMemorySizeMB: UInt64 = 2048
     public static let defaultDataDiskSizeBytes: UInt64 = 8 * 1024 * 1024 * 1024 // 8 GiB APFS sparse file
@@ -131,11 +135,11 @@ public struct EngineVMConfiguration: Sendable {
         memorySizeMB: UInt64 = defaultEngineMemorySizeMB,
         enableGraphics: Bool = false
     ) -> EngineVMConfiguration {
-        let dir = engineDirectory ?? baseDirectory.appendingPathComponent(".build/engine", isDirectory: true)
+        let dir = (engineDirectory ?? baseDirectory.appendingPathComponent(".build/engine", isDirectory: true)).standardizedFileURL
         return EngineVMConfiguration(
-            kernelURL: dir.appendingPathComponent("vmlinuz"),
-            initrdURL: dir.appendingPathComponent("initrd.img"),
-            rootfsURL: dir.appendingPathComponent("rootfs.ext4"),
+            kernelURL: dir.appendingPathComponent(canonicalKernelFilename),
+            initrdURL: dir.appendingPathComponent(canonicalInitrdFilename),
+            rootfsURL: dir.appendingPathComponent(canonicalRootfsFilename),
             dataDiskURL: dataDiskURL,
             cpuCount: clampedHostCPUCount(cpuCount),
             memorySizeMB: memorySizeMB,
