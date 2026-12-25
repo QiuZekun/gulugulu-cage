@@ -23,6 +23,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -76,42 +77,97 @@ DATA_DISK_MOUNT_DIR = "/data"
 DATA_DISK_STATUS_PATH = "/run/gulugulu/data-disk-status"
 ENGINE_VERSION_FILE_PATH = "/etc/gulugulu-engine-version"
 ENGINE_RELEASE_META_PATH = "/etc/gulugulu/engine-release.json"
+ENGINE_IMAGE_VERSION_PATTERN = re.compile(
+    r"^\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?(?:\+[A-Za-z0-9._-]+)?$"
+)
 BLKFLSBUF_IOCTL = 0x1261
 WORKSPACE_MOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKSPACE_SHARE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 
 
-def _read_boot_identity() -> tuple[str, str, str | None]:
+def _probe_regular_text_file(file_path: str) -> tuple[str | None, str]:
+    try:
+        st = os.lstat(file_path)
+    except FileNotFoundError:
+        return (None, "missing")
+    except OSError as exc:
+        return (None, f"lstat_error:{exc.errno or exc.__class__.__name__}")
+
+    if stat.S_ISLNK(st.st_mode):
+        return (None, "symlink_rejected")
+    if not stat.S_ISREG(st.st_mode):
+        return (None, "not_regular_file")
+    if st.st_size <= 0:
+        return (None, "empty_file")
+    if st.st_size > 65536:
+        return (None, "oversized_file")
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as rf:
+            return (rf.read(), "ok")
+    except (OSError, UnicodeDecodeError) as exc:
+        return (None, f"read_error:{exc.__class__.__name__}")
+
+
+def _read_boot_identity(
+    version_file_path: str = ENGINE_VERSION_FILE_PATH,
+    release_meta_path: str = ENGINE_RELEASE_META_PATH,
+    cmdline_path: str = "/proc/cmdline",
+) -> tuple[str | None, str | None, str | None, str | None]:
     # P1-01 Invariant: `built_image_version` MUST come strictly from immutable files baked into
     # the rootfs image itself (`/etc/gulugulu-engine-version` / `/etc/gulugulu/engine-release.json`),
-    # NEVER overridden by host-supplied `gulu.manifest_ver` kernel cmdline parameters!
-    built_ver = "0.2.2"
-    read_from_version_file = False
-    try:
-        if os.path.isfile(ENGINE_VERSION_FILE_PATH) and not os.path.islink(ENGINE_VERSION_FILE_PATH):
-            with open(ENGINE_VERSION_FILE_PATH, "r", encoding="utf-8") as vf:
-                cand_ver = vf.read().strip()
-            if cand_ver:
-                built_ver = cand_ver
-                read_from_version_file = True
-    except Exception:
-        pass
+    # NEVER overridden by host-supplied `gulu.manifest_ver` kernel cmdline parameters, and NEVER
+    # falling back to any hardcoded default version when both baked metadata files fail validation!
+    built_ver: str | None = None
+    ver_file_diag = "not_checked"
+    meta_file_diag = "not_checked"
 
-    if not read_from_version_file:
-        try:
-            if os.path.isfile(ENGINE_RELEASE_META_PATH) and not os.path.islink(ENGINE_RELEASE_META_PATH):
-                with open(ENGINE_RELEASE_META_PATH, "r", encoding="utf-8") as rf:
-                    meta = json.load(rf)
-                if isinstance(meta, dict):
-                    v = str(meta.get("imageVersion") or "").strip()
-                    if v:
-                        built_ver = v
-        except Exception:
-            pass
+    ver_raw, ver_file_diag = _probe_regular_text_file(version_file_path)
+    if ver_raw is not None:
+        cand_ver = ver_raw.strip()
+        if not cand_ver:
+            ver_file_diag = "empty_content"
+        elif ENGINE_IMAGE_VERSION_PATTERN.match(cand_ver):
+            built_ver = cand_ver
+            ver_file_diag = "ok"
+        else:
+            ver_file_diag = f"invalid_version_format:{cand_ver[:32]!r}"
+
+    if built_ver is None:
+        meta_raw, meta_file_diag = _probe_regular_text_file(release_meta_path)
+        if meta_raw is not None:
+            try:
+                meta = json.loads(meta_raw)
+            except Exception as exc:
+                meta = None
+                meta_file_diag = f"invalid_json:{exc.__class__.__name__}"
+            if meta is not None:
+                if not isinstance(meta, dict):
+                    meta_file_diag = "json_not_object"
+                else:
+                    raw_img_ver = meta.get("imageVersion")
+                    if not isinstance(raw_img_ver, str):
+                        meta_file_diag = "missing_or_non_string_imageVersion"
+                    else:
+                        cand_meta_ver = raw_img_ver.strip()
+                        if not cand_meta_ver:
+                            meta_file_diag = "empty_imageVersion"
+                        elif ENGINE_IMAGE_VERSION_PATTERN.match(cand_meta_ver):
+                            built_ver = cand_meta_ver
+                            meta_file_diag = "ok"
+                        else:
+                            meta_file_diag = f"invalid_imageVersion_format:{cand_meta_ver[:32]!r}"
+
+    built_ver_error: str | None = None
+    if built_ver is None:
+        built_ver_error = (
+            f"BUILT_IMAGE_VERSION_UNAVAILABLE: failed reading valid baked engine version "
+            f"({version_file_path}={ver_file_diag}; {release_meta_path}={meta_file_diag})"
+        )
 
     boot_id: str | None = None
     try:
-        with open("/proc/cmdline", "r", encoding="utf-8") as cf:
+        with open(cmdline_path, "r", encoding="utf-8") as cf:
             for tok in cf.read().strip().split():
                 if tok.startswith("gulu.boot_id="):
                     cand = tok.split("=", 1)[1].strip()
@@ -120,10 +176,15 @@ def _read_boot_identity() -> tuple[str, str, str | None]:
     except OSError:
         pass
 
-    return (built_ver, built_ver, boot_id)
+    return (built_ver, built_ver, boot_id, built_ver_error)
 
 
-ENGINE_IMAGE_VERSION, BUILT_ENGINE_IMAGE_VERSION, BOOT_INSTANCE_ID = _read_boot_identity()
+(
+    ENGINE_IMAGE_VERSION,
+    BUILT_ENGINE_IMAGE_VERSION,
+    BOOT_INSTANCE_ID,
+    BUILT_ENGINE_IMAGE_VERSION_ERROR,
+) = _read_boot_identity()
 _sync_fault_lock = threading.Lock()
 _injected_sync_fault_reason: str | None = None
 _injected_device_fsync_fault_reason: str | None = None
@@ -405,7 +466,7 @@ def _load_ns_libc() -> ctypes.CDLL:
     return libc
 
 
-_NS_LIBC = _load_ns_libc()
+_NS_LIBC = _load_ns_libc() if sys.platform.startswith("linux") else None
 
 
 def sync_system_clock(unix_seconds: int, unix_nanos: int = 0) -> dict[str, Any]:
@@ -4945,6 +5006,7 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                     "headless": True,
                     "image_version": ENGINE_IMAGE_VERSION,
                     "built_image_version": BUILT_ENGINE_IMAGE_VERSION,
+                    "built_image_version_error": BUILT_ENGINE_IMAGE_VERSION_ERROR,
                     "boot_id": BOOT_INSTANCE_ID,
                     "kernel": uname.release,
                     "arch": uname.machine,

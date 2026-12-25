@@ -8,6 +8,7 @@ struct EngineHostOptions: Sendable {
     var ptySocketPath: String
     var engineDir: URL
     var dataDiskURL: URL? = nil
+    var trustedIdentitiesURL: URL? = nil
     var mockProxies: Bool = false
     var cpuCount: Int = EngineVMConfiguration.defaultEngineCPUCount
     var memoryMB: UInt64 = EngineVMConfiguration.defaultEngineMemorySizeMB
@@ -74,6 +75,11 @@ struct EngineHostOptions: Sendable {
            !envDataDisk.isEmpty {
             opts.dataDiskURL = URL(fileURLWithPath: envDataDisk).standardizedFileURL
         }
+        if let envTrusted = environment["GULUGULU_TRUSTED_IDENTITIES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTrusted.isEmpty {
+            opts.trustedIdentitiesURL = URL(fileURLWithPath: envTrusted).standardizedFileURL
+        }
 
         var idx = 1
         while idx < arguments.count {
@@ -110,6 +116,16 @@ struct EngineHostOptions: Sendable {
                     throw EngineHostRPCError.invalidParams("Empty path for --data-disk")
                 }
                 opts.dataDiskURL = URL(fileURLWithPath: rawDisk).standardizedFileURL
+                idx += 1
+            case "--trusted-identities":
+                guard idx + 1 < arguments.count else {
+                    throw EngineHostRPCError.invalidParams("Missing value for --trusted-identities")
+                }
+                let rawTrusted = arguments[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawTrusted.isEmpty else {
+                    throw EngineHostRPCError.invalidParams("Empty path for --trusted-identities")
+                }
+                opts.trustedIdentitiesURL = URL(fileURLWithPath: rawTrusted).standardizedFileURL
                 idx += 1
             case "--mock-proxies":
                 opts.mockProxies = true
@@ -151,6 +167,7 @@ struct EngineHostOptions: Sendable {
           --pty-socket <path>    Unix Domain Socket path for binary PTY streams (default: pty.sock, mode 0600)
           --engine-dir <dir>     Directory containing vmlinuz, initrd.img, rootfs.ext4
           --data-disk <path>     Persistent user data disk image (8 GiB sparse ext4 mounted at /data via /dev/vdb)
+          --trusted-identities <path> Trusted diskless-preflighted engine digest registry JSON
           --mock-proxies         Start built-in offline IN/US dual LocalMockSocksServer instances
           --ephemeral-rootfs     Clone rootfs.ext4 via APFS CoW before booting so source stays pristine
           --cpu-count <n>        Requested vCPU count (default: 4, clamped to host cores)
@@ -314,6 +331,10 @@ final class EngineHostController {
     private var ephemeralRootfsTempURL: URL?
     private var activeBootInstanceID: String?
     private var activeManifestImageVersion: String?
+    private var currentBootIsDisklessPreflight: Bool = false
+    private var totalVmBootsCount: Int = 0
+    private var disklessVmBootsCount: Int = 0
+    private var dataDiskAttachedVmBootsCount: Int = 0
 
     private var lastColdBootSeconds: Double?
     private var lastPingRttMs: Double?
@@ -457,6 +478,7 @@ final class EngineHostController {
             try? await manager.stop()
         }
         vmManager = nil
+        currentBootIsDisklessPreflight = false
         activeRootfsURL = nil
         activeBootInstanceID = nil
         activeManifestImageVersion = nil
@@ -667,6 +689,229 @@ final class EngineHostController {
         return self.activeDataDiskURL ?? self.options.dataDiskURL
     }
 
+    private func resolveDataDiskURLForBoot(from params: [String: Any]) -> (url: URL?, isDisklessPreflight: Bool) {
+        let explicitDiskless =
+            ((params["diskless_preflight"] as? Bool) == true) ||
+            (params["data_disk_path"] is NSNull)
+        if explicitDiskless {
+            return (nil, true)
+        }
+        return (resolveAndRememberDataDiskURL(from: params), false)
+    }
+
+    private func effectiveTrustedIdentitiesURL(forDataDisk dataDiskURL: URL) -> URL {
+        if let explicit = options.trustedIdentitiesURL {
+            return explicit.standardizedFileURL
+        }
+        return dataDiskURL
+            .standardizedFileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("trusted-engine-identities.json")
+    }
+
+    private static func isSafeSingleFilename(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.contains("/") && !trimmed.contains("\\") && trimmed != "." && trimmed != ".."
+    }
+
+    private static func readRegularFileStatWitness(at url: URL) throws -> (
+        sizeBytes: UInt64,
+        dev: String,
+        ino: String,
+        size: String,
+        mtimeNs: String,
+        ctimeNs: String
+    ) {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Missing or unreadable engine artifact at \(url.path) (errno=\(errno))"
+            )
+        }
+        let fileType = st.st_mode & S_IFMT
+        guard fileType == S_IFREG else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing non-regular or symlink engine artifact at \(url.path)"
+            )
+        }
+        guard st.st_size > 0 else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Empty engine artifact at \(url.path)"
+            )
+        }
+        let sizeU64 = UInt64(st.st_size)
+        let mNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        let cNs = Int64(st.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(st.st_ctimespec.tv_nsec)
+        return (
+            sizeBytes: sizeU64,
+            dev: "\(st.st_dev)",
+            ino: "\(st.st_ino)",
+            size: "\(st.st_size)",
+            mtimeNs: "\(mNs)",
+            ctimeNs: "\(cNs)"
+        )
+    }
+
+    private static func statWitnessEntryMatches(
+        _ witnessDict: [String: Any]?,
+        actual: (sizeBytes: UInt64, dev: String, ino: String, size: String, mtimeNs: String, ctimeNs: String)
+    ) -> Bool {
+        guard let witnessDict,
+              let dev = witnessDict["dev"] as? String,
+              let ino = witnessDict["ino"] as? String,
+              let size = witnessDict["size"] as? String,
+              let mtimeNs = witnessDict["mtimeNs"] as? String,
+              let ctimeNs = witnessDict["ctimeNs"] as? String
+        else {
+            return false
+        }
+        return dev == actual.dev &&
+            ino == actual.ino &&
+            size == actual.size &&
+            mtimeNs == actual.mtimeNs &&
+            ctimeNs == actual.ctimeNs
+    }
+
+    /// P0-02 Defense-in-Depth Hypervisor Interlock:
+    /// Strictly forbids building or booting a VM with `dataDiskURL` (/dev/vdb) unless the actual on-disk
+    /// (`vmlinuz`, `initrd.img`, `rootfs.ext4`) artifact triplet is bound in `trusted-engine-identities.json`
+    /// to a diskless-preflight-verified `builtImageVersion >= 0.2.2` matching `manifest.json`.
+    private func verifyTrustedEngineIdentityBeforeDataDiskAttach(
+        engineDir: URL,
+        dataDiskURL: URL,
+        expectedManifestVersion: String,
+        explicitIdentityKey: String?
+    ) throws {
+        let trustURL = effectiveTrustedIdentitiesURL(forDataDisk: dataDiskURL)
+        var trustSt = Darwin.stat()
+        guard Darwin.lstat(trustURL.path, &trustSt) == 0,
+              (trustSt.st_mode & S_IFMT) == S_IFREG,
+              trustSt.st_size > 0,
+              trustSt.st_size <= 4 * 1024 * 1024
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to attach persistent user data disk (\(dataDiskURL.path)) because engine directory (\(engineDir.path)) has not completed diskless identity preflight (missing valid \(trustURL.lastPathComponent))."
+            )
+        }
+
+        guard let trustData = try? Data(contentsOf: trustURL),
+              let trustRoot = (try? JSONSerialization.jsonObject(with: trustData)) as? [String: Any],
+              let entries = trustRoot["entries"] as? [String: [String: Any]],
+              !entries.isEmpty
+        else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to attach persistent user data disk (\(dataDiskURL.path)) because \(trustURL.lastPathComponent) contains no valid diskless-preflighted engine entries."
+            )
+        }
+
+        let manifestURL = engineDir.appendingPathComponent("manifest.json")
+        var vmlinuzName = "vmlinuz"
+        var initrdName = "initrd.img"
+        var rootfsName = "rootfs.ext4"
+        if let mData = try? Data(contentsOf: manifestURL),
+           let mObj = (try? JSONSerialization.jsonObject(with: mData)) as? [String: Any],
+           let arts = mObj["artifacts"] as? [String: Any] {
+            if let v = (arts["vmlinuz"] as? [String: Any])?["filename"] as? String, Self.isSafeSingleFilename(v) {
+                vmlinuzName = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let i = ((arts["initrd"] as? [String: Any]) ?? (arts["initrd.img"] as? [String: Any]))?["filename"] as? String,
+               Self.isSafeSingleFilename(i) {
+                initrdName = i.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let r = ((arts["rootfs"] as? [String: Any]) ?? (arts["rootfs.ext4"] as? [String: Any]))?["filename"] as? String,
+               Self.isSafeSingleFilename(r) {
+                rootfsName = r.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        let cleanDir = engineDir.standardizedFileURL
+        let vURL = cleanDir.appendingPathComponent(vmlinuzName)
+        let iURL = cleanDir.appendingPathComponent(initrdName)
+        let rURL = cleanDir.appendingPathComponent(rootfsName)
+
+        let vStat = try Self.readRegularFileStatWitness(at: vURL)
+        let iStat = try Self.readRegularFileStatWitness(at: iURL)
+        let rStat = try Self.readRegularFileStatWitness(at: rURL)
+
+        var matchedEntry: [String: Any]? = nil
+        let cleanExplicitKey = explicitIdentityKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Fast path (<0.05ms): verify exact BigInt lstat witness recorded by verified diskless preflight
+        let candidateKeys: [String]
+        if let cleanExplicitKey, !cleanExplicitKey.isEmpty, entries[cleanExplicitKey] != nil {
+            candidateKeys = [cleanExplicitKey]
+        } else {
+            candidateKeys = Array(entries.keys)
+        }
+        for k in candidateKeys {
+            guard let cand = entries[k],
+                  let witness = cand["lastStatWitness"] as? [String: Any],
+                  let wDir = witness["engineDir"] as? String,
+                  URL(fileURLWithPath: wDir).standardizedFileURL.path == cleanDir.path,
+                  Self.extractUInt64(from: cand["vmlinuzSizeBytes"]) == vStat.sizeBytes,
+                  Self.extractUInt64(from: cand["initrdSizeBytes"]) == iStat.sizeBytes,
+                  Self.extractUInt64(from: cand["rootfsSizeBytes"]) == rStat.sizeBytes,
+                  Self.statWitnessEntryMatches(witness["vmlinuz"] as? [String: Any], actual: vStat),
+                  Self.statWitnessEntryMatches(witness["initrd"] as? [String: Any], actual: iStat),
+                  Self.statWitnessEntryMatches(witness["rootfs"] as? [String: Any], actual: rStat)
+            else {
+                continue
+            }
+            matchedEntry = cand
+            break
+        }
+
+        // Fallback cryptographic path: stream-hash all 3 actual files on disk via CryptoKit SHA-256
+        if matchedEntry == nil {
+            let vDigest: (sizeBytes: UInt64, sha256: String)
+            let iDigest: (sizeBytes: UInt64, sha256: String)
+            let rDigest: (sizeBytes: UInt64, sha256: String)
+            do {
+                vDigest = try EngineImageManifest.computeFileDigest(at: vURL)
+                iDigest = try EngineImageManifest.computeFileDigest(at: iURL)
+                rDigest = try EngineImageManifest.computeFileDigest(at: rURL)
+            } catch {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Failed computing on-disk engine artifact SHA-256 before attaching \(dataDiskURL.path): \(error.localizedDescription)"
+                )
+            }
+            let actualKey = "\(vDigest.sha256.lowercased()):\(iDigest.sha256.lowercased()):\(rDigest.sha256.lowercased())"
+            if let cleanExplicitKey, !cleanExplicitKey.isEmpty, cleanExplicitKey != actualKey {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: On-disk engine artifact SHA-256 triplet does not match supplied trusted_identity_key; refusing to attach \(dataDiskURL.path)."
+                )
+            }
+            if let cand = entries[actualKey],
+               (cand["vmlinuzSha256"] as? String)?.lowercased() == vDigest.sha256.lowercased(),
+               (cand["initrdSha256"] as? String)?.lowercased() == iDigest.sha256.lowercased(),
+               (cand["rootfsSha256"] as? String)?.lowercased() == rDigest.sha256.lowercased(),
+               Self.extractUInt64(from: cand["vmlinuzSizeBytes"]) == vDigest.sizeBytes,
+               Self.extractUInt64(from: cand["initrdSizeBytes"]) == iDigest.sizeBytes,
+               Self.extractUInt64(from: cand["rootfsSizeBytes"]) == rDigest.sizeBytes {
+                matchedEntry = cand
+            }
+        }
+
+        guard let verifiedEntry = matchedEntry else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: On-disk engine artifacts in \(cleanDir.path) are NOT present in \(trustURL.lastPathComponent); diskless identity preflight is strictly required before attaching \(dataDiskURL.path)."
+            )
+        }
+
+        let trustedBuiltVer = (verifiedEntry["builtImageVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard Self.isPersistentDataDiskEngineVersionSupported(trustedBuiltVer) else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Diskless-preflighted Guest built_image_version (\(trustedBuiltVer.isEmpty ? "missing" : trustedBuiltVer)) is below minimum safe version \(Self.minPersistentDataDiskEngineVersion); refusing to attach \(dataDiskURL.path)."
+            )
+        }
+        guard trustedBuiltVer == expectedManifestVersion else {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_VERSION_MISMATCH: Diskless-preflighted Guest built_image_version (\(trustedBuiltVer)) does not match manifest.json imageVersion (\(expectedManifestVersion)); refusing to attach \(dataDiskURL.path)."
+            )
+        }
+    }
+
     private func waitForGuestCleanPoweroff(_ vm: VZVirtualMachine, maxMilliseconds: Int = 500) async {
         var waited = 0
         while waited < maxMilliseconds {
@@ -679,10 +924,18 @@ final class EngineHostController {
     }
 
     private func handleEngineStart(params: [String: Any]) async throws -> [String: Any] {
-        _ = resolveAndRememberDataDiskURL(from: params)
+        let (_, requestedDiskless) = resolveDataDiskURLForBoot(from: params)
+        if !requestedDiskless {
+            _ = resolveAndRememberDataDiskURL(from: params)
+        }
         if let manager = vmManager,
            let vm = manager.virtualMachine,
            manager.stateDescription == "running" {
+            if self.currentBootIsDisklessPreflight != requestedDiskless {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_DISKLESS_PREFLIGHT_IN_PROGRESS: Cannot reuse running VM across diskless preflight and persistent data-disk boot modes"
+                )
+            }
             var snapshot = try await buildStatusSnapshot(includeGuestPing: true)
             snapshot["already_running"] = true
             _ = vm
@@ -690,6 +943,11 @@ final class EngineHostController {
         }
 
         if let inflight = activeEngineStartTask {
+            if self.currentBootIsDisklessPreflight != requestedDiskless {
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_DISKLESS_PREFLIGHT_IN_PROGRESS: Engine VM start transition mode conflict"
+                )
+            }
             var snapshot = try await inflight.value.dict
             snapshot["already_running"] = true
             return snapshot
@@ -809,19 +1067,26 @@ final class EngineHostController {
         let requestedCPUs = Self.extractInt(from: params["cpu_count"]) ?? options.cpuCount
         let requestedMemMB = Self.extractUInt64(from: params["memory_mb"]) ?? options.memoryMB
         let useEphemeralRootfs = (params["ephemeral_rootfs"] as? Bool) ?? options.ephemeralRootfs
-        let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
+        let (resolvedDataDiskURL, isDisklessPreflight) = resolveDataDiskURLForBoot(from: params)
         let bootInstanceID = UUID().uuidString.lowercased()
         let manifestImageVersion = Self.readManifestImageVersion(in: dir)
 
-        // P0-02 Pre-Boot Gate: Refuse to build or start VM with a real persistent user data disk (/dev/vdb)
-        // unless manifest.json explicitly carries a valid imageVersion >= 0.2.2!
+        // P0-02 Pre-Boot & Trusted Identity Gate: Refuse to build or start VM with a real persistent user data disk (/dev/vdb)
+        // unless manifest.json carries imageVersion >= 0.2.2 AND on-disk artifacts passed diskless identity preflight!
         if let dataDiskURL = resolvedDataDiskURL {
-            guard Self.isPersistentDataDiskEngineVersionSupported(manifestImageVersion) else {
+            guard let verifiedManifestVer = manifestImageVersion,
+                  Self.isPersistentDataDiskEngineVersionSupported(verifiedManifestVer) else {
                 let verDesc = manifestImageVersion ?? "missing"
                 throw EngineHostRPCError.engineStateError(
                     "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to boot VM and attach persistent user data disk (\(dataDiskURL.path)) because manifest.json imageVersion (\(verDesc)) in \(dir.path) is missing or below minimum safe version \(Self.minPersistentDataDiskEngineVersion)."
                 )
             }
+            try verifyTrustedEngineIdentityBeforeDataDiskAttach(
+                engineDir: dir,
+                dataDiskURL: dataDiskURL,
+                expectedManifestVersion: verifiedManifestVer,
+                explicitIdentityKey: params["trusted_identity_key"] as? String
+            )
         }
 
         var cfg = EngineVMConfiguration.defaultEngine(
@@ -878,6 +1143,13 @@ final class EngineHostController {
         }
 
         self.vmManager = manager
+        self.currentBootIsDisklessPreflight = isDisklessPreflight
+        self.totalVmBootsCount += 1
+        if resolvedDataDiskURL != nil {
+            self.dataDiskAttachedVmBootsCount += 1
+        } else {
+            self.disklessVmBootsCount += 1
+        }
         self.initializedNetnsCages.removeAll()
         self.guestNetStatuses.removeAll()
         self.activeContainerCages.removeAll()
@@ -919,6 +1191,7 @@ final class EngineHostController {
             do {
                 try await manager.stop()
                 self.vmManager = nil
+                self.currentBootIsDisklessPreflight = false
                 self.activeRootfsURL = nil
                 self.activeBootInstanceID = nil
                 self.activeManifestImageVersion = nil
@@ -944,6 +1217,7 @@ final class EngineHostController {
         if let manager = vmManager,
            let vm = manager.virtualMachine,
            manager.stateDescription == "running",
+           manager.configuredDataDiskURL != nil,
            !forceWithoutSyncError {
             do {
                 _ = try await vsockClient.syncGuestDataDisk(prepareForShutdown: true, on: vm)
@@ -974,6 +1248,7 @@ final class EngineHostController {
             try await manager.stop()
         }
         vmManager = nil
+        currentBootIsDisklessPreflight = false
         activeRootfsURL = nil
         activeBootInstanceID = nil
         activeManifestImageVersion = nil
@@ -2139,11 +2414,15 @@ final class EngineHostController {
            let diskURL = resolvedDataDiskURL,
            FileManager.default.fileExists(atPath: diskURL.path) {
             let useEphemeral = (params["ephemeral_rootfs"] as? Bool) ?? (options.ephemeralRootfs || true)
-            _ = try await handleEngineStart(params: [
+            var purgeBootParams: [String: Any] = [
                 "ephemeral_rootfs": useEphemeral,
                 "data_disk_path": diskURL.path,
                 "balloon_target_mb": 448
-            ])
+            ]
+            if let trustedKey = params["trusted_identity_key"] as? String {
+                purgeBootParams["trusted_identity_key"] = trustedKey
+            }
+            _ = try await handleEngineStart(params: purgeBootParams)
         }
 
         let vm = try requireRunningVM()
@@ -2226,6 +2505,9 @@ final class EngineHostController {
             if let resolvedDataDiskURL {
                 bootParams["data_disk_path"] = resolvedDataDiskURL.path
             }
+            if let trustedKey = params["trusted_identity_key"] as? String {
+                bootParams["trusted_identity_key"] = trustedKey
+            }
             _ = try await handleEngineStart(params: bootParams)
         }
 
@@ -2302,6 +2584,9 @@ final class EngineHostController {
             ]
             if let resolvedDataDiskURL {
                 bootParams["data_disk_path"] = resolvedDataDiskURL.path
+            }
+            if let trustedKey = params["trusted_identity_key"] as? String {
+                bootParams["trusted_identity_key"] = trustedKey
             }
             _ = try await handleEngineStart(params: bootParams)
         }
@@ -2677,6 +2962,9 @@ final class EngineHostController {
             }
             if let resolvedDataDiskURL {
                 bootParams["data_disk_path"] = resolvedDataDiskURL.path
+            }
+            if let trustedKey = params["trusted_identity_key"] as? String {
+                bootParams["trusted_identity_key"] = trustedKey
             }
             let bootSnap = try await handleEngineStart(params: bootParams)
             vmColdBooted = !((bootSnap["already_running"] as? Bool) ?? false)
@@ -3219,12 +3507,17 @@ final class EngineHostController {
         ]
     }
 
-    private func requireRunningVM() throws -> VZVirtualMachine {
+    private func requireRunningVM(allowDisklessPreflight: Bool = false) throws -> VZVirtualMachine {
         guard let manager = vmManager,
               let vm = manager.virtualMachine,
               manager.stateDescription == "running"
         else {
             throw EngineHostRPCError.engineStateError("Headless engine VM is not running (call 'engine.start' first)")
+        }
+        if currentBootIsDisklessPreflight && !allowDisklessPreflight {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_DISKLESS_PREFLIGHT_IN_PROGRESS: Refusing cage or persistent data-disk operation while diskless identity-preflight VM is active"
+            )
         }
         return vm
     }
@@ -3290,7 +3583,13 @@ final class EngineHostController {
             "active_pty_sessions": ptyBridgeServer?.activeSessionCount ?? 0,
             "total_pty_sessions": ptyBridgeServer?.totalAcceptedSessions ?? 0,
             "engine_dir": activeEngineDir.path,
-            "data_disk_path": activeDataDiskURL?.path ?? NSNull(),
+            "data_disk_path": (isRunning && currentBootIsDisklessPreflight)
+                ? NSNull()
+                : (activeDataDiskURL?.path ?? NSNull()),
+            "diskless_preflight": isRunning && currentBootIsDisklessPreflight,
+            "total_vm_boots": totalVmBootsCount,
+            "diskless_vm_boots": disklessVmBootsCount,
+            "data_disk_attached_vm_boots": dataDiskAttachedVmBootsCount,
             "ephemeral_rootfs_path": ephemeralRootfsTempURL?.path ?? NSNull(),
             "boot_instance_id": (isRunning ? activeBootInstanceID : nil) ?? NSNull(),
             "manifest_image_version": (isRunning ? activeManifestImageVersion : nil) ?? NSNull(),
