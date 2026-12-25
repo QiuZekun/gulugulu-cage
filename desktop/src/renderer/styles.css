@@ -79,6 +79,7 @@
   --shadow-elevated: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 28px -10px rgba(0, 0, 0, 0.55),
     0 40px 96px -24px rgba(0, 0, 0, 0.78);
   --shadow-inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --select-chevron-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6.25L8 10.25L12 6.25' stroke='%239a9cab' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 :root[data-theme='light'] {
@@ -143,6 +144,7 @@
   --bg-scrim: rgba(24, 24, 40, 0.32);
   --border-hairline: var(--border-subtle);
   --border-strong: var(--border-default);
+  --select-chevron-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6.25L8 10.25L12 6.25' stroke='%23666776' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --border-active: var(--border-focus);
 
   /* Layered Shadows */
@@ -4334,12 +4336,30 @@ button:disabled {
   padding: 0 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-default);
-  background: var(--bg-input);
+  background-color: var(--bg-input);
   color: var(--text-primary);
   font-size: var(--text-body);
   outline: none;
   user-select: text;
   transition: border-color var(--dur-fast) var(--ease-mac), box-shadow var(--dur-fast) var(--ease-mac);
+}
+
+.form-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0 30px 0 10px;
+  background-image: var(--select-chevron-svg);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+
+.form-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .form-input::placeholder {
@@ -5788,7 +5808,8 @@ button:disabled {
   width: 244px;
   max-width: 62%;
   height: 27px;
-  padding: 0 8px;
+  padding: 0 28px 0 10px;
+  background-position: right 9px center;
   font-size: var(--text-xs);
 }
 
@@ -6235,7 +6256,8 @@ button:disabled {
   width: 166px;
   flex: 0 1 166px;
   height: 29px;
-  padding: 0 8px;
+  padding: 0 28px 0 10px;
+  background-position: right 9px center;
   font-size: var(--text-xs);
 }
 

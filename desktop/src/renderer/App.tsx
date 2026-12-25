@@ -77,7 +77,6 @@ import {
   IconArrowLeft,
   IconArrowRight,
   IconArrowUp,
-  IconBrandMark,
   IconCheckCircle,
   IconChevronDown,
   IconChevronRight,
@@ -3506,8 +3505,9 @@ export function App(): React.JSX.Element {
         <aside className="workbench-sidebar" data-testid="workbench-sidebar">
           <div className="sidebar-traffic-header">
             <div className="sidebar-brand">
-              <IconBrandMark size={20} className="brand-glyph" />
-              <span className="brand-wordmark">Gulugulu</span>
+              <span className="brand-wordmark">
+                Gulugulu<span className="brand-wordmark-sub">Cage</span>
+              </span>
             </div>
             <button
               type="button"
