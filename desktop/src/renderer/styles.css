@@ -373,7 +373,7 @@ a:focus-visible {
   align-items: center;
   justify-content: space-between;
   height: 45px;
-  padding: 0 10px 0 80px;
+  padding: 0 10px 0 75px;
   -webkit-app-region: drag;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -385,9 +385,12 @@ a:focus-visible {
 
 .sidebar-brand {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   min-width: 0;
+  padding-left: 7px;
 }
 
 .brand-glyph {
