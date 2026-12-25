@@ -21,6 +21,9 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let ok: Bool
     public let pong: Bool?
     public let headless: Bool?
+    public let image_version: String?
+    public let built_image_version: String?
+    public let boot_id: String?
     public let kernel: String
     public let arch: String
     public let uptime_s: Double
@@ -42,6 +45,12 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let data_disk_fsck_rc: Int?
     public let data_disk_error: String?
     public let meminfo_kb: GuestMemInfoKB
+
+    /// Strictly returns `true` ONLY when BOTH `data_disk_attached === true` and `data_disk_mounted === true`.
+    /// Missing fields (e.g. legacy v0.2.0 Guest responses) unconditionally evaluate to `false`.
+    public var hasMountedPersistentDataDisk: Bool {
+        data_disk_attached == true && data_disk_mounted == true
+    }
 }
 
 public struct GuestSyncDataDiskResponse: Sendable, Codable, Equatable {
@@ -410,6 +419,7 @@ public struct GuestCageDestroyContainerResponse: Sendable, Codable, Equatable {
     public let destroyed: Bool
     public let was_frozen: Bool?
     public let purged_data: Bool
+    public let home_deleted_verified: Bool?
     public let data_preserved: Bool
     public let cgroup_removed: Bool?
     public let netns_removed: Bool?
@@ -422,6 +432,7 @@ public struct GuestCageDestroyContainerResponse: Sendable, Codable, Equatable {
         self.destroyed = (try c.decodeIfPresent(Bool.self, forKey: .destroyed)) ?? false
         self.was_frozen = try c.decodeIfPresent(Bool.self, forKey: .was_frozen)
         self.purged_data = (try c.decodeIfPresent(Bool.self, forKey: .purged_data)) ?? false
+        self.home_deleted_verified = try c.decodeIfPresent(Bool.self, forKey: .home_deleted_verified)
         self.data_preserved = (try c.decodeIfPresent(Bool.self, forKey: .data_preserved)) ?? false
         self.cgroup_removed = try c.decodeIfPresent(Bool.self, forKey: .cgroup_removed)
         self.netns_removed = try c.decodeIfPresent(Bool.self, forKey: .netns_removed)
@@ -931,11 +942,11 @@ public final class VsockControlClient {
         try await dropGuestCaches(on: vm)
     }
 
-    public func syncGuestDataDisk(
+    public func querySyncGuestDataDisk(
         prepareForShutdown: Bool = false,
         on vm: VZVirtualMachine
     ) async throws -> GuestSyncDataDiskResponse {
-        let res = try await request(
+        try await request(
             [
                 "cmd": "sync_data_disk",
                 "prepare_shutdown": prepareForShutdown
@@ -943,17 +954,80 @@ public final class VsockControlClient {
             on: vm,
             as: GuestSyncDataDiskResponse.self
         ).value
-        if !res.ok {
-            throw VsockControlError.guestError(res.error ?? "sync_data_disk failed")
+    }
+
+    public func syncGuestDataDisk(
+        prepareForShutdown: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> GuestSyncDataDiskResponse {
+        let res = try await querySyncGuestDataDisk(
+            prepareForShutdown: prepareForShutdown,
+            on: vm
+        )
+        if !res.ok || res.synced != true {
+            let reason = res.error ?? "sync_data_disk returned synced=false"
+            throw VsockControlError.guestError("DATA_DISK_SYNC_FAILED: \(reason)")
         }
         return res
     }
 
-    public func requestGuestShutdown(on vm: VZVirtualMachine) async {
+    public func configureGuestSyncFaultForTesting(
+        errorReason: String?,
+        holdBusyFD: Bool = false,
+        on vm: VZVirtualMachine
+    ) async throws -> [String: Any] {
+        struct SyncFaultAck: Decodable, Sendable {
+            let ok: Bool
+            let fault_reason: String?
+            let holding_busy_fd: Bool?
+            let error: String?
+        }
+        var payload: [String: Any] = [
+            "cmd": "test_configure_sync_fault",
+            "hold_busy_fd": holdBusyFD
+        ]
+        if let errorReason, !errorReason.isEmpty {
+            payload["error"] = errorReason
+        } else {
+            payload["error"] = NSNull()
+        }
+        let res = try await request(payload, on: vm, as: SyncFaultAck.self).value
+        if !res.ok {
+            throw VsockControlError.guestError(res.error ?? "test_configure_sync_fault failed")
+        }
+        return [
+            "ok": res.ok,
+            "fault_reason": res.fault_reason ?? NSNull(),
+            "holding_busy_fd": res.holding_busy_fd ?? false
+        ]
+    }
+
+    public func requestGuestShutdownChecked(on vm: VZVirtualMachine) async throws -> GuestSyncDataDiskResponse {
         closePersistentConnections()
-        _ = try? await syncGuestDataDisk(prepareForShutdown: true, on: vm)
+        let syncRes = try await syncGuestDataDisk(prepareForShutdown: true, on: vm)
         struct ShutdownAck: Decodable, Sendable { let ok: Bool }
         _ = try? await request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
+        return syncRes
+    }
+
+    @discardableResult
+    public func requestGuestShutdownBestEffort(on vm: VZVirtualMachine) async -> Error? {
+        closePersistentConnections()
+        var syncError: Error? = nil
+        do {
+            _ = try await syncGuestDataDisk(prepareForShutdown: true, on: vm)
+        } catch {
+            syncError = error
+            fputs("[VsockControlClient] syncGuestDataDisk warning on shutdown: \(error.localizedDescription)\n", stderr)
+        }
+        struct ShutdownAck: Decodable, Sendable { let ok: Bool }
+        _ = try? await request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
+        return syncError
+    }
+
+    @discardableResult
+    public func requestGuestShutdown(on vm: VZVirtualMachine) async -> Error? {
+        await requestGuestShutdownBestEffort(on: vm)
     }
 
     public func setDisplayScale(

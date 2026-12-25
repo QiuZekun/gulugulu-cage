@@ -16,7 +16,7 @@ VZ_ENTITLEMENTS="${REPO_ROOT}/Resources/GuluguluCage.entitlements"
 ELECTRON_APP_ENTITLEMENTS="${REPO_ROOT}/Resources/ElectronApp.entitlements"
 ELECTRON_HELPER_ENTITLEMENTS="${REPO_ROOT}/Resources/ElectronHelper.entitlements"
 
-ENGINE_DIR="${REPO_ROOT}/.build/engine"
+ENGINE_DIR="${ENGINE_DIR:-${REPO_ROOT}/.build/engine}"
 ENGINE_HOST_RELEASE_BIN="${REPO_ROOT}/.build/release/gulugulu-engine-host"
 MIHOMO_DIR="${REPO_ROOT}/.build/mihomo"
 MIHOMO_BIN="${MIHOMO_DIR}/mihomo"
@@ -29,6 +29,7 @@ STAGED_APP="${PACKAGE_BUILD_ROOT}/${APP_DISPLAY_NAME}.app"
 RELEASE_DIR="${RELEASE_DIR:-${REPO_ROOT}/dist/release}"
 DMG_ZLIB_LEVEL="${DMG_ZLIB_LEVEL:-9}"
 PACKAGE_SKIP_REBUILD="${PACKAGE_SKIP_REBUILD:-0}"
+PACKAGE_SKIP_ENGINE_REBUILD="${PACKAGE_SKIP_ENGINE_REBUILD:-0}"
 PACKAGE_SKIP_DMG="${PACKAGE_SKIP_DMG:-0}"
 DMG_FILENAME="Gulugulu-Cage-${APP_VERSION}-arm64.dmg"
 DMG_OUTPUT="${RELEASE_DIR}/${DMG_FILENAME}"
@@ -70,15 +71,127 @@ fi
 # 2. Ensure headless engine distribution artifacts (.tar.zst + manifest.json) & pinned mihomo binary
 "${REPO_ROOT}/scripts/fetch-mihomo.sh" "${MIHOMO_DIR}"
 
+verify_prebuilt_engine_distribution() {
+    python3 - "${REPO_ROOT}/guest-image/engine" "${ENGINE_DIR}" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+
+src_dir, engine_dir = sys.argv[1:3]
+manifest_path = os.path.join(engine_dir, "manifest.json")
+
+def sha256_file(path: str) -> tuple[int, str]:
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as rf:
+        while True:
+            chunk = rf.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            h.update(chunk)
+    return total, h.hexdigest().lower()
+
+def compute_source_digest(root: str) -> str:
+    entries: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", ".git"))
+        for fname in filenames:
+            if fname == ".DS_Store" or fname.endswith(".pyc"):
+                continue
+            full_path = os.path.join(dirpath, fname)
+            if not os.path.isfile(full_path) or os.path.islink(full_path):
+                continue
+            rel_path = os.path.relpath(full_path, root).replace(os.sep, "/")
+            _, digest = sha256_file(full_path)
+            entries.append((rel_path, digest))
+    entries.sort(key=lambda item: item[0])
+    canonical = "".join(f"{digest}  {rel_path}\n" for rel_path, digest in entries)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest().lower()
+
+if not os.path.isfile(manifest_path) or os.path.islink(manifest_path):
+    raise SystemExit(f"ERROR: Missing prebuilt engine manifest.json at {manifest_path}")
+
+with open(manifest_path, "r", encoding="utf-8") as mf:
+    manifest = json.load(mf)
+
+if manifest.get("headless") is not True:
+    raise SystemExit("ERROR: Engine manifest.json must have headless=true")
+if str(manifest.get("architecture", "")).strip() != "arm64":
+    raise SystemExit(f"ERROR: Engine manifest architecture must be arm64 (got {manifest.get('architecture')!r})")
+
+img_ver = str(manifest.get("imageVersion", "")).strip().lstrip("vV")
+m_ver = re.match(r"^(\d+)\.(\d+)\.(\d+)", img_ver)
+if not m_ver or (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3))) < (0, 2, 1):
+    raise SystemExit(f"ERROR: Engine imageVersion '{img_ver}' is below minimum persistent-data-disk requirement 0.2.1")
+
+components = manifest.get("components") or {}
+missing_components = [k for k in ("agy", "nodejs", "npm", "git", "ripgrep") if not str(components.get(k, "")).strip()]
+if missing_components:
+    raise SystemExit(f"ERROR: Engine manifest missing required toolchain components: {missing_components}")
+
+expected_src_digest = str(manifest.get("sourceDigest", "")).strip().lower()
+actual_src_digest = compute_source_digest(src_dir)
+if not expected_src_digest or expected_src_digest != actual_src_digest:
+    raise SystemExit(
+        f"ERROR: Prebuilt engine sourceDigest mismatch (manifest={expected_src_digest[:16] or 'none'}... vs repo={actual_src_digest[:16]}...)"
+    )
+
+artifacts = manifest.get("artifacts") or {}
+for key in ("vmlinuz", "initrd", "rootfs"):
+    entry = artifacts.get(key) or {}
+    sha = str(entry.get("sha256", "")).strip().lower()
+    sz = int(entry.get("sizeBytes", 0))
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) or sz <= 0:
+        raise SystemExit(f"ERROR: Invalid manifest.artifacts.{key} metadata in {manifest_path}")
+
+archive_meta = manifest.get("archive") or {}
+archive_name = str(archive_meta.get("filename", "")).strip()
+if archive_name != "gulugulu-engine-arm64.tar.zst":
+    raise SystemExit(f"ERROR: Unexpected engine archive filename {archive_name!r}")
+expected_sha = str(archive_meta.get("sha256", "")).strip().lower()
+expected_size = int(archive_meta.get("sizeBytes", -1))
+if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or expected_size <= 0:
+    raise SystemExit("ERROR: Invalid manifest.archive sha256 or sizeBytes")
+
+archive_path = os.path.join(engine_dir, archive_name)
+if not os.path.isfile(archive_path) or os.path.islink(archive_path):
+    raise SystemExit(f"ERROR: Prebuilt engine archive missing at {archive_path}")
+
+st_size = os.path.getsize(archive_path)
+if st_size != expected_size:
+    raise SystemExit(f"ERROR: {archive_name} size mismatch (manifest={expected_size} vs actual={st_size})")
+
+actual_size, actual_sha = sha256_file(archive_path)
+if actual_size != expected_size or actual_sha != expected_sha:
+    raise SystemExit(
+        f"ERROR: {archive_name} SHA-256 mismatch (manifest={expected_sha[:16]}... vs actual={actual_sha[:16]}...)"
+    )
+
+print(
+    f"    PASS: Verified prebuilt engine distribution v{img_ver} ({archive_name}: {actual_size} bytes, sha256={actual_sha[:16]}..., sourceDigest={actual_src_digest[:16]}...)."
+)
+PY
+}
+
 if [[ "${PACKAGE_SKIP_REBUILD}" != "1" ]]; then
-    echo "==> [2/7] Ensuring headless engine distribution package (${ENGINE_DIR})..."
-    "${REPO_ROOT}/guest-image/engine/build-engine-image.sh" --ensure "${ENGINE_DIR}"
+    if [[ "${PACKAGE_SKIP_ENGINE_REBUILD}" == "1" ]]; then
+        echo "==> [2/7] Verifying prebuilt headless engine archive & manifest (PACKAGE_SKIP_ENGINE_REBUILD=1)..."
+        verify_prebuilt_engine_distribution
+    else
+        echo "==> [2/7] Ensuring headless engine distribution package (${ENGINE_DIR})..."
+        "${REPO_ROOT}/guest-image/engine/build-engine-image.sh" --ensure "${ENGINE_DIR}"
+        verify_prebuilt_engine_distribution
+    fi
 
     # 3. Build Release gulugulu-engine-host & production Electron desktop bundles
     echo "==> [3/7] Building Release gulugulu-engine-host & production desktop bundles..."
     make -C "${REPO_ROOT}" build-engine-host build-desktop
 else
     echo "==> [2-3/7] Using pre-verified engine & desktop artifacts (PACKAGE_SKIP_REBUILD=1)..."
+    verify_prebuilt_engine_distribution
 fi
 node --check "${REPO_ROOT}/desktop/dist/main/index.cjs"
 node --check "${REPO_ROOT}/desktop/dist/preload/index.cjs"

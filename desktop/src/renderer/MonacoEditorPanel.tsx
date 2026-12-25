@@ -413,6 +413,7 @@ declare global {
       appendTextToTab: (tabKey: string, suffix: string) => boolean;
       requestCloseTabByKey: (tabKey: string) => boolean;
       saveActiveTab: (force?: boolean) => Promise<boolean>;
+      isQuitLocked: () => boolean;
       triggerFind: () => boolean;
       triggerReplace: () => boolean;
     };
@@ -433,10 +434,16 @@ export interface MonacoEditorPanelHandle {
   focusEditor: () => void;
   triggerFind: () => void;
   triggerReplace: () => void;
-  saveActiveTab: (options?: { force?: boolean }) => Promise<boolean>;
+  saveActiveTab: (options?: {
+    createIfMissing?: boolean;
+    forceOverwrite?: boolean;
+    force?: boolean;
+  }) => Promise<boolean>;
   listDirtyDrafts: (filter?: DirtyDraftFilter) => DirtyDraftSummaryItem[];
   saveDirtyDrafts: (filter?: DirtyDraftFilter) => Promise<SaveDirtyDraftsResult>;
   discardDirtyDrafts: (filter?: DirtyDraftFilter) => number;
+  setQuitLocked: (locked: boolean) => void;
+  isQuitLocked: () => boolean;
 }
 
 export interface MonacoEditorPanelProps {
@@ -517,6 +524,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     const [tabsByCage, setTabsByCage] = useState<Record<CageId, EditorTabState[]>>({});
     const [activeTabKeyByCage, setActiveTabKeyByCage] = useState<Record<CageId, string>>({});
     const [pendingCloseTabKey, setPendingCloseTabKey] = useState<string | null>(null);
+    const [quitLocked, setQuitLockedState] = useState<boolean>(false);
+    const quitLockedRef = useRef<boolean>(false);
     const [cursorPos, setCursorPos] = useState<{ lineNumber: number; column: number }>({
       lineNumber: 1,
       column: 1
@@ -813,11 +822,45 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       error?: string;
     }
 
+    const setQuitLocked = useCallback((locked: boolean) => {
+      const next = Boolean(locked);
+      quitLockedRef.current = next;
+      setQuitLockedState(next);
+      const ed = editorRef.current;
+      if (ed) {
+        if (next) {
+          ed.updateOptions({ readOnly: true });
+        } else {
+          const curCid = activeCageIdRef.current;
+          const curKey = activeTabKeyRef.current;
+          const curTab = (tabsByCageRef.current[curCid] ?? []).find(
+            (t) => t.tabKey === curKey
+          );
+          ed.updateOptions({
+            readOnly: Boolean(curTab?.readOnly || curTab?.nonUtf8ReadOnly)
+          });
+        }
+      }
+    }, []);
+
+    const isQuitLocked = useCallback(() => quitLockedRef.current, []);
+
     const saveTabWithOutcome = useCallback(
       async (
         tabKey: string,
-        options?: { force?: boolean }
+        options?: {
+          createIfMissing?: boolean;
+          forceOverwrite?: boolean;
+          force?: boolean;
+        }
       ): Promise<SaveTabOutcome> => {
+        if (quitLockedRef.current) {
+          return {
+            savedToDisk: false,
+            cleanAfterSave: false,
+            error: '应用正在退出或升级替换中，编辑器已锁定禁止新写入'
+          };
+        }
         if (!tabKey) {
           return { savedToDisk: false, cleanAfterSave: false, error: '无效的编辑器标签页' };
         }
@@ -854,9 +897,24 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           };
         }
 
-        const forceWrite = Boolean(options?.force || targetTab.diskDeleted);
+        // P0-04 Invariant:
+        // Whenever a tab is marked `diskDeleted === true` (and the user has NOT explicitly clicked
+        // "覆盖保存我的版本" `forceOverwrite: true` on a conflict banner), strictly use exclusive
+        // `createIfMissing` (`O_CREAT | O_EXCL` / `'wx'`) so externally recreated same-name files are NEVER truncated!
+        const explicitForceOverwrite = Boolean(
+          !options?.createIfMissing && (options?.forceOverwrite || options?.force)
+        );
+        const useCreateIfMissing = Boolean(
+          options?.createIfMissing || (targetTab.diskDeleted && !explicitForceOverwrite)
+        );
         // Clean tab with no external deletion or conflict: Cmd+S is a silent zero-side-effect no-op
-        if (!forceWrite && !targetTab.isDirty && !targetTab.diskDeleted && !targetTab.conflict) {
+        if (
+          !useCreateIfMissing &&
+          !explicitForceOverwrite &&
+          !targetTab.isDirty &&
+          !targetTab.diskDeleted &&
+          !targetTab.conflict
+        ) {
           return { savedToDisk: true, cleanAfterSave: true };
         }
 
@@ -883,10 +941,13 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             mountId: targetTab.mountId,
             relativePath: targetTab.relativePath,
             content: contentToSave,
-            expectedSha256: forceWrite
-              ? undefined
-              : targetTab.lastSavedSha256 || undefined,
-            force: forceWrite
+            expectedSha256:
+              useCreateIfMissing || explicitForceOverwrite
+                ? undefined
+                : targetTab.lastSavedSha256 || undefined,
+            createIfMissing: useCreateIfMissing || undefined,
+            forceOverwrite: explicitForceOverwrite || undefined,
+            force: explicitForceOverwrite || undefined
           });
 
           const resolvedKey = resolveCurrentTabKey();
@@ -908,6 +969,11 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                 error: '文件已被外部从磁盘删除，请确认恢复写入磁盘'
               };
             }
+            const conflictReason =
+              ('error' in res && typeof res.error === 'string' && res.error) ||
+              ('code' in res && res.code === 'EEXIST'
+                ? '磁盘上已存在外部新建的同名文件 (EEXIST)，已阻止覆盖以保护新文件'
+                : '文件存在外部修改冲突，请先在编辑器中处理冲突');
             updateTabsForCage(cageId, (list) =>
               list.map((t) =>
                 t.tabKey === resolvedKey
@@ -932,7 +998,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             return {
               savedToDisk: false,
               cleanAfterSave: false,
-              error: '文件存在外部修改冲突，请先在编辑器中处理冲突'
+              error: conflictReason
             };
           }
 
@@ -1025,7 +1091,14 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     );
 
     const saveTabByKey = useCallback(
-      async (tabKey: string, options?: { force?: boolean }): Promise<boolean> => {
+      async (
+        tabKey: string,
+        options?: {
+          createIfMissing?: boolean;
+          forceOverwrite?: boolean;
+          force?: boolean;
+        }
+      ): Promise<boolean> => {
         const outcome = await saveTabWithOutcome(tabKey, options);
         return outcome.savedToDisk;
       },
@@ -1033,7 +1106,11 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     );
 
     const saveActiveTab = useCallback(
-      async (options?: { force?: boolean }): Promise<boolean> => {
+      async (options?: {
+        createIfMissing?: boolean;
+        forceOverwrite?: boolean;
+        force?: boolean;
+      }): Promise<boolean> => {
         return saveTabByKey(activeTabKeyRef.current, options);
       },
       [saveTabByKey]
@@ -1655,7 +1732,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       }
 
       ed.updateOptions({
-        readOnly: Boolean(activeTab.readOnly || activeTab.nonUtf8ReadOnly)
+        readOnly: Boolean(
+          quitLocked || activeTab.readOnly || activeTab.nonUtf8ReadOnly
+        )
       });
 
       const container = monacoContainerRef.current;
@@ -1672,6 +1751,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       activeTab?.readOnly,
       activeTab?.nonUtf8ReadOnly,
       activeTabKey,
+      quitLocked,
       visible,
       codeWorkspaceVisible
     ]);
@@ -2074,8 +2154,10 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         const failedItems: SaveDirtyDraftsResult['failedItems'] = [];
 
         for (const item of targets) {
+          // P0-04: Batch "Save All & Continue" MUST ONLY use `createIfMissing` for `diskDeleted=true` tabs,
+          // NEVER `forceOverwrite`, so an externally recreated same-name file returns `EEXIST` conflict!
           const outcome = await saveTabWithOutcome(item.tabKey, {
-            force: item.diskDeleted
+            createIfMissing: item.diskDeleted
           });
           if (outcome.savedToDisk && outcome.cleanAfterSave) {
             savedCount += 1;
@@ -2261,6 +2343,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           return true;
         },
         replaceLineText: (lineNumber: number, newLineText: string): boolean => {
+          if (quitLockedRef.current) {
+            return false;
+          }
           const curKey = activeTabKeyRef.current;
           const curCid = activeCageIdRef.current;
           const curTab = (tabsByCageRef.current[curCid] ?? []).find(
@@ -2270,9 +2355,20 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
             return false;
           }
           const ed = editorRef.current;
-          const model = ed?.getModel();
-          if (!ed || !model || lineNumber < 1 || lineNumber > model.getLineCount()) {
+          const model =
+            (curKey ? modelsRef.current.get(curKey) : null) ?? ed?.getModel() ?? null;
+          if (
+            !ed ||
+            !model ||
+            model.isDisposed() ||
+            lineNumber < 1 ||
+            lineNumber > model.getLineCount()
+          ) {
             return false;
+          }
+          if (curKey && ed.getModel() !== model) {
+            ed.setModel(model);
+            currentBoundTabKeyRef.current = curKey;
           }
           void window.gulugulu.focusMainRenderer(true);
           const maxCol = model.getLineMaxColumn(lineNumber);
@@ -2288,6 +2384,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           return true;
         },
         appendTextToTab: (tabKey: string, suffix: string): boolean => {
+          if (quitLockedRef.current) {
+            return false;
+          }
           let foundTab: EditorTabState | undefined;
           for (const list of Object.values(tabsByCageRef.current)) {
             foundTab = list.find((t) => t.tabKey === tabKey);
@@ -2328,7 +2427,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           return false;
         },
         saveActiveTab: (force?: boolean) =>
-          saveActiveTabRef.current({ force: Boolean(force) }),
+          saveActiveTabRef.current({ forceOverwrite: Boolean(force) }),
+        isQuitLocked: () => quitLockedRef.current,
         triggerFind: () => {
           triggerFind();
           return true;
@@ -2357,7 +2457,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         saveActiveTab,
         listDirtyDrafts,
         saveDirtyDrafts,
-        discardDirtyDrafts
+        discardDirtyDrafts,
+        setQuitLocked,
+        isQuitLocked
       }),
       [
         openFileTab,
@@ -2370,7 +2472,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         saveActiveTab,
         listDirtyDrafts,
         saveDirtyDrafts,
-        discardDirtyDrafts
+        discardDirtyDrafts,
+        setQuitLocked,
+        isQuitLocked
       ]
     );
 
@@ -2638,7 +2742,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                       const targetKey = pendingCloseTab.tabKey;
                       const targetCageId = pendingCloseTab.cageId;
                       const outcome = await saveTabWithOutcome(targetKey, {
-                        force: pendingCloseTab.diskDeleted
+                        createIfMissing: pendingCloseTab.diskDeleted
                       });
                       if (outcome.savedToDisk && outcome.cleanAfterSave) {
                         closeTabImmediate(targetCageId, targetKey);
@@ -2698,7 +2802,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                   data-testid="monaco-conflict-overwrite-btn"
                   className="monaco-banner-btn primary"
                   disabled={activeTab.isSaving}
-                  onClick={() => void saveTabByKey(activeTab.tabKey, { force: true })}
+                  onClick={() =>
+                    void saveTabByKey(activeTab.tabKey, { forceOverwrite: true })
+                  }
                 >
                   覆盖保存我的版本
                 </button>
@@ -2741,7 +2847,9 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                     data-testid="monaco-deleted-resave-btn"
                     className="monaco-banner-btn primary"
                     disabled={activeTab.isSaving}
-                    onClick={() => void saveTabByKey(activeTab.tabKey, { force: true })}
+                    onClick={() =>
+                      void saveTabByKey(activeTab.tabKey, { createIfMissing: true })
+                    }
                   >
                     重新保存到磁盘
                   </button>

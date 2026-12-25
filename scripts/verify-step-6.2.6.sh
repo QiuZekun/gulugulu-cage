@@ -64,7 +64,7 @@ trap cleanup EXIT
 
 mkdir -p "${USERDATA_MAIN}/engine" "${USERDATA_ONBOARDING}" "${KEYCHAIN_DIR}" "${SAMPLE_REPO_DIR}/dist/release"
 
-echo "==> [1/6] Pre-checking JS bundles via node --check & verifying release.yml SHA256SUMS.txt command..."
+echo "==> [1/6] Pre-checking JS bundles via node --check & verifying release.yml + PACKAGE_SKIP_ENGINE_REBUILD=1 (P1-08)..."
 node --check "${MAIN_BUNDLE}"
 node --check "${PRELOAD_BUNDLE}"
 
@@ -76,6 +76,59 @@ if grep -Fq 'shasum -a 256 -c dist/release/SHA256SUMS.txt' "${RELEASE_WORKFLOW}"
     echo "FAIL: ${RELEASE_WORKFLOW} still contains broken root-cwd 'shasum -a 256 -c dist/release/SHA256SUMS.txt'" >&2
     exit 1
 fi
+
+/usr/bin/ruby -ryaml -rjson -e '
+  wf = YAML.load_file(ARGV[0])
+  raw = File.read(ARGV[0])
+  raise "Found retired macos-14 in release.yml" if raw.include?("macos-14")
+  raise "Found nested-virt colima in release.yml" if raw.downcase.include?("colima")
+  jobs = wf.fetch("jobs")
+  b = jobs.fetch("build-engine-arm64")
+  pk = jobs.fetch("package-macos-arm64")
+  raise "build-engine-arm64 must run on ubuntu-24.04-arm" unless b["runs-on"] == "ubuntu-24.04-arm"
+  raise "package-macos-arm64 must run on macos-15" unless pk["runs-on"] == "macos-15"
+  needs = Array(pk["needs"])
+  raise "package-macos-arm64 must depend on build-engine-arm64" unless needs.include?("build-engine-arm64")
+  raise "package-macos-arm64 must invoke PACKAGE_SKIP_ENGINE_REBUILD=1" unless raw.include?("PACKAGE_SKIP_ENGINE_REBUILD=1 make package-dmg")
+' "${RELEASE_WORKFLOW}"
+
+# P1-08 Local End-to-End Verification of PACKAGE_SKIP_ENGINE_REBUILD=1 (CI Prebuilt Mode without rootfs.ext4/vmlinuz/initrd.img)
+PREBUILT_ONLY_ENGINE_DIR="${WORK_DIR}/ci-prebuilt-engine"
+PREBUILT_PKG_BUILD_ROOT="${WORK_DIR}/ci-pkg-build"
+mkdir -p "${PREBUILT_ONLY_ENGINE_DIR}" "${PREBUILT_PKG_BUILD_ROOT}"
+cp -c "${ENGINE_DIR}/gulugulu-engine-arm64.tar.zst" "${PREBUILT_ONLY_ENGINE_DIR}/gulugulu-engine-arm64.tar.zst" 2>/dev/null \
+    || cp "${ENGINE_DIR}/gulugulu-engine-arm64.tar.zst" "${PREBUILT_ONLY_ENGINE_DIR}/gulugulu-engine-arm64.tar.zst"
+cp "${ENGINE_DIR}/manifest.json" "${PREBUILT_ONLY_ENGINE_DIR}/manifest.json"
+
+ENGINE_DIR="${PREBUILT_ONLY_ENGINE_DIR}" \
+PACKAGE_BUILD_ROOT="${PREBUILT_PKG_BUILD_ROOT}" \
+PACKAGE_SKIP_REBUILD=1 \
+PACKAGE_SKIP_ENGINE_REBUILD=1 \
+PACKAGE_SKIP_DMG=1 \
+    "${REPO_ROOT}/scripts/package-dmg.sh" >/dev/null
+
+# Tamper 1 hex character in prebuilt manifest.archive.sha256 -> MUST fail closed!
+TAMPERED_ENGINE_DIR="${WORK_DIR}/ci-prebuilt-tampered"
+mkdir -p "${TAMPERED_ENGINE_DIR}"
+ln "${PREBUILT_ONLY_ENGINE_DIR}/gulugulu-engine-arm64.tar.zst" "${TAMPERED_ENGINE_DIR}/gulugulu-engine-arm64.tar.zst"
+python3 - "${PREBUILT_ONLY_ENGINE_DIR}/manifest.json" "${TAMPERED_ENGINE_DIR}/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+old = m["archive"]["sha256"]
+m["archive"]["sha256"] = ("b" if old[0] == "a" else "a") + old[1:]
+json.dump(m, open(sys.argv[2], "w", encoding="utf-8"), indent=2)
+PY
+
+if ENGINE_DIR="${TAMPERED_ENGINE_DIR}" \
+   PACKAGE_BUILD_ROOT="${WORK_DIR}/ci-pkg-tampered" \
+   PACKAGE_SKIP_REBUILD=1 \
+   PACKAGE_SKIP_ENGINE_REBUILD=1 \
+   PACKAGE_SKIP_DMG=1 \
+   "${REPO_ROOT}/scripts/package-dmg.sh" >/dev/null 2>&1; then
+    echo "FAIL: scripts/package-dmg.sh (PACKAGE_SKIP_ENGINE_REBUILD=1) accepted tampered archive SHA-256!" >&2
+    exit 1
+fi
+rm -rf "${PREBUILT_ONLY_ENGINE_DIR}" "${PREBUILT_PKG_BUILD_ROOT}" "${TAMPERED_ENGINE_DIR}" "${WORK_DIR}/ci-pkg-tampered"
 
 printf 'sample-dmg-payload-arm64\n' > "${SAMPLE_REPO_DIR}/dist/release/Gulugulu-Cage-1.2.0-arm64.dmg"
 printf 'sample-engine-archive-zst\n' > "${SAMPLE_REPO_DIR}/dist/release/gulugulu-engine-arm64.tar.zst"
@@ -93,7 +146,7 @@ printf '{"name":"gulugulu-engine","imageVersion":"0.2.1"}\n' > "${SAMPLE_REPO_DI
 )
 echo "    PASS: JS syntax pre-check & release.yml '(cd dist/release && shasum -a 256 -c SHA256SUMS.txt)' verified (rc=0)."
 
-echo "==> [2/6] Seeding baseline 0.2.0 <userData>/engine via APFS CoW & running Pass 1..."
+echo "==> [2/6] Seeding baseline 0.2.1 <userData>/engine via APFS CoW & running Pass 1..."
 for fname in vmlinuz initrd.img rootfs.ext4; do
     cp -c "${ENGINE_DIR}/${fname}" "${USERDATA_MAIN}/engine/${fname}" 2>/dev/null \
         || cp "${ENGINE_DIR}/${fname}" "${USERDATA_MAIN}/engine/${fname}"
@@ -103,7 +156,7 @@ import json, sys
 
 src_manifest, dst_manifest, state_path = sys.argv[1:4]
 manifest = json.load(open(src_manifest, "r", encoding="utf-8"))
-manifest["imageVersion"] = "0.2.0"
+manifest["imageVersion"] = "0.2.1"
 with open(dst_manifest, "w", encoding="utf-8") as wf:
     json.dump(manifest, wf, indent=2)
     wf.write("\n")
@@ -115,7 +168,7 @@ with open(state_path, "w", encoding="utf-8") as sf:
             "onboardingCompleted": True,
             "completedAt": "2026-01-01T00:00:00.000Z",
             "engineSource": "userdata-engine",
-            "installedImageVersion": "0.2.0",
+            "installedImageVersion": "0.2.1",
         },
         sf,
         indent=2,
@@ -259,7 +312,7 @@ assert dd["corruptDataDiskFailClosedVerified"] is True, dd
 
 assert can["triggeredInVerifyingArtifacts"] is True, can
 assert can["bootHookCallsForCancelled021"] == 0, can
-assert can["diskVersionAfterCancel"] == "0.2.0", can
+assert can["diskVersionAfterCancel"] == "0.2.1", can
 assert can["uiMatchesDisk100Pct"] is True, can
 
 assert art["firstAttemptErrorCode"] == "ARTIFACT_SHA256_MISMATCH", art
@@ -270,15 +323,32 @@ assert art["retryHttpArchiveRequests"] >= 2, art
 
 assert rb["prevBackupExistedDuringNewBoot"] is True, rb
 assert rb["persistedStateUncommittedDuringNewBoot"] is True, rb
-assert rb["rolledBackDiskVersion"] == "0.2.0", rb
+assert rb["rolledBackDiskVersion"] == "0.2.1", rb
 assert rb["leftoverBackupOrBrokenDirs"] == [], rb
 assert rb["oldEngineRebootedAndRunning"] is True, rb
 assert rb["dataDiskMountedAfterRollback"] is True, rb
 assert rb["cageADataSurvivedRollback"] is True and rb["cageBDataSurvivedRollback"] is True, rb
 
-assert up["upgradedDiskVersion"] == "0.2.1", up
+assert up["upgradedDiskVersion"] == "0.2.2", up
 assert up["vmRunningAfterUpgrade"] is True and up["dataDiskMountedAfterUpgrade"] is True, up
 assert up["cageADataSurvivedUpgrade"] is True and up["cageBDataSurvivedUpgrade"] is True, up
+
+p001 = p1["p001LegacyGuestBlocked"]
+p002 = p1["p002HeadZeroTailSentinelProtected"]
+p1hard = p1["p101To04EngineUpgradeHardening"]
+assert p001["legacy020ManifestRejectedOnResolve"] is True, p001
+assert p001["legacy020OnboardingErrorCode"] == "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED", p001
+assert p001["legacyGuestEnsurePtyBlocked"] is True and p001["legacyGuestManagerPtyBlocked"] is True, p001
+assert p001["legacyGuestCliContainerBlocked"] is True, p001
+assert p001["legacyGuestExportBlocked"] is True and p001["legacyGuestImportBlocked"] is True, p001
+assert p001["zeroEphemeralRootfsFallbackWrites"] is True, p001
+
+assert p002["sha256Identical100Pct"] is True and p002["sha256BeforeBoot"] == p002["sha256AfterBoot"], p002
+assert p002["createdNewDataDiskFlagFalse"] is True and p002["kernelCmdlineForbidFormatNew"] is True, p002
+assert p002["formattedOnBootFalse"] is True and p002["mountedFalseAndCorruptReported"] is True, p002
+assert p002["tailSentinelIntact"] is True and p002["cageStartRejectedFailClosed"] is True, p002
+
+assert all(p1hard.values()), p1hard
 
 assert np["afterIdleCancel"]["ok"] is True, np
 assert np["afterErrorRollback"]["ok"] is True, np
@@ -326,7 +396,13 @@ print(
     f"phases={fb['observedPhasesOnFirstAttempt']} | archiveDownloads={fb['archiveHttpRequestsBeforeRetry']}->{fb['archiveHttpRequestsAfterRetry']} | finalReady={fb['finalPhaseReady']}"
 )
 print(
-    "  7. release.yml & Orphan Check    : (cd dist/release && shasum -a 256 -c SHA256SUMS.txt) rc=0 | orphans=0"
+    "  7. release.yml & Orphan Check    : ubuntu-24.04-arm + macos-15 + PACKAGE_SKIP_ENGINE_REBUILD=1 + SHA256SUMS.txt rc=0 | orphans=0"
+)
+print(
+    f"  8. P0-01/P0-02/P1-01..04 Hardening: p001Blocked={p001['zeroEphemeralRootfsFallbackWrites']} | "
+    f"p002ShaUnchanged={p002['sha256Identical100Pct']} | p1Mutex={p1hard['p101BashBlockedDuringUpgradeMutex']} | "
+    f"p1StopFaultyVm={p1hard['p102FaultyNewVmStoppedBeforeBackupRestore']} | p1StopCancel0Http={p1hard['p103StopPhaseCancelZeroHttpDownloads']} | "
+    f"p1SyncAbort={p1hard['p104SyncFailureAbortedUpgradeBeforeSwap']}"
 )
 print("----------------------------------------------------------------------")
 PY

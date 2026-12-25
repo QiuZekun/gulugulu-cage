@@ -98,6 +98,9 @@ function describePhaseLabel(progress: OnboardingProgressPayload): string {
     case 'ready':
       return '启动就绪';
     case 'error':
+      if (progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') {
+        return '需升级兼容引擎 (v0.2.1+)';
+      }
       return progress.canRetryBoot || progress.errorCode === 'ENGINE_BOOT_FAILED'
         ? '启动失败（可原地重试）'
         : '操作受阻';
@@ -902,7 +905,14 @@ export function OnboardingWizard({
                     disabled={!envCheck.allPassed}
                     onClick={handleStartOrResumeDownload}
                   >
-                    <span className="gc-with-icon"><IconRefresh size={13} /><span>重新下载并安全校验</span></span>
+                    <span className="gc-with-icon">
+                      <IconRefresh size={13} />
+                      <span>
+                        {progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+                          ? '一键升级兼容隔离引擎 (v0.2.1+)'
+                          : '重新下载并安全校验'}
+                      </span>
+                    </span>
                   </button>
                 ) : (
                   <button

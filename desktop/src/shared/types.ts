@@ -935,6 +935,17 @@ export interface WorkspaceFsWriteFileInput {
   relativePath: string;
   content: string;
   expectedSha256?: string;
+  /**
+   * P0-04 Exclusive Restore Mode (`O_CREAT | O_EXCL` / `'wx'`):
+   * Used when saving a tab previously marked `diskDeleted=true` (including batch "Save All & Continue").
+   * If a same-named file has been recreated on disk by an external process, immediately returns
+   * `{ ok: false, conflict: true, code: 'EEXIST', recreatedOnDisk: true, ... }` WITHOUT touching disk bytes!
+   */
+  createIfMissing?: boolean;
+  /**
+   * Explicit user-confirmed overwrite after reviewing an external modification/recreation conflict banner.
+   */
+  forceOverwrite?: boolean;
   force?: boolean;
   allowNonUtf8Overwrite?: boolean;
 }
@@ -950,6 +961,8 @@ export type WorkspaceFsWriteFileResult =
   | {
       ok: false;
       conflict: true;
+      code?: 'EEXIST' | 'SHA256_MISMATCH' | 'DISK_DELETED';
+      recreatedOnDisk?: boolean;
       diskDeleted?: boolean;
       diskContent: string;
       diskMtimeMs: number;
@@ -959,6 +972,7 @@ export type WorkspaceFsWriteFileResult =
       diskTooLarge?: boolean;
       diskDetectedEncoding?: string;
       diskNonUtf8ReadOnly?: boolean;
+      error?: string;
     }
   | {
       ok: false;
@@ -966,10 +980,26 @@ export type WorkspaceFsWriteFileResult =
       nonUtf8ReadOnly: true;
       detectedEncoding: string;
       error: string;
+    }
+  | {
+      ok: false;
+      conflict?: false;
+      nonUtf8ReadOnly?: false;
+      editorLocked?: boolean;
+      error: string;
     };
 
 export interface UnsavedBeforeQuitCheckEvent {
   requestId: string;
+  purpose?: 'quit-app' | 'install-update';
+  lockEditorOnProceed?: boolean;
+}
+
+export interface UnsavedQuitGuardAbortedEvent {
+  requestId: string;
+  purpose: 'quit-app' | 'install-update';
+  reason: string;
+  message: string;
 }
 
 export interface UnsavedBeforeQuitAckPayload {
@@ -1741,12 +1771,18 @@ export interface GuluguluWorkbenchAPI {
   // Step 6.2.5: Headless Engine Idle Page-Cache Auto-Reclaim & Manual One-Click Cache Release IPC
   reclaimEngineMemory: () => Promise<EngineReclaimMemoryResult>;
 
-  // Step 6.2.7: Unified Unsaved Draft Interception Before App Quit / Window Close
+  // Step 6.2.7 + P0-03: Unified Unsaved Draft Interception Before App Quit / Window Close / In-Place Update
   onCheckUnsavedBeforeQuit: (
     callback: (payload: UnsavedBeforeQuitCheckEvent) => void
   ) => () => void;
   ackUnsavedBeforeQuitPromptShown: (payload: UnsavedBeforeQuitAckPayload) => void;
   respondUnsavedBeforeQuit: (payload: UnsavedBeforeQuitResponsePayload) => void;
+  onQuitGuardAborted: (
+    callback: (payload: UnsavedQuitGuardAbortedEvent) => void
+  ) => () => void;
+  onSetEditorQuitLock: (
+    callback: (payload: { locked: boolean }) => void
+  ) => () => void;
 }
 
 // =============================================================================

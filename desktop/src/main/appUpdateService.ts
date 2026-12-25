@@ -577,7 +577,7 @@ function isParentDirectoryWritable(dirPath: string): {
   }
 }
 
-const DETACHED_ATOMIC_SWAP_SCRIPT = `#!/bin/sh
+export const DETACHED_ATOMIC_SWAP_SCRIPT = `#!/bin/sh
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
 OLD_PID="$1"
@@ -643,11 +643,11 @@ fi
 
 log_msg "Atomic swap complete: $TARGET_APP replaced."
 
-# Refresh macOS LaunchServices icon cache (no admin rights needed) so Dock & Finder
-# immediately show the new v1.2 App Icon after an in-app one-click upgrade.
+# Refresh macOS LaunchServices icon cache asynchronously in a detached background subshell
+# so a slow or wedged macOS lsd / lsregister NEVER blocks /usr/bin/open relaunch!
 /usr/bin/touch "$TARGET_APP" "$TARGET_APP/Contents/Info.plist" 2>/dev/null || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
-log_msg "LaunchServices icon cache refreshed for $TARGET_APP."
+(/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+log_msg "Triggered asynchronous LaunchServices icon cache refresh for $TARGET_APP."
 
 rm -rf "$BACKUP_APP" 2>/dev/null || true
 if [ -n "$DMG_FILE" ]; then
@@ -713,9 +713,14 @@ export interface AppUpdateServiceOptions {
   getLocalEngineManifest: () => EngineManifestSummary | null;
   runEngineUpdateInstall: (params: {
     manifestUrl: string;
+    signal: AbortSignal;
     onProgress: (progress: OnboardingProgressPayload) => void;
   }) => Promise<EngineManifestSummary | null>;
   cancelEngineUpdateDownload?: () => Promise<void>;
+  confirmUnsavedDraftsBeforeInstall?: (options: {
+    lockEditorOnProceed: boolean;
+  }) => Promise<{ proceed: boolean; reason?: string }>;
+  unlockEditorAfterAbortedInstall?: () => Promise<void>;
   onProgress?: (progress: AppUpdateProgressPayload) => void;
   onStateChanged?: (snapshot: AppUpdaterStateSnapshot) => void;
   onRequestGracefulQuit: () => Promise<void>;
@@ -1226,6 +1231,31 @@ export class AppUpdateService {
       return this.getStateSnapshot();
     }
 
+    // P0-03 Pre-check: intercept dirty drafts across all cages (including background cages)
+    // right when the user clicks "一键下载并安装更新" so cancelling/conflict never wastes download or swaps!
+    if (this.options.confirmUnsavedDraftsBeforeInstall) {
+      const preGuard = await this.options.confirmUnsavedDraftsBeforeInstall({
+        lockEditorOnProceed: false
+      });
+      if (!preGuard.proceed) {
+        this.emitProgress(
+          {
+            phase: 'available',
+            downloadedBytes: 0,
+            totalBytes: 0,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            error: null,
+            errorCode: 'UPDATE_ABORTED_UNSAVED_DRAFTS',
+            message: '已取消应用更新安装（已为您保留未保存代码草稿）'
+          },
+          true
+        );
+        return this.getStateSnapshot();
+      }
+    }
+
     const abortController = new AbortController();
     this.activeAbortController = abortController;
     this.cancelledByUser = false;
@@ -1619,7 +1649,38 @@ export class AppUpdateService {
         return this.getStateSnapshot();
       }
 
-      // 7. Spawn detached atomic swap & relaunch helper, then gracefully shut down old app!
+      // 7. P0-03 Final Atomic Unsaved-Draft Guard + Editor Write Lock BEFORE spawning swap helper!
+      //    If the user edited any file during DMG download, or cancels / save fails, NEVER spawn swap helper and NEVER exit!
+      if (this.options.confirmUnsavedDraftsBeforeInstall) {
+        const finalGuard = await this.options.confirmUnsavedDraftsBeforeInstall({
+          lockEditorOnProceed: true
+        });
+        if (!finalGuard.proceed) {
+          try {
+            fs.rmSync(stagedUpdateAppPath, { recursive: true, force: true });
+          } catch {
+            // Ignore cleanup race
+          }
+          await this.options.unlockEditorAfterAbortedInstall?.().catch(() => {});
+          this.emitProgress(
+            {
+              phase: 'available',
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 0,
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              error: null,
+              errorCode: 'UPDATE_ABORTED_UNSAVED_DRAFTS',
+              message: '未保存草稿未完成保存，已中止替换升级并继续保持应用运行'
+            },
+            true
+          );
+          return this.getStateSnapshot();
+        }
+      }
+
+      // 8. Spawn detached atomic swap & relaunch helper, then gracefully shut down old app!
       const targetAppPath = this.appBundlePath;
       const parentDir = path.dirname(targetAppPath);
       const backupAppPath = path.join(parentDir, `.GuluguluCage.backup-${process.pid}.app`);
@@ -1629,39 +1690,47 @@ export class AppUpdateService {
       );
       const helperLogPath = path.join(this.updatesDir, 'last-update.log');
 
-      fs.writeFileSync(helperScriptPath, DETACHED_ATOMIC_SWAP_SCRIPT, {
-        encoding: 'utf8',
-        mode: 0o700
-      });
+      let helperSpawned = false;
+      try {
+        fs.writeFileSync(helperScriptPath, DETACHED_ATOMIC_SWAP_SCRIPT, {
+          encoding: 'utf8',
+          mode: 0o700
+        });
 
-      const openExtraArgs = this.options.getRelaunchOpenArguments?.() ?? [];
-      const bgFlag = this.options.backgroundRelaunch ? '1' : '0';
+        const openExtraArgs = this.options.getRelaunchOpenArguments?.() ?? [];
+        const bgFlag = this.options.backgroundRelaunch ? '1' : '0';
 
-      const helperChild = spawn(
-        '/bin/sh',
-        [
-          helperScriptPath,
-          String(process.pid),
-          targetAppPath,
-          stagedUpdateAppPath,
-          backupAppPath,
-          finalDmgPath,
-          helperScriptPath,
-          helperLogPath,
-          bgFlag,
-          ...openExtraArgs
-        ],
-        {
-          cwd: '/tmp',
-          detached: true,
-          stdio: 'ignore',
-          env: {
-            PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-            LC_ALL: 'C'
+        const helperChild = spawn(
+          '/bin/sh',
+          [
+            helperScriptPath,
+            String(process.pid),
+            targetAppPath,
+            stagedUpdateAppPath,
+            backupAppPath,
+            finalDmgPath,
+            helperScriptPath,
+            helperLogPath,
+            bgFlag,
+            ...openExtraArgs
+          ],
+          {
+            cwd: '/tmp',
+            detached: true,
+            stdio: 'ignore',
+            env: {
+              PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+              LC_ALL: 'C'
+            }
           }
+        );
+        helperChild.unref();
+        helperSpawned = true;
+      } finally {
+        if (!helperSpawned) {
+          await this.options.unlockEditorAfterAbortedInstall?.().catch(() => {});
         }
-      );
-      helperChild.unref();
+      }
 
       this.emitProgress(
         {
@@ -1879,6 +1948,10 @@ export class AppUpdateService {
       return this.getStateSnapshot();
     }
 
+    // P1-03: Create a single transaction-wide AbortController BEFORE VM shutdown begins
+    // so clicking Cancel while `stopHeadlessVM` is in-flight is NEVER overwritten by a later AbortController!
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
     this.cancelledByUser = false;
 
     try {
@@ -1899,6 +1972,7 @@ export class AppUpdateService {
 
       const installedManifest = await this.options.runEngineUpdateInstall({
         manifestUrl: this.remoteEngineManifestUrl,
+        signal: abortController.signal,
         onProgress: (p) => {
           this.emitProgress({
             phase: 'updating-engine',
@@ -1974,6 +2048,10 @@ export class AppUpdateService {
         true
       );
       return this.getStateSnapshot();
+    } finally {
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
     }
   }
 

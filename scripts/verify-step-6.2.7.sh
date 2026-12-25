@@ -187,6 +187,16 @@ assert pty["oldExitedTabPreservedWithHistory"] is True and pty["freshSessionEcho
 
 assert all(sa.values()), sa
 
+p003 = rep["p003AppUpdateAndQuitTimeoutGuards"]
+p004 = rep["p004SaveAllExternalRecreatedFile"]
+p105 = rep["p105DeleteCageFullPurgeAndMacSafety"]
+p106 = rep["p106HibernatedProxyEditPreservesTabs"]
+
+assert all(p003.values()), p003
+assert all(p004.values()), p004
+assert all(p105.values()), p105
+assert all(p106.values()), p106
+
 print("----------------------------------------------------------------------")
 print(
     f"  1. Trash Fail Guard (P0)      : rmCalls=0 (svc={tf['rmCallsOnServiceTrashFail']}, ui={tf['rmCallsOnUiTrashFail']}) | "
@@ -220,7 +230,12 @@ print(
 )
 print(
     f"  8. Exited Bash & Socket Audit : oldHistory={pty['oldExitedTabPreservedWithHistory']} | "
-    f"freshEcho={pty['freshSessionEchoVerified']} | socket3State={all(sa.values())} | orphans=0"
+    f"freshEcho={pty['freshSessionEchoVerified']} | socketP107={all(sa.values())} | orphans=0"
+)
+print(
+    f"  9. P0-03/04 & P1-05/06/07 RC  : p003UpdateQuitGuard={all(p003.values())} | "
+    f"p004EexistProtected={all(p004.values())} | p105FullPurge={all(p105.values())} | "
+    f"p106HibProxyTabs={all(p106.values())}"
 )
 print("----------------------------------------------------------------------")
 PY

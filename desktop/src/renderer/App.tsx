@@ -161,11 +161,13 @@ type ActiveSplitterDragKind = 'filetree' | 'browser' | 'editor-row' | 'editor-co
 interface DeleteCageConfirmState {
   cageId: CageId;
   fromEditModal: boolean;
+  errorMessage?: string | null;
 }
 
 interface UnsavedDraftGuardState {
-  kind: 'quit-app' | 'unmount-dir' | 'delete-cage';
+  kind: 'quit-app' | 'install-update' | 'unmount-dir' | 'delete-cage';
   quitRequestId?: string;
+  lockEditorOnProceed?: boolean;
   filter?: DirtyDraftFilter;
   title: string;
   description: string;
@@ -760,6 +762,9 @@ export function App(): React.JSX.Element {
   const [deleteCageBusy, setDeleteCageBusy] = useState<boolean>(false);
   const [unsavedGuardState, setUnsavedGuardState] =
     useState<UnsavedDraftGuardState | null>(null);
+  const [quitGuardAbortedNotice, setQuitGuardAbortedNotice] = useState<string | null>(
+    null
+  );
   const deleteCageCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const unsavedGuardCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1547,32 +1552,52 @@ export function App(): React.JSX.Element {
       setFocusUpdaterTick((n) => n + 1);
     });
 
-    const unsubQuitCheck = window.gulugulu.onCheckUnsavedBeforeQuit(({ requestId }) => {
-      const allDirty = editorPanelRef.current?.listDirtyDrafts() ?? [];
-      if (allDirty.length === 0) {
-        window.gulugulu.respondUnsavedBeforeQuit({
+    const unsubQuitCheck = window.gulugulu.onCheckUnsavedBeforeQuit(
+      ({ requestId, purpose, lockEditorOnProceed }) => {
+        setQuitGuardAbortedNotice(null);
+        const allDirty = editorPanelRef.current?.listDirtyDrafts() ?? [];
+        if (allDirty.length === 0) {
+          if (lockEditorOnProceed) {
+            editorPanelRef.current?.setQuitLocked(true);
+          }
+          window.gulugulu.respondUnsavedBeforeQuit({
+            requestId,
+            decision: 'proceed',
+            reason: 'clean'
+          });
+          return;
+        }
+        window.gulugulu.ackUnsavedBeforeQuitPromptShown({
           requestId,
-          decision: 'proceed',
-          reason: 'clean'
+          dirtyCount: allDirty.length
         });
-        return;
+        setShieldPopoverOpen(false);
+        setSettingsPopoverOpen(false);
+        const isUpdateInstall = purpose === 'install-update';
+        setUnsavedGuardState({
+          kind: isUpdateInstall ? 'install-update' : 'quit-app',
+          quitRequestId: requestId,
+          lockEditorOnProceed: Boolean(lockEditorOnProceed),
+          filter: undefined,
+          title: isUpdateInstall
+            ? '安装更新并重启前检测到未保存草稿'
+            : '退出应用前检测到未保存草稿',
+          description: isUpdateInstall
+            ? `共检测到 ${allDirty.length} 个未保存文件（包含后台未选中笼子）。请选择保存全部后继续安装更新、放弃修改继续升级，或取消留在当前版本。`
+            : `共检测到 ${allDirty.length} 个未保存文件（包含后台未选中笼子）。请选择保存全部后继续退出、放弃修改直接退出，或取消留在原处。`,
+          drafts: allDirty,
+          busy: false,
+          errorMessage: null
+        });
       }
-      window.gulugulu.ackUnsavedBeforeQuitPromptShown({
-        requestId,
-        dirtyCount: allDirty.length
-      });
-      setShieldPopoverOpen(false);
-      setSettingsPopoverOpen(false);
-      setUnsavedGuardState({
-        kind: 'quit-app',
-        quitRequestId: requestId,
-        filter: undefined,
-        title: '退出应用前检测到未保存草稿',
-        description: `共检测到 ${allDirty.length} 个未保存文件（包含后台未选中笼子）。请选择保存全部后继续退出、放弃修改直接退出，或取消留在原处。`,
-        drafts: allDirty,
-        busy: false,
-        errorMessage: null
-      });
+    );
+
+    const unsubQuitAborted = window.gulugulu.onQuitGuardAborted((payload) => {
+      setQuitGuardAbortedNotice(payload.message);
+    });
+
+    const unsubEditorQuitLock = window.gulugulu.onSetEditorQuitLock(({ locked }) => {
+      editorPanelRef.current?.setQuitLocked(Boolean(locked));
     });
 
     return () => {
@@ -1590,6 +1615,8 @@ export function App(): React.JSX.Element {
       unsubUpdaterProgress();
       unsubUpdaterMenuCheck();
       unsubQuitCheck();
+      unsubQuitAborted();
+      unsubEditorQuitLock();
     };
   }, [
     commitLayoutPatch,
@@ -3075,11 +3102,19 @@ export function App(): React.JSX.Element {
       setDeleteCageBusy(true);
       try {
         await window.gulugulu.deleteProfile(cageId);
+        setDeleteCageConfirmState(null);
         if (fromEditModal) {
           setModalForm(null);
         }
         const refreshed = await window.gulugulu.getInitialState();
         setState(refreshed);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setDeleteCageConfirmState({
+          cageId,
+          fromEditModal,
+          errorMessage: errMsg
+        });
       } finally {
         setDeleteCageBusy(false);
       }
@@ -3093,7 +3128,8 @@ export function App(): React.JSX.Element {
       setSettingsPopoverOpen(false);
       setDeleteCageConfirmState({
         cageId,
-        fromEditModal
+        fromEditModal,
+        errorMessage: null
       });
     },
     []
@@ -3108,8 +3144,18 @@ export function App(): React.JSX.Element {
     const cageLabel = cageSnap
       ? `${cageSnap.profile.flag} ${cageSnap.profile.name}`
       : cageId;
-    setDeleteCageConfirmState(null);
+    setDeleteCageConfirmState((prev) =>
+      prev ? { ...prev, errorMessage: null } : null
+    );
 
+    const dirtyForCage =
+      editorPanelRef.current?.listDirtyDrafts({ cageId }) ?? [];
+    if (dirtyForCage.length === 0) {
+      await performDeleteCageConfirmed(cageId, fromEditModal);
+      return;
+    }
+
+    setDeleteCageConfirmState(null);
     await runActionWithUnsavedDraftGuard({
       kind: 'delete-cage',
       filter: { cageId },
@@ -3142,9 +3188,11 @@ export function App(): React.JSX.Element {
       const actionVerb =
         current.kind === 'quit-app'
           ? '退出应用'
-          : current.kind === 'unmount-dir'
-            ? '卸载项目目录'
-            : '删除笼子';
+          : current.kind === 'install-update'
+            ? '安装更新并重启'
+            : current.kind === 'unmount-dir'
+              ? '卸载项目目录'
+              : '删除笼子';
       setUnsavedGuardState((prev) =>
         prev
           ? {
@@ -3159,7 +3207,13 @@ export function App(): React.JSX.Element {
     }
 
     setUnsavedGuardState(null);
-    if (current.kind === 'quit-app' && current.quitRequestId) {
+    if (
+      (current.kind === 'quit-app' || current.kind === 'install-update') &&
+      current.quitRequestId
+    ) {
+      if (current.lockEditorOnProceed) {
+        editorPanelRef.current?.setQuitLocked(true);
+      }
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
         decision: 'proceed',
@@ -3177,7 +3231,13 @@ export function App(): React.JSX.Element {
     const current = unsavedGuardState;
     editorPanelRef.current?.discardDirtyDrafts(current.filter);
     setUnsavedGuardState(null);
-    if (current.kind === 'quit-app' && current.quitRequestId) {
+    if (
+      (current.kind === 'quit-app' || current.kind === 'install-update') &&
+      current.quitRequestId
+    ) {
+      if (current.lockEditorOnProceed) {
+        editorPanelRef.current?.setQuitLocked(true);
+      }
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
         decision: 'proceed',
@@ -3194,7 +3254,10 @@ export function App(): React.JSX.Element {
     }
     const current = unsavedGuardState;
     setUnsavedGuardState(null);
-    if (current.kind === 'quit-app' && current.quitRequestId) {
+    if (
+      (current.kind === 'quit-app' || current.kind === 'install-update') &&
+      current.quitRequestId
+    ) {
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
         decision: 'cancel',
@@ -5363,6 +5426,24 @@ export function App(): React.JSX.Element {
         />
       )}
 
+      {quitGuardAbortedNotice && (
+        <div
+          className="modal-error-banner"
+          data-testid="quit-guard-aborted-banner"
+          role="alert"
+        >
+          <span>{quitGuardAbortedNotice}</span>
+          <button
+            type="button"
+            className="btn-secondary"
+            data-testid="quit-guard-aborted-dismiss-btn"
+            onClick={() => setQuitGuardAbortedNotice(null)}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {/* =====================================================================
           Secondary Confirmation Modal for Deleting a Google Account Cage
          ===================================================================== */}
@@ -5485,6 +5566,17 @@ export function App(): React.JSX.Element {
                     </li>
                   </ul>
                 </section>
+
+                {deleteCageConfirmState.errorMessage && (
+                  <div
+                    className="modal-error-banner"
+                    data-testid="delete-cage-error-banner"
+                    role="alert"
+                  >
+                    笼内持久化数据清理未完成，已为您保留笼子配置以便安全重试：
+                    {deleteCageConfirmState.errorMessage}
+                  </div>
+                )}
 
                 <div className="modal-footer confirm-dialog-footer">
                   <button
