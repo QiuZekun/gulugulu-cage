@@ -30,17 +30,24 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_ENGINE_MANIFEST_URL =
   'https://github.com/QiuZekun/gulugulu-cage/releases/latest/download/manifest.json';
 
-export const MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION = '0.2.1';
+export const MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION = '0.2.2';
 
 /**
  * Checks whether an engine image version (`imageVersion` in `manifest.json`) supports
- * persistent `/dev/vdb` (`/data`) user data disk mounting (`>= 0.2.1`).
- * Pre-0.2.1 images (such as v1.1.0's `0.2.0`) MUST be rejected with `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`.
+ * safe persistent `/dev/vdb` (`/data`) user data disk mounting (`>= 0.2.2`).
+ * Missing `imageVersion` or `< 0.2.2` images (including legacy `0.2.0` and pre-seal `0.2.1`)
+ * MUST be rejected before booting the VM with `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`.
  */
-export function isEnginePersistentDataDiskVersionSupported(rawVersion: string): boolean {
-  const cleaned = String(rawVersion ?? '')
-    .trim()
-    .replace(/^[vV]/, '');
+export function isEnginePersistentDataDiskVersionSupported(
+  rawVersion: string | null | undefined
+): boolean {
+  if (typeof rawVersion !== 'string') {
+    return false;
+  }
+  const cleaned = rawVersion.trim().replace(/^[vV]/, '');
+  if (!cleaned) {
+    return false;
+  }
   const match = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned);
   if (!match) {
     return false;
@@ -61,7 +68,12 @@ export function isEnginePersistentDataDiskVersionSupported(rawVersion: string): 
   if (minor !== 2) {
     return minor > 2;
   }
-  return patch >= 1;
+  return patch >= 2;
+}
+
+function formatManifestVersionLabel(rawVersion: string | null | undefined): string {
+  const cleaned = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+  return cleaned ? `v${cleaned}` : '缺失 imageVersion';
 }
 
 export const RECOMMENDED_FREE_DISK_BYTES = 3 * 1024 * 1024 * 1024; // 3.0 GiB
@@ -215,10 +227,14 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
     }
   }
 
+  // P0-02 Strict Invariant: NEVER backfill a default version when `imageVersion` is missing!
+  const rawImageVersion =
+    typeof rec.imageVersion === 'string' ? rec.imageVersion.trim() : '';
+
   return {
     schemaVersion,
     name: String(rec.name ?? 'gulugulu-engine').trim() || 'gulugulu-engine',
-    imageVersion: String(rec.imageVersion ?? '0.2.1').trim() || '0.2.1',
+    imageVersion: rawImageVersion,
     headless: true,
     architecture,
     kernelVersion: String(rec.kernelVersion ?? 'linux-arm64-16k').trim(),
@@ -1093,7 +1109,9 @@ export class EngineOnboardingService {
         if (!isEnginePersistentDataDiskVersionSupported(check.manifest.imageVersion)) {
           this.installedManifest = check.manifest;
           this.recordIncompatibleDataDiskEngine(
-            `指定引擎目录版本 v${check.manifest.imageVersion} 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+            `指定引擎目录版本 (${formatManifestVersionLabel(
+              check.manifest.imageVersion
+            )}) 低于最低持久化数据盘安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
           );
           return {
             installed: false,
@@ -1129,10 +1147,12 @@ export class EngineOnboardingService {
     const userEngineCheck = await verifyEngineDirectoryIntegrity(this.userDataEngineDir);
     if (userEngineCheck.ok && userEngineCheck.manifest) {
       if (!isEnginePersistentDataDiskVersionSupported(userEngineCheck.manifest.imageVersion)) {
-        // P0-01: Block legacy < 0.2.1 engine from silently booting with ephemeral /data on rootfs!
+        // P0-02: Block missing imageVersion or < 0.2.2 engine BEFORE starting VM or mounting real /dev/vdb!
         this.installedManifest = userEngineCheck.manifest;
         this.recordIncompatibleDataDiskEngine(
-          `本地旧版引擎 (v${userEngineCheck.manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+          `本地旧版引擎 (${formatManifestVersionLabel(
+            userEngineCheck.manifest.imageVersion
+          )}) 低于持久化数据盘安全准入要求（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
         );
         return {
           installed: false,
@@ -1195,7 +1215,9 @@ export class EngineOnboardingService {
         if (!isEnginePersistentDataDiskVersionSupported(repoCheck.manifest.imageVersion)) {
           this.installedManifest = repoCheck.manifest;
           this.recordIncompatibleDataDiskEngine(
-            `本地开发缓存引擎 (v${repoCheck.manifest.imageVersion}) 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+            `本地开发缓存引擎 (${formatManifestVersionLabel(
+              repoCheck.manifest.imageVersion
+            )}) 低于最低持久化数据盘安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
           );
           return {
             installed: false,
@@ -1350,6 +1372,7 @@ export class EngineOnboardingService {
     if (rawMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
       return this.recordIncompatibleDataDiskEngine(rawMsg);
     }
+    const isDataDiskMountFault = rawMsg.includes('DATA_DISK_NOT_MOUNTED');
     this.engineFilesVerified = true;
     this.engineInstalled = false;
     this.engineReady = false;
@@ -1361,13 +1384,18 @@ export class EngineOnboardingService {
         etaSeconds: null,
         canResume: false,
         canRetryBoot: true,
-        errorCode: 'ENGINE_BOOT_FAILED',
+        errorCode: isDataDiskMountFault ? 'DATA_DISK_NOT_MOUNTED' : 'ENGINE_BOOT_FAILED',
         error: rawMsg,
-        message: `引擎镜像文件已校验通过，但启动虚拟化底座失败（${rawMsg}），请点击重试启动（无需重复下载）`
+        message: isDataDiskMountFault
+          ? `持久化用户数据盘 (/dev/vdb) 损坏或挂载故障（${rawMsg.replace(
+              /^DATA_DISK_NOT_MOUNTED:\s*/,
+              ''
+            )}），已阻断静默降级至临时盘；请排查数据盘状态后重试启动`
+          : `引擎镜像文件已校验通过，但启动虚拟化底座失败（${rawMsg}），请点击重试启动（无需重复下载）`
       },
       true
     );
-    return this.getStateSnapshot();
+    return this.emitStateSnapshot();
   }
 
   private async invokeEngineReadyToBoot(params: {
@@ -1887,7 +1915,9 @@ export class EngineOnboardingService {
     const manifest = verify.manifest;
     if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
       return this.recordIncompatibleDataDiskEngine(
-        `本地引擎版本 v${manifest.imageVersion} 低于最低持久化数据盘要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+        `本地引擎版本 (${formatManifestVersionLabel(
+          manifest.imageVersion
+        )}) 低于最低持久化数据盘安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
       );
     }
     const source: EngineResolutionSource =
@@ -1969,6 +1999,10 @@ export class EngineOnboardingService {
       return this.getStateSnapshot();
     } catch (bootErr) {
       const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+      if (bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
+        return this.recordIncompatibleDataDiskEngine(bootMsg);
+      }
+      const isDataDiskMountFault = bootMsg.includes('DATA_DISK_NOT_MOUNTED');
       this.engineFilesVerified = true;
       this.engineInstalled = false;
       this.engineReady = false;
@@ -1984,9 +2018,14 @@ export class EngineOnboardingService {
           canRetryBoot: true,
           imageVersion: manifest.imageVersion,
           archiveFilename: manifest.archive.filename,
-          errorCode: 'ENGINE_BOOT_FAILED',
+          errorCode: isDataDiskMountFault ? 'DATA_DISK_NOT_MOUNTED' : 'ENGINE_BOOT_FAILED',
           error: bootMsg,
-          message: `引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败（${bootMsg}），请点击重试启动（无需重复下载）`
+          message: isDataDiskMountFault
+            ? `持久化用户数据盘 (/dev/vdb) 损坏或挂载故障（${bootMsg.replace(
+                /^DATA_DISK_NOT_MOUNTED:\s*/,
+                ''
+              )}），已阻断静默降级至临时盘；请排查数据盘状态后重试启动`
+            : `引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败（${bootMsg}），请点击重试启动（无需重复下载）`
         },
         true
       );
@@ -2123,7 +2162,9 @@ export class EngineOnboardingService {
       const manifest = parseEngineManifest(rawManifestObj);
       if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
         throw new Error(
-          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 目标引擎清单版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持，请升级至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 目标引擎清单版本 (${formatManifestVersionLabel(
+            manifest.imageVersion
+          )}) 低于 /dev/vdb 持久化数据盘安全准入要求，请升级至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
         );
       }
       expectedArchiveBytes = manifest.archive.sizeBytes;
@@ -2275,7 +2316,8 @@ export class EngineOnboardingService {
 
       if (
         rawMsg.startsWith('ENGINE_BOOT_FAILED_ROLLED_BACK:') ||
-        rawMsg.startsWith('ENGINE_BOOT_FAILED_ROLLBACK_ERROR:')
+        rawMsg.startsWith('ENGINE_BOOT_FAILED_ROLLBACK_ERROR:') ||
+        rawMsg.startsWith('ENGINE_ROLLBACK_ABORTED_STOP_FAILED:')
       ) {
         if (partPath || partMetaPath) {
           this.cleanupPartFiles(partPath, partMetaPath);
@@ -2768,7 +2810,9 @@ export class EngineOnboardingService {
         const manifest = parseEngineManifest(rawManifestObj);
         if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
           throw new Error(
-            `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+            `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎版本 (${formatManifestVersionLabel(
+              manifest.imageVersion
+            )}) 低于 /dev/vdb 持久化数据盘安全准入要求（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
           );
         }
 
@@ -2817,7 +2861,9 @@ export class EngineOnboardingService {
       const manifest = parseEngineManifest(rawManifestObj);
       if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
         throw new Error(
-          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎包版本 (v${manifest.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 离线引擎包版本 (${formatManifestVersionLabel(
+            manifest.imageVersion
+          )}) 低于 /dev/vdb 持久化数据盘安全准入要求（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
         );
       }
       return await this.importArchiveWithManifest(
@@ -3136,6 +3182,17 @@ export class EngineOnboardingService {
       );
     }
 
+    if (
+      !artifactVerify.manifest ||
+      !isEnginePersistentDataDiskVersionSupported(artifactVerify.manifest.imageVersion)
+    ) {
+      throw new Error(
+        `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 待激活引擎清单版本 (${formatManifestVersionLabel(
+          artifactVerify.manifest?.imageVersion
+        )}) 低于 /dev/vdb 持久化数据盘安全准入要求（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+      );
+    }
+
     for (const item of [
       manifest.artifacts.vmlinuz.filename,
       manifest.artifacts.initrd.filename,
@@ -3254,9 +3311,23 @@ export class EngineOnboardingService {
 
         if (hadExistingEngineDir && fs.existsSync(prevBackupDir)) {
           // P1-02 Transactional Upgrade Rollback:
-          // 0. FIRST stop & destroy any faulty running new VM BEFORE restoring prevBackupDir
-          //    so `startHeadlessVM` on the restored engine executes a genuine fresh cold boot!
-          await this.invokeStopEngineBeforeRollback().catch(() => {});
+          // 0. FIRST stop & destroy any faulty running new VM BEFORE restoring prevBackupDir!
+          //    NEVER swallow stop errors: if stopping the faulty VM fails or cannot be confirmed stopped,
+          //    IMMEDIATELY abort directory swap while keeping BOTH new & prevBackupDir intact!
+          try {
+            await this.invokeStopEngineBeforeRollback();
+          } catch (stopErr) {
+            const stopMsg =
+              stopErr instanceof Error ? stopErr.message : String(stopErr);
+            this.engineReady = false;
+            this.engineInstalled = false;
+            this.engineFilesVerified = false;
+            throw new Error(
+              `ENGINE_ROLLBACK_ABORTED_STOP_FAILED: 新版引擎 (v${manifest.imageVersion}) 启动失败（${bootMsg}），且回滚前停止故障 VM 失败（${stopMsg}）；为防止挂载中强行换盘损坏镜像，已中止目录替换并保留备份目录 (${path.basename(
+                prevBackupDir
+              )})`
+            );
+          }
 
           // 1. Evict faulty new engine directory
           const brokenTempDir = `${this.userDataEngineDir}.broken-${backupNonce}`;
@@ -3343,7 +3414,13 @@ export class EngineOnboardingService {
 
         // First-time fresh install boot failure: stop any faulty running VM, preserve verified files in <userData>/engine
         // so user can retry booting in-place without re-downloading 230+ MB, and NEVER claim ready!
-        await this.invokeStopEngineBeforeRollback().catch(() => {});
+        let freshStopErrMsg = '';
+        try {
+          await this.invokeStopEngineBeforeRollback();
+        } catch (stopErr) {
+          freshStopErrMsg =
+            stopErr instanceof Error ? stopErr.message : String(stopErr);
+        }
         this.cleanupStagingDirectory();
         if (bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
           this.engineFilesVerified = false;
@@ -3365,7 +3442,9 @@ export class EngineOnboardingService {
         this.engineSource = source;
         this.installedManifest = manifest;
         throw new Error(
-          `ENGINE_BOOT_FAILED: 引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败：${bootMsg}`
+          `ENGINE_BOOT_FAILED: 引擎文件已通过 SHA-256 校验，但启动虚拟化底座失败：${bootMsg}${
+            freshStopErrMsg ? `（停机清理异常：${freshStopErrMsg}）` : ''
+          }`
         );
       }
 

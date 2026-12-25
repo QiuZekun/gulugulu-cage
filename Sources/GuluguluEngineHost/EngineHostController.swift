@@ -454,7 +454,7 @@ final class EngineHostController {
                 }
                 await waitForGuestCleanPoweroff(vm)
             }
-            await manager.stop()
+            try? await manager.stop()
         }
         vmManager = nil
         activeRootfsURL = nil
@@ -551,14 +551,23 @@ final class EngineHostController {
             return (try Self.encodeToJSONObject(res), false)
 
         case "engine.test_configure_sync_fault":
+            if let vmStopErr = params["vm_stop_error"] as? String {
+                let clean = vmStopErr.trimmingCharacters(in: .whitespacesAndNewlines)
+                vmManager?.simulatedStopErrorReasonForTesting = clean.isEmpty ? nil : clean
+            } else if params.keys.contains("vm_stop_error") {
+                vmManager?.simulatedStopErrorReasonForTesting = nil
+            }
             let vm = try requireRunningVM()
             let errReason = params["error"] as? String
+            let devFsyncErr = params["device_fsync_error"] as? String
             let holdBusy = (params["hold_busy_fd"] as? Bool) ?? false
-            let res = try await vsockClient.configureGuestSyncFaultForTesting(
+            var res = try await vsockClient.configureGuestSyncFaultForTesting(
                 errorReason: errReason,
+                deviceFsyncError: devFsyncErr,
                 holdBusyFD: holdBusy,
                 on: vm
             )
+            res["vm_stop_error"] = vmManager?.simulatedStopErrorReasonForTesting ?? NSNull()
             return (res, false)
 
         case "mock_proxy.control":
@@ -708,6 +717,43 @@ final class EngineHostController {
         return String(String.UnicodeScalarView(filteredScalars))
     }
 
+    private static let minPersistentDataDiskEngineVersion = "0.2.2"
+
+    private static func isPersistentDataDiskEngineVersionSupported(_ rawVersion: String?) -> Bool {
+        guard let rawVersion else {
+            return false
+        }
+        var cleaned = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        guard !cleaned.isEmpty else {
+            return false
+        }
+        let core = cleaned
+            .split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? cleaned
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              let major = Int(parts[0]),
+              let minor = Int(parts[1])
+        else {
+            return false
+        }
+        let patchDigits = parts[2].prefix(while: \.isNumber)
+        guard !patchDigits.isEmpty, let patch = Int(patchDigits) else {
+            return false
+        }
+        if major != 0 {
+            return major > 0
+        }
+        if minor != 2 {
+            return minor > 2
+        }
+        return patch >= 2
+    }
+
     private static func readManifestImageVersion(in engineDir: URL) -> String? {
         let manifestURL = engineDir.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manifestURL),
@@ -722,9 +768,9 @@ final class EngineHostController {
 
     /// P0-01 Invariant:
     /// Whenever a persistent user data disk (`data_disk_path`) is configured on the host,
-    /// Guest MUST report `data_disk_attached == true && data_disk_mounted == true` (missing fields = false).
-    /// Legacy v0.2.0 images (missing fields / unattached) throw `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`;
-    /// corrupted/unmounted disks throw `DATA_DISK_NOT_MOUNTED`. NEVER allow silent fallback to ephemeral rootfs!
+    /// Guest MUST explicitly report boolean `data_disk_attached` and boolean `data_disk_mounted`.
+    /// - Missing (`nil`) on EITHER field, OR `data_disk_attached != true`, throws `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`.
+    /// - ONLY `data_disk_attached == true && data_disk_mounted == false` throws `DATA_DISK_NOT_MOUNTED`.
     private func requireHealthyPersistentDataDiskIfConfigured(
         on vm: VZVirtualMachine
     ) async throws -> GuestStatusResponse? {
@@ -732,12 +778,17 @@ final class EngineHostController {
             return nil
         }
         let gs = try await vsockClient.ping(on: vm).value
-        if gs.data_disk_attached != true {
+        guard let attached = gs.data_disk_attached, let mounted = gs.data_disk_mounted else {
             throw EngineHostRPCError.engineStateError(
-                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Host configured persistent data disk (\(dataDiskURL.path)), but guest engine did not report data_disk_attached=true (attached=\(String(describing: gs.data_disk_attached)), mounted=\(String(describing: gs.data_disk_mounted))). Upgrade headless engine image to v0.2.1+."
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Host configured persistent data disk (\(dataDiskURL.path)), but guest engine omitted data_disk_attached or data_disk_mounted (attached=\(String(describing: gs.data_disk_attached)), mounted=\(String(describing: gs.data_disk_mounted))). Upgrade headless engine image to v\(Self.minPersistentDataDiskEngineVersion)+."
             )
         }
-        if gs.data_disk_mounted != true {
+        if !attached {
+            throw EngineHostRPCError.engineStateError(
+                "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Host configured persistent data disk (\(dataDiskURL.path)), but guest engine did not report data_disk_attached=true (attached=\(attached), mounted=\(mounted)). Upgrade headless engine image to v\(Self.minPersistentDataDiskEngineVersion)+."
+            )
+        }
+        if !mounted {
             throw EngineHostRPCError.engineStateError(
                 "DATA_DISK_NOT_MOUNTED: Persistent user data disk /dev/vdb (\(dataDiskURL.path)) is attached but not mounted at /data (\(gs.data_disk_error ?? "unknown error")); refusing to fall back to ephemeral rootfs"
             )
@@ -761,6 +812,17 @@ final class EngineHostController {
         let resolvedDataDiskURL = resolveAndRememberDataDiskURL(from: params)
         let bootInstanceID = UUID().uuidString.lowercased()
         let manifestImageVersion = Self.readManifestImageVersion(in: dir)
+
+        // P0-02 Pre-Boot Gate: Refuse to build or start VM with a real persistent user data disk (/dev/vdb)
+        // unless manifest.json explicitly carries a valid imageVersion >= 0.2.2!
+        if let dataDiskURL = resolvedDataDiskURL {
+            guard Self.isPersistentDataDiskEngineVersionSupported(manifestImageVersion) else {
+                let verDesc = manifestImageVersion ?? "missing"
+                throw EngineHostRPCError.engineStateError(
+                    "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: Refusing to boot VM and attach persistent user data disk (\(dataDiskURL.path)) because manifest.json imageVersion (\(verDesc)) in \(dir.path) is missing or below minimum safe version \(Self.minPersistentDataDiskEngineVersion)."
+                )
+            }
+        }
 
         var cfg = EngineVMConfiguration.defaultEngine(
             baseDirectory: dir,
@@ -854,12 +916,16 @@ final class EngineHostController {
         } catch {
             detachGuestEventVsockListener()
             proxyMux.detachVirtualMachine()
-            await manager.stop()
-            self.vmManager = nil
-            self.activeRootfsURL = nil
-            self.activeBootInstanceID = nil
-            self.activeManifestImageVersion = nil
-            cleanupEphemeralRootfs()
+            do {
+                try await manager.stop()
+                self.vmManager = nil
+                self.activeRootfsURL = nil
+                self.activeBootInstanceID = nil
+                self.activeManifestImageVersion = nil
+                cleanupEphemeralRootfs()
+            } catch {
+                // Keep self.vmManager bound so real unstopped VM state remains observable and stoppable
+            }
             throw error
         }
     }
@@ -896,12 +962,16 @@ final class EngineHostController {
         proxyMux.detachVirtualMachine()
 
         if let manager = vmManager {
-            if let vm = manager.virtualMachine, manager.stateDescription == "running" {
+            if let vm = manager.virtualMachine,
+               manager.stateDescription == "running",
+               manager.simulatedStopErrorReasonForTesting == nil {
                 struct ShutdownAck: Decodable, Sendable { let ok: Bool }
                 _ = try? await vsockClient.request(["cmd": "shutdown"], on: vm, as: ShutdownAck.self)
                 await waitForGuestCleanPoweroff(vm)
             }
-            await manager.stop()
+            // P1-02: NEVER swallow stop errors — if stopping fails or times out, throw immediately
+            // while preserving `vmManager` and real VM state so callers abort directory swaps!
+            try await manager.stop()
         }
         vmManager = nil
         activeRootfsURL = nil
@@ -2087,7 +2157,7 @@ final class EngineHostController {
             on: vm
         )
         if purgeData {
-            guard resp.purged_data && !resp.data_preserved && resp.home_deleted_verified != false else {
+            guard resp.purged_data && !resp.data_preserved && resp.home_deleted_verified == true else {
                 throw EngineHostRPCError.engineStateError(
                     "CAGE_HOME_PURGE_FAILED: Guest failed to confirm permanent deletion of /data/cages/\(cageID) (purged_data=\(resp.purged_data), data_preserved=\(resp.data_preserved), home_deleted_verified=\(String(describing: resp.home_deleted_verified)))"
                 )

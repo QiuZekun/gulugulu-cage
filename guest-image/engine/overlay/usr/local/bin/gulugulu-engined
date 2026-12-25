@@ -74,6 +74,7 @@ CAGE_WS_ROOT_DIR = "/run/gulugulu/cage-ws"
 DATA_DISK_DEV = "/dev/vdb"
 DATA_DISK_MOUNT_DIR = "/data"
 DATA_DISK_STATUS_PATH = "/run/gulugulu/data-disk-status"
+ENGINE_VERSION_FILE_PATH = "/etc/gulugulu-engine-version"
 ENGINE_RELEASE_META_PATH = "/etc/gulugulu/engine-release.json"
 BLKFLSBUF_IOCTL = 0x1261
 WORKSPACE_MOUNT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -81,41 +82,54 @@ WORKSPACE_SHARE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
 
 
 def _read_boot_identity() -> tuple[str, str, str | None]:
-    built_ver = "0.2.1"
+    # P1-01 Invariant: `built_image_version` MUST come strictly from immutable files baked into
+    # the rootfs image itself (`/etc/gulugulu-engine-version` / `/etc/gulugulu/engine-release.json`),
+    # NEVER overridden by host-supplied `gulu.manifest_ver` kernel cmdline parameters!
+    built_ver = "0.2.2"
+    read_from_version_file = False
     try:
-        if os.path.isfile(ENGINE_RELEASE_META_PATH):
-            with open(ENGINE_RELEASE_META_PATH, "r", encoding="utf-8") as rf:
-                meta = json.load(rf)
-            if isinstance(meta, dict):
-                v = str(meta.get("imageVersion") or "").strip()
-                if v:
-                    built_ver = v
+        if os.path.isfile(ENGINE_VERSION_FILE_PATH) and not os.path.islink(ENGINE_VERSION_FILE_PATH):
+            with open(ENGINE_VERSION_FILE_PATH, "r", encoding="utf-8") as vf:
+                cand_ver = vf.read().strip()
+            if cand_ver:
+                built_ver = cand_ver
+                read_from_version_file = True
     except Exception:
         pass
 
-    manifest_ver: str | None = None
+    if not read_from_version_file:
+        try:
+            if os.path.isfile(ENGINE_RELEASE_META_PATH) and not os.path.islink(ENGINE_RELEASE_META_PATH):
+                with open(ENGINE_RELEASE_META_PATH, "r", encoding="utf-8") as rf:
+                    meta = json.load(rf)
+                if isinstance(meta, dict):
+                    v = str(meta.get("imageVersion") or "").strip()
+                    if v:
+                        built_ver = v
+        except Exception:
+            pass
+
     boot_id: str | None = None
     try:
         with open("/proc/cmdline", "r", encoding="utf-8") as cf:
             for tok in cf.read().strip().split():
-                if tok.startswith("gulu.manifest_ver="):
-                    cand = tok.split("=", 1)[1].strip()
-                    if cand:
-                        manifest_ver = cand
-                elif tok.startswith("gulu.boot_id="):
+                if tok.startswith("gulu.boot_id="):
                     cand = tok.split("=", 1)[1].strip()
                     if cand:
                         boot_id = cand
     except OSError:
         pass
 
-    return (manifest_ver or built_ver, built_ver, boot_id)
+    return (built_ver, built_ver, boot_id)
 
 
 ENGINE_IMAGE_VERSION, BUILT_ENGINE_IMAGE_VERSION, BOOT_INSTANCE_ID = _read_boot_identity()
 _sync_fault_lock = threading.Lock()
 _injected_sync_fault_reason: str | None = None
+_injected_device_fsync_fault_reason: str | None = None
 _injected_sync_busy_fd: int | None = None
+_data_disk_unmounted_dirty: bool = False
+_device_fsync_total_count: int = 0
 
 # Linux namespace & mount syscall constants
 CLONE_NEWNS = 0x00020000
@@ -541,10 +555,20 @@ def get_data_disk_status() -> dict[str, Any]:
     fsck_rc = int(raw_fsck_rc) if isinstance(raw_fsck_rc, int) else None
     boot_err = boot_info.get("error")
     shutdown_unmounted = bool(boot_info.get("shutdown_unmounted", False))
+    with _sync_fault_lock:
+        live_unmounted_dirty = _data_disk_unmounted_dirty
+    unmounted_dirty = bool(
+        attached and (bool(boot_info.get("unmounted_dirty", False)) or live_unmounted_dirty)
+    )
 
     error: str | None = None
     if attached and not mounted:
-        if isinstance(boot_err, str) and boot_err.strip():
+        if unmounted_dirty:
+            if isinstance(boot_err, str) and boot_err.strip():
+                error = boot_err.strip()
+            else:
+                error = "DATA_DISK_UNMOUNTED_DIRTY: persistent data disk /dev/vdb was unmounted with pending block-device fsync error"
+        elif isinstance(boot_err, str) and boot_err.strip():
             error = boot_err.strip()
         elif shutdown_unmounted:
             error = "persistent data disk /dev/vdb was cleanly unmounted for shutdown"
@@ -554,6 +578,7 @@ def get_data_disk_status() -> dict[str, Any]:
     return {
         "data_disk_attached": attached,
         "data_disk_mounted": mounted,
+        "data_disk_unmounted_dirty": unmounted_dirty,
         "data_disk_device": DATA_DISK_DEV if attached else None,
         "data_disk_fstype": fstype if isinstance(fstype, str) and fstype else None,
         "data_disk_formatted_on_boot": formatted_on_boot,
@@ -4541,13 +4566,21 @@ def audit_engine_components() -> dict[str, Any]:
 
 
 def configure_sync_fault_for_testing(
-    *, error_reason: str | None = None, hold_busy_fd: bool = False
+    *,
+    error_reason: str | None = None,
+    device_fsync_error: str | None = None,
+    hold_busy_fd: bool = False,
 ) -> dict[str, Any]:
-    global _injected_sync_fault_reason, _injected_sync_busy_fd
+    global _injected_sync_fault_reason, _injected_device_fsync_fault_reason, _injected_sync_busy_fd
     with _sync_fault_lock:
         _injected_sync_fault_reason = (
             error_reason.strip()
             if isinstance(error_reason, str) and error_reason.strip()
+            else None
+        )
+        _injected_device_fsync_fault_reason = (
+            device_fsync_error.strip()
+            if isinstance(device_fsync_error, str) and device_fsync_error.strip()
             else None
         )
         if not hold_busy_fd and _injected_sync_busy_fd is not None:
@@ -4571,11 +4604,31 @@ def configure_sync_fault_for_testing(
         return {
             "ok": True,
             "fault_reason": _injected_sync_fault_reason,
+            "device_fsync_error": _injected_device_fsync_fault_reason,
             "holding_busy_fd": _injected_sync_busy_fd is not None,
         }
 
 
+def _update_data_disk_status_file(patch: dict[str, Any]) -> None:
+    try:
+        info: dict[str, Any] = {}
+        if os.path.isfile(DATA_DISK_STATUS_PATH):
+            with open(DATA_DISK_STATUS_PATH, "r", encoding="utf-8") as sf:
+                parsed = json.load(sf)
+            if isinstance(parsed, dict):
+                info = parsed
+        info.update(patch)
+        _atomic_write_root_file(
+            DATA_DISK_STATUS_PATH,
+            json.dumps(info) + "\n",
+            mode=0o600,
+        )
+    except Exception:
+        pass
+
+
 def sync_data_disk(*, prepare_shutdown: bool = False) -> dict[str, Any]:
+    global _data_disk_unmounted_dirty, _device_fsync_total_count
     import fcntl
 
     t0 = time.monotonic()
@@ -4583,6 +4636,8 @@ def sync_data_disk(*, prepare_shutdown: bool = False) -> dict[str, Any]:
 
     with _sync_fault_lock:
         injected_reason = _injected_sync_fault_reason
+        injected_dev_fsync_reason = _injected_device_fsync_fault_reason
+        was_unmounted_dirty = _data_disk_unmounted_dirty
 
     if injected_reason:
         errors.append(f"injected_sync_fault: {injected_reason}")
@@ -4597,9 +4652,21 @@ def sync_data_disk(*, prepare_shutdown: bool = False) -> dict[str, Any]:
         except Exception as exc:
             errors.append(f"teardown_cages failed: {exc}")
 
+    boot_info: dict[str, Any] = {}
+    try:
+        if os.path.isfile(DATA_DISK_STATUS_PATH):
+            with open(DATA_DISK_STATUS_PATH, "r", encoding="utf-8") as sf:
+                parsed_boot = json.load(sf)
+            if isinstance(parsed_boot, dict):
+                boot_info = parsed_boot
+    except Exception:
+        boot_info = {}
+    was_shutdown_unmounted = bool(boot_info.get("shutdown_unmounted", False))
+
     os.sync()
     st = get_data_disk_status()
     was_mounted = bool(st["data_disk_mounted"])
+    disk_attached = bool(st["data_disk_attached"])
 
     if was_mounted:
         try:
@@ -4662,52 +4729,176 @@ def sync_data_disk(*, prepare_shutdown: bool = False) -> dict[str, Any]:
                 time.sleep(0.025)
                 continue
             break
-        if unmounted:
-            try:
-                if os.path.isfile(DATA_DISK_STATUS_PATH):
-                    with open(DATA_DISK_STATUS_PATH, "r", encoding="utf-8") as sf:
-                        info = json.load(sf)
-                    if isinstance(info, dict):
-                        info["mounted"] = False
-                        info["shutdown_unmounted"] = True
-                        _atomic_write_root_file(
-                            DATA_DISK_STATUS_PATH,
-                            json.dumps(info) + "\n",
-                            mode=0o600,
-                        )
-            except Exception:
-                pass
-        else:
+        if not unmounted:
             errors.append(
                 f"umount2({DATA_DISK_MOUNT_DIR}) failed: errno={last_um_err} ({os.strerror(last_um_err)})"
             )
 
-    if was_mounted and st["data_disk_attached"] and os.path.exists(DATA_DISK_DEV):
-        try:
-            dev_fd = os.open(DATA_DISK_DEV, os.O_RDONLY)
+    # P1-04 Invariant:
+    # NEVER skip block-device `fsync` + `BLKFLSBUF` on `/dev/vdb` just because `/data` is already
+    # unmounted (`was_mounted == False`)! Whenever `/dev/vdb` is attached, we MUST execute a real
+    # device flush and verify zero pending block-layer errors before claiming `synced: True`.
+    device_fsync_attempted = False
+    dev_flush_errors: list[str] = []
+    if disk_attached:
+        if not os.path.exists(DATA_DISK_DEV):
+            dev_flush_errors.append(f"block device missing: {DATA_DISK_DEV}")
+        else:
             try:
+                dev_fd = os.open(DATA_DISK_DEV, os.O_RDONLY)
                 try:
-                    os.fsync(dev_fd)
-                except OSError as exc:
-                    errors.append(f"fsync({DATA_DISK_DEV}) failed: {exc}")
-                try:
-                    fcntl.ioctl(dev_fd, BLKFLSBUF_IOCTL)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTTY, errno.EINVAL):
-                        errors.append(f"ioctl(BLKFLSBUF, {DATA_DISK_DEV}) failed: {exc}")
-            finally:
-                os.close(dev_fd)
-        except OSError as exc:
-            errors.append(f"open({DATA_DISK_DEV}) failed: {exc}")
+                    device_fsync_attempted = True
+                    with _sync_fault_lock:
+                        _device_fsync_total_count += 1
+                    try:
+                        os.fsync(dev_fd)
+                        if injected_dev_fsync_reason:
+                            raise OSError(errno.EIO, f"injected_device_fsync_fault: {injected_dev_fsync_reason}")
+                    except OSError as exc:
+                        dev_flush_errors.append(f"fsync({DATA_DISK_DEV}) failed: {exc}")
+                    try:
+                        fcntl.ioctl(dev_fd, BLKFLSBUF_IOCTL)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOTTY, errno.EINVAL):
+                            dev_flush_errors.append(
+                                f"ioctl(BLKFLSBUF, {DATA_DISK_DEV}) failed: {exc}"
+                            )
+                finally:
+                    os.close(dev_fd)
+            except OSError as exc:
+                dev_flush_errors.append(f"open({DATA_DISK_DEV}) failed: {exc}")
+
+        if dev_flush_errors:
+            errors.extend(dev_flush_errors)
+
+        currently_mounted = _is_dev_mounted_at(DATA_DISK_DEV, DATA_DISK_MOUNT_DIR)
+        if not currently_mounted:
+            if dev_flush_errors or errors:
+                # If /data was just unmounted or previously unmounted_dirty and device flush failed,
+                # record `data_disk_unmounted_dirty = True` and attempt safe RO/RW recovery mount
+                # or preserve explicit dirty-unmounted failure state!
+                if unmounted or was_unmounted_dirty or was_shutdown_unmounted:
+                    with _sync_fault_lock:
+                        _data_disk_unmounted_dirty = True
+                    dirty_msg = (
+                        "DATA_DISK_UNMOUNTED_DIRTY: "
+                        + ("; ".join(dev_flush_errors or errors))
+                    )
+                    recovered_ro = False
+                    if not prepare_shutdown:
+                        rc_rec = _NS_LIBC.mount(
+                            DATA_DISK_DEV.encode("utf-8"),
+                            DATA_DISK_MOUNT_DIR.encode("utf-8"),
+                            b"ext4",
+                            ctypes.c_ulong(MS_RDONLY),
+                            None,
+                        )
+                        recovered_ro = rc_rec == 0 and _is_dev_mounted_at(
+                            DATA_DISK_DEV, DATA_DISK_MOUNT_DIR
+                        )
+                    _update_data_disk_status_file(
+                        {
+                            "mounted": recovered_ro,
+                            "shutdown_unmounted": False,
+                            "unmounted_dirty": True,
+                            "error": dirty_msg,
+                        }
+                    )
+                else:
+                    # Disk was never mounted at boot (e.g. corrupt superblock) -> never claim synced=True!
+                    errors.append(
+                        f"data_disk_not_mounted: {st.get('data_disk_error') or '/data is not mounted'}"
+                    )
+            else:
+                # Device fsync + BLKFLSBUF succeeded with 0 errors!
+                if unmounted or prepare_shutdown:
+                    if unmounted or was_unmounted_dirty or was_shutdown_unmounted:
+                        with _sync_fault_lock:
+                            _data_disk_unmounted_dirty = False
+                        _update_data_disk_status_file(
+                            {
+                                "mounted": False,
+                                "shutdown_unmounted": True,
+                                "unmounted_dirty": False,
+                                "error": None,
+                            }
+                        )
+                    else:
+                        errors.append(
+                            f"data_disk_not_mounted: {st.get('data_disk_error') or '/data is not mounted'}"
+                        )
+                elif was_unmounted_dirty or was_shutdown_unmounted:
+                    # Non-shutdown sync retry after previous prepare_shutdown unmount:
+                    # safely restore RW mount onto /data now that device fsync succeeded cleanly!
+                    mnt_proc = run_cmd(
+                        ["/bin/mount", "-t", "ext4", "-o", "noatime", DATA_DISK_DEV, DATA_DISK_MOUNT_DIR],
+                        timeout_s=5.0,
+                        check=False,
+                    )
+                    if mnt_proc.returncode == 0 and _is_dev_mounted_at(
+                        DATA_DISK_DEV, DATA_DISK_MOUNT_DIR
+                    ):
+                        with _sync_fault_lock:
+                            _data_disk_unmounted_dirty = False
+                        _update_data_disk_status_file(
+                            {
+                                "mounted": True,
+                                "shutdown_unmounted": False,
+                                "unmounted_dirty": False,
+                                "error": None,
+                            }
+                        )
+                    else:
+                        detail = ((mnt_proc.stderr or "") + " " + (mnt_proc.stdout or "")).strip()
+                        errors.append(
+                            f"remount_recover({DATA_DISK_DEV} -> {DATA_DISK_MOUNT_DIR}) failed: {detail}"
+                        )
+                else:
+                    errors.append(
+                        f"data_disk_not_mounted: {st.get('data_disk_error') or '/data is not mounted'}"
+                    )
+        else:
+            # /data is mounted: if it was mounted read-only from an earlier dirty recovery and
+            # device fsync has now succeeded on a non-shutdown sync, upgrade back to read-write!
+            if not errors and was_unmounted_dirty and not prepare_shutdown:
+                rc_rw = _NS_LIBC.mount(
+                    DATA_DISK_DEV.encode("utf-8"),
+                    DATA_DISK_MOUNT_DIR.encode("utf-8"),
+                    b"ext4",
+                    ctypes.c_ulong(MS_REMOUNT),
+                    None,
+                )
+                if rc_rw == 0:
+                    with _sync_fault_lock:
+                        _data_disk_unmounted_dirty = False
+                    _update_data_disk_status_file(
+                        {
+                            "mounted": True,
+                            "shutdown_unmounted": False,
+                            "unmounted_dirty": False,
+                            "error": None,
+                        }
+                    )
+                else:
+                    rw_err = ctypes.get_errno()
+                    errors.append(
+                        f"remount_rw_recover({DATA_DISK_MOUNT_DIR}) failed: errno={rw_err} ({os.strerror(rw_err)})"
+                    )
 
     os.sync()
     post_st = get_data_disk_status()
-    synced_ok = len(errors) == 0
+    with _sync_fault_lock:
+        cur_dirty = _data_disk_unmounted_dirty
+        cur_fsync_count = _device_fsync_total_count
+    synced_ok = len(errors) == 0 and not cur_dirty
     return {
         "ok": synced_ok,
         "synced": synced_ok,
         "data_disk_attached": post_st["data_disk_attached"],
         "data_disk_mounted": post_st["data_disk_mounted"],
+        "data_disk_unmounted_dirty": cur_dirty,
+        "device_fsync_attempted": device_fsync_attempted,
+        "device_fsync_count": cur_fsync_count,
         "remounted_readonly": remounted_ro,
         "unmounted": unmounted,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
@@ -4972,10 +5163,17 @@ def handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if cmd == "test_configure_sync_fault":
             raw_err = req.get("error")
             err_str = str(raw_err) if isinstance(raw_err, str) and raw_err.strip() else None
+            raw_dev_err = req.get("device_fsync_error")
+            dev_err_str = (
+                str(raw_dev_err)
+                if isinstance(raw_dev_err, str) and raw_dev_err.strip()
+                else None
+            )
             hold_busy = bool(req.get("hold_busy_fd", False))
             return reply(
                 configure_sync_fault_for_testing(
                     error_reason=err_str,
+                    device_fsync_error=dev_err_str,
                     hold_busy_fd=hold_busy,
                 )
             )

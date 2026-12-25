@@ -177,6 +177,7 @@ public enum EngineVMError: Error, LocalizedError {
     case missingArtifact(String)
     case invalidDataDisk(String)
     case vmNotInitialized
+    case stopFailed(String)
     case missingBalloonDevice
     case missingGraphicsDisplay
     case missingWorkspaceFileSystemDevice(String)
@@ -192,6 +193,8 @@ public enum EngineVMError: Error, LocalizedError {
             return reason
         case .vmNotInitialized:
             return "VZVirtualMachine has not been initialized"
+        case .stopFailed(let reason):
+            return reason
         case .missingBalloonDevice:
             return "VZVirtioTraditionalMemoryBalloonDevice is not attached"
         case .missingGraphicsDisplay:
@@ -224,6 +227,7 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
     @Published public private(set) var consoleLines: [String] = []
 
     public let config: EngineVMConfiguration
+    public var simulatedStopErrorReasonForTesting: String? = nil
 
     private var sharedDirectoriesByKey: [String: VZSharedDirectory] = [:]
     private var consoleOutputReadPipe: Pipe?
@@ -499,24 +503,121 @@ public final class EngineVMManager: NSObject, ObservableObject, VZVirtualMachine
         }
     }
 
-    public func stop() async {
-        guard let vm = self.virtualMachine else { return }
-        if vm.state == .running || vm.state == .starting {
+    private static func describeVZState(_ state: VZVirtualMachine.State) -> String {
+        switch state {
+        case .stopped:
+            return "stopped"
+        case .running:
+            return "running"
+        case .paused:
+            return "paused"
+        case .error:
+            return "error"
+        case .starting:
+            return "starting"
+        case .pausing:
+            return "pausing"
+        case .resuming:
+            return "resuming"
+        case .stopping:
+            return "stopping"
+        case .saving:
+            return "saving"
+        case .restoring:
+            return "restoring"
+        @unknown default:
+            return "state(\(state.rawValue))"
+        }
+    }
+
+    public func stop(timeoutSeconds: Double = 10.0) async throws {
+        if let injectedStopErr = simulatedStopErrorReasonForTesting,
+           !injectedStopErr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let vm = self.virtualMachine {
+                self.stateDescription = Self.describeVZState(vm.state)
+            }
+            throw EngineVMError.stopFailed("ENGINE_VM_STOP_FAILED: \(injectedStopErr)")
+        }
+
+        guard let vm = self.virtualMachine else {
+            self.stateDescription = "stopped"
+            return
+        }
+
+        if vm.state != .stopped {
             if vm.canRequestStop {
                 _ = try? vm.requestStop()
             }
-            if vm.canStop {
-                try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                    vm.stop { error in
-                        if let error {
-                            continuation.resume(throwing: error)
-                        } else {
-                            continuation.resume(returning: ())
+
+            let waitMs = Int64(max(100.0, timeoutSeconds * 1000.0))
+            let waitDeadline = ContinuousClock.now + .milliseconds(waitMs)
+            while vm.state != .stopped && !vm.canStop && ContinuousClock.now < waitDeadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            if vm.state != .stopped {
+                guard vm.canStop else {
+                    let realState = Self.describeVZState(vm.state)
+                    self.stateDescription = realState
+                    throw EngineVMError.stopFailed(
+                        "ENGINE_VM_STOP_FAILED: VZVirtualMachine cannot be stopped while in state '\(realState)'"
+                    )
+                }
+
+                final class StopContinuationGate: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var claimed = false
+                    func tryClaim() -> Bool {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if claimed { return false }
+                        claimed = true
+                        return true
+                    }
+                }
+                let gate = StopContinuationGate()
+
+                do {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                        let timeoutTask = Task {
+                            try? await Task.sleep(for: .milliseconds(waitMs))
+                            if gate.tryClaim() {
+                                continuation.resume(
+                                    throwing: EngineVMError.stopFailed(
+                                        "ENGINE_VM_STOP_TIMEOUT: VZVirtualMachine.stop timed out after \(timeoutSeconds)s"
+                                    )
+                                )
+                            }
+                        }
+                        vm.stop { error in
+                            timeoutTask.cancel()
+                            guard gate.tryClaim() else { return }
+                            if let error {
+                                continuation.resume(
+                                    throwing: EngineVMError.stopFailed(
+                                        "ENGINE_VM_STOP_FAILED: \(error.localizedDescription)"
+                                    )
+                                )
+                            } else {
+                                continuation.resume(returning: ())
+                            }
                         }
                     }
+                } catch {
+                    self.stateDescription = Self.describeVZState(vm.state)
+                    throw error
                 }
             }
         }
+
+        guard vm.state == .stopped else {
+            let realState = Self.describeVZState(vm.state)
+            self.stateDescription = realState
+            throw EngineVMError.stopFailed(
+                "ENGINE_VM_STOP_FAILED: VZVirtualMachine remained in state '\(realState)' after stop()"
+            )
+        }
+
         cleanupPipes()
         self.virtualMachine = nil
         self.stateDescription = "stopped"

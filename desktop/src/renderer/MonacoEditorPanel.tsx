@@ -437,12 +437,11 @@ export interface MonacoEditorPanelHandle {
   saveActiveTab: (options?: {
     createIfMissing?: boolean;
     forceOverwrite?: boolean;
-    force?: boolean;
   }) => Promise<boolean>;
   listDirtyDrafts: (filter?: DirtyDraftFilter) => DirtyDraftSummaryItem[];
   saveDirtyDrafts: (filter?: DirtyDraftFilter) => Promise<SaveDirtyDraftsResult>;
   discardDirtyDrafts: (filter?: DirtyDraftFilter) => number;
-  setQuitLocked: (locked: boolean) => void;
+  setQuitLocked: (locked: boolean, requestId?: string) => void;
   isQuitLocked: () => boolean;
 }
 
@@ -526,6 +525,8 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
     const [pendingCloseTabKey, setPendingCloseTabKey] = useState<string | null>(null);
     const [quitLocked, setQuitLockedState] = useState<boolean>(false);
     const quitLockedRef = useRef<boolean>(false);
+    const activeQuitLockRequestIdRef = useRef<string | null>(null);
+    const cancelledQuitRequestIdsRef = useRef<Set<string>>(new Set());
     const [cursorPos, setCursorPos] = useState<{ lineNumber: number; column: number }>({
       lineNumber: 1,
       column: 1
@@ -822,9 +823,33 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       error?: string;
     }
 
-    const setQuitLocked = useCallback((locked: boolean) => {
+    const setQuitLocked = useCallback((locked: boolean, requestId?: string) => {
+      const cleanReqId =
+        typeof requestId === 'string' && requestId.trim() ? requestId.trim() : null;
+      if (!locked && cleanReqId) {
+        if (cancelledQuitRequestIdsRef.current.size >= 512) {
+          const oldest = cancelledQuitRequestIdsRef.current.values().next().value;
+          if (oldest) {
+            cancelledQuitRequestIdsRef.current.delete(oldest);
+          }
+        }
+        cancelledQuitRequestIdsRef.current.add(cleanReqId);
+      }
+      if (locked && cleanReqId && cancelledQuitRequestIdsRef.current.has(cleanReqId)) {
+        // Stale/expired requestId was already cancelled by main process — refuse to lock editor!
+        return;
+      }
+      if (
+        !locked &&
+        cleanReqId &&
+        activeQuitLockRequestIdRef.current &&
+        activeQuitLockRequestIdRef.current !== cleanReqId
+      ) {
+        return;
+      }
       const next = Boolean(locked);
       quitLockedRef.current = next;
+      activeQuitLockRequestIdRef.current = next ? cleanReqId : null;
       setQuitLockedState(next);
       const ed = editorRef.current;
       if (ed) {
@@ -843,7 +868,17 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       }
     }, []);
 
-    const isQuitLocked = useCallback(() => quitLockedRef.current, []);
+    const isQuitLocked = useCallback(() => {
+      if (
+        quitLockedRef.current &&
+        activeQuitLockRequestIdRef.current &&
+        cancelledQuitRequestIdsRef.current.has(activeQuitLockRequestIdRef.current)
+      ) {
+        setQuitLocked(false);
+        return false;
+      }
+      return quitLockedRef.current;
+    }, [setQuitLocked]);
 
     const saveTabWithOutcome = useCallback(
       async (
@@ -851,9 +886,15 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         options?: {
           createIfMissing?: boolean;
           forceOverwrite?: boolean;
-          force?: boolean;
         }
       ): Promise<SaveTabOutcome> => {
+        if (
+          quitLockedRef.current &&
+          activeQuitLockRequestIdRef.current &&
+          cancelledQuitRequestIdsRef.current.has(activeQuitLockRequestIdRef.current)
+        ) {
+          setQuitLocked(false);
+        }
         if (quitLockedRef.current) {
           return {
             savedToDisk: false,
@@ -898,11 +939,15 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         }
 
         // P0-04 Invariant:
-        // Whenever a tab is marked `diskDeleted === true` (and the user has NOT explicitly clicked
-        // "覆盖保存我的版本" `forceOverwrite: true` on a conflict banner), strictly use exclusive
-        // `createIfMissing` (`O_CREAT | O_EXCL` / `'wx'`) so externally recreated same-name files are NEVER truncated!
+        // - Whenever a tab is marked `diskDeleted === true`, strictly use exclusive `createIfMissing`
+        //   (`O_CREAT | O_EXCL` / `'wx'`) so externally recreated same-name files are NEVER truncated!
+        // - `forceOverwrite` / `force: true` is ONLY permitted when the user explicitly clicks the
+        //   conflict banner's "覆盖保存我的版本" button while an active conflict exists (`targetTab.conflict !== null && !targetTab.diskDeleted`).
         const explicitForceOverwrite = Boolean(
-          !options?.createIfMissing && (options?.forceOverwrite || options?.force)
+          !options?.createIfMissing &&
+            options?.forceOverwrite === true &&
+            targetTab.conflict !== null &&
+            !targetTab.diskDeleted
         );
         const useCreateIfMissing = Boolean(
           options?.createIfMissing || (targetTab.diskDeleted && !explicitForceOverwrite)
@@ -1087,7 +1132,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
           return { savedToDisk: false, cleanAfterSave: false, error: msg };
         }
       },
-      [triggerFlash, updateTabsForCage]
+      [setQuitLocked, triggerFlash, updateTabsForCage]
     );
 
     const saveTabByKey = useCallback(
@@ -1096,7 +1141,6 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
         options?: {
           createIfMissing?: boolean;
           forceOverwrite?: boolean;
-          force?: boolean;
         }
       ): Promise<boolean> => {
         const outcome = await saveTabWithOutcome(tabKey, options);
@@ -1109,7 +1153,6 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
       async (options?: {
         createIfMissing?: boolean;
         forceOverwrite?: boolean;
-        force?: boolean;
       }): Promise<boolean> => {
         return saveTabByKey(activeTabKeyRef.current, options);
       },
@@ -3030,7 +3073,7 @@ export const MonacoEditorPanel = forwardRef<MonacoEditorPanelHandle, MonacoEdito
                     }
                     onClick={() =>
                       void saveTabByKey(activeTab.tabKey, {
-                        force: activeTab.diskDeleted
+                        createIfMissing: activeTab.diskDeleted
                       })
                     }
                     title="保存当前文件到宿主机授权目录并同步至笼内 /workspace (⌘S)"

@@ -237,7 +237,7 @@ export class CagePtyManager {
       '_gulu_free_mb="$(df -Pm "$HOME" 2>/dev/null | awk \'NR==2 {print $4}\')"',
       'if [ -n "$_gulu_free_mb" ] && [ "$_gulu_free_mb" -lt 300 ] 2>/dev/null; then',
       '  printf "\\r\\n\\033[1;31m✗ 当前笼子磁盘剩余空间不足 (%s MB < 300 MB)，已中止安装 %s 以防爆盘。\\033[0m\\r\\n" "$_gulu_free_mb" "$_gulu_name"',
-      '  printf "\\033[90m  请清理多余文件或在设置中升级无头引擎至 v0.2.1+ (8 GB 稀疏盘)。\\033[0m\\r\\n"',
+      '  printf "\\033[90m  请清理多余文件或在设置中升级无头引擎至 v0.2.2+ (8 GB 稀疏盘)。\\033[0m\\r\\n"',
       '  exec /bin/bash -l',
       'fi',
       '_gulu_cleanup_cli_cache() {',

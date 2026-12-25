@@ -243,7 +243,7 @@ print(
     f"({reg['agyInitialBinaryPath']}) | pathConfigured={reg['pathPersistedInShellRc']}"
 )
 print(
-    f"  Engine v0.2.1 & Cache    : rootfs={dsk['rootfsTotalMB']}MB (avail={dsk['rootfsAvailMB']}MB) | "
+    f"  Engine v0.2.2 & Cache    : rootfs={dsk['rootfsTotalMB']}MB (avail={dsk['rootfsAvailMB']}MB) | "
     f"/tmp={dsk['tmpfsTotalMB']}MB | resolv='options timeout:10 attempts:3' | zeroCacheResidue=True | statusbar='{dsk['statusbarMemoryText']}'"
 )
 print(

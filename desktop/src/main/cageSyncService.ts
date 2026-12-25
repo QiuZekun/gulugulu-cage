@@ -130,6 +130,7 @@ export interface CageSyncServiceDeps {
   getPoolService: () => ProxyNodePoolService | null;
   getBrowserManager: () => CageBrowserManager | null;
   getEngineClient: () => EngineHostClient | null;
+  isEngineUpgradeInProgress?: () => boolean;
   getFallbackBookmarks: () => BookmarkPreset[];
   saveFallbackBookmarks?: (bookmarks: BookmarkPreset[]) => BookmarkPreset[];
 }
@@ -1424,6 +1425,7 @@ export class CageSyncService {
       homeTarGzB64: '',
       includedFiles: []
     };
+    this.assertNotInEngineUpgrade('导出笼内 Linux CLI 持久化状态');
     const engineClient = this.deps.getEngineClient();
     if (engineClient) {
       const exported = await engineClient.exportCageState(profile.id, {
@@ -1634,6 +1636,14 @@ export class CageSyncService {
     return { header, payload };
   }
 
+  private assertNotInEngineUpgrade(actionLabel: string): void {
+    if (this.deps.isEngineUpgradeInProgress?.()) {
+      throw new Error(
+        `ENGINE_UPGRADE_IN_PROGRESS: 无头隔离引擎正在执行安装或热升级事务，已暂时锁定「${actionLabel}」，升级期间禁止拉起旧 VM`
+      );
+    }
+  }
+
   private async atomicallyApplyDecryptedPayload(
     header: GulucageEnvelopeHeader,
     payload: DecryptedGulucagePayload
@@ -1646,6 +1656,7 @@ export class CageSyncService {
     skippedWorkspaceMounts: string[];
     workbenchState?: WorkbenchStateSnapshot;
   }> {
+    this.assertNotInEngineUpgrade('恢复加密笼子状态');
     const profileStore = this.deps.getProfileStore();
     if (!profileStore) {
       throw new Error('笼子配置存储尚未初始化');
@@ -1703,6 +1714,7 @@ export class CageSyncService {
     // 5. Atomically restore Guest `/data/cages/<cageId>/machine-id` & allowlisted Linux CLI credentials
     let restoredCliFileCount = 0;
     let restoredMachineId: string | null = payload.guestState?.machineId ?? null;
+    this.assertNotInEngineUpgrade('导入笼内 Linux CLI 持久化状态');
     if (engineClient) {
       const importRes = await engineClient.importCageState({
         cage_id: cageId,
@@ -1774,6 +1786,7 @@ export class CageSyncService {
   }
 
   public async pushCage(input: CageSyncPushInput): Promise<CageSyncPushResult> {
+    this.assertNotInEngineUpgrade('云同步推送笼子');
     const cageId = (input.cageId ?? '').trim();
     if (!CAGE_ID_SAFE_REGEX.test(cageId)) {
       throw new Error(`非法的笼子 ID：${String(input.cageId)}`);
@@ -1857,6 +1870,7 @@ export class CageSyncService {
   }
 
   public async pullCage(input: CageSyncPullInput): Promise<CageSyncPullResult> {
+    this.assertNotInEngineUpgrade('云同步拉取笼子');
     const cageId = (input.cageId ?? '').trim();
     if (!CAGE_ID_SAFE_REGEX.test(cageId)) {
       throw new Error(`非法的笼子 ID：${String(input.cageId)}`);
@@ -1985,6 +1999,7 @@ export class CageSyncService {
   public async exportToFile(
     input: CageSyncExportFileInput & { resolvedFilePath: string }
   ): Promise<CageSyncExportFileResult> {
+    this.assertNotInEngineUpgrade('离线导出加密笼子快照');
     const cageId = (input.cageId ?? '').trim();
     if (!CAGE_ID_SAFE_REGEX.test(cageId)) {
       throw new Error(`非法的笼子 ID：${String(input.cageId)}`);
@@ -2045,6 +2060,7 @@ export class CageSyncService {
   public async importFromFile(
     input: CageSyncImportFileInput & { resolvedFilePath: string }
   ): Promise<CageSyncImportFileResult> {
+    this.assertNotInEngineUpgrade('离线导入加密笼子快照');
     const preview = this.previewOfflineFile(input.resolvedFilePath);
     if (input.previewOnly) {
       return {

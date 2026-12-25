@@ -17,8 +17,10 @@ import type { EngineHostClient } from './engineHostClient';
 import {
   coordinateQuitWithRendererDraftGuard,
   getLastQuitGuardOutcome,
+  isQuitGuardRequestCancelledForVerify,
   queueNextCageContextMenuActionForVerify,
   queueNextWorkspaceContextMenuActionForVerify,
+  setEditorAndWorkspaceQuitLock,
   setQuitGuardAckTimeoutMsForVerify,
   setSimulateQuitGuardSendFailureForVerify,
   setSuppressQuitExitForVerifyTest
@@ -124,16 +126,20 @@ export interface Step627VerificationReport {
     quitSendFailureFailedClosedWithoutQuitting: boolean;
     quitAbortedBannerRenderedInUi: boolean;
     lsregisterAsyncBackgroundSubshellVerified: boolean;
+    lateQuitCheckAfterTimeoutUnlockedAndEditableAndSavable: boolean;
   };
   p004SaveAllExternalRecreatedFile: {
     serviceCreateIfMissingReturnedEexist: boolean;
     quitSaveAllAbortedOnExternalRecreatedFile: boolean;
+    cmdSShortcutBlockedOnExternalRecreatedFile: boolean;
+    statusBarSaveBtnBlockedOnExternalRecreatedFile: boolean;
     externalRecreatedFileBytesPreserved100Pct: boolean;
     editorDraftPreservedAndMarkedConflict: boolean;
   };
   p105DeleteCageFullPurgeAndMacSafety: {
     guestPurgeFailureBlockedSilentProfileDeletion: boolean;
     pendingPurgeRetryRecordPersistedOnFailure: boolean;
+    missingHomeDeletedVerifiedBlockedAndRetainedPendingPurge: boolean;
     macWorkspaceSourceFilePreserved100Pct: boolean;
     partitionDirAndCookiesPurgedZeroRemaining: boolean;
     linuxHomeMarkerPurgedOnReopen: boolean;
@@ -313,17 +319,21 @@ export async function runStep627Verification(params: {
       quitAckTimeoutFailedClosedWithoutQuitting: false,
       quitSendFailureFailedClosedWithoutQuitting: false,
       quitAbortedBannerRenderedInUi: false,
-      lsregisterAsyncBackgroundSubshellVerified: false
+      lsregisterAsyncBackgroundSubshellVerified: false,
+      lateQuitCheckAfterTimeoutUnlockedAndEditableAndSavable: false
     },
     p004SaveAllExternalRecreatedFile: {
       serviceCreateIfMissingReturnedEexist: false,
       quitSaveAllAbortedOnExternalRecreatedFile: false,
+      cmdSShortcutBlockedOnExternalRecreatedFile: false,
+      statusBarSaveBtnBlockedOnExternalRecreatedFile: false,
       externalRecreatedFileBytesPreserved100Pct: false,
       editorDraftPreservedAndMarkedConflict: false
     },
     p105DeleteCageFullPurgeAndMacSafety: {
       guestPurgeFailureBlockedSilentProfileDeletion: false,
       pendingPurgeRetryRecordPersistedOnFailure: false,
+      missingHomeDeletedVerifiedBlockedAndRetainedPendingPurge: false,
       macWorkspaceSourceFilePreserved100Pct: false,
       partitionDirAndCookiesPurgedZeroRemaining: false,
       linuxHomeMarkerPurgedOnReopen: false
@@ -2286,6 +2296,123 @@ export async function runStep627Verification(params: {
         true
       );
 
+      // RC2 Seal #4 (P0-03 Late Quit-Check IPC After Timeout MUST NOT Lock Editor):
+      //With 0 dirty drafts open (clean editor state where `lockEditorOnProceed: true` previously
+      // locked Monaco permanently when a delayed `check-unsaved-before-quit` arrived after main timeout!),
+      // capture the check event, let main timeout & emit `quit-guard-cancelled`, then deliver the late check event
+      // and verify the editor remains unlocked, editable, and savable!
+      manager.switchCage(cageAId);
+      const lateIpcPath = path.join(dirA, 'p003-late-ipc.ts');
+      fs.writeFileSync(lateIpcPath, 'export const lateIpc = "v1";\n', 'utf8');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-root-refresh-proj-a"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-late-ipc.ts"]'))`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-late-ipc.ts in file tree');
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="filetree-node"][data-rel-path="p003-late-ipc.ts"]')?.click(); true;`,
+        true
+      );
+      await waitForCondition(async () => {
+        return (await mainWindow.webContents.executeJavaScript(
+          `window.__guluMonacoDiagnostics?.getActiveDiagnostic?.()?.activeRelativePath === 'p003-late-ipc.ts'`,
+          true
+        )) as boolean;
+      }, 4000, 'p003-late-ipc.ts opened clean');
+
+      interface CapturedQuitCheckPayload {
+        requestId: string;
+        purpose?: string;
+        lockEditorOnProceed?: boolean;
+      }
+      setSuppressQuitExitForVerifyTest(true);
+      try {
+        let capturedLatePayload: CapturedQuitCheckPayload | null = null;
+        setQuitGuardAckTimeoutMsForVerify(100);
+        mainWindow.webContents.send = ((channel: string, ...args: unknown[]) => {
+          if (channel === 'workbench:check-unsaved-before-quit') {
+            capturedLatePayload = args[0] as CapturedQuitCheckPayload;
+            return;
+          }
+          return origWcSend(channel, ...args);
+        }) as typeof mainWindow.webContents.send;
+
+        const lateTimeoutRes = await coordinateQuitWithRendererDraftGuard({
+          dryRunNoExit: true,
+          lockEditorOnProceed: true
+        });
+        mainWindow.webContents.send = origWcSend;
+
+        const lateSnapshot = capturedLatePayload as CapturedQuitCheckPayload | null;
+        const expiredReqId = lateSnapshot?.requestId ?? '';
+        const recordedCancelled = Boolean(
+          expiredReqId && isQuitGuardRequestCancelledForVerify(expiredReqId)
+        );
+
+        // Now deliver the delayed `workbench:check-unsaved-before-quit` with the expired `requestId`!
+        if (lateSnapshot) {
+          origWcSend('workbench:check-unsaved-before-quit', lateSnapshot);
+        }
+        await sleep(120);
+
+        // Also test optimistic lock release when `setEditorAndWorkspaceQuitLock(false, reqId)` / `quit-guard-cancelled` fires
+        const secondReqId = 'p003-second-expired-req';
+        setEditorAndWorkspaceQuitLock(true, secondReqId);
+        await sleep(40);
+        origWcSend('workbench:quit-guard-cancelled', {
+          requestId: secondReqId,
+          purpose: 'quit-app',
+          reason: 'renderer_ack_timeout'
+        });
+        setEditorAndWorkspaceQuitLock(false, secondReqId);
+        await sleep(60);
+
+        // Dismiss quit-guard-aborted banner if visible
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="quit-guard-aborted-dismiss-btn"]')?.click(); true;`,
+          true
+        );
+
+        const expectedSavedLine =
+          'export const lateIpc = "EDITED_AND_SAVED_AFTER_LATE_QUIT_IPC";';
+        const editAndSaveRes = (await mainWindow.webContents.executeJavaScript(
+          `(async () => {
+            const locked = window.__guluMonacoDiagnostics.isQuitLocked();
+            const modalOpen = Boolean(document.querySelector('[data-testid="unsaved-drafts-guard-modal"]'));
+            const edited = window.__guluMonacoDiagnostics.replaceLineText(1, ${JSON.stringify(
+              expectedSavedLine
+            )});
+            const saved = await window.__guluMonacoDiagnostics.saveActiveTab();
+            return { locked, modalOpen, edited, saved };
+          })()`,
+          true
+        )) as {
+          locked: boolean;
+          modalOpen: boolean;
+          edited: boolean;
+          saved: boolean;
+        };
+
+        report.p003AppUpdateAndQuitTimeoutGuards.lateQuitCheckAfterTimeoutUnlockedAndEditableAndSavable =
+          lateTimeoutRes.proceed === false &&
+          lateTimeoutRes.reason === 'renderer_ack_timeout' &&
+          recordedCancelled &&
+          editAndSaveRes.locked === false &&
+          editAndSaveRes.modalOpen === false &&
+          editAndSaveRes.edited === true &&
+          editAndSaveRes.saved === true &&
+          fs.readFileSync(lateIpcPath, 'utf8') === `${expectedSavedLine}\n`;
+      } finally {
+        mainWindow.webContents.send = origWcSend;
+        setQuitGuardAckTimeoutMsForVerify(3500);
+        setSuppressQuitExitForVerifyTest(false);
+      }
+
       if (!Object.values(report.p003AppUpdateAndQuitTimeoutGuards).every(Boolean)) {
         errors.push(
           `P0-03 App update & quit timeout draft guards failed: ${JSON.stringify(
@@ -2457,6 +2584,175 @@ export async function runStep627Verification(params: {
         `document.querySelector('[data-testid="monaco-close-discard-btn"]')?.click(); true;`,
         true
       );
+
+      // RC2 Seal #2 (P0-04 All 3 UI Save Entry Points Enforce `createIfMissing` -> `EEXIST`):
+      // Entry 2 (`⌘S` keyboard shortcut) & Entry 3 (`[data-testid="monaco-save-btn"]` statusbar button)
+      // facing an externally deleted -> externally recreated same-name file MUST BOTH hit `EEXIST`
+      // and preserve 100% of the external file's bytes!
+      const testSingleTabSaveEntryPointAgainstRecreated = async (
+        relName: string,
+        triggerSaveJs: string
+      ): Promise<boolean> => {
+        const targetPath = path.join(dirB, relName);
+        fs.writeFileSync(targetPath, 'export const v = "v1-init";\n', 'utf8');
+        manager.switchCage(cageBId);
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="filetree-root-refresh-proj-b"]')?.click(); true;`,
+          true
+        );
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="filetree-node"][data-rel-path="${relName}"]'))`,
+            true
+          )) as boolean;
+        }, 4000, `${relName} in Cage B tree`);
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="filetree-node"][data-rel-path="${relName}"]')?.click(); true;`,
+          true
+        );
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `window.__guluMonacoDiagnostics?.getActiveDiagnostic?.()?.activeRelativePath === ${JSON.stringify(
+              relName
+            )}`,
+            true
+          )) as boolean;
+        }, 4000, `${relName} opened`);
+        await mainWindow.webContents.executeJavaScript(
+          `window.__guluMonacoDiagnostics.replaceLineText(1, 'export const v = "v2-dirty-draft-should-not-overwrite";'); true;`,
+          true
+        );
+        fs.unlinkSync(targetPath);
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(window.__guluMonacoDiagnostics?.getActiveDiagnostic?.()?.diskDeleted)`,
+            true
+          )) as boolean;
+        }, 5000, `${relName} marked diskDeleted=true`);
+
+        // Recreate external file on disk while temporarily holding `workspace-fs:changed`
+        // so `activeTab.diskDeleted` stays `true` at the exact instant `⌘S` / `monaco-save-btn` fires,
+        // and spy on `workspaceFileService.writeFile` to assert `createIfMissing: true` -> `code: 'EEXIST'`!
+        let capturedWriteCalls: Array<{
+          createIfMissing: boolean;
+          force: boolean;
+          code: string | null;
+        }> = [];
+        const origWcSendForP004 = mainWindow.webContents.send.bind(
+          mainWindow.webContents
+        );
+        mainWindow.webContents.send = ((channel: string, ...args: unknown[]) => {
+          if (channel === 'workspace-fs:changed') {
+            return;
+          }
+          return origWcSendForP004(channel, ...args);
+        }) as typeof mainWindow.webContents.send;
+
+        (
+          manager.workspaceFileService as unknown as {
+            writeFile: typeof manager.workspaceFileService.writeFile;
+          }
+        ).writeFile = ((input) => {
+          const res = originalWriteFile(input);
+          if (input.relativePath === relName) {
+            capturedWriteCalls.push({
+              createIfMissing: input.createIfMissing === true,
+              force: Boolean(input.force || input.forceOverwrite),
+              code: !res.ok && 'code' in res && res.code ? res.code : null
+            });
+          }
+          return res;
+        }) as typeof manager.workspaceFileService.writeFile;
+
+        let hitConflict: boolean | null = null;
+        try {
+          fs.writeFileSync(targetPath, externalProtectedContent, 'utf8');
+          await mainWindow.webContents.executeJavaScript(triggerSaveJs, true);
+
+          hitConflict = await waitForCondition(async () => {
+            return (await mainWindow.webContents.executeJavaScript(
+              `(() => {
+                const d = window.__guluMonacoDiagnostics?.getActiveDiagnostic?.();
+                const hasBanner = Boolean(document.querySelector('[data-testid="monaco-conflict-banner"]'));
+                if (d?.hasConflict && !d.diskDeleted && hasBanner) {
+                  return true;
+                }
+                return null;
+              })()`,
+              true
+            )) as boolean | null;
+          }, 5000, `${relName} EEXIST conflict banner`);
+        } finally {
+          mainWindow.webContents.send = origWcSendForP004;
+          (
+            manager.workspaceFileService as unknown as {
+              writeFile: typeof manager.workspaceFileService.writeFile;
+            }
+          ).writeFile = originalWriteFile;
+        }
+
+        const returnedEexist =
+          capturedWriteCalls.length === 1 &&
+          capturedWriteCalls[0].createIfMissing === true &&
+          capturedWriteCalls[0].force === false &&
+          capturedWriteCalls[0].code === 'EEXIST';
+        const diskBytesIntact =
+          fs.readFileSync(targetPath, 'utf8') === externalProtectedContent;
+
+        // Cleanly discard test tab
+        await mainWindow.webContents.executeJavaScript(
+          `window.__guluMonacoDiagnostics.requestCloseTabByKey(${JSON.stringify(
+            `${cageBId}::${mountBId}::${relName}`
+          )}); true;`,
+          true
+        );
+        await waitForCondition(async () => {
+          return (await mainWindow.webContents.executeJavaScript(
+            `Boolean(document.querySelector('[data-testid="monaco-close-discard-btn"]'))`,
+            true
+          )) as boolean;
+        }, 3000, `discard ${relName}`);
+        await mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="monaco-close-discard-btn"]')?.click(); true;`,
+          true
+        );
+
+        return Boolean(hitConflict && returnedEexist && diskBytesIntact);
+      };
+
+      report.p004SaveAllExternalRecreatedFile.cmdSShortcutBlockedOnExternalRecreatedFile =
+        await testSingleTabSaveEntryPointAgainstRecreated(
+          'p004-cmd-s.ts',
+          `(() => {
+            const pane = document.querySelector('[data-testid="editor-slot-pane"]');
+            pane?.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 's',
+              code: 'KeyS',
+              metaKey: true,
+              bubbles: true,
+              cancelable: true
+            }));
+            return true;
+          })()`
+        );
+
+      report.p004SaveAllExternalRecreatedFile.statusBarSaveBtnBlockedOnExternalRecreatedFile =
+        await testSingleTabSaveEntryPointAgainstRecreated(
+          'p004-statusbar-btn.ts',
+          `(() => {
+            const btn = document.querySelector('[data-testid="monaco-save-btn"]');
+            if (!btn || btn.disabled) throw new Error('monaco-save-btn missing or disabled');
+            btn.click();
+            return true;
+          })()`
+        );
+
+      if (!report.p004SaveAllExternalRecreatedFile.cmdSShortcutBlockedOnExternalRecreatedFile ||
+          !report.p004SaveAllExternalRecreatedFile.statusBarSaveBtnBlockedOnExternalRecreatedFile) {
+        report.p004SaveAllExternalRecreatedFile.externalRecreatedFileBytesPreserved100Pct =
+          false;
+      }
+
       manager.switchCage(cageAId);
 
       if (!Object.values(report.p004SaveAllExternalRecreatedFile).every(Boolean)) {
@@ -2543,6 +2839,37 @@ export async function runStep627Verification(params: {
         purgeFailureCaught && Boolean(profileStore.getProfile(purgeCageId));
       report.p105DeleteCageFullPurgeAndMacSafety.pendingPurgeRetryRecordPersistedOnFailure =
         pendingAfterFail.some(
+          (r) => r.cageId === purgeCageId && r.phase === 'failed'
+        );
+
+      // RC2 Seal #8 (P1-05 Missing `home_deleted_verified` MUST Block Profile Deletion):
+      // Simulate Guest returning `ok: true, purged_data: true, data_preserved: false` while omitting `home_deleted_verified`!
+      manager.setDestroyContainerOverrideForTesting(async (cid) => ({
+        ok: true,
+        cage_id: cid,
+        destroyed: true,
+        purged_data: true,
+        data_preserved: false
+      }));
+      let missingVerifiedCaught = false;
+      try {
+        await manager.deleteCageProfile(purgeCageId, { autoActivateNext: false });
+      } catch (err) {
+        missingVerifiedCaught = String(err).includes('CAGE_PURGE_FAILED');
+      } finally {
+        manager.setDestroyContainerOverrideForTesting(null);
+      }
+      const pendingPurgeDiskFile = path.join(userDataDir, 'pending-cage-purges.json');
+      const pendingDiskRecords = fs.existsSync(pendingPurgeDiskFile)
+        ? (JSON.parse(fs.readFileSync(pendingPurgeDiskFile, 'utf8')) as Array<{
+            cageId?: string;
+            phase?: string;
+          }>)
+        : [];
+      report.p105DeleteCageFullPurgeAndMacSafety.missingHomeDeletedVerifiedBlockedAndRetainedPendingPurge =
+        missingVerifiedCaught &&
+        Boolean(profileStore.getProfile(purgeCageId)) &&
+        pendingDiskRecords.some(
           (r) => r.cageId === purgeCageId && r.phase === 'failed'
         );
 

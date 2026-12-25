@@ -193,8 +193,12 @@ p105 = rep["p105DeleteCageFullPurgeAndMacSafety"]
 p106 = rep["p106HibernatedProxyEditPreservesTabs"]
 
 assert all(p003.values()), p003
+assert p003["lateQuitCheckAfterTimeoutUnlockedAndEditableAndSavable"] is True, p003
 assert all(p004.values()), p004
+assert p004["cmdSShortcutBlockedOnExternalRecreatedFile"] is True, p004
+assert p004["statusBarSaveBtnBlockedOnExternalRecreatedFile"] is True, p004
 assert all(p105.values()), p105
+assert p105["missingHomeDeletedVerifiedBlockedAndRetainedPendingPurge"] is True, p105
 assert all(p106.values()), p106
 
 print("----------------------------------------------------------------------")

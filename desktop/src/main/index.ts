@@ -616,6 +616,8 @@ interface ActiveQuitGuardSession {
 }
 
 let activeQuitGuardSession: ActiveQuitGuardSession | null = null;
+const cancelledQuitGuardRequestIds = new Set<string>();
+const seenVmBootInstanceIds = new Set<string>();
 let queuedVerifyCageContextAction: CageContextAction | null | undefined = undefined;
 let queuedVerifyWorkspaceContextAction: WorkspaceTreeContextAction | null | undefined =
   undefined;
@@ -655,16 +657,62 @@ export function setSimulateQuitGuardSendFailureForVerify(enabled: boolean): void
   simulateQuitGuardSendFailure = Boolean(enabled);
 }
 
-export function setEditorAndWorkspaceQuitLock(locked: boolean): void {
+export function setEditorAndWorkspaceQuitLock(
+  locked: boolean,
+  requestId?: string
+): void {
   const flag = Boolean(locked);
   browserManager?.workspaceFileService.setWriteLockedForQuitOrUpdate(flag);
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
     try {
-      mainWindow.webContents.send('workbench:set-editor-quit-lock', { locked: flag });
+      mainWindow.webContents.send('workbench:set-editor-quit-lock', {
+        locked: flag,
+        ...(requestId ? { requestId } : {})
+      });
     } catch {
       // Ignore transient renderer IPC error while unlocking/locking
     }
   }
+}
+
+function recordQuitGuardRequestCancelled(params: {
+  requestId: string;
+  purpose?: 'quit-app' | 'install-update';
+  reason?: string;
+}): void {
+  const cleanId = (params.requestId ?? '').trim();
+  if (cleanId) {
+    if (cancelledQuitGuardRequestIds.size >= 512) {
+      const oldest = cancelledQuitGuardRequestIds.values().next().value;
+      if (oldest) {
+        cancelledQuitGuardRequestIds.delete(oldest);
+      }
+    }
+    cancelledQuitGuardRequestIds.add(cleanId);
+  }
+  if (!shuttingDown && !quitConfirmedByGuard) {
+    setEditorAndWorkspaceQuitLock(false, cleanId || undefined);
+    if (
+      cleanId &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      try {
+        mainWindow.webContents.send('workbench:quit-guard-cancelled', {
+          requestId: cleanId,
+          purpose: params.purpose,
+          reason: params.reason ?? 'cancelled'
+        });
+      } catch {
+        // Ignore transient renderer IPC error
+      }
+    }
+  }
+}
+
+export function isQuitGuardRequestCancelledForVerify(requestId: string): boolean {
+  return cancelledQuitGuardRequestIds.has(requestId);
 }
 
 export function isEngineUpgradeTransactionActive(): boolean {
@@ -695,6 +743,7 @@ function notifyQuitGuardFailClosedAbort(params: {
   reason: string;
 }): void {
   const { win, requestId, purpose, reason } = params;
+  recordQuitGuardRequestCancelled({ requestId, purpose, reason });
   const actionLabel = purpose === 'install-update' ? '安装更新并重启' : '退出应用';
   const message = `未能确认编辑器未保存草稿状态（${reason}），为防止代码草稿丢失，已安全中止${actionLabel}。请检查编辑器保存状态后重试。`;
   if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
@@ -844,6 +893,13 @@ export async function coordinateQuitWithRendererDraftGuard(options?: {
   }
 
   const outcome = await promise;
+  if (!outcome.proceed) {
+    recordQuitGuardRequestCancelled({
+      requestId,
+      purpose,
+      reason: outcome.reason ?? 'cancelled'
+    });
+  }
   if (
     !outcome.proceed &&
     (outcome.reason === 'renderer_ack_timeout' ||
@@ -859,7 +915,7 @@ export async function coordinateQuitWithRendererDraftGuard(options?: {
   }
   if (outcome.proceed) {
     if (lockEditorOnProceed) {
-      setEditorAndWorkspaceQuitLock(true);
+      setEditorAndWorkspaceQuitLock(true, requestId);
     }
     if (!dryRun) {
       quitConfirmedByGuard = true;
@@ -1456,12 +1512,26 @@ async function verifyBootedHeadlessVmHealth(
   const manifestToVerify =
     options?.expectedManifest ?? readLocalManifestFromEngineDir(engineDir);
   if (
-    manifestToVerify &&
+    !manifestToVerify ||
     !isEnginePersistentDataDiskVersionSupported(manifestToVerify.imageVersion)
   ) {
+    const verLabel = manifestToVerify?.imageVersion
+      ? `v${manifestToVerify.imageVersion}`
+      : '缺失有效 manifest.json 或 imageVersion';
     throw new Error(
-      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 本地无头引擎版本 (v${manifestToVerify.imageVersion}) 缺少 /dev/vdb 持久化数据盘支持（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 本地无头引擎版本 (${verLabel}) 低于 /dev/vdb 持久化数据盘安全准入要求（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
     );
+  }
+
+  if (options?.requireFreshColdBoot) {
+    const preBootStatus = await client.getStatus(false).catch(() => null);
+    const prevBootId =
+      typeof preBootStatus?.boot_instance_id === 'string'
+        ? preBootStatus.boot_instance_id.trim()
+        : '';
+    if (prevBootId) {
+      seenVmBootInstanceIds.add(prevBootId);
+    }
   }
 
   const dataDiskPath = getUserDataDiskPath();
@@ -1490,8 +1560,33 @@ async function verifyBootedHeadlessVmHealth(
       throw new Error('无头虚拟化底座 vsock 健康自检未通过');
     }
 
-    // P0-01: Strictly enforce `data_disk_attached === true && data_disk_mounted === true`
-    // (missing fields on legacy 0.2.0 Guest responses evaluate to false and throw ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED!).
+    const hostBootId =
+      typeof liveStatus.boot_instance_id === 'string'
+        ? liveStatus.boot_instance_id.trim()
+        : '';
+    const guestBootId =
+      typeof liveStatus.guest_status?.boot_id === 'string'
+        ? liveStatus.guest_status.boot_id.trim()
+        : '';
+    if (options?.requireFreshColdBoot) {
+      if (!hostBootId || !guestBootId || hostBootId !== guestBootId) {
+        throw new Error(
+          `ENGINE_STALE_VM_INSTANCE: 新引擎冷启动未返回匹配的全新 boot_instance_id (host=${
+            hostBootId || 'missing'
+          }, guest=${guestBootId || 'missing'})`
+        );
+      }
+      if (seenVmBootInstanceIds.has(hostBootId)) {
+        throw new Error(
+          `ENGINE_STALE_VM_INSTANCE: 检测到复用的旧 VM boot_instance_id (${hostBootId})，已拒绝提交`
+        );
+      }
+    }
+    if (hostBootId) {
+      seenVmBootInstanceIds.add(hostBootId);
+    }
+
+    // P0-01: Strictly enforce boolean `data_disk_attached === true && data_disk_mounted === true`.
     assertGuestPersistentDataDiskMounted(
       {
         attached: liveStatus.guest_status?.data_disk_attached,
@@ -1511,35 +1606,39 @@ async function verifyBootedHeadlessVmHealth(
       );
     }
 
-    if (manifestToVerify) {
-      const guestReportedVer =
-        typeof liveStatus.guest_status?.image_version === 'string'
-          ? liveStatus.guest_status.image_version.trim()
-          : '';
-      if (
-        guestReportedVer &&
-        !isEnginePersistentDataDiskVersionSupported(guestReportedVer)
-      ) {
-        throw new Error(
-          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 运行中 Guest 报告旧版引擎 v${guestReportedVer}（要求 ≥ v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}）`
-        );
-      }
-      if (
-        (options?.requireFreshColdBoot || guestReportedVer.length > 0) &&
-        guestReportedVer !== manifestToVerify.imageVersion
-      ) {
-        throw new Error(
-          `ENGINE_VERSION_MISMATCH: 运行中 Guest 报告版本 (${
-            guestReportedVer || 'missing'
-          }) 与目标清单版本 (${manifestToVerify.imageVersion}) 不一致`
-        );
-      }
+    // P1-01: Strictly verify Guest image's own immutable `built_image_version` (from /etc/gulugulu-engine-version),
+    // NEVER relying on host-injected cmdline manifest version!
+    const guestBuiltVer =
+      typeof liveStatus.guest_status?.built_image_version === 'string'
+        ? liveStatus.guest_status.built_image_version.trim()
+        : '';
+    if (!isEnginePersistentDataDiskVersionSupported(guestBuiltVer)) {
+      throw new Error(
+        `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 运行中 Guest 镜像固化版本 (${
+          guestBuiltVer || 'missing'
+        }) 低于最低安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+      );
+    }
+    if (guestBuiltVer !== manifestToVerify.imageVersion) {
+      throw new Error(
+        `ENGINE_VERSION_MISMATCH: 运行中 Guest 镜像自报固化版本 built_image_version (${
+          guestBuiltVer || 'missing'
+        }) 与目标清单版本 (${manifestToVerify.imageVersion}) 不一致`
+      );
     }
 
     return liveStatus;
   } catch (healthErr) {
-    // P1-02: Immediately destroy the unhealthy / incompatible VM so a faulty VM never lingers!
-    await client.stopHeadlessVM({ forceWithoutSyncError: true }).catch(() => {});
+    // P1-02: Destroy the unhealthy / incompatible VM immediately; if stop fails, NEVER swallow the stop failure!
+    try {
+      await client.stopHeadlessVM({ forceWithoutSyncError: true });
+    } catch (stopErr) {
+      const hMsg = healthErr instanceof Error ? healthErr.message : String(healthErr);
+      const sMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+      throw new Error(
+        `ENGINE_STOP_BEFORE_ROLLBACK_FAILED: 故障 VM 健康校验失败（${hMsg}）且停机销毁失败（${sMsg}）`
+      );
+    }
     throw healthErr;
   }
 }
@@ -2982,10 +3081,17 @@ function registerIpcHandlers(): void {
     'workbench:unsaved-before-quit-ack',
     (_event, payload: UnsavedBeforeQuitAckPayload) => {
       if (
+        !payload?.requestId ||
+        cancelledQuitGuardRequestIds.has(payload.requestId) ||
         !activeQuitGuardSession ||
-        !payload ||
         payload.requestId !== activeQuitGuardSession.requestId
       ) {
+        if (payload?.requestId) {
+          recordQuitGuardRequestCancelled({
+            requestId: payload.requestId,
+            reason: 'stale_or_cancelled_request'
+          });
+        }
         return;
       }
       activeQuitGuardSession.dirtyCount = Math.max(0, Number(payload.dirtyCount) || 0);
@@ -3004,10 +3110,17 @@ function registerIpcHandlers(): void {
     'workbench:unsaved-before-quit-response',
     (_event, payload: UnsavedBeforeQuitResponsePayload) => {
       if (
+        !payload?.requestId ||
+        cancelledQuitGuardRequestIds.has(payload.requestId) ||
         !activeQuitGuardSession ||
-        !payload ||
         payload.requestId !== activeQuitGuardSession.requestId
       ) {
+        if (payload?.requestId) {
+          recordQuitGuardRequestCancelled({
+            requestId: payload.requestId,
+            reason: 'stale_or_cancelled_request'
+          });
+        }
         return;
       }
       activeQuitGuardSession.settle({
@@ -3069,10 +3182,12 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('sync:push-cage', async (_event, input: CageSyncPushInput) => {
+    assertNotInEngineUpgradeTransaction('云同步推送笼子');
     return requireCageSyncService().pushCage(input);
   });
 
   ipcMain.handle('sync:pull-cage', async (_event, input: CageSyncPullInput) => {
+    assertNotInEngineUpgradeTransaction('云同步拉取笼子');
     const res = await requireCageSyncService().pullCage(input);
     if (
       res.ok &&
@@ -3097,6 +3212,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'sync:export-file',
     async (_event, input: CageSyncExportFileInput): Promise<CageSyncExportFileResult> => {
+      assertNotInEngineUpgradeTransaction('离线导出加密笼子快照');
       const syncSvc = requireCageSyncService();
       let targetPath = input?.filePath?.trim() ? path.resolve(input.filePath.trim()) : '';
       if (!targetPath) {
@@ -3127,6 +3243,7 @@ function registerIpcHandlers(): void {
           ? saved.filePath
           : `${saved.filePath}.gulucage`;
       }
+      assertNotInEngineUpgradeTransaction('离线导出加密笼子快照');
       return syncSvc.exportToFile({
         ...input,
         resolvedFilePath: targetPath
@@ -3140,6 +3257,7 @@ function registerIpcHandlers(): void {
       _event,
       input?: CageSyncImportFileInput
     ): Promise<CageSyncImportFileResult> => {
+      assertNotInEngineUpgradeTransaction('离线导入加密笼子快照');
       const syncSvc = requireCageSyncService();
       let targetPath = input?.filePath?.trim() ? path.resolve(input.filePath.trim()) : '';
       if (!targetPath) {
@@ -3175,6 +3293,7 @@ function registerIpcHandlers(): void {
         }
       }
 
+      assertNotInEngineUpgradeTransaction('离线导入加密笼子快照');
       const res = await syncSvc.importFromFile({
         ...(input ?? {}),
         resolvedFilePath: targetPath
@@ -3278,14 +3397,21 @@ async function bootstrap(): Promise<void> {
       });
     },
     onStopEngineBeforeRollback: async () => {
+      // P1-02: NEVER swallow stop failures before swapping directories back on rollback!
       if (browserManager) {
-        await browserManager
-          .stopHeadlessVM({ forceWithoutSyncError: true })
-          .catch(() => {});
+        await browserManager.stopHeadlessVM({ forceWithoutSyncError: true });
       } else if (engineClient) {
-        await engineClient
-          .stopHeadlessVM({ forceWithoutSyncError: true })
-          .catch(() => {});
+        await engineClient.stopHeadlessVM({ forceWithoutSyncError: true });
+      }
+      if (engineClient) {
+        const postStopStatus = await engineClient.getStatus(false);
+        if (postStopStatus.vm_running || postStopStatus.vm_state !== 'stopped') {
+          throw new Error(
+            `ENGINE_STOP_BEFORE_ROLLBACK_FAILED: 故障 VM 未能确认彻底停止 (vm_running=${String(
+              postStopStatus.vm_running
+            )}, vm_state=${String(postStopStatus.vm_state)})`
+          );
+        }
       }
     }
   });
@@ -3395,13 +3521,23 @@ async function bootstrap(): Promise<void> {
 
       try {
         if (engineClient) {
-          let wasRunning = false;
+          // P1-04 Fail-Closed Status Probe: NEVER treat status RPC failure/timeout as `wasRunning = false`!
+          let st: EngineStatusSnapshot;
           try {
-            const st = await engineClient.getStatus(false);
-            wasRunning = Boolean(st.vm_running);
-          } catch {
-            wasRunning = false;
+            st = await engineClient.getStatus(false);
+          } catch (statusErr) {
+            const detail =
+              statusErr instanceof Error ? statusErr.message : String(statusErr);
+            throw new Error(
+              `ENGINE_STATUS_UNKNOWN_ABORT: 无法确认当前无头虚拟化引擎运行状态（${detail}），为防止运行中换盘或跳过数据盘刷盘校验，已安全中止本次引擎升级`
+            );
           }
+          if (typeof st?.vm_running !== 'boolean') {
+            throw new Error(
+              'ENGINE_STATUS_UNKNOWN_ABORT: 引擎宿主返回未知运行状态 (vm_running 缺失)，已安全中止本次引擎升级'
+            );
+          }
+          const wasRunning = st.vm_running;
           shouldRestoreVmOnFailure = wasRunning;
           if (wasRunning) {
             // P1-04: Do NOT swallow sync_data_disk failures!
@@ -3500,6 +3636,7 @@ async function bootstrap(): Promise<void> {
     getPoolService: () => proxyNodePoolService,
     getBrowserManager: () => browserManager,
     getEngineClient: () => engineClient,
+    isEngineUpgradeInProgress: () => isEngineUpgradeTransactionActive(),
     getFallbackBookmarks: () => readFallbackBookmarksFromUserData(),
     saveFallbackBookmarks: (list) => writeFallbackBookmarksToUserData(list)
   });

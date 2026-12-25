@@ -14,13 +14,13 @@ elif [[ "${1:-}" == "--ensure" ]]; then
 fi
 
 OUT_DIR="${1:-${REPO_ROOT}/.build/engine}"
-ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.2.1}"
+ENGINE_IMAGE_VERSION="${ENGINE_IMAGE_VERSION:-0.2.2}"
 IMAGE_TAG="gulugulu-cage/engine-image-builder:${ENGINE_IMAGE_VERSION}"
 ARCHIVE_NAME="gulugulu-engine-arm64.tar.zst"
 ZSTD_LEVEL="${ZSTD_LEVEL:-19}"
 
 check_engine_cache() {
-    python3 - "${SCRIPT_DIR}" "${OUT_DIR}" <<'PY'
+    python3 - "${SCRIPT_DIR}" "${OUT_DIR}" "${ENGINE_IMAGE_VERSION}" <<'PY'
 import hashlib
 import json
 import os
@@ -28,7 +28,7 @@ import sys
 import time
 
 t0 = time.monotonic()
-src_dir, out_dir = sys.argv[1:3]
+src_dir, out_dir, expected_img_ver = sys.argv[1:4]
 manifest_path = os.path.join(out_dir, "manifest.json")
 
 def sha256_file(path: str) -> tuple[int, str]:
@@ -73,6 +73,11 @@ except Exception as exc:
 
 if not manifest.get("headless", False):
     print("manifest.json is not a headless engine build (headless != true)")
+    sys.exit(1)
+
+actual_img_ver = str(manifest.get("imageVersion") or "").strip()
+if actual_img_ver != expected_img_ver:
+    print(f"imageVersion mismatch (manifest={actual_img_ver or 'missing'} vs expected={expected_img_ver})")
     sys.exit(1)
 
 components = manifest.get("components") or {}

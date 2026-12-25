@@ -1774,7 +1774,7 @@ export class CageBrowserManager {
         destroyRes.ok !== false &&
         destroyRes.purged_data === true &&
         destroyRes.data_preserved === false &&
-        destroyRes.home_deleted_verified !== false;
+        destroyRes.home_deleted_verified === true;
       if (!verifiedPurged) {
         const reason = `purged_data=${String(destroyRes.purged_data)}, data_preserved=${String(
           destroyRes.data_preserved

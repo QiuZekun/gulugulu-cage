@@ -229,7 +229,7 @@ RUN chmod 0755 /sbin/engine-init /usr/local/bin/gulugulu-engined /usr/local/bin/
 
 # Build-time validation of mandatory headless kernel modules, zoneinfo presets, agy + developer toolchain,
 # zero GUI/IME/compiler bloat, and export build metadata
-ARG ENGINE_IMAGE_VERSION=0.2.1
+ARG ENGINE_IMAGE_VERSION=0.2.2
 RUN KVER="$(ls -1 /lib/modules | sort -V | tail -n 1)" \
     && for mod in \
         virtio_balloon \
@@ -346,6 +346,9 @@ meta = {
 }
 with open("/tmp/engine-meta.json", "w", encoding="utf-8") as out:
     json.dump(meta, out, indent=2)
+with open("/etc/gulugulu-engine-version", "w", encoding="utf-8") as ver_out:
+    ver_out.write(f"{img_ver}\n")
+os.chmod("/etc/gulugulu-engine-version", 0o644)
 os.makedirs("/etc/gulugulu", exist_ok=True)
 with open("/etc/gulugulu/engine-release.json", "w", encoding="utf-8") as rel_out:
     json.dump({"imageVersion": img_ver, "kernelVersion": kver}, rel_out)

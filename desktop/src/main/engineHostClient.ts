@@ -489,10 +489,11 @@ interface PendingRpc {
 /**
  * P0-01 Invariant:
  * Whenever `dataDiskPath` is configured on the host (100% of production/workbench paths),
- * Guest MUST explicitly return `data_disk_attached === true && data_disk_mounted === true`.
- * Missing/undefined fields (such as legacy v1.1.0 `0.2.0` Guest responses) evaluate to `false`
- * and throw `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED` immediately, blocking any silent fallback
- * onto ephemeral `rootfs`.
+ * Guest MUST explicitly return boolean `data_disk_attached` AND boolean `data_disk_mounted`.
+ * - Missing/undefined/null on EITHER field, OR `attached !== true`, strictly classifies as
+ *   incompatible Guest protocol (`ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED`) guiding upgrade to v0.2.2+.
+ * - ONLY when `attached === true` AND explicitly `mounted === false` is it classified as a
+ *   persistent data disk mount / corruption fault (`DATA_DISK_NOT_MOUNTED`).
  */
 export function assertGuestPersistentDataDiskMounted(
   guestDisk: {
@@ -506,22 +507,86 @@ export function assertGuestPersistentDataDiskMounted(
   if (!dataDiskPath || !dataDiskPath.trim()) {
     return;
   }
-  const attached = guestDisk?.attached === true;
-  const mounted = guestDisk?.mounted === true;
-  if (!attached) {
+  if (
+    !guestDisk ||
+    typeof guestDisk.attached !== 'boolean' ||
+    typeof guestDisk.mounted !== 'boolean'
+  ) {
     throw new Error(
-      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 检测到无头引擎未返回 /dev/vdb 持久化数据盘挂载支持（${contextLabel}: attached=${String(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 检测到无头引擎协议缺失 /dev/vdb 持久化数据盘状态字段（${contextLabel}: attached=${String(
         guestDisk?.attached
       )}, mounted=${String(
         guestDisk?.mounted
-      )}），为防止笼内 HOME 与登录凭证落入临时 rootfs 丢失，请一键升级引擎至 v0.2.1+`
+      )}），为防止笼内 HOME 与登录凭证落入临时 rootfs 丢失，请一键升级引擎至 v0.2.2+`
     );
   }
-  if (!mounted) {
+  if (guestDisk.attached !== true) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 检测到无头引擎未返回 /dev/vdb 持久化数据盘挂载支持（${contextLabel}: attached=${String(
+        guestDisk.attached
+      )}, mounted=${String(
+        guestDisk.mounted
+      )}），为防止笼内 HOME 与登录凭证落入临时 rootfs 丢失，请一键升级引擎至 v0.2.2+`
+    );
+  }
+  if (guestDisk.mounted === false) {
     throw new Error(
       `DATA_DISK_NOT_MOUNTED: 持久化用户数据盘 (/dev/vdb) 挂载失败（${contextLabel}: ${String(
-        guestDisk?.error ?? '未知错误'
+        guestDisk.error ?? '未知错误'
       )}），已阻断静默降级至临时盘`
+    );
+  }
+}
+
+export function assertEngineDirManifestSupportsPersistentDataDisk(
+  engineDir: string | null | undefined,
+  dataDiskPath: string | null | undefined,
+  contextLabel = 'startHeadlessVM'
+): void {
+  if (!dataDiskPath || !dataDiskPath.trim()) {
+    return;
+  }
+  const resolvedDir = typeof engineDir === 'string' ? engineDir.trim() : '';
+  if (!resolvedDir) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 挂载持久化数据盘前未提供有效引擎目录 (${contextLabel})`
+    );
+  }
+  const manifestPath = path.join(resolvedDir, 'manifest.json');
+  let rawImageVersion = '';
+  try {
+    if (
+      !fs.existsSync(manifestPath) ||
+      !fs.lstatSync(manifestPath).isFile() ||
+      fs.lstatSync(manifestPath).isSymbolicLink()
+    ) {
+      throw new Error('missing manifest.json');
+    }
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (parsed && typeof parsed === 'object' && typeof parsed.imageVersion === 'string') {
+      rawImageVersion = parsed.imageVersion.trim();
+    }
+  } catch {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 挂载真实用户数据盘前未读取到有效 manifest.json (${manifestPath})，已拒绝启动 VM，请升级引擎至 v0.2.2+`
+    );
+  }
+
+  const cleaned = rawImageVersion.replace(/^[vV]/, '');
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned);
+  const major = m ? Number(m[1]) : -1;
+  const minor = m ? Number(m[2]) : -1;
+  const patch = m ? Number(m[3]) : -1;
+  const supported =
+    Boolean(m) &&
+    (major > 0 || (major === 0 && (minor > 2 || (minor === 2 && patch >= 2))));
+  if (!supported) {
+    const label = rawImageVersion ? `v${rawImageVersion}` : '缺失 imageVersion';
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 引擎清单版本 (${label}) 低于最低持久化数据盘安全版本 v0.2.2 (${contextLabel})，已在启动 VM 挂载真实数据盘前拦截`
     );
   }
 }
@@ -914,6 +979,12 @@ export class EngineHostClient {
     memory_mb?: number;
   } = { ephemeral_rootfs: true, balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB }): Promise<EngineStatusSnapshot> {
     const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
+    const effectiveEngineDir = params.engine_dir ?? this.options.engineDir;
+    assertEngineDirManifestSupportsPersistentDataDisk(
+      effectiveEngineDir,
+      effectiveDataDisk,
+      'EngineHostClient.startHeadlessVM'
+    );
     const rpcParams: Record<string, unknown> = {
       ...params,
       ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
@@ -929,6 +1000,9 @@ export class EngineHostClient {
     synced?: boolean;
     data_disk_attached?: boolean;
     data_disk_mounted?: boolean;
+    data_disk_unmounted_dirty?: boolean;
+    device_fsync_attempted?: boolean;
+    device_fsync_count?: number;
     remounted_readonly?: boolean;
     unmounted?: boolean;
     elapsed_ms?: number;
@@ -946,16 +1020,22 @@ export class EngineHostClient {
 
   public async configureSyncFaultForTesting(params: {
     error?: string | null;
+    deviceFsyncError?: string | null;
+    vmStopError?: string | null;
     holdBusyFd?: boolean;
   }): Promise<{
     ok: boolean;
     fault_reason: string | null;
+    device_fsync_error?: string | null;
+    vm_stop_error?: string | null;
     holding_busy_fd: boolean;
   }> {
     return this.call(
       'engine.test_configure_sync_fault',
       {
         error: params.error ?? null,
+        device_fsync_error: params.deviceFsyncError ?? null,
+        ...(params.vmStopError !== undefined ? { vm_stop_error: params.vmStopError } : {}),
         hold_busy_fd: Boolean(params.holdBusyFd)
       },
       8000
