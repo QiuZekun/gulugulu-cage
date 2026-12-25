@@ -10,7 +10,7 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-macOS%2014.0%2B%20(Sonoma)-0f172a?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-059669?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon arm64" />
-    <img src="https://img.shields.io/badge/Release-v1.1.0-10b981?style=flat-square" alt="v1.1.0" />
+    <img src="https://img.shields.io/badge/Release-v1.2.0-10b981?style=flat-square" alt="v1.2.0" />
     <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
   </p>
 
@@ -54,13 +54,20 @@
 
 ## 核心特性与竞品对比
 
-围绕「在 Mac 上长期稳定养多个不同国家的 Google AI 账号（印区 / 美区 / 日区 / 欧区等），同时高频使用 **Gemini 网页版** 与 **Antigravity CLI (`agy`)** 开发本地项目」的真实痛点，Gulugulu Cage 与现有方案的核心差异如下：
+### v1.2.0 核心亮点
+
+- **多 AI CLI 一键隔离安装与同笼 OAuth 闭环**：除预装 `agy` 外，支持在终端栏按需一键为当前笼独立安装与启动 **Claude Code**、**Gemini CLI**、**Codex CLI**，全程走本笼锁区代理并在同笼 `WebContentsView` 完成 Google / Anthropic / OpenAI OAuth 登录回调，跨笼凭证零串扰。
+- **iCloud 端到端加密跨机同步与 `.gulucage` 离线迁移**：采用 `scrypt + AES-256-GCM` 端到端加密与跨 Mac Cookie 内存级无损重加密，支持免付费证书 iCloud Drive 零明文同步（带冲突拦截保护）及 `.gulucage` 单文件离线备份迁移。
+- **`/dev/vdb` 独立持久化数据盘 + 自动/一键页缓存释放**：只读不可变系统盘（`/dev/vda`）与独立 `ext4` 数据盘（`/dev/vdb`）解耦，引擎热升级与重启 100% 保留笼内 CLI 与 Home 数据；内置终端关闭/后台空闲自动回收及设置面板一键释放 Guest 页缓存。
+- **Graphite & Iris 全应用 UI 重绘与全新 App Icon**：升级 Porcelain Day / Graphite Night 双主题三态设计系统、统一线性图标体系、工作台草稿与非 UTF-8 编码防损保护，以及遵循 macOS 超椭圆规范的全新高清应用图标。
+
+围绕「在 Mac 上长期稳定养多个不同国家的 Google AI 账号（印区 / 美区 / 日区 / 欧区等），同时高频使用 **Gemini 网页版** 与 **`agy` / Claude Code / Gemini CLI / Codex CLI** 开发本地项目」的真实痛点，Gulugulu Cage 与现有方案的核心差异如下：
 
 | 对比维度 | **Gulugulu Cage (v1.3)** | `Claude-Cage`（多 Lima VM） | 商业指纹浏览器（AdsPower 等） | 通用虚拟化（OrbStack / UTM） |
 | :--- | :--- | :--- | :--- | :--- |
 | **4 账号并发物理内存** | **实测 `1.05 GB`**（1 个共享无头微内核 + 多 `5-NS` 容器） | ~12 – 16 GB（每账号独立起 ~4 GB 完整 Debian VM） | ~1.5 – 2.5 GB（仅浏览器进程） | ~4 – 10 GB（无浏览器联动） |
 | **网页端浏览与打字手感** | **120fps Metal 原生加速 + macOS 原生拼音/微信输入法** | 120fps 原生渲染 + 原生输入法 | 宿主机渲染流畅 | VM 内 GUI 软渲染掉帧，`fcitx5` 输入体验割裂 |
-| **Web + `agy` CLI 双端同源** | **100% 强制同源**（共用同一 `CageProxyMultiplexer` 出口与远端 TCP DNS） | 支持 VM 内 CLI，但专为 Claude 设计，缺 Google 改区防护 | **不支持 CLI**（宿主机终端跑 `agy` 瞬间跨洲分身触发风控） | 无内置同源锁区浏览器与同笼 OAuth 回跳桥 |
+| **Web + 多 AI CLI 同源** | **100% 强制同源**（`agy` / Claude Code / Gemini CLI / Codex CLI 共用同一 `CageProxyMultiplexer` 出口、远端 TCP DNS 与同笼 OAuth 浏览器） | 支持 VM 内 CLI，但专为 Claude 设计，缺 Google 改区防护 | **不支持 CLI**（宿主机终端跑 CLI 瞬间跨洲分身触发风控） | 无内置同源锁区浏览器与同笼 OAuth 回跳桥 |
 | **Google 六维防改区锁** | **无常驻 CDP 主世界 Preload 锁时区 & 8 大 `Intl.*([])`/Worker/iframe + 禁 QUIC/WebRTC/DoH/定位 + 跨区熔断** | 未覆盖 Google 严苛的 QUIC、EDNS、定位与国家熔断信号 | 侧重防电商关联，无 CLI 容器级 `/etc/localtime` 同源对齐 | 默认走宿主机 NAT 网络，代理抖动即暴露真实宽带 IP |
 | **按笼独立硬件指纹隔离** | **内置确定性 Canvas 2D / WebGL / Audio 微扰**（同笼跨重启恒定、跨笼 100% 互异，零 BotGuard 拦截） | 无按笼确定性硬件指纹微扰 | 商业付费核心功能（闭源按席位按月收费） | 无 |
 | **主流代理协议与混搭链式** | **内置按需受控单实例 `mihomo` + Swift 网关融合**：一键只读扫 Clash Verge/ClashX，支持 VLESS/Trojan/SS/Hy2、**机场中转 × 静态住宅出口 2 跳混搭**、物理网卡防 TUN 套娃与 `ATYP=0x03` 域名还原 | 内置 `mihomo` 支持订阅与链式，但多账号需叠加多台 Lima VM | 仅手动 SOCKS5/HTTP，账密多存于云端服务器 | 需自行编写透明网关与 `nftables` |
@@ -134,8 +141,8 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **4 国全功能并发整机物理内存** | **`1,049.41 MB` (`1.03 GB`)** | `≤ 2,867.2 MB` (`2.8 GB`)<br>（多 VM 竞品约 `12–16 GB`） | `/usr/bin/footprint` + `proc_pid_rusage` 实测 🇮🇳/🇺🇸/🇯🇵/🇫🇷 4 笼同时在线（8 个 Electron 进程 `623.56 MB` + `gulugulu-engine-host` `15.13 MB` + `VirtualMachine` `410.72 MB`） |
 | **无头 Linux 6.12 微内核冷启动** | **`0.72 s`** | `< 2.0 s` | 独立 `.dmg` 安装包首次流式部署引擎后免重启冷启动至 `AF_VSOCK` 容器编排就绪 |
-| **预装全套工具链引擎分发包体积** | **`232.21 MiB` (`243.49 MB`)** | 轻量免 Docker 分发 | `gulugulu-engine-arm64.tar.zst`（含 Linux `6.12.121-arm64-16k`、`agy 1.5.30`、Node `22.24.0`、Python `3.13.5`、Git `2.47`、`ripgrep 14.1`） |
-| **独立桌面安装包体积 (`.dmg`)** | **`142 MB`** (`v1.1.0`) | 原生 `arm64` 独立包 | `Gulugulu-Cage-1.1.0-arm64.dmg`（内嵌签名 `gulugulu-engine-host`、受控 `mihomo v1.19.35`、离线 `Monaco Editor` 与 `xterm.js`） |
+| **预装全套工具链引擎分发包体积** | **`232.99 MiB` (`244.30 MB`)** | 轻量免 Docker 分发 | `gulugulu-engine-arm64.tar.zst`（`v0.2.2`，含 Linux `6.12.122+deb13-arm64-16k`、`/dev/vdb` 独立持久化数据盘、`agy 1.5.30`、Node `22.24.0`、Python `3.13.5`、Git `2.47`、`ripgrep 14.1`） |
+| **独立桌面安装包体积 (`.dmg`)** | **`142.06 MiB` (`148.96 MB`, `v1.2.0`)** | 原生 `arm64` 独立包 | `Gulugulu-Cage-1.2.0-arm64.dmg`（内嵌签名 `gulugulu-engine-host`、受控 `mihomo v1.19.35`、离线 `Monaco Editor` 与 `xterm.js`） |
 | **已在线多国笼子切换延迟** | **`< 15 ms`** | `< 50 ms`（零重检打断） | 左侧边栏或 `Cmd+1..9` 瞬切活跃 `WebContentsView` 与终端上下文 |
 | **4 国并发跨笼隔离与零宿主机泄漏** | **`0` 泄漏 / `4×4` 全异** | **架构绝对红线** | 出口 IP、远端 TCP DNS、时区、8 大 `Intl.*([])`、Web Worker/iframe、Canvas/WebGL/Audio 指纹、`/etc/machine-id`、`127.0.0.1`、`/workspace` 100% 隔离，`0` 处 `Europe/London` 或 `en-GB`/`zh-CN` 泄漏 |
 | **Hypervisor 与宿主逃逸套接字审计** | **`0` 个非代理公网套接字** | **`0` 逃逸红线** | `lsof` 审计 `com.apple.Virtualization.VirtualMachine` 公网套接字 = `0`，Linux Root Namespace 仅 `lo` 且 `0` 路由 |
@@ -150,7 +157,7 @@ flowchart TB
 
 ### 小白三步开箱安装
 
-1. 前往 [GitHub Releases](../../releases) 下载最新 `Gulugulu-Cage-1.1.0-arm64.dmg`（网络受限环境可同时下载同目录下的 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 供离线导入）。
+1. 前往 [GitHub Releases](../../releases) 下载最新 `Gulugulu-Cage-1.2.0-arm64.dmg`（约 `142 MiB` / `149 MB`；网络受限环境可同时下载同目录下的 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 供离线导入）。
 2. 双击打开 `.dmg`，将 **`Gulugulu Cage.app`** 拖入 **`Applications`（应用程序）** 文件夹。
    > **提示（开源自签名版首次打开放行）**：若你下载的是未附加付费 Apple Developer ID 公证的社区构建版（或自行执行 `make package-dmg` 产出的本地包），首次打开前请在「终端（Terminal）」执行一次以下命令移除下载隔离属性：
    > ```bash
@@ -205,8 +212,8 @@ make run-desktop
 # 5. 重新从源 SVG 生成 macOS 高清应用图标 (Resources/GuluguluCage.icns)
 make build-icon
 
-# 6. 一键打包独立 Gulugulu Cage.app + Release 安装镜像 dist/release/Gulugulu-Cage-1.1.0-arm64.dmg
-#    （同步生成 dist/release/{Gulugulu-Cage-1.1.0-arm64.dmg, gulugulu-engine-arm64.tar.zst, manifest.json, SHA256SUMS.txt}）
+# 6. 一键打包独立 Gulugulu Cage.app + Release 安装镜像 dist/release/Gulugulu-Cage-1.2.0-arm64.dmg
+#    （同步生成 dist/release/{Gulugulu-Cage-1.2.0-arm64.dmg, gulugulu-engine-arm64.tar.zst, manifest.json, SHA256SUMS.txt}）
 make package-dmg
 ```
 
@@ -236,6 +243,11 @@ make verify-updater
 # 内嵌单实例 mihomo、9 类本机代理客户端只读扫描、IN-USER 双笼隔离、MATCH,REJECT 零直连与混搭链式前端全链路验收：
 make verify-5.1
 make verify-5.2
+
+# 多 AI CLI 隔离安装与同笼 OAuth、AES-256-GCM 跨机同步、/dev/vdb 持久化回滚及工作台防误删 RC 全套验收：
+make verify-6.1
+make verify-6.2
+make verify-rc
 ```
 
 ### 仓库目录结构
