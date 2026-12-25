@@ -412,7 +412,7 @@ enum HeadlessVerifier {
 
             await vsock.requestGuestShutdown(on: vm)
             try? await Task.sleep(for: .milliseconds(150))
-            await manager.stop()
+            try? await manager.stop()
             return 0
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
@@ -422,7 +422,7 @@ enum HeadlessVerifier {
                     fputs("\(line)\n", stderr)
                 }
             }
-            await manager.stop()
+            try? await manager.stop()
             return 1
         }
     }
@@ -721,7 +721,7 @@ enum HeadlessStep02Verifier {
             proxyMux.detachAll()
             await vsock.requestGuestShutdown(on: vm)
             try? await Task.sleep(for: .milliseconds(150))
-            await manager.stop()
+            try? await manager.stop()
             return 0
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
@@ -732,7 +732,7 @@ enum HeadlessStep02Verifier {
                 }
             }
             proxyMux.detachAll()
-            await manager.stop()
+            try? await manager.stop()
             return 1
         }
     }
@@ -1066,7 +1066,7 @@ enum HeadlessStep03Verifier {
             proxyMux.detachAll()
             await vsock.requestGuestShutdown(on: vm)
             try? await Task.sleep(for: .milliseconds(150))
-            await manager.stop()
+            try? await manager.stop()
             return 0
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
@@ -1077,7 +1077,7 @@ enum HeadlessStep03Verifier {
                 }
             }
             proxyMux.detachAll()
-            await manager.stop()
+            try? await manager.stop()
             return 1
         }
     }
@@ -1316,7 +1316,7 @@ enum HeadlessStep11Verifier {
 
             await vsock.requestGuestShutdown(on: vm)
             try? await Task.sleep(for: .milliseconds(150))
-            await manager.stop()
+            try? await manager.stop()
             return 0
         } catch {
             fputs("FAIL: \(error.localizedDescription)\n", stderr)
@@ -1326,7 +1326,7 @@ enum HeadlessStep11Verifier {
                     fputs("\(line)\n", stderr)
                 }
             }
-            await manager.stop()
+            try? await manager.stop()
             return 1
         }
     }

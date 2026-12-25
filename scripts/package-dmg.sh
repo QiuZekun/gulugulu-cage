@@ -124,8 +124,8 @@ if str(manifest.get("architecture", "")).strip() != "arm64":
 
 img_ver = str(manifest.get("imageVersion", "")).strip().lstrip("vV")
 m_ver = re.match(r"^(\d+)\.(\d+)\.(\d+)", img_ver)
-if not m_ver or (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3))) < (0, 2, 1):
-    raise SystemExit(f"ERROR: Engine imageVersion '{img_ver}' is below minimum persistent-data-disk requirement 0.2.1")
+if not m_ver or (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3))) < (0, 2, 2):
+    raise SystemExit(f"ERROR: Engine imageVersion '{img_ver}' is below minimum persistent-data-disk requirement 0.2.2")
 
 components = manifest.get("components") or {}
 missing_components = [k for k in ("agy", "nodejs", "npm", "git", "ripgrep") if not str(components.get(k, "")).strip()]

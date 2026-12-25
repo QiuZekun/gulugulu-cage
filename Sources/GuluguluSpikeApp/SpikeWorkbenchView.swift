@@ -621,7 +621,7 @@ final class SpikeWorkbenchViewModel: ObservableObject {
                 await vsockClient.requestGuestShutdown(on: vm)
                 try? await Task.sleep(for: .milliseconds(150))
             }
-            await vmManager.stop()
+            try? await vmManager.stop()
             statusBanner = "Stopped"
             logTelemetry("[Engine] Micro-VM stopped")
         }

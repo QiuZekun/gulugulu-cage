@@ -234,18 +234,34 @@ sums_size = os.path.getsize(valid_sums_path)
 base_manifest = json.load(open(valid_manifest_path, "r", encoding="utf-8"))
 
 def bump_patch_version(ver: str) -> str:
-    clean = (ver or "0.2.1").strip().lstrip("v")
+    clean = (ver or "0.2.2").strip().lstrip("v")
     parts = clean.split(".")
     if len(parts) >= 3 and parts[2].isdigit():
         return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}"
     return f"{clean}.1"
 
-base_engine_version = str(base_manifest.get("imageVersion") or "0.2.1").strip()
+base_engine_version = str(base_manifest.get("imageVersion") or "0.2.2").strip()
 bumped_engine_version = bump_patch_version(base_engine_version)
 
-# Build modified remote manifest fixtures for Assertion 3 (independent engine detection & hot upgrade)
-bump_manifest = json.loads(json.dumps(base_manifest))
-bump_manifest["imageVersion"] = bumped_engine_version
+# Build genuine bumped engine fixture (patching Guest /etc/gulugulu-engine-version to bumped_engine_version
+# so P1-01 `built_image_version === expectedVersion` cold-boot verification passes authentically!)
+bumped_engine_fixture_dir = os.path.join(os.path.dirname(rel_101_dir), f"sim-engine-{bumped_engine_version}")
+subprocess.run(
+    [
+        sys.executable,
+        os.path.join(repo_root, "scripts", "make-test-engine-bump-fixture.py"),
+        os.path.join(repo_root, ".build", "engine"),
+        bumped_engine_fixture_dir,
+        bumped_engine_version,
+    ],
+    check=True,
+)
+bumped_engine_archive_path = os.path.join(
+    bumped_engine_fixture_dir, "gulugulu-engine-arm64.tar.zst"
+)
+bump_manifest = json.load(
+    open(os.path.join(bumped_engine_fixture_dir, "manifest.json"), "r", encoding="utf-8")
+)
 # Ensure manifest.json served after 302 CDN redirect strictly omits archive.downloadUrl (matching GitHub Releases!)
 bump_manifest["archive"].pop("downloadUrl", None)
 
@@ -377,7 +393,7 @@ class CdnObjectStorageHandler(BaseAssetHTTPHandler):
             return
         if p == "/cdn-blob/engine-archive-uuid-67890" and q == "sig=def":
             self._send_file_with_range(
-                valid_engine_archive_path,
+                bumped_engine_archive_path,
                 "application/zstd",
                 simulate_drop_first_non_range=True,
             )
@@ -480,9 +496,11 @@ class ReleaseAPIHandler(BaseAssetHTTPHandler):
         if p == "/assets/valid/manifest.json":
             self._send_file_with_range(valid_manifest_path, "application/json; charset=utf-8")
             return
+        if p == "/assets/engine-bump/gulugulu-engine-arm64.tar.zst":
+            self._send_file_with_range(bumped_engine_archive_path, "application/zstd")
+            return
         if p in (
             "/assets/valid/gulugulu-engine-arm64.tar.zst",
-            "/assets/engine-bump/gulugulu-engine-arm64.tar.zst",
             "/assets/engine-sha-changed/gulugulu-engine-arm64.tar.zst",
         ):
             self._send_file_with_range(valid_engine_archive_path, "application/zstd")

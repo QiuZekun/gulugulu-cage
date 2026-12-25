@@ -541,11 +541,11 @@ export async function runUpdaterVerification(params: {
       );
     }
 
-    // Assertion 3c: Independent Engine Version Bump (dynamic patch increment from manifest.json, e.g. 0.2.1 -> 0.2.2),
+    // Assertion 3c: Independent Engine Version Bump (dynamic patch increment from manifest.json, e.g. 0.2.2 -> 0.2.3),
     // Cross-Origin / Signed-Blob 302 Redirect (/releases/latest/download/manifest.json -> /cdn-blob/random-uuid-12345?sig=abc),
     // HTTP 206 Range Resume on /releases/latest/download/gulugulu-engine-arm64.tar.zst,
     // 4/4 SHA-256 Verification & Live Headless VM Hot Reboot!
-    const baseEngineVersion = (engineCheck.manifest?.imageVersion || '0.2.1').trim().replace(/^v/i, '');
+    const baseEngineVersion = (engineCheck.manifest?.imageVersion || '0.2.2').trim().replace(/^v/i, '');
     const expectedBumpedEngineVersion = (() => {
       const segs = baseEngineVersion.split('.');
       if (segs.length >= 3 && /^\d+$/.test(segs[2])) {
@@ -608,7 +608,11 @@ export async function runUpdaterVerification(params: {
     const vmStatusAfterHotUpgrade = engineClient
       ? await engineClient.getStatus(true)
       : null;
-    const vmRunningAfterEngineHotUpgrade = Boolean(vmStatusAfterHotUpgrade?.vm_running);
+    const vmRunningAfterEngineHotUpgrade = Boolean(
+      vmStatusAfterHotUpgrade?.vm_running &&
+        vmStatusAfterHotUpgrade?.guest_status?.built_image_version ===
+          expectedBumpedEngineVersion
+    );
 
     if (!engineHotUpgradedTo021 || !vmRunningAfterEngineHotUpgrade) {
       errors.push(

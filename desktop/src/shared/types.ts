@@ -1002,6 +1002,12 @@ export interface UnsavedQuitGuardAbortedEvent {
   message: string;
 }
 
+export interface UnsavedQuitGuardCancelledEvent {
+  requestId: string;
+  purpose?: 'quit-app' | 'install-update';
+  reason?: string;
+}
+
 export interface UnsavedBeforeQuitAckPayload {
   requestId: string;
   dirtyCount: number;
@@ -1780,8 +1786,11 @@ export interface GuluguluWorkbenchAPI {
   onQuitGuardAborted: (
     callback: (payload: UnsavedQuitGuardAbortedEvent) => void
   ) => () => void;
+  onQuitGuardCancelled: (
+    callback: (payload: UnsavedQuitGuardCancelledEvent) => void
+  ) => () => void;
   onSetEditorQuitLock: (
-    callback: (payload: { locked: boolean }) => void
+    callback: (payload: { locked: boolean; requestId?: string }) => void
   ) => () => void;
 }
 

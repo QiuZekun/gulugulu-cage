@@ -61,6 +61,7 @@ import type {
   UnsavedBeforeQuitCheckEvent,
   UnsavedBeforeQuitResponsePayload,
   UnsavedQuitGuardAbortedEvent,
+  UnsavedQuitGuardCancelledEvent,
   UpdateCageProfileInput,
   ViewportBounds,
   WorkbenchLayoutState,
@@ -555,10 +556,26 @@ const api: GuluguluWorkbenchAPI = {
       ipcRenderer.removeListener('workbench:quit-guard-aborted', handler);
     };
   },
-  onSetEditorQuitLock: (callback: (payload: { locked: boolean }) => void) => {
+  onQuitGuardCancelled: (
+    callback: (payload: UnsavedQuitGuardCancelledEvent) => void
+  ) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
-      payload: { locked: boolean }
+      payload: UnsavedQuitGuardCancelledEvent
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('workbench:quit-guard-cancelled', handler);
+    return () => {
+      ipcRenderer.removeListener('workbench:quit-guard-cancelled', handler);
+    };
+  },
+  onSetEditorQuitLock: (
+    callback: (payload: { locked: boolean; requestId?: string }) => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      payload: { locked: boolean; requestId?: string }
     ) => {
       callback(payload);
     };

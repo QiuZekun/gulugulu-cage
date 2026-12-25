@@ -99,7 +99,10 @@ function describePhaseLabel(progress: OnboardingProgressPayload): string {
       return '启动就绪';
     case 'error':
       if (progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') {
-        return '需升级兼容引擎 (v0.2.1+)';
+        return '需升级兼容引擎 (v0.2.2+)';
+      }
+      if (progress.errorCode === 'DATA_DISK_NOT_MOUNTED') {
+        return '数据盘挂载故障（已阻断降级）';
       }
       return progress.canRetryBoot || progress.errorCode === 'ENGINE_BOOT_FAILED'
         ? '启动失败（可原地重试）'
@@ -909,7 +912,7 @@ export function OnboardingWizard({
                       <IconRefresh size={13} />
                       <span>
                         {progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
-                          ? '一键升级兼容隔离引擎 (v0.2.1+)'
+                          ? '一键升级兼容隔离引擎 (v0.2.2+)'
                           : '重新下载并安全校验'}
                       </span>
                     </span>
@@ -1027,7 +1030,7 @@ export function OnboardingWizard({
               <div>
                 <strong>
                   内置无头隔离引擎已部署并自动启动就绪（v
-                  {onboarding.installedManifest?.imageVersion ?? '0.2.1'}，无需重启软件）！
+                  {onboarding.installedManifest?.imageVersion ?? '0.2.2'}，无需重启软件）！
                 </strong>
                 <span>
                   下面先花 15 秒了解防改区铁律，随后一键创建你的第一个专属锁区笼子。

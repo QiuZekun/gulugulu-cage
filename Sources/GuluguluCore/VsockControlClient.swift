@@ -39,6 +39,7 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let active_pty_sessions: Int?
     public let data_disk_attached: Bool?
     public let data_disk_mounted: Bool?
+    public let data_disk_unmounted_dirty: Bool?
     public let data_disk_device: String?
     public let data_disk_fstype: String?
     public let data_disk_formatted_on_boot: Bool?
@@ -58,6 +59,9 @@ public struct GuestSyncDataDiskResponse: Sendable, Codable, Equatable {
     public let synced: Bool?
     public let data_disk_attached: Bool?
     public let data_disk_mounted: Bool?
+    public let data_disk_unmounted_dirty: Bool?
+    public let device_fsync_attempted: Bool?
+    public let device_fsync_count: Int?
     public let remounted_readonly: Bool?
     public let unmounted: Bool?
     public let elapsed_ms: Double?
@@ -973,12 +977,14 @@ public final class VsockControlClient {
 
     public func configureGuestSyncFaultForTesting(
         errorReason: String?,
+        deviceFsyncError: String? = nil,
         holdBusyFD: Bool = false,
         on vm: VZVirtualMachine
     ) async throws -> [String: Any] {
         struct SyncFaultAck: Decodable, Sendable {
             let ok: Bool
             let fault_reason: String?
+            let device_fsync_error: String?
             let holding_busy_fd: Bool?
             let error: String?
         }
@@ -991,6 +997,11 @@ public final class VsockControlClient {
         } else {
             payload["error"] = NSNull()
         }
+        if let deviceFsyncError, !deviceFsyncError.isEmpty {
+            payload["device_fsync_error"] = deviceFsyncError
+        } else {
+            payload["device_fsync_error"] = NSNull()
+        }
         let res = try await request(payload, on: vm, as: SyncFaultAck.self).value
         if !res.ok {
             throw VsockControlError.guestError(res.error ?? "test_configure_sync_fault failed")
@@ -998,6 +1009,7 @@ public final class VsockControlClient {
         return [
             "ok": res.ok,
             "fault_reason": res.fault_reason ?? NSNull(),
+            "device_fsync_error": res.device_fsync_error ?? NSNull(),
             "holding_busy_fd": res.holding_busy_fd ?? false
         ]
     }

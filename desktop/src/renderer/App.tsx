@@ -765,6 +765,7 @@ export function App(): React.JSX.Element {
   const [quitGuardAbortedNotice, setQuitGuardAbortedNotice] = useState<string | null>(
     null
   );
+  const cancelledQuitRequestIdsRef = useRef<Set<string>>(new Set());
   const deleteCageCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const unsavedGuardCancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1552,13 +1553,41 @@ export function App(): React.JSX.Element {
       setFocusUpdaterTick((n) => n + 1);
     });
 
+    const markQuitRequestCancelledAndUnlock = (rawReqId?: string | null) => {
+      const cleanId =
+        typeof rawReqId === 'string' && rawReqId.trim() ? rawReqId.trim() : '';
+      if (cleanId) {
+        if (cancelledQuitRequestIdsRef.current.size >= 512) {
+          const oldest = cancelledQuitRequestIdsRef.current.values().next().value;
+          if (oldest) {
+            cancelledQuitRequestIdsRef.current.delete(oldest);
+          }
+        }
+        cancelledQuitRequestIdsRef.current.add(cleanId);
+      }
+      editorPanelRef.current?.setQuitLocked(false, cleanId || undefined);
+      if (cleanId) {
+        setUnsavedGuardState((prev) =>
+          prev?.quitRequestId === cleanId ? null : prev
+        );
+      }
+    };
+
     const unsubQuitCheck = window.gulugulu.onCheckUnsavedBeforeQuit(
       ({ requestId, purpose, lockEditorOnProceed }) => {
+        if (!requestId || cancelledQuitRequestIdsRef.current.has(requestId)) {
+          editorPanelRef.current?.setQuitLocked(false, requestId);
+          return;
+        }
         setQuitGuardAbortedNotice(null);
         const allDirty = editorPanelRef.current?.listDirtyDrafts() ?? [];
         if (allDirty.length === 0) {
+          if (cancelledQuitRequestIdsRef.current.has(requestId)) {
+            editorPanelRef.current?.setQuitLocked(false, requestId);
+            return;
+          }
           if (lockEditorOnProceed) {
-            editorPanelRef.current?.setQuitLocked(true);
+            editorPanelRef.current?.setQuitLocked(true, requestId);
           }
           window.gulugulu.respondUnsavedBeforeQuit({
             requestId,
@@ -1593,12 +1622,23 @@ export function App(): React.JSX.Element {
     );
 
     const unsubQuitAborted = window.gulugulu.onQuitGuardAborted((payload) => {
+      markQuitRequestCancelledAndUnlock(payload?.requestId);
       setQuitGuardAbortedNotice(payload.message);
     });
 
-    const unsubEditorQuitLock = window.gulugulu.onSetEditorQuitLock(({ locked }) => {
-      editorPanelRef.current?.setQuitLocked(Boolean(locked));
+    const unsubQuitCancelled = window.gulugulu.onQuitGuardCancelled((payload) => {
+      markQuitRequestCancelledAndUnlock(payload?.requestId);
     });
+
+    const unsubEditorQuitLock = window.gulugulu.onSetEditorQuitLock(
+      ({ locked, requestId }) => {
+        if (!locked && requestId) {
+          markQuitRequestCancelledAndUnlock(requestId);
+          return;
+        }
+        editorPanelRef.current?.setQuitLocked(Boolean(locked), requestId);
+      }
+    );
 
     return () => {
       mounted = false;
@@ -1616,6 +1656,7 @@ export function App(): React.JSX.Element {
       unsubUpdaterMenuCheck();
       unsubQuitCheck();
       unsubQuitAborted();
+      unsubQuitCancelled();
       unsubEditorQuitLock();
     };
   }, [
@@ -3211,8 +3252,12 @@ export function App(): React.JSX.Element {
       (current.kind === 'quit-app' || current.kind === 'install-update') &&
       current.quitRequestId
     ) {
+      if (cancelledQuitRequestIdsRef.current.has(current.quitRequestId)) {
+        editorPanelRef.current?.setQuitLocked(false, current.quitRequestId);
+        return;
+      }
       if (current.lockEditorOnProceed) {
-        editorPanelRef.current?.setQuitLocked(true);
+        editorPanelRef.current?.setQuitLocked(true, current.quitRequestId);
       }
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
@@ -3235,8 +3280,12 @@ export function App(): React.JSX.Element {
       (current.kind === 'quit-app' || current.kind === 'install-update') &&
       current.quitRequestId
     ) {
+      if (cancelledQuitRequestIdsRef.current.has(current.quitRequestId)) {
+        editorPanelRef.current?.setQuitLocked(false, current.quitRequestId);
+        return;
+      }
       if (current.lockEditorOnProceed) {
-        editorPanelRef.current?.setQuitLocked(true);
+        editorPanelRef.current?.setQuitLocked(true, current.quitRequestId);
       }
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
@@ -3258,6 +3307,8 @@ export function App(): React.JSX.Element {
       (current.kind === 'quit-app' || current.kind === 'install-update') &&
       current.quitRequestId
     ) {
+      cancelledQuitRequestIdsRef.current.add(current.quitRequestId);
+      editorPanelRef.current?.setQuitLocked(false, current.quitRequestId);
       window.gulugulu.respondUnsavedBeforeQuit({
         requestId: current.quitRequestId,
         decision: 'cancel',
