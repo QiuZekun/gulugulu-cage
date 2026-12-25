@@ -1,4 +1,5 @@
 import { app, type BrowserWindow } from 'electron';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -16,6 +17,8 @@ import {
   computeStreamingSha256,
   EngineOnboardingService,
   parseEngineManifest,
+  readTrustedEngineIdentities,
+  TRUSTED_ENGINE_IDENTITIES_FILENAME,
   verifyEngineDirectoryIntegrity
 } from './engineOnboardingService';
 import type { ManagedMihomoService } from './managedMihomoService';
@@ -46,10 +49,14 @@ if (
     console.error('[verify-step-6.2.6] unhandledRejection:', reason);
     app.exit(1);
   });
+  const hardTimeoutMs = Math.max(
+    60000,
+    Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || 240000)
+  );
   const topLevelHardTimer = setTimeout(() => {
     console.error('TIMEOUT');
     app.exit(1);
-  }, 180000);
+  }, hardTimeoutMs);
   topLevelHardTimer.unref();
 }
 
@@ -204,6 +211,21 @@ export interface Step626Pass1Report {
     p104PostUnmountFsyncRetryExecutedAndRejectedFakeSuccess: boolean;
     p104UnknownEngineStatusAbortedUpgradeZeroSwap: boolean;
   };
+  rc3FinalSealP101AndP002: {
+    p101OfflineMissingFilesReturnedNullNot022: boolean;
+    p101OfflineEmptyFilesReturnedNullNot022: boolean;
+    p101OfflineUnreadableAndInvalidReturnedNullNot022: boolean;
+    p101OfflineCmdlineManifestVerIgnored: boolean;
+    p101LiveVmMissingBakedVersionReturnedNullAndError: boolean;
+    p101LiveVmRejectedByMainProcessZeroDataDiskMounts: boolean;
+    p002Spoofed021With022ManifestRejectedInDisklessPreflight: boolean;
+    p002Spoofed021RawDaemonStartRejectedZeroMounts: boolean;
+    p002Spoofed021OfflineImportRejectedAndEvicted: boolean;
+    p002Spoofed021DataDiskAttachedBootsStrictlyZero: boolean;
+    p002Spoofed021HeadZeroDiskSha256Unchanged100Pct: boolean;
+    p002Genuine022FirstBootWroteTrustedIdentityRecord: boolean;
+    p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot: boolean;
+  };
   nodePoolSurvivalThreeStates: {
     afterIdleCancel: NodePoolHealthAudit;
     afterErrorRollback: NodePoolHealthAudit;
@@ -232,6 +254,7 @@ export interface Step626Pass2Report {
     zeroCrossCageContamination: boolean;
     sourceRootfsSha256Unchanged: boolean;
     userEngineRootfsSha256Unchanged: boolean;
+    secondColdBootTrustedCacheHitZeroDisklessBoots: boolean;
   };
 }
 
@@ -515,17 +538,17 @@ async function startLocalEngineFeedServer(params: {
     const arts = c.artifacts as Record<string, Record<string, unknown>>;
     arts.vmlinuz.sha256 = flippedVmlinuzSha;
   });
-  const brokenBootManifestJson = makeManifestVariant('0.2.3-broken');
-  const stopFailManifestJson = makeManifestVariant('0.2.3-stop-fail');
+  const good023ManifestJson = genuine023ManifestRaw
+    ? JSON.stringify(genuine023ManifestRaw, null, 2) + '\n'
+    : makeManifestVariant('0.2.3');
+  const brokenBootManifestJson = good023ManifestJson;
+  const stopFailManifestJson = good023ManifestJson;
   // P1-01 Negative Fixture: manifest declares "0.2.3" while archive/rootfs has built_image_version="0.2.2"!
   const mismatchBuiltManifestJson = makeManifestVariant('0.2.3');
   const statusUnknownManifestJson = makeManifestVariant('0.2.3-status-unknown');
   const slowMutexManifestJson = makeManifestVariant('0.2.3-slow-mutex');
   const stopCancelManifestJson = makeManifestVariant('0.2.3-stop-cancel');
   const syncFailManifestJson = makeManifestVariant('0.2.3-sync-fail');
-  const good023ManifestJson = genuine023ManifestRaw
-    ? JSON.stringify(genuine023ManifestRaw, null, 2) + '\n'
-    : makeManifestVariant('0.2.3');
   const onboardingManifestJson = makeManifestVariant('0.2.2');
 
   const metrics = {
@@ -601,19 +624,19 @@ async function startLocalEngineFeedServer(params: {
     }
     if (urlPath === '/feeds/broken-boot.json') {
       serveReleaseFeed(
-        '0.2.3-broken',
+        '0.2.3',
         '/broken-boot/manifest.json',
         brokenBootManifestJson,
-        baseParsed.archive.sha256
+        genuine023Parsed.archive.sha256
       );
       return;
     }
     if (urlPath === '/feeds/stop-fail-rollback.json') {
       serveReleaseFeed(
-        '0.2.3-stop-fail',
+        '0.2.3',
         '/stop-fail/manifest.json',
         stopFailManifestJson,
-        baseParsed.archive.sha256
+        genuine023Parsed.archive.sha256
       );
       return;
     }
@@ -726,20 +749,19 @@ async function startLocalEngineFeedServer(params: {
         metrics.badArtifactArchiveHits += 1;
       } else if (urlPath.startsWith('/cancel/')) {
         metrics.cancelArchiveHits += 1;
-      } else if (urlPath.startsWith('/broken-boot/')) {
-        metrics.brokenBootArchiveHits += 1;
-      } else if (urlPath.startsWith('/stop-fail/')) {
-        metrics.stopFailArchiveHits += 1;
-      } else if (urlPath.startsWith('/mismatch-built/')) {
-        metrics.mismatchBuiltArchiveHits += 1;
-      } else if (urlPath.startsWith('/status-unknown/')) {
-        metrics.statusUnknownArchiveHits += 1;
-      } else if (urlPath.startsWith('/stop-cancel/')) {
-        metrics.stopCancelArchiveHits += 1;
-      } else if (urlPath.startsWith('/sync-fail/')) {
-        metrics.syncFailArchiveHits += 1;
-      } else if (urlPath.startsWith('/good-021/') || urlPath.startsWith('/good-023/')) {
-        metrics.good021ArchiveHits += 1;
+      } else if (
+        urlPath.startsWith('/broken-boot/') ||
+        urlPath.startsWith('/stop-fail/') ||
+        urlPath.startsWith('/good-021/') ||
+        urlPath.startsWith('/good-023/')
+      ) {
+        if (urlPath.startsWith('/broken-boot/')) {
+          metrics.brokenBootArchiveHits += 1;
+        } else if (urlPath.startsWith('/stop-fail/')) {
+          metrics.stopFailArchiveHits += 1;
+        } else {
+          metrics.good021ArchiveHits += 1;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': genuine023ArchiveSize,
@@ -751,6 +773,14 @@ async function startLocalEngineFeedServer(params: {
         req.on('close', () => rs023.destroy());
         rs023.pipe(res);
         return;
+      } else if (urlPath.startsWith('/mismatch-built/')) {
+        metrics.mismatchBuiltArchiveHits += 1;
+      } else if (urlPath.startsWith('/status-unknown/')) {
+        metrics.statusUnknownArchiveHits += 1;
+      } else if (urlPath.startsWith('/stop-cancel/')) {
+        metrics.stopCancelArchiveHits += 1;
+      } else if (urlPath.startsWith('/sync-fail/')) {
+        metrics.syncFailArchiveHits += 1;
       } else if (urlPath.startsWith('/onboarding/')) {
         metrics.onboardingArchiveHits += 1;
       }
@@ -927,6 +957,21 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
       p104SyncFailureAbortedUpgradeBeforeSwap: false,
       p104PostUnmountFsyncRetryExecutedAndRejectedFakeSuccess: false,
       p104UnknownEngineStatusAbortedUpgradeZeroSwap: false
+    },
+    rc3FinalSealP101AndP002: {
+      p101OfflineMissingFilesReturnedNullNot022: false,
+      p101OfflineEmptyFilesReturnedNullNot022: false,
+      p101OfflineUnreadableAndInvalidReturnedNullNot022: false,
+      p101OfflineCmdlineManifestVerIgnored: false,
+      p101LiveVmMissingBakedVersionReturnedNullAndError: false,
+      p101LiveVmRejectedByMainProcessZeroDataDiskMounts: false,
+      p002Spoofed021With022ManifestRejectedInDisklessPreflight: false,
+      p002Spoofed021RawDaemonStartRejectedZeroMounts: false,
+      p002Spoofed021OfflineImportRejectedAndEvicted: false,
+      p002Spoofed021DataDiskAttachedBootsStrictlyZero: false,
+      p002Spoofed021HeadZeroDiskSha256Unchanged100Pct: false,
+      p002Genuine022FirstBootWroteTrustedIdentityRecord: false,
+      p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot: false
     },
     nodePoolSurvivalThreeStates: {
       afterIdleCancel: {
@@ -1368,6 +1413,505 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
           )}`
         );
       }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1B-RC3. Final Seal Regressions:
+    //   (1) P1-01: `_read_boot_identity()` offline unit tests (missing/empty/unreadable/invalid
+    //       baked version metadata -> strictly `None`, NEVER `"0.2.2"`) + live VM integration!
+    //   (2) P0-02: Spoofed `0.2.1` rootfs + forged `0.2.2` manifest (with matching SHA-256s)
+    //       + head-zero tail-sentinel `cages-data.ext4` -> rejected during diskless preflight
+    //       with `data_disk_attached_vm_boots === 0` & 100% unchanged disk SHA-256, plus
+    //       genuine `0.2.2` first-boot trust record -> second cold-boot direct hit (0 extra reboots)!
+    // -------------------------------------------------------------------------
+    {
+      const enginedScriptPath = path.join(
+        repoRoot,
+        'guest-image',
+        'engine',
+        'overlay',
+        'usr',
+        'local',
+        'bin',
+        'gulugulu-engined'
+      );
+      const rc3WorkRoot = path.join(userDataDir, 'rc3-final-seal-work');
+      fs.mkdirSync(rc3WorkRoot, { recursive: true, mode: 0o700 });
+
+      try {
+        // (1a) Direct offline unit tests on `gulugulu-engined._read_boot_identity()`
+        const pyUnitOut = execFileSync(
+          '/usr/bin/python3',
+          [
+            '-c',
+            `
+import importlib.machinery, importlib.util, json, os, stat, sys, tempfile
+
+engined_path = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("gulugulu_engined_rc3", engined_path)
+spec = importlib.util.spec_from_loader("gulugulu_engined_rc3", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory() as td:
+    cmdline = os.path.join(td, "cmdline")
+    with open(cmdline, "w", encoding="utf-8") as cf:
+        cf.write("console=hvc0 gulu.boot_id=rc3-unit-boot-1 gulu.manifest_ver=0.2.2\\n")
+
+    # Case 1: Both metadata files missing (even when gulu.manifest_ver=0.2.2 is in /proc/cmdline!)
+    r_missing = mod._read_boot_identity(
+        os.path.join(td, "no-ver"),
+        os.path.join(td, "no-meta.json"),
+        cmdline,
+    )
+
+    # Case 2: Both metadata files empty / whitespace
+    v_empty = os.path.join(td, "empty-ver")
+    m_empty = os.path.join(td, "empty-meta.json")
+    open(v_empty, "w", encoding="utf-8").write("   \\n")
+    open(m_empty, "w", encoding="utf-8").write('{"imageVersion": "   "}\\n')
+    r_empty = mod._read_boot_identity(v_empty, m_empty, cmdline)
+
+    # Case 3: Unreadable (chmod 0000 when non-root), symlink, directory, and invalid semver/corrupt JSON
+    v_unreadable = os.path.join(td, "unreadable-ver")
+    m_corrupt = os.path.join(td, "corrupt-meta.json")
+    open(v_unreadable, "w", encoding="utf-8").write("0.2.2\\n")
+    os.chmod(v_unreadable, 0)
+    open(m_corrupt, "w", encoding="utf-8").write("{not-valid-json")
+    r_unreadable = mod._read_boot_identity(v_unreadable, m_corrupt, cmdline)
+    os.chmod(v_unreadable, 0o600)
+
+    v_invalid = os.path.join(td, "invalid-ver")
+    m_dir = os.path.join(td, "dir-meta")
+    os.makedirs(m_dir, exist_ok=True)
+    open(v_invalid, "w", encoding="utf-8").write("NOT_A_VALID_VERSION\\n")
+    r_invalid = mod._read_boot_identity(v_invalid, m_dir, cmdline)
+
+    real_ver = os.path.join(td, "real-ver")
+    sym_ver = os.path.join(td, "sym-ver")
+    open(real_ver, "w", encoding="utf-8").write("0.2.2\\n")
+    os.symlink(real_ver, sym_ver)
+    r_symlink = mod._read_boot_identity(sym_ver, os.path.join(td, "no-meta.json"), cmdline)
+
+print(json.dumps({
+    "euid": os.geteuid(),
+    "missing": r_missing,
+    "empty": r_empty,
+    "unreadable": r_unreadable,
+    "invalid": r_invalid,
+    "symlink": r_symlink,
+}))
+`,
+            enginedScriptPath
+          ],
+          { encoding: 'utf8', timeout: 15000 }
+        );
+        const unitParsed = JSON.parse(pyUnitOut.trim()) as {
+          euid: number;
+          missing: [string | null, string | null, string | null, string | null];
+          empty: [string | null, string | null, string | null, string | null];
+          unreadable: [string | null, string | null, string | null, string | null];
+          invalid: [string | null, string | null, string | null, string | null];
+          symlink: [string | null, string | null, string | null, string | null];
+        };
+
+        const isStrictlyNullAndErr = (
+          tup: [string | null, string | null, string | null, string | null]
+        ): boolean =>
+          tup[0] === null &&
+          tup[1] === null &&
+          tup[0] !== '0.2.2' &&
+          tup[1] !== '0.2.2' &&
+          typeof tup[3] === 'string' &&
+          tup[3].includes('BUILT_IMAGE_VERSION_UNAVAILABLE');
+
+        report.rc3FinalSealP101AndP002.p101OfflineMissingFilesReturnedNullNot022 =
+          isStrictlyNullAndErr(unitParsed.missing) &&
+          unitParsed.missing[2] === 'rc3-unit-boot-1';
+        report.rc3FinalSealP101AndP002.p101OfflineEmptyFilesReturnedNullNot022 =
+          isStrictlyNullAndErr(unitParsed.empty);
+        report.rc3FinalSealP101AndP002.p101OfflineUnreadableAndInvalidReturnedNullNot022 =
+          (unitParsed.euid === 0 || isStrictlyNullAndErr(unitParsed.unreadable)) &&
+          isStrictlyNullAndErr(unitParsed.invalid) &&
+          isStrictlyNullAndErr(unitParsed.symlink);
+        report.rc3FinalSealP101AndP002.p101OfflineCmdlineManifestVerIgnored =
+          unitParsed.missing[0] === null && unitParsed.missing[1] === null;
+
+        // Build TWO surgical APFS CoW ext4 fixtures in parallel:
+        //  - `missingVerDir`: `/etc/gulugulu-engine-version` & `/etc/gulugulu/engine-release.json` blanked (`"     "`)
+        //    while `manifest.json` claims `imageVersion: "0.2.2"` with matching artifact SHA-256s;
+        //  - `spoofed021Dir`: `/etc/gulugulu-engine-version` & `/etc/gulugulu/engine-release.json` set to `"0.2.1"`
+        //    while `manifest.json` is forged to `imageVersion: "0.2.2"` with matching artifact SHA-256s!
+        const missingVerEngineDir = path.join(rc3WorkRoot, 'p101-missing-baked-engine');
+        const spoofed021EngineDir = path.join(rc3WorkRoot, 'p002-spoofed-021-engine');
+
+        execFileSync(
+          '/usr/bin/python3',
+          [
+            '-c',
+            `
+import concurrent.futures, importlib.util, json, os, sys
+
+repo_root, src_dir, missing_dir, spoof_dir = sys.argv[1:5]
+helper_path = os.path.join(repo_root, "scripts", "make-test-engine-bump-fixture.py")
+spec = importlib.util.spec_from_file_location("bump_helper", helper_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+base_manifest = json.load(open(os.path.join(src_dir, "manifest.json"), "r", encoding="utf-8"))
+src_ver = str(base_manifest["imageVersion"]).strip()
+assert len(src_ver) == 5, f"Expected 5-char base version (e.g. 0.2.2), got {src_ver!r}"
+
+def build_variant(dst_dir: str, replacement_5char: str) -> None:
+    os.makedirs(dst_dir, exist_ok=True)
+    for fname in ("vmlinuz", "initrd.img", "rootfs.ext4"):
+        mod.cow_copy(os.path.join(src_dir, fname), os.path.join(dst_dir, fname))
+    dst_rootfs = os.path.join(dst_dir, "rootfs.ext4")
+    patcher = mod.Ext4InPlaceVersionPatcher(dst_rootfs)
+    try:
+        patcher.replace_same_length_in_small_file("/etc/gulugulu-engine-version", src_ver, replacement_5char)
+        patcher.replace_same_length_in_small_file("/etc/gulugulu/engine-release.json", src_ver, replacement_5char)
+    finally:
+        patcher.close()
+    r_size, r_sha = mod.sha256_file(dst_rootfs)
+    forged = json.loads(json.dumps(base_manifest))
+    forged["imageVersion"] = "0.2.2"
+    forged["artifacts"]["rootfs"]["sizeBytes"] = r_size
+    forged["artifacts"]["rootfs"]["sha256"] = r_sha
+    with open(os.path.join(dst_dir, "manifest.json"), "w", encoding="utf-8") as wf:
+        json.dump(forged, wf, indent=2)
+        wf.write("\\n")
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    f1 = pool.submit(build_variant, missing_dir, "     ")
+    f2 = pool.submit(build_variant, spoof_dir, "0.2.1")
+    f1.result()
+    f2.result()
+`,
+            repoRoot,
+            sourceEngineDir,
+            missingVerEngineDir,
+            spoofed021EngineDir
+          ],
+          { encoding: 'utf8', timeout: 60000 }
+        );
+
+        // Create head-zero (first 256 KiB all-zero) + tail-sentinel `cages-data.ext4` test disk
+        const rc3ProtectedDiskPath = path.join(rc3WorkRoot, 'cages-data.ext4');
+        const rc3DiskBytes = 64 * 1024 * 1024;
+        const rc3TailSentinel = Buffer.from(
+          `RC3_P002_ZERO_MOUNT_TAIL_SENTINEL_${crypto.randomBytes(16).toString('hex')}\n`,
+          'utf8'
+        );
+        const rc3MidOffset = 32 * 1024 * 1024;
+        const rc3TailOffset = rc3DiskBytes - 65536;
+        {
+          const fd = fs.openSync(rc3ProtectedDiskPath, 'w', 0o600);
+          fs.ftruncateSync(fd, rc3DiskBytes);
+          fs.writeSync(fd, rc3TailSentinel, 0, rc3TailSentinel.length, rc3MidOffset);
+          fs.writeSync(fd, rc3TailSentinel, 0, rc3TailSentinel.length, rc3TailOffset);
+          fs.fsyncSync(fd);
+          fs.closeSync(fd);
+        }
+        const rc3DiskDigestInitial = await computeStreamingSha256(rc3ProtectedDiskPath);
+
+        // (1b) P1-01 Live VM Integration: Boot missing-baked-version rootfs directly in diskless mode
+        //      to confirm Guest returns `built_image_version: null` + `built_image_version_error`,
+        //      AND confirm Main Process `startHeadlessVM` with `data_disk_path` rejects in preflight
+        //      with 0 data-disk mounts + triggers `EngineOnboardingService` compatibility rejection!
+        {
+          const p101UserData = path.join(rc3WorkRoot, 'p101-userdata');
+          fs.mkdirSync(p101UserData, { recursive: true, mode: 0o700 });
+          const p101Client = new EngineHostClient({
+            binaryPath: engineHostBinaryPath,
+            engineDir: missingVerEngineDir,
+            liveMode: false,
+            dataDiskPath: rc3ProtectedDiskPath,
+            userDataDir: p101UserData
+          });
+          try {
+            await p101Client.start();
+            // Probe raw diskless boot first to inspect actual Guest vsock response
+            const rawDiskless = await p101Client.startHeadlessVM({
+              engine_dir: missingVerEngineDir,
+              ephemeral_rootfs: true,
+              data_disk_path: null,
+              diskless_preflight: true,
+              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+            });
+            const rawGs = rawDiskless.guest_status;
+            const liveNullNot022 =
+              String(rawGs?.built_image_version ?? '') !== '0.2.2' &&
+              (rawGs?.built_image_version === null ||
+                rawGs?.built_image_version === undefined) &&
+              (rawGs?.image_version === null || rawGs?.image_version === undefined) &&
+              typeof rawGs?.built_image_version_error === 'string' &&
+              rawGs.built_image_version_error.includes('BUILT_IMAGE_VERSION_UNAVAILABLE') &&
+              rawGs.data_disk_attached === false;
+            await p101Client.stopHeadlessVM({ forceWithoutSyncError: true });
+
+            // Now attempt production `startHeadlessVM` WITH `data_disk_path: rc3ProtectedDiskPath`!
+            let caughtP101Err: unknown = null;
+            try {
+              await p101Client.startHeadlessVM({
+                engine_dir: missingVerEngineDir,
+                ephemeral_rootfs: true,
+                data_disk_path: rc3ProtectedDiskPath,
+                balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+              });
+            } catch (err) {
+              caughtP101Err = err;
+            }
+            const p101ErrMsg =
+              caughtP101Err instanceof Error ? caughtP101Err.message : String(caughtP101Err ?? '');
+            const p101St = await p101Client.getStatus(false);
+
+            const p101Ob = new EngineOnboardingService({
+              userDataDir: p101UserData,
+              repoRoot,
+              engineHostBinaryPath,
+              isPackaged: true,
+              hasExplicitRepoRoot: false
+            });
+            const p101ObSnap = p101Ob.recordInitialBootFailure(caughtP101Err);
+
+            report.rc3FinalSealP101AndP002.p101LiveVmMissingBakedVersionReturnedNullAndError =
+              liveNullNot022;
+            report.rc3FinalSealP101AndP002.p101LiveVmRejectedByMainProcessZeroDataDiskMounts =
+              p101ErrMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') &&
+              p101ErrMsg.includes('BUILT_IMAGE_VERSION_UNAVAILABLE') &&
+              p101St.data_disk_attached_vm_boots === 0 &&
+              p101Client.preflightMetrics.dataDiskStartRpcCalls === 0 &&
+              p101St.vm_running === false &&
+              !fs.existsSync(p101Client.trustedIdentitiesPath) &&
+              p101ObSnap.onboardingRequired === true &&
+              p101ObSnap.progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED';
+          } finally {
+            await p101Client.stop().catch(() => {});
+          }
+        }
+
+        // (2a) P0-02 Spoofed `0.2.1` rootfs + Forged `0.2.2` manifest (100% matching component SHA-256s!):
+        //      Verify `verifyEngineDirectoryIntegrity` passes SHA-256 check, yet Diskless Identity Preflight
+        //      catches `built_image_version === "0.2.1"`, rejects with `0` data-disk mounts across BOTH
+        //      `EngineHostClient`, raw Swift `engine.start`, AND `EngineOnboardingService.importOfflineEngine`,
+        //      keeping head-zero + tail-sentinel `cages-data.ext4` SHA-256 100% unchanged!
+        {
+          const spoofIntegrity = await verifyEngineDirectoryIntegrity(spoofed021EngineDir);
+          const spoofUserData = path.join(rc3WorkRoot, 'p002-spoof-userdata');
+          fs.mkdirSync(spoofUserData, { recursive: true, mode: 0o700 });
+
+          const spoofClient = new EngineHostClient({
+            binaryPath: engineHostBinaryPath,
+            engineDir: spoofed021EngineDir,
+            liveMode: false,
+            dataDiskPath: rc3ProtectedDiskPath,
+            userDataDir: spoofUserData
+          });
+          try {
+            await spoofClient.start();
+
+            let spoofTsRejected = false;
+            try {
+              await spoofClient.startHeadlessVM({
+                engine_dir: spoofed021EngineDir,
+                ephemeral_rootfs: true,
+                data_disk_path: rc3ProtectedDiskPath,
+                balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              spoofTsRejected =
+                msg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') &&
+                msg.includes('0.2.1');
+            }
+
+            // Also attempt raw JSON-RPC `engine.start` directly to Swift daemon bypassing TypeScript!
+            let spoofSwiftRawRejected = false;
+            try {
+              await spoofClient.call(
+                'engine.start',
+                {
+                  engine_dir: spoofed021EngineDir,
+                  ephemeral_rootfs: true,
+                  data_disk_path: rc3ProtectedDiskPath,
+                  balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                },
+                10000
+              );
+            } catch (rawErr) {
+              spoofSwiftRawRejected = String(rawErr).includes(
+                'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+              );
+            }
+
+            // Also run full `EngineOnboardingService.importOfflineEngine({ directoryPath })` hooked to real preflight!
+            const spoofOb = new EngineOnboardingService({
+              userDataDir: spoofUserData,
+              repoRoot,
+              engineHostBinaryPath,
+              isPackaged: true,
+              hasExplicitRepoRoot: false,
+              onEngineReadyToBoot: async ({ engineDir: stagedTargetDir, manifest: targetManifest }) => {
+                await spoofClient.ensureEngineIdentityPreflighted(stagedTargetDir, {
+                  expectedManifestVersion: targetManifest.imageVersion,
+                  dataDiskPath: rc3ProtectedDiskPath,
+                  contextLabel: 'p002-offline-import-test'
+                });
+                await spoofClient.startHeadlessVM({
+                  engine_dir: stagedTargetDir,
+                  ephemeral_rootfs: true,
+                  data_disk_path: rc3ProtectedDiskPath,
+                  balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+                });
+              },
+              onStopEngineBeforeRollback: async () => {
+                await spoofClient.stopHeadlessVM({ forceWithoutSyncError: true });
+              }
+            });
+            const offlineImportSnap = await spoofOb.importOfflineEngine({
+              directoryPath: spoofed021EngineDir
+            });
+            const spoofSt = await spoofClient.getStatus(false);
+            const digestAfterSpoofAttempts = await computeStreamingSha256(
+              rc3ProtectedDiskPath
+            );
+            const checkFd = fs.openSync(rc3ProtectedDiskPath, 'r');
+            const tailVerify = Buffer.alloc(rc3TailSentinel.length);
+            fs.readSync(checkFd, tailVerify, 0, tailVerify.length, rc3TailOffset);
+            fs.closeSync(checkFd);
+
+            report.rc3FinalSealP101AndP002.p002Spoofed021With022ManifestRejectedInDisklessPreflight =
+              spoofIntegrity.ok === true &&
+              spoofIntegrity.manifest?.imageVersion === '0.2.2' &&
+              spoofTsRejected &&
+              (spoofSt.diskless_vm_boots ?? 0) >= 1 &&
+              !fs.existsSync(spoofClient.trustedIdentitiesPath);
+            report.rc3FinalSealP101AndP002.p002Spoofed021RawDaemonStartRejectedZeroMounts =
+              spoofSwiftRawRejected;
+            report.rc3FinalSealP101AndP002.p002Spoofed021OfflineImportRejectedAndEvicted =
+              offlineImportSnap.engineInstalled === false &&
+              offlineImportSnap.engineReady === false &&
+              offlineImportSnap.onboardingRequired === true &&
+              offlineImportSnap.progress.errorCode ===
+                'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED' &&
+              !fs.existsSync(path.join(spoofUserData, 'engine'));
+            report.rc3FinalSealP101AndP002.p002Spoofed021DataDiskAttachedBootsStrictlyZero =
+              spoofSt.data_disk_attached_vm_boots === 0 &&
+              spoofClient.preflightMetrics.dataDiskStartRpcCalls === 0 &&
+              spoofSt.vm_running === false &&
+              spoofSt.vm_state === 'stopped';
+            report.rc3FinalSealP101AndP002.p002Spoofed021HeadZeroDiskSha256Unchanged100Pct =
+              digestAfterSpoofAttempts.sha256 === rc3DiskDigestInitial.sha256 &&
+              digestAfterSpoofAttempts.sizeBytes === rc3DiskDigestInitial.sizeBytes &&
+              tailVerify.equals(rc3TailSentinel);
+          } finally {
+            await spoofClient.stop().catch(() => {});
+          }
+        }
+
+        // (2b) P0-02 Genuine `0.2.2` First Boot (Diskless Preflight -> Writes `trusted-engine-identities.json` -> Data-Disk Boot)
+        //      followed by Second Cold Boot (Direct Trust Hit -> `diskless_vm_boots === 0`, `data_disk_attached_vm_boots === 1`, 0 extra reboots)!
+        {
+          const trustCycleUserData = path.join(rc3WorkRoot, 'p002-trust-cycle-userdata');
+          fs.mkdirSync(trustCycleUserData, { recursive: true, mode: 0o700 });
+          const trustCycleDiskPath = path.join(trustCycleUserData, 'cages-data.ext4');
+          const trustJsonPath = path.join(
+            trustCycleUserData,
+            TRUSTED_ENGINE_IDENTITIES_FILENAME
+          );
+
+          let firstBootOk = false;
+          const boot1Client = new EngineHostClient({
+            binaryPath: engineHostBinaryPath,
+            engineDir: sourceEngineDir,
+            liveMode: false,
+            dataDiskPath: trustCycleDiskPath,
+            userDataDir: trustCycleUserData
+          });
+          try {
+            await boot1Client.start();
+            const snap1 = await boot1Client.startHeadlessVM({
+              engine_dir: sourceEngineDir,
+              ephemeral_rootfs: true,
+              data_disk_path: trustCycleDiskPath,
+              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+            });
+            const st1 = await boot1Client.getStatus(true);
+            const trustStore = readTrustedEngineIdentities(trustJsonPath);
+            const trustEntries = Object.values(trustStore.entries);
+            const trustStat = fs.existsSync(trustJsonPath)
+              ? fs.lstatSync(trustJsonPath)
+              : null;
+            const trustMode = trustStat
+              ? `0${(trustStat.mode & 0o777).toString(8)}`
+              : '';
+
+            firstBootOk =
+              snap1.vm_running === true &&
+              st1.guest_status?.data_disk_attached === true &&
+              st1.guest_status?.data_disk_mounted === true &&
+              st1.guest_status?.built_image_version === '0.2.2' &&
+              st1.diskless_vm_boots === 1 &&
+              st1.data_disk_attached_vm_boots === 1 &&
+              st1.total_vm_boots === 2 &&
+              boot1Client.preflightMetrics.disklessPreflightBoots === 1 &&
+              trustMode === '0600' &&
+              trustEntries.length === 1 &&
+              trustEntries[0].builtImageVersion === '0.2.2';
+          } finally {
+            await boot1Client.stop().catch(() => {});
+          }
+
+          let secondColdBootDirectHitOk = false;
+          const boot2Client = new EngineHostClient({
+            binaryPath: engineHostBinaryPath,
+            engineDir: sourceEngineDir,
+            liveMode: false,
+            dataDiskPath: trustCycleDiskPath,
+            userDataDir: trustCycleUserData
+          });
+          try {
+            await boot2Client.start();
+            const snap2 = await boot2Client.startHeadlessVM({
+              engine_dir: sourceEngineDir,
+              ephemeral_rootfs: true,
+              data_disk_path: trustCycleDiskPath,
+              balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+            });
+            const st2 = await boot2Client.getStatus(true);
+
+            secondColdBootDirectHitOk =
+              snap2.vm_running === true &&
+              st2.guest_status?.data_disk_attached === true &&
+              st2.guest_status?.data_disk_mounted === true &&
+              st2.guest_status?.built_image_version === '0.2.2' &&
+              st2.diskless_vm_boots === 0 &&
+              st2.data_disk_attached_vm_boots === 1 &&
+              st2.total_vm_boots === 1 &&
+              boot2Client.preflightMetrics.trustCacheHits === 1 &&
+              boot2Client.preflightMetrics.disklessPreflightBoots === 0;
+          } finally {
+            await boot2Client.stop().catch(() => {});
+          }
+
+          report.rc3FinalSealP101AndP002.p002Genuine022FirstBootWroteTrustedIdentityRecord =
+            firstBootOk;
+          report.rc3FinalSealP101AndP002.p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot =
+            secondColdBootDirectHitOk;
+        }
+      } finally {
+        fs.rmSync(rc3WorkRoot, { recursive: true, force: true });
+      }
+
+      if (!Object.values(report.rc3FinalSealP101AndP002).every(Boolean)) {
+        errors.push(
+          `RC3 Final Seal P1-01 / P0-02 assertions failed: ${JSON.stringify(
+            report.rc3FinalSealP101AndP002
+          )}`
+        );
+      }
+      console.log('[verify-step-6.2.6] pass1 stage 1B-RC3 (P1-01 & P0-02 seal) complete');
     }
 
     // -------------------------------------------------------------------------
@@ -2207,7 +2751,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
     {
       onboardingService.setEngineBootHookOverrideForTesting(
         async ({ engineDir, manifest }) => {
-          if (manifest.imageVersion === '0.2.3-stop-fail') {
+          if (manifest.imageVersion === '0.2.3') {
             await engineClient.startHeadlessVM({
               engine_dir: engineDir,
               ephemeral_rootfs: true,
@@ -2256,7 +2800,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         String(stopFailUpSnap.progress.error ?? '').includes(
           'ENGINE_ROLLBACK_ABORTED_STOP_FAILED'
         ) &&
-        activeManifestWhileStopFailed.imageVersion === '0.2.3-stop-fail' &&
+        activeManifestWhileStopFailed.imageVersion === '0.2.3' &&
         preservedPrevBackups.length === 1 &&
         prevBackupManifestVer === '0.2.2' &&
         stWhileStopFailed.vm_running === true &&
@@ -2280,6 +2824,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
       });
       ctx.getBrowserManager()?.recordEngineBootStatus(restoredBaseAfter5A);
+      console.log('[verify-step-6.2.6] pass1 stage 5A (stop-fail rollback guard) complete');
     }
 
     // -------------------------------------------------------------------------
@@ -2305,7 +2850,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
         await engineClient.stopHeadlessVM({ forceWithoutSyncError: true });
         const stAfterStop = await engineClient.getStatus(false);
         stopBeforeRollbackCalledWhileBackupPresent =
-          backupStillHeld && activeManifestAtStop.imageVersion === '0.2.3-broken';
+          backupStillHeld && activeManifestAtStop.imageVersion === '0.2.3';
         faultyVmStoppedBeforeSwapBack =
           stBeforeStop.vm_running === true &&
           stAfterStop.vm_running === false &&
@@ -2314,7 +2859,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
 
       onboardingService.setEngineBootHookOverrideForTesting(
         async ({ engineDir, manifest, requireFreshColdBoot }) => {
-          if (manifest.imageVersion === '0.2.3-broken') {
+          if (manifest.imageVersion === '0.2.3') {
             sawRequireFreshColdBootTrue = requireFreshColdBoot === true;
             const entries = fs.readdirSync(userDataDir);
             prevBackupExistedDuringNewBoot = entries.some((name) =>
@@ -2327,7 +2872,7 @@ async function runPass1(ctx: Step626VerifyContext): Promise<Step626Pass1Report> 
                 })
               : null;
             persistedStateUncommittedDuringNewBoot =
-              persistedJson?.installedImageVersion !== '0.2.3-broken';
+              persistedJson?.installedImageVersion !== '0.2.3';
 
             // P1-02: Actually boot the faulty new VM so `vm_running === true` when health check fails!
             const faultyBoot = await engineClient.startHeadlessVM({
@@ -2685,7 +3230,8 @@ async function runPass2(ctx: Step626VerifyContext): Promise<Step626Pass2Report> 
       cageBSurvived100Pct: false,
       zeroCrossCageContamination: false,
       sourceRootfsSha256Unchanged: false,
-      userEngineRootfsSha256Unchanged: false
+      userEngineRootfsSha256Unchanged: false,
+      secondColdBootTrustedCacheHitZeroDisklessBoots: false
     }
   };
 
@@ -2781,6 +3327,12 @@ async function runPass2(ctx: Step626VerifyContext): Promise<Step626Pass2Report> 
     const userEngineRootfsSha256Unchanged =
       userRootfsDigestAfter.sha256 === handoff.userEngineRootfsSha256 &&
       userEngineVerify.ok;
+    const secondColdBootTrustedCacheHitZeroDisklessBoots =
+      st.diskless_vm_boots === 0 &&
+      st.data_disk_attached_vm_boots === 1 &&
+      st.total_vm_boots === 1 &&
+      engineClient.preflightMetrics.trustCacheHits >= 1 &&
+      engineClient.preflightMetrics.disklessPreflightBoots === 0;
 
     report.crossRestartPersistence = {
       oldDaemonExited,
@@ -2798,8 +3350,15 @@ async function runPass2(ctx: Step626VerifyContext): Promise<Step626Pass2Report> 
       zeroCrossCageContamination:
         verifyA.crossCageBlocked && verifyB.crossCageBlocked,
       sourceRootfsSha256Unchanged,
-      userEngineRootfsSha256Unchanged
+      userEngineRootfsSha256Unchanged,
+      secondColdBootTrustedCacheHitZeroDisklessBoots
     };
+
+    if (!secondColdBootTrustedCacheHitZeroDisklessBoots) {
+      errors.push(
+        `Expected Pass 2 cold start to hit trusted-engine-identities.json with 0 diskless preflight boots, got diskless=${st.diskless_vm_boots}, dataDiskBoots=${st.data_disk_attached_vm_boots}, total=${st.total_vm_boots}`
+      );
+    }
 
     if (!oldDaemonExited || !oldVmServiceExited || !oldEphemeralRootfsDeleted) {
       errors.push(

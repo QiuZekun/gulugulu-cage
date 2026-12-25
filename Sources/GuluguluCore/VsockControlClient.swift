@@ -23,6 +23,7 @@ public struct GuestStatusResponse: Sendable, Codable, Equatable {
     public let headless: Bool?
     public let image_version: String?
     public let built_image_version: String?
+    public let built_image_version_error: String?
     public let boot_id: String?
     public let kernel: String
     public let arch: String

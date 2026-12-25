@@ -11,6 +11,16 @@ import type {
   PreflightFailureCode,
   PreflightResult
 } from '../shared/types';
+import {
+  MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION,
+  TRUSTED_ENGINE_IDENTITIES_FILENAME,
+  captureRegularFileStatWitness,
+  isEnginePersistentDataDiskVersionSupported,
+  readTrustedEngineIdentities,
+  resolveVerifiedEngineArtifactDigests,
+  writeTrustedEngineIdentity,
+  type EngineDirStatWitness
+} from './engineOnboardingService';
 
 export interface PreflightProbeRpcParams {
   cage_id: string;
@@ -413,6 +423,7 @@ export interface EngineStatusSnapshot {
     ok?: boolean;
     image_version?: string | null;
     built_image_version?: string | null;
+    built_image_version_error?: string | null;
     boot_id?: string | null;
     kernel?: string;
     active_pty_sessions?: number;
@@ -429,6 +440,10 @@ export interface EngineStatusSnapshot {
   } | null;
   engine_dir: string;
   data_disk_path?: string | null;
+  diskless_preflight?: boolean;
+  total_vm_boots?: number;
+  diskless_vm_boots?: number;
+  data_disk_attached_vm_boots?: number;
   ephemeral_rootfs_path?: string | null;
   already_running?: boolean;
   boot_instance_id?: string | null;
@@ -477,6 +492,15 @@ export interface EngineHostClientOptions {
   liveMode: boolean;
   socketPath?: string;
   dataDiskPath?: string;
+  userDataDir?: string;
+  trustedIdentitiesPath?: string;
+}
+
+export interface EngineIdentityPreflightResult {
+  identityKey: string;
+  builtImageVersion: string;
+  trustedFromCache: boolean;
+  preflightBooted: boolean;
 }
 
 interface PendingRpc {
@@ -596,6 +620,8 @@ export class EngineHostClient {
   private readonly runtimeDir: string;
   public readonly socketPath: string;
   public ptySocketPath: string;
+  public readonly trustedIdentitiesPath: string;
+  private activeEngineDir: string;
 
   private daemonProc: ChildProcess | null = null;
   private daemonStderrLog: string[] = [];
@@ -607,12 +633,21 @@ export class EngineHostClient {
   private readonly powerStateListeners = new Set<(event: EnginePowerStateNotification) => void>();
   private ioPumpInterval: NodeJS.Timeout | null = null;
   private stopping = false;
+  private identityPreflightMutex: Promise<void> = Promise.resolve();
+  private identityPreflightActiveCount = 0;
+  public readonly preflightMetrics = {
+    trustCacheHits: 0,
+    disklessPreflightBoots: 0,
+    disklessPreflightRejections: 0,
+    dataDiskStartRpcCalls: 0
+  };
   public daemonPid: number | null = null;
   public socketModeOctal: string | null = null;
   public ptySocketModeOctal: string | null = null;
 
   constructor(options: EngineHostClientOptions) {
     this.options = options;
+    this.activeEngineDir = path.resolve(options.engineDir);
     const shortTag = crypto.randomBytes(3).toString('hex');
     if (options.socketPath) {
       this.socketPath = options.socketPath;
@@ -628,6 +663,14 @@ export class EngineHostClient {
       this.socketPath = path.join(this.runtimeDir, 'engine.sock');
       this.ptySocketPath = path.join(this.runtimeDir, 'pty.sock');
     }
+    const baseTrustDir = options.userDataDir
+      ? path.resolve(options.userDataDir)
+      : options.dataDiskPath
+        ? path.dirname(path.resolve(options.dataDiskPath))
+        : this.runtimeDir;
+    this.trustedIdentitiesPath = options.trustedIdentitiesPath
+      ? path.resolve(options.trustedIdentitiesPath)
+      : path.join(baseTrustDir, TRUSTED_ENGINE_IDENTITIES_FILENAME);
   }
 
   public async start(): Promise<EngineStatusSnapshot> {
@@ -646,7 +689,14 @@ export class EngineHostClient {
       fs.rmSync(this.ptySocketPath, { force: true });
     }
 
-    const args = ['--socket', this.socketPath, '--engine-dir', this.options.engineDir];
+    const args = [
+      '--socket',
+      this.socketPath,
+      '--engine-dir',
+      this.options.engineDir,
+      '--trusted-identities',
+      this.trustedIdentitiesPath
+    ];
     if (this.options.dataDiskPath) {
       args.push('--data-disk', this.options.dataDiskPath);
     }
@@ -971,25 +1021,336 @@ export class EngineHostClient {
     return this.options.dataDiskPath;
   }
 
+  public isIdentityPreflightInProgress(): boolean {
+    return this.identityPreflightActiveCount > 0;
+  }
+
+  private static isSameEngineDirStatWitness(
+    a: EngineDirStatWitness | undefined,
+    b: EngineDirStatWitness
+  ): boolean {
+    if (!a || path.resolve(a.engineDir) !== path.resolve(b.engineDir)) {
+      return false;
+    }
+    const eq = (
+      x: EngineDirStatWitness['vmlinuz'] | undefined,
+      y: EngineDirStatWitness['vmlinuz']
+    ): boolean =>
+      Boolean(
+        x &&
+          x.dev === y.dev &&
+          x.ino === y.ino &&
+          x.size === y.size &&
+          x.mtimeNs === y.mtimeNs &&
+          x.ctimeNs === y.ctimeNs
+      );
+    return eq(a.vmlinuz, b.vmlinuz) && eq(a.initrd, b.initrd) && eq(a.rootfs, b.rootfs);
+  }
+
+  /**
+   * P0-02 Mandatory Pre-Mount Diskless Identity Preflight & Digest Trust Binding:
+   * Before ANY VM is allowed to boot with a real user persistent data disk (`cages-data.ext4`),
+   * computes/verifies the actual on-disk (`vmlinuz`, `initrd.img`, `rootfs.ext4`) SHA-256 triplet
+   * and looks up `<userData>/trusted-engine-identities.json`.
+   * - On trust HIT: verifies `builtImageVersion >= 0.2.2` and `=== manifest.imageVersion` with 0 extra VM boots.
+   * - On trust MISS: boots a one-shot DISKLESS preflight VM (`data_disk_path: null`, `diskless_preflight: true`),
+   *   queries Guest `built_image_version` over vsock, immediately stops & destroys the preflight VM,
+   *   and records the digest binding ONLY if `built_image_version` is non-empty, `>= 0.2.2`, and `=== manifest.imageVersion`.
+   */
+  public async ensureEngineIdentityPreflighted(
+    rawEngineDir?: string,
+    options?: {
+      expectedManifestVersion?: string;
+      dataDiskPath?: string | null;
+      contextLabel?: string;
+    }
+  ): Promise<EngineIdentityPreflightResult> {
+    const runLocked = async (): Promise<EngineIdentityPreflightResult> => {
+      const targetEngineDir = path.resolve(rawEngineDir ?? this.activeEngineDir);
+      const effectiveDataDisk =
+        options?.dataDiskPath === null
+          ? undefined
+          : (options?.dataDiskPath ?? this.options.dataDiskPath ?? 'cages-data.ext4');
+      assertEngineDirManifestSupportsPersistentDataDisk(
+        targetEngineDir,
+        effectiveDataDisk,
+        options?.contextLabel ?? 'ensureEngineIdentityPreflighted'
+      );
+
+      const resolved = await resolveVerifiedEngineArtifactDigests(targetEngineDir);
+      const expectedVersion = (
+        options?.expectedManifestVersion ?? resolved.manifest.imageVersion
+      ).trim();
+      if (!isEnginePersistentDataDiskVersionSupported(expectedVersion)) {
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 目标引擎清单版本 (v${
+            expectedVersion || 'missing'
+          }) 低于最低持久化数据盘安全版本 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+        );
+      }
+      if (expectedVersion !== resolved.manifest.imageVersion) {
+        throw new Error(
+          `ENGINE_VERSION_MISMATCH: 目标引擎目录清单版本 (${resolved.manifest.imageVersion}) 与期望版本 (${expectedVersion}) 不一致`
+        );
+      }
+
+      const store = readTrustedEngineIdentities(this.trustedIdentitiesPath);
+      const existing = store.entries[resolved.identityKey];
+      if (existing) {
+        const cachedVer = existing.builtImageVersion.trim();
+        if (!isEnginePersistentDataDiskVersionSupported(cachedVer)) {
+          this.preflightMetrics.disklessPreflightRejections += 1;
+          throw new Error(
+            `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 本地受信记录中 Guest 固化版本 (${
+              cachedVer || 'missing'
+            }) 低于最低安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}，已拒绝挂载真实用户数据盘`
+          );
+        }
+        if (cachedVer !== expectedVersion) {
+          this.preflightMetrics.disklessPreflightRejections += 1;
+          throw new Error(
+            `ENGINE_VERSION_MISMATCH: 实测 Guest 镜像固化版本 built_image_version (${cachedVer}) 与目标清单版本 (${expectedVersion}) 不一致，已在挂载真实用户数据盘前拦截`
+          );
+        }
+        if (
+          !EngineHostClient.isSameEngineDirStatWitness(
+            existing.lastStatWitness,
+            resolved.statWitness
+          )
+        ) {
+          writeTrustedEngineIdentity(this.trustedIdentitiesPath, {
+            ...existing,
+            lastStatWitness: resolved.statWitness
+          });
+        }
+        this.preflightMetrics.trustCacheHits += 1;
+        return {
+          identityKey: resolved.identityKey,
+          builtImageVersion: cachedVer,
+          trustedFromCache: true,
+          preflightBooted: false
+        };
+      }
+
+      // Trust MISS -> Must run one-shot DISKLESS identity preflight (`data_disk_path: null`)!
+      const curSt = await this.getStatus(false);
+      if (curSt.vm_running) {
+        await this.stopHeadlessVM({ abortOnSyncFailure: true });
+      }
+
+      this.preflightMetrics.disklessPreflightBoots += 1;
+      const preflightSnap = await this.call<EngineStatusSnapshot>(
+        'engine.start',
+        {
+          engine_dir: targetEngineDir,
+          ephemeral_rootfs: true,
+          data_disk_path: null,
+          diskless_preflight: true,
+          balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB
+        },
+        20000
+      );
+
+      let measuredBuiltVer = '';
+      let measuredBuiltVerErr = '';
+      let preflightInspectErr: Error | null = null;
+      try {
+        if (!preflightSnap.vm_running || preflightSnap.already_running === true) {
+          throw new Error(
+            `无盘身份预检 VM 未能正常全新拉起 (vm_running=${String(
+              preflightSnap.vm_running
+            )}, already_running=${String(preflightSnap.already_running)})`
+          );
+        }
+        if (
+          preflightSnap.data_disk_path !== null &&
+          preflightSnap.data_disk_path !== undefined
+        ) {
+          throw new Error(
+            `SECURITY_VIOLATION: 无盘身份预检异常携带了 data_disk_path=${String(
+              preflightSnap.data_disk_path
+            )}`
+          );
+        }
+        if (
+          typeof preflightSnap.configured_storage_devices === 'number' &&
+          preflightSnap.configured_storage_devices !== 1
+        ) {
+          throw new Error(
+            `SECURITY_VIOLATION: 无盘身份预检存储设备数异常 (${preflightSnap.configured_storage_devices} !== 1)`
+          );
+        }
+
+        const livePreflight = preflightSnap.guest_status
+          ? preflightSnap
+          : await this.getStatus(true);
+        const gs = livePreflight.guest_status;
+        if (!livePreflight.vm_running || !gs || gs.ok === false) {
+          throw new Error('无盘身份预检 VM vsock 状态探针失败');
+        }
+        if (gs.data_disk_attached === true) {
+          throw new Error(
+            'SECURITY_VIOLATION: 无盘身份预检 Guest 意外检测到 data_disk_attached=true'
+          );
+        }
+        measuredBuiltVer =
+          typeof gs.built_image_version === 'string'
+            ? gs.built_image_version.trim()
+            : '';
+        measuredBuiltVerErr =
+          typeof gs.built_image_version_error === 'string'
+            ? gs.built_image_version_error.trim()
+            : '';
+      } catch (err) {
+        preflightInspectErr = err instanceof Error ? err : new Error(String(err));
+      }
+
+      // P1-02 Strict Stop Invariant: ALWAYS tear down the diskless preflight VM immediately,
+      // and NEVER swallow stop failures!
+      try {
+        await this.stopHeadlessVM({ forceWithoutSyncError: true });
+        const afterPreflightStop = await this.getStatus(false);
+        if (afterPreflightStop.vm_running || afterPreflightStop.vm_state !== 'stopped') {
+          throw new Error(
+            `vm_running=${String(afterPreflightStop.vm_running)}, vm_state=${String(
+              afterPreflightStop.vm_state
+            )}`
+          );
+        }
+      } catch (stopErr) {
+        const sMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+        const iMsg = preflightInspectErr ? `（预检异常：${preflightInspectErr.message}）` : '';
+        throw new Error(
+          `ENGINE_STOP_BEFORE_ROLLBACK_FAILED: 无盘身份预检 VM 停机销毁失败（${sMsg}）${iMsg}`
+        );
+      }
+
+      if (preflightInspectErr) {
+        throw preflightInspectErr;
+      }
+
+      if (!measuredBuiltVer) {
+        this.preflightMetrics.disklessPreflightRejections += 1;
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 无盘身份预检拒绝启动：Guest 镜像未返回有效固化版本 built_image_version (${
+            measuredBuiltVerErr || 'missing built_image_version'
+          })，真实用户数据盘挂载次数为 0`
+        );
+      }
+      if (!isEnginePersistentDataDiskVersionSupported(measuredBuiltVer)) {
+        this.preflightMetrics.disklessPreflightRejections += 1;
+        throw new Error(
+          `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 无盘身份预检拦截旧版镜像：Guest 实测固化版本 built_image_version (${measuredBuiltVer}) 低于最低持久化数据盘安全版本 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}（外部 manifest 声明为 v${expectedVersion}），真实用户数据盘挂载次数为 0`
+        );
+      }
+      if (measuredBuiltVer !== expectedVersion) {
+        this.preflightMetrics.disklessPreflightRejections += 1;
+        throw new Error(
+          `ENGINE_VERSION_MISMATCH: 无盘身份预检拦截错配镜像：Guest 实测固化版本 built_image_version (${measuredBuiltVer}) 与目标清单版本 (${expectedVersion}) 不一致，真实用户数据盘挂载次数为 0`
+        );
+      }
+
+      // TOCTOU verification: ensure none of the 3 on-disk files mutated while the ~0.6s preflight VM ran!
+      const postV = captureRegularFileStatWitness(
+        path.join(targetEngineDir, resolved.manifest.artifacts.vmlinuz.filename)
+      );
+      const postI = captureRegularFileStatWitness(
+        path.join(targetEngineDir, resolved.manifest.artifacts.initrd.filename)
+      );
+      const postR = captureRegularFileStatWitness(
+        path.join(targetEngineDir, resolved.manifest.artifacts.rootfs.filename)
+      );
+      const postWitness: EngineDirStatWitness = {
+        engineDir: targetEngineDir,
+        vmlinuz: postV.witness,
+        initrd: postI.witness,
+        rootfs: postR.witness
+      };
+      if (
+        !EngineHostClient.isSameEngineDirStatWitness(resolved.statWitness, postWitness)
+      ) {
+        throw new Error(
+          'ARTIFACT_SHA256_MISMATCH: 无盘身份预检期间检测到引擎镜像组件发生并发变更，已拒绝写入受信记录'
+        );
+      }
+
+      writeTrustedEngineIdentity(this.trustedIdentitiesPath, {
+        identityKey: resolved.identityKey,
+        vmlinuzSha256: resolved.vmlinuz.sha256,
+        vmlinuzSizeBytes: resolved.vmlinuz.sizeBytes,
+        initrdSha256: resolved.initrd.sha256,
+        initrdSizeBytes: resolved.initrd.sizeBytes,
+        rootfsSha256: resolved.rootfs.sha256,
+        rootfsSizeBytes: resolved.rootfs.sizeBytes,
+        builtImageVersion: measuredBuiltVer,
+        verifiedAt: new Date().toISOString(),
+        lastStatWitness: postWitness
+      });
+
+      return {
+        identityKey: resolved.identityKey,
+        builtImageVersion: measuredBuiltVer,
+        trustedFromCache: false,
+        preflightBooted: true
+      };
+    };
+
+    this.identityPreflightActiveCount += 1;
+    const next = this.identityPreflightMutex.then(runLocked, runLocked);
+    this.identityPreflightMutex = next.then(
+      () => {},
+      () => {}
+    );
+    try {
+      return await next;
+    } finally {
+      this.identityPreflightActiveCount = Math.max(
+        0,
+        this.identityPreflightActiveCount - 1
+      );
+    }
+  }
+
   public async startHeadlessVM(params: {
     engine_dir?: string;
     ephemeral_rootfs?: boolean;
-    data_disk_path?: string;
+    data_disk_path?: string | null;
+    diskless_preflight?: boolean;
     balloon_target_mb?: number;
     memory_mb?: number;
   } = { ephemeral_rootfs: true, balloon_target_mb: HEADLESS_IDLE_BALLOON_TARGET_MB }): Promise<EngineStatusSnapshot> {
-    const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
-    const effectiveEngineDir = params.engine_dir ?? this.options.engineDir;
-    assertEngineDirManifestSupportsPersistentDataDisk(
-      effectiveEngineDir,
-      effectiveDataDisk,
-      'EngineHostClient.startHeadlessVM'
-    );
+    const isExplicitDiskless =
+      params.diskless_preflight === true || params.data_disk_path === null;
+    const effectiveDataDisk = isExplicitDiskless
+      ? undefined
+      : (params.data_disk_path ?? this.options.dataDiskPath);
+    const effectiveEngineDir = path.resolve(params.engine_dir ?? this.activeEngineDir);
+    let trustedIdentityKey: string | undefined;
+    if (effectiveDataDisk) {
+      const trust = await this.ensureEngineIdentityPreflighted(effectiveEngineDir, {
+        dataDiskPath: effectiveDataDisk,
+        contextLabel: 'EngineHostClient.startHeadlessVM'
+      });
+      trustedIdentityKey = trust.identityKey;
+      this.preflightMetrics.dataDiskStartRpcCalls += 1;
+    }
     const rpcParams: Record<string, unknown> = {
       ...params,
-      ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
+      engine_dir: effectiveEngineDir,
+      ...(isExplicitDiskless
+        ? { data_disk_path: null, diskless_preflight: true }
+        : effectiveDataDisk
+          ? {
+              data_disk_path: effectiveDataDisk,
+              ...(trustedIdentityKey ? { trusted_identity_key: trustedIdentityKey } : {})
+            }
+          : {})
     };
-    return this.call<EngineStatusSnapshot>('engine.start', rpcParams, 20000);
+    const snap = await this.call<EngineStatusSnapshot>('engine.start', rpcParams, 20000);
+    if (snap.vm_running && !isExplicitDiskless) {
+      this.activeEngineDir = effectiveEngineDir;
+    }
+    return snap;
   }
 
   public async syncDataDisk(
@@ -1432,6 +1793,14 @@ export class EngineHostClient {
     } = {}
   ): Promise<DestroyCageContainerResult> {
     const effectiveDataDisk = options.dataDiskPath ?? this.options.dataDiskPath;
+    let trustedIdentityKey: string | undefined;
+    if (effectiveDataDisk && options.purgeData && options.autoBootVmForPurge !== false) {
+      const trust = await this.ensureEngineIdentityPreflighted(this.activeEngineDir, {
+        dataDiskPath: effectiveDataDisk,
+        contextLabel: 'EngineHostClient.destroyContainer'
+      });
+      trustedIdentityKey = trust.identityKey;
+    }
     return this.call<DestroyCageContainerResult>(
       'cage.destroy_container',
       {
@@ -1444,7 +1813,8 @@ export class EngineHostClient {
         ...(options.autoBootVmForPurge !== undefined
           ? { auto_boot_vm_for_purge: Boolean(options.autoBootVmForPurge) }
           : {}),
-        ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
+        ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
+        ...(trustedIdentityKey ? { trusted_identity_key: trustedIdentityKey } : {})
       },
       25000
     );
@@ -1492,12 +1862,21 @@ export class EngineHostClient {
     options?: { autoBootVm?: boolean; ephemeralRootfs?: boolean; dataDiskPath?: string }
   ): Promise<CageExportStateRpcResult> {
     const effectiveDataDisk = options?.dataDiskPath ?? this.options.dataDiskPath;
+    let trustedIdentityKey: string | undefined;
+    if (effectiveDataDisk && options?.autoBootVm) {
+      const trust = await this.ensureEngineIdentityPreflighted(this.activeEngineDir, {
+        dataDiskPath: effectiveDataDisk,
+        contextLabel: 'EngineHostClient.exportCageState'
+      });
+      trustedIdentityKey = trust.identityKey;
+    }
     const res = await this.call<CageExportStateRpcResult>(
       'cage.export_state',
       {
         cage_id: cageId,
         ephemeral_rootfs: options?.ephemeralRootfs ?? true,
         ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
+        ...(trustedIdentityKey ? { trusted_identity_key: trustedIdentityKey } : {}),
         ...(options?.autoBootVm !== undefined
           ? { auto_boot_vm: Boolean(options.autoBootVm) }
           : {})
@@ -1521,12 +1900,21 @@ export class EngineHostClient {
     params: CageImportStateRpcParams
   ): Promise<CageImportStateRpcResult> {
     const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
+    let trustedIdentityKey: string | undefined;
+    if (effectiveDataDisk && params.auto_boot_vm !== false) {
+      const trust = await this.ensureEngineIdentityPreflighted(this.activeEngineDir, {
+        dataDiskPath: effectiveDataDisk,
+        contextLabel: 'EngineHostClient.importCageState'
+      });
+      trustedIdentityKey = trust.identityKey;
+    }
     const res = await this.call<CageImportStateRpcResult>(
       'cage.import_state',
       {
         cage_id: params.cage_id,
         ephemeral_rootfs: params.ephemeral_rootfs ?? true,
         ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
+        ...(trustedIdentityKey ? { trusted_identity_key: trustedIdentityKey } : {}),
         ...(params.machine_id !== undefined ? { machine_id: params.machine_id } : {}),
         ...(params.home_tar_gz_b64 !== undefined
           ? { home_tar_gz_b64: params.home_tar_gz_b64 }
@@ -1557,9 +1945,18 @@ export class EngineHostClient {
     params: EnsureCagePtyReadyRpcParams
   ): Promise<EnsureCagePtyReadyRpcResult> {
     const effectiveDataDisk = params.data_disk_path ?? this.options.dataDiskPath;
+    let trustedIdentityKey: string | undefined;
+    if (effectiveDataDisk) {
+      const trust = await this.ensureEngineIdentityPreflighted(this.activeEngineDir, {
+        dataDiskPath: effectiveDataDisk,
+        contextLabel: 'EngineHostClient.ensurePtyReady'
+      });
+      trustedIdentityKey = trust.identityKey;
+    }
     const rpcParams: Record<string, unknown> = {
       ...(params as unknown as Record<string, unknown>),
-      ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {})
+      ...(effectiveDataDisk ? { data_disk_path: effectiveDataDisk } : {}),
+      ...(trustedIdentityKey ? { trusted_identity_key: trustedIdentityKey } : {})
     };
     const res = await this.call<EnsureCagePtyReadyRpcResult>(
       'cage.ensure_pty_ready',

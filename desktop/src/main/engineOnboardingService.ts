@@ -279,6 +279,331 @@ export async function computeStreamingSha256(
   };
 }
 
+export interface ArtifactStatWitness {
+  dev: string;
+  ino: string;
+  size: string;
+  mtimeNs: string;
+  ctimeNs: string;
+}
+
+export interface EngineDirStatWitness {
+  engineDir: string;
+  vmlinuz: ArtifactStatWitness;
+  initrd: ArtifactStatWitness;
+  rootfs: ArtifactStatWitness;
+}
+
+export interface VerifiedEngineArtifactDigests {
+  engineDir: string;
+  manifest: EngineManifestSummary;
+  identityKey: string;
+  vmlinuz: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  initrd: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  rootfs: { sha256: string; sizeBytes: number; witness: ArtifactStatWitness };
+  statWitness: EngineDirStatWitness;
+}
+
+export const TRUSTED_ENGINE_IDENTITIES_FILENAME = 'trusted-engine-identities.json';
+
+export interface TrustedEngineIdentityEntry {
+  identityKey: string;
+  vmlinuzSha256: string;
+  vmlinuzSizeBytes: number;
+  initrdSha256: string;
+  initrdSizeBytes: number;
+  rootfsSha256: string;
+  rootfsSizeBytes: number;
+  builtImageVersion: string;
+  verifiedAt: string;
+  lastStatWitness?: EngineDirStatWitness;
+}
+
+export interface TrustedEngineIdentityStoreFile {
+  schemaVersion: 1;
+  entries: Record<string, TrustedEngineIdentityEntry>;
+}
+
+const MAX_VERIFIED_FILE_DIGEST_CACHE_ENTRIES = 64;
+const verifiedFileDigestByWitnessKey = new Map<
+  string,
+  { sha256: string; sizeBytes: number; witness: ArtifactStatWitness }
+>();
+
+function makeStatWitnessKey(w: ArtifactStatWitness): string {
+  return `${w.dev}:${w.ino}:${w.size}:${w.mtimeNs}:${w.ctimeNs}`;
+}
+
+export function captureRegularFileStatWitness(filePath: string): {
+  sizeBytes: number;
+  witness: ArtifactStatWitness;
+} {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`引擎组件文件不存在: ${filePath}`);
+  }
+  const st = fs.lstatSync(filePath, { bigint: true });
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`引擎组件不是合法普通文件或存在软链接异常: ${filePath}`);
+  }
+  const sizeNum = Number(st.size);
+  if (!Number.isSafeInteger(sizeNum) || sizeNum <= 0) {
+    throw new Error(`引擎组件文件大小异常: ${filePath} (${st.size.toString()})`);
+  }
+  return {
+    sizeBytes: sizeNum,
+    witness: {
+      dev: st.dev.toString(),
+      ino: st.ino.toString(),
+      size: st.size.toString(),
+      mtimeNs: st.mtimeNs.toString(),
+      ctimeNs: st.ctimeNs.toString()
+    }
+  };
+}
+
+function recordVerifiedFileDigestWitness(
+  witness: ArtifactStatWitness,
+  sha256: string,
+  sizeBytes: number
+): void {
+  const key = makeStatWitnessKey(witness);
+  if (verifiedFileDigestByWitnessKey.has(key)) {
+    verifiedFileDigestByWitnessKey.delete(key);
+  }
+  verifiedFileDigestByWitnessKey.set(key, {
+    sha256: sha256.toLowerCase(),
+    sizeBytes,
+    witness
+  });
+  while (verifiedFileDigestByWitnessKey.size > MAX_VERIFIED_FILE_DIGEST_CACHE_ENTRIES) {
+    const oldest = verifiedFileDigestByWitnessKey.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    verifiedFileDigestByWitnessKey.delete(oldest);
+  }
+}
+
+async function resolveOrComputeRegularFileDigest(filePath: string): Promise<{
+  sha256: string;
+  sizeBytes: number;
+  witness: ArtifactStatWitness;
+}> {
+  const pre = captureRegularFileStatWitness(filePath);
+  const cached = verifiedFileDigestByWitnessKey.get(makeStatWitnessKey(pre.witness));
+  if (cached && cached.sizeBytes === pre.sizeBytes) {
+    return {
+      sha256: cached.sha256,
+      sizeBytes: cached.sizeBytes,
+      witness: pre.witness
+    };
+  }
+  const computed = await computeStreamingSha256(filePath);
+  const post = captureRegularFileStatWitness(filePath);
+  if (
+    computed.sizeBytes !== post.sizeBytes ||
+    makeStatWitnessKey(pre.witness) !== makeStatWitnessKey(post.witness)
+  ) {
+    throw new Error(
+      `ARTIFACT_SHA256_MISMATCH: 计算引擎组件摘要期间检测到文件并发修改 (${filePath})`
+    );
+  }
+  recordVerifiedFileDigestWitness(post.witness, computed.sha256, computed.sizeBytes);
+  return {
+    sha256: computed.sha256,
+    sizeBytes: computed.sizeBytes,
+    witness: post.witness
+  };
+}
+
+export async function resolveVerifiedEngineArtifactDigests(
+  rawEngineDir: string
+): Promise<VerifiedEngineArtifactDigests> {
+  const cleanEngineDir = path.resolve(rawEngineDir);
+  if (!fs.existsSync(cleanEngineDir)) {
+    throw new Error(`引擎目录不存在: ${cleanEngineDir}`);
+  }
+  const dirSt = fs.lstatSync(cleanEngineDir);
+  if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) {
+    throw new Error(`引擎目录不是合法普通目录: ${cleanEngineDir}`);
+  }
+
+  const manifestPath = path.join(cleanEngineDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 引擎目录缺少 manifest.json (${manifestPath})`
+    );
+  }
+  const manifestSt = fs.lstatSync(manifestPath);
+  if (!manifestSt.isFile() || manifestSt.isSymbolicLink() || manifestSt.size > 1024 * 1024) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: manifest.json 不是合法普通文件 (${manifestPath})`
+    );
+  }
+  const manifest = parseEngineManifest(fs.readFileSync(manifestPath, 'utf8'));
+  if (!isEnginePersistentDataDiskVersionSupported(manifest.imageVersion)) {
+    throw new Error(
+      `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 引擎清单版本 (${formatManifestVersionLabel(
+        manifest.imageVersion
+      )}) 低于最低持久化数据盘安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
+    );
+  }
+
+  const checkOne = async (
+    entry: EngineArtifactManifestEntry
+  ): Promise<{ sha256: string; sizeBytes: number; witness: ArtifactStatWitness }> => {
+    const filePath = path.join(cleanEngineDir, entry.filename);
+    const res = await resolveOrComputeRegularFileDigest(filePath);
+    if (res.sizeBytes !== entry.sizeBytes) {
+      throw new Error(
+        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${entry.filename} 大小与清单不符（期望 ${entry.sizeBytes}，实际 ${res.sizeBytes}）`
+      );
+    }
+    if (res.sha256 !== entry.sha256.toLowerCase()) {
+      throw new Error(
+        `ARTIFACT_SHA256_MISMATCH: 引擎组件 ${entry.filename} SHA-256 与清单不符（期望 ${entry.sha256.slice(
+          0,
+          12
+        )}…，实际 ${res.sha256.slice(0, 12)}…）`
+      );
+    }
+    return res;
+  };
+
+  const vmlinuz = await checkOne(manifest.artifacts.vmlinuz);
+  const initrd = await checkOne(manifest.artifacts.initrd);
+  const rootfs = await checkOne(manifest.artifacts.rootfs);
+  const identityKey = `${vmlinuz.sha256}:${initrd.sha256}:${rootfs.sha256}`;
+
+  return {
+    engineDir: cleanEngineDir,
+    manifest,
+    identityKey,
+    vmlinuz,
+    initrd,
+    rootfs,
+    statWitness: {
+      engineDir: cleanEngineDir,
+      vmlinuz: vmlinuz.witness,
+      initrd: initrd.witness,
+      rootfs: rootfs.witness
+    }
+  };
+}
+
+export function readTrustedEngineIdentities(
+  storeFilePath: string
+): TrustedEngineIdentityStoreFile {
+  const empty: TrustedEngineIdentityStoreFile = { schemaVersion: 1, entries: {} };
+  try {
+    if (!storeFilePath || !fs.existsSync(storeFilePath)) {
+      return empty;
+    }
+    const st = fs.lstatSync(storeFilePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 4 * 1024 * 1024) {
+      return empty;
+    }
+    const parsed = JSON.parse(fs.readFileSync(storeFilePath, 'utf8')) as Partial<
+      TrustedEngineIdentityStoreFile
+    >;
+    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1) {
+      return empty;
+    }
+    const rawEntries = parsed.entries;
+    if (!rawEntries || typeof rawEntries !== 'object') {
+      return empty;
+    }
+    const validEntries: Record<string, TrustedEngineIdentityEntry> = {};
+    for (const [k, rawVal] of Object.entries(rawEntries)) {
+      if (!rawVal || typeof rawVal !== 'object') {
+        continue;
+      }
+      const val = rawVal as Partial<TrustedEngineIdentityEntry>;
+      const vSha = String(val.vmlinuzSha256 ?? '').trim().toLowerCase();
+      const iSha = String(val.initrdSha256 ?? '').trim().toLowerCase();
+      const rSha = String(val.rootfsSha256 ?? '').trim().toLowerCase();
+      const vSize = Number(val.vmlinuzSizeBytes);
+      const iSize = Number(val.initrdSizeBytes);
+      const rSize = Number(val.rootfsSizeBytes);
+      const builtVer = typeof val.builtImageVersion === 'string' ? val.builtImageVersion.trim() : '';
+      const expectedKey = `${vSha}:${iSha}:${rSha}`;
+      if (
+        !SHA256_HEX_REGEX.test(vSha) ||
+        !SHA256_HEX_REGEX.test(iSha) ||
+        !SHA256_HEX_REGEX.test(rSha) ||
+        k.toLowerCase() !== expectedKey ||
+        !Number.isSafeInteger(vSize) ||
+        vSize <= 0 ||
+        !Number.isSafeInteger(iSize) ||
+        iSize <= 0 ||
+        !Number.isSafeInteger(rSize) ||
+        rSize <= 0 ||
+        !builtVer
+      ) {
+        continue;
+      }
+      validEntries[expectedKey] = {
+        identityKey: expectedKey,
+        vmlinuzSha256: vSha,
+        vmlinuzSizeBytes: vSize,
+        initrdSha256: iSha,
+        initrdSizeBytes: iSize,
+        rootfsSha256: rSha,
+        rootfsSizeBytes: rSize,
+        builtImageVersion: builtVer,
+        verifiedAt:
+          typeof val.verifiedAt === 'string' && val.verifiedAt.trim()
+            ? val.verifiedAt.trim()
+            : new Date().toISOString(),
+        ...(val.lastStatWitness && typeof val.lastStatWitness === 'object'
+          ? { lastStatWitness: val.lastStatWitness }
+          : {})
+      };
+    }
+    return { schemaVersion: 1, entries: validEntries };
+  } catch {
+    return empty;
+  }
+}
+
+export function writeTrustedEngineIdentity(
+  storeFilePath: string,
+  entry: TrustedEngineIdentityEntry
+): void {
+  const cleanStorePath = path.resolve(storeFilePath);
+  const parentDir = path.dirname(cleanStorePath);
+  fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(cleanStorePath)) {
+    const existingSt = fs.lstatSync(cleanStorePath);
+    if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+      fs.rmSync(cleanStorePath, { recursive: true, force: true });
+    }
+  }
+
+  const current = readTrustedEngineIdentities(cleanStorePath);
+  current.entries[entry.identityKey] = entry;
+  const allEntries = Object.values(current.entries).sort((a, b) =>
+    a.verifiedAt.localeCompare(b.verifiedAt)
+  );
+  const trimmedEntries: Record<string, TrustedEngineIdentityEntry> = {};
+  for (const item of allEntries.slice(-32)) {
+    trimmedEntries[item.identityKey] = item;
+  }
+  const payload: TrustedEngineIdentityStoreFile = {
+    schemaVersion: 1,
+    entries: trimmedEntries
+  };
+
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${cleanStorePath}.${process.pid}.${nonce}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', {
+    encoding: 'utf8',
+    mode: 0o600
+  });
+  fs.chmodSync(tmpPath, 0o600);
+  fs.renameSync(tmpPath, cleanStorePath);
+}
+
 /**
  * Verifies an installed engine directory (`manifest.json` + `vmlinuz` + `initrd.img` + `rootfs.ext4`)
  * using fast `lstat` pre-checks followed by full streaming SHA-256 verification.
@@ -352,6 +677,7 @@ export async function verifyEngineDirectoryIntegrity(
     let cumulativeVerified = 0;
     for (const item of requiredEntries) {
       const targetPath = path.join(engineDir, item.filename);
+      const preWitness = captureRegularFileStatWitness(targetPath);
       const baseBeforeFile = cumulativeVerified;
       const actual = await computeStreamingSha256(targetPath, {
         shouldAbort: options?.shouldAbort,
@@ -377,6 +703,16 @@ export async function verifyEngineDirectoryIntegrity(
           manifest: null,
           error: `引擎组件 ${item.filename} SHA-256 校验失败（期望 ${item.sha256.slice(0, 12)}…，实际 ${actual.sha256.slice(0, 12)}…）`
         };
+      }
+      const postWitness = captureRegularFileStatWitness(targetPath);
+      if (
+        makeStatWitnessKey(preWitness.witness) === makeStatWitnessKey(postWitness.witness)
+      ) {
+        recordVerifiedFileDigestWitness(
+          postWitness.witness,
+          actual.sha256,
+          actual.sizeBytes
+        );
       }
     }
 
@@ -1372,6 +1708,35 @@ export class EngineOnboardingService {
     if (rawMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
       return this.recordIncompatibleDataDiskEngine(rawMsg);
     }
+    if (rawMsg.includes('ENGINE_VERSION_MISMATCH')) {
+      const cleanDetail = rawMsg.replace(/^ENGINE_VERSION_MISMATCH:\s*/, '');
+      const fullError = `ENGINE_VERSION_MISMATCH: ${cleanDetail}`;
+      this.engineFilesVerified = false;
+      this.engineInstalled = false;
+      this.engineReady = false;
+      this.activeEngineDir = null;
+      this.engineSource = 'none';
+      this.onboardingRequired = true;
+      this.onboardingActive = true;
+      this.onboardingCompleted = false;
+      this.persistState();
+      this.emitProgress(
+        {
+          phase: 'error',
+          downloadedBytes: 0,
+          percent: 0,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          canResume: false,
+          canRetryBoot: false,
+          errorCode: 'ENGINE_VERSION_MISMATCH',
+          error: fullError,
+          message: `检测到引擎镜像固化版本与清单不一致（${cleanDetail}），已在挂载用户数据盘前拦截，请重新部署或升级引擎`
+        },
+        true
+      );
+      return this.emitStateSnapshot();
+    }
     const isDataDiskMountFault = rawMsg.includes('DATA_DISK_NOT_MOUNTED');
     this.engineFilesVerified = true;
     this.engineInstalled = false;
@@ -1999,8 +2364,11 @@ export class EngineOnboardingService {
       return this.getStateSnapshot();
     } catch (bootErr) {
       const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
-      if (bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
-        return this.recordIncompatibleDataDiskEngine(bootMsg);
+      if (
+        bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') ||
+        bootMsg.includes('ENGINE_VERSION_MISMATCH')
+      ) {
+        return this.recordInitialBootFailure(bootErr);
       }
       const isDataDiskMountFault = bootMsg.includes('DATA_DISK_NOT_MOUNTED');
       this.engineFilesVerified = true;
@@ -3026,7 +3394,11 @@ export class EngineOnboardingService {
           throw new Error(`所选目录中的 ${item.filename} 不是合法普通文件`);
         }
         const dstFile = path.join(stagingExtractDir, item.filename);
-        fs.copyFileSync(srcFile, dstFile);
+        try {
+          fs.copyFileSync(srcFile, dstFile, fs.constants.COPYFILE_FICLONE);
+        } catch {
+          fs.copyFileSync(srcFile, dstFile);
+        }
         fs.chmodSync(dstFile, 0o644);
       }
 
@@ -3412,8 +3784,8 @@ export class EngineOnboardingService {
           );
         }
 
-        // First-time fresh install boot failure: stop any faulty running VM, preserve verified files in <userData>/engine
-        // so user can retry booting in-place without re-downloading 230+ MB, and NEVER claim ready!
+        // First-time fresh install / offline import boot failure:
+        // 0. Stop any faulty running VM (NEVER swallow stop failures if identity rejection requires evicting <userData>/engine).
         let freshStopErrMsg = '';
         try {
           await this.invokeStopEngineBeforeRollback();
@@ -3422,17 +3794,43 @@ export class EngineOnboardingService {
             stopErr instanceof Error ? stopErr.message : String(stopErr);
         }
         this.cleanupStagingDirectory();
-        if (bootMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED')) {
+        const isIdentityUnsupported = bootMsg.includes(
+          'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+        );
+        const isIdentityMismatch = bootMsg.includes('ENGINE_VERSION_MISMATCH');
+        if (isIdentityUnsupported || isIdentityMismatch) {
+          if (freshStopErrMsg) {
+            this.engineFilesVerified = false;
+            this.engineInstalled = false;
+            this.engineReady = false;
+            throw new Error(
+              `ENGINE_STOP_BEFORE_ROLLBACK_FAILED: 未受信镜像预检/启动被拒（${bootMsg}），且停机清理异常（${freshStopErrMsg}）；为防止挂载中删盘已中止目录清理`
+            );
+          }
+          try {
+            if (fs.existsSync(this.userDataEngineDir)) {
+              fs.rmSync(this.userDataEngineDir, { recursive: true, force: true });
+            }
+          } catch {
+            // Ignore cleanup race
+          }
           this.engineFilesVerified = false;
           this.engineInstalled = false;
           this.engineReady = false;
           this.activeEngineDir = null;
           this.engineSource = 'none';
-          this.installedManifest = manifest;
+          this.installedManifest = null;
+          this.onboardingRequired = true;
+          this.onboardingActive = true;
+          this.onboardingCompleted = false;
+          this.persistState();
+          const codePrefix = isIdentityUnsupported
+            ? 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED'
+            : 'ENGINE_VERSION_MISMATCH';
           throw new Error(
-            bootMsg.startsWith('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED:')
+            bootMsg.startsWith(`${codePrefix}:`)
               ? bootMsg
-              : `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: ${bootMsg}`
+              : `${codePrefix}: ${bootMsg}`
           );
         }
         this.engineFilesVerified = true;

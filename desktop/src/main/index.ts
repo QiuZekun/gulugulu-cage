@@ -1535,6 +1535,15 @@ async function verifyBootedHeadlessVmHealth(
   }
 
   const dataDiskPath = getUserDataDiskPath();
+  // P0-02 Mandatory Pre-Mount Gate: Verify on-disk engine component SHA-256s against
+  // `<userData>/trusted-engine-identities.json` (or execute one-shot diskless vsock identity
+  // preflight with `data_disk_path: null`) BEFORE mounting `cages-data.ext4`!
+  await client.ensureEngineIdentityPreflighted(engineDir, {
+    expectedManifestVersion: manifestToVerify.imageVersion,
+    dataDiskPath,
+    contextLabel: 'verifyBootedHeadlessVmHealth'
+  });
+
   const vmStatus = await client.startHeadlessVM({
     engine_dir: engineDir,
     ephemeral_rootfs: true,
@@ -1612,10 +1621,14 @@ async function verifyBootedHeadlessVmHealth(
       typeof liveStatus.guest_status?.built_image_version === 'string'
         ? liveStatus.guest_status.built_image_version.trim()
         : '';
+    const guestBuiltVerErr =
+      typeof liveStatus.guest_status?.built_image_version_error === 'string'
+        ? liveStatus.guest_status.built_image_version_error.trim()
+        : '';
     if (!isEnginePersistentDataDiskVersionSupported(guestBuiltVer)) {
       throw new Error(
         `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: 运行中 Guest 镜像固化版本 (${
-          guestBuiltVer || 'missing'
+          guestBuiltVer || guestBuiltVerErr || 'missing'
         }) 低于最低安全要求 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}`
       );
     }
@@ -1697,7 +1710,8 @@ async function ensureEngineRuntimeStarted(
       binaryPath: engineHostBinary,
       engineDir,
       liveMode: cliOptions.liveMode,
-      dataDiskPath
+      dataDiskPath,
+      userDataDir: app.getPath('userData')
     });
     await client.start();
     engineClient = client;
@@ -1762,9 +1776,11 @@ async function ensureEngineRuntimeStarted(
           manager.recordEngineBootStatus(vmStatus);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          // P0-01 / P0-02: NEVER swallow persistent data disk incompatibility or corrupted disk errors!
+          // P0-01 / P0-02 / P1-01: NEVER swallow persistent data disk incompatibility, identity mismatch, or corrupted disk errors!
           if (
             errMsg.includes('ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED') ||
+            errMsg.includes('ENGINE_VERSION_MISMATCH') ||
+            errMsg.includes('ENGINE_STOP_BEFORE_ROLLBACK_FAILED') ||
             errMsg.includes('DATA_DISK_') ||
             cliOptions.verifyStep15 ||
             cliOptions.verifyStep22Electron ||

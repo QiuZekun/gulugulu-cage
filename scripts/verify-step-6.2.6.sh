@@ -198,18 +198,18 @@ extra_args = sys.argv[5:]
 
 cmd = [electron_bin, desktop_dir, *extra_args]
 env = os.environ.copy()
-env["GULUGULU_VERIFY_TIMEOUT_MS"] = "180000"
+env["GULUGULU_VERIFY_TIMEOUT_MS"] = "240000"
 
 proc = subprocess.Popen(cmd, env=env, start_new_session=True)
 try:
-    rc = proc.wait(timeout=190.0)
+    rc = proc.wait(timeout=250.0)
 except subprocess.TimeoutExpired:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     print(
-        f"FAIL: Step 6.2.6 ({phase_label}) timed out after 190s (process group killed).",
+        f"FAIL: Step 6.2.6 ({phase_label}) timed out after 250s (process group killed).",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -361,6 +361,9 @@ assert p002["preBootFormatCallsZeroAndSha256Unchanged"] is True, p002
 
 assert all(p1hard.values()), p1hard
 
+rc3 = p1["rc3FinalSealP101AndP002"]
+assert all(rc3.values()), rc3
+
 assert np["afterIdleCancel"]["ok"] is True, np
 assert np["afterErrorRollback"]["ok"] is True, np
 assert np["afterReadyUpgrade"]["ok"] is True, np
@@ -373,6 +376,7 @@ assert cr["dataDiskFormattedOnBoot"] is False, cr
 assert cr["cageASurvived100Pct"] is True and cr["cageBSurvived100Pct"] is True, cr
 assert cr["zeroCrossCageContamination"] is True, cr
 assert cr["sourceRootfsSha256Unchanged"] is True and cr["userEngineRootfsSha256Unchanged"] is True, cr
+assert cr["secondColdBootTrustedCacheHitZeroDisklessBoots"] is True, cr
 
 assert sp["lockedWhenLowSpace"] is True and sp["downloadButtonUnlockedWithoutRestart"] is True, sp
 assert fb["sawFilesVerifiedPhase"] is True and fb["sawStartingEnginePhase"] is True, fb
@@ -414,6 +418,13 @@ print(
     f"p002ShaUnchanged={p002['sha256Identical100Pct']} | p1Mutex={p1hard['p101BashBlockedDuringUpgradeMutex']} | "
     f"p1StopFaultyVm={p1hard['p102FaultyNewVmStoppedBeforeBackupRestore']} | p1StopCancel0Http={p1hard['p103StopPhaseCancelZeroHttpDownloads']} | "
     f"p1SyncAbort={p1hard['p104SyncFailureAbortedUpgradeBeforeSwap']}"
+)
+print(
+    f"  9. RC3 Final Seal (P1-01 & P0-02) : p101UnitNull={rc3['p101OfflineMissingFilesReturnedNullNot022']} | "
+    f"p101LiveNull={rc3['p101LiveVmMissingBakedVersionReturnedNullAndError']} | "
+    f"p002Spoof021ZeroMounts={rc3['p002Spoofed021DataDiskAttachedBootsStrictlyZero']} | "
+    f"p002SpoofSha100Pct={rc3['p002Spoofed021HeadZeroDiskSha256Unchanged100Pct']} | "
+    f"p002ColdTrustHit0ExtraBoot={rc3['p002Genuine022SecondColdBootDirectTrustHitZeroExtraReboot'] and cr['secondColdBootTrustedCacheHitZeroDisklessBoots']}"
 )
 print("----------------------------------------------------------------------")
 PY
