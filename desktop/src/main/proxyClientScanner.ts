@@ -655,6 +655,22 @@ export class ProxyClientScanner {
       }
     }
 
+    // 7b. Stash (macOS local Application Support, ~/.config/stash & iCloud Documents)
+    for (const stashDir of [
+      path.join(homeDir, 'Library', 'Application Support', 'ws.stash.app.mac'),
+      path.join(homeDir, 'Library', 'Application Support', 'Stash'),
+      path.join(homeDir, '.config', 'stash'),
+      path.join(
+        homeDir,
+        'Library',
+        'Mobile Documents',
+        'iCloud~ws~stash~app',
+        'Documents'
+      )
+    ]) {
+      scanPlainClashDir('Stash', stashDir);
+    }
+
     // 8. ShadowsocksX-NG (`~/.ShadowsocksX-NG`)
     const ssxDir = path.join(homeDir, '.ShadowsocksX-NG');
     for (const fp of safeListFilesInDir(ssxDir)) {

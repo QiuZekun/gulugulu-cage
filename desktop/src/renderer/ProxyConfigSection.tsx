@@ -4,19 +4,21 @@ import {
   DEFAULT_NURTURE_START_URL,
   getRegionPreset,
   inferRegionDefaultsFromCountry,
+  isSupportedMockRegion,
   REGION_PRESETS,
   type SupportedMockRegion
 } from '../shared/regionPresets';
 import {
   MOCK_INSPECT_URL,
   type CageProfileProxyDTO,
-  PreflightResult,
-  ProxyHopSource,
-  ProxyNodeSummary,
-  ProxyPoolSnapshot,
-  ProxyProtocol,
-  ProxyRoutingMode,
-  RelayProxyProtocol
+  type PreflightResult,
+  type ProxyConfigInput,
+  type ProxyHopSource,
+  type ProxyNodeSummary,
+  type ProxyPoolSnapshot,
+  type ProxyProtocol,
+  type ProxyRoutingMode,
+  type RelayProxyProtocol
 } from '../shared/types';
 import {
   classifyNodeLatency,
@@ -738,6 +740,183 @@ export interface ProxyFormFields {
   clearSavedPassword: boolean;
   countryCode: string;
   startUrl: string;
+}
+
+export function toMockRegionForCountry(countryCode: string): SupportedMockRegion {
+  const lower = countryCode.trim().toLowerCase();
+  return isSupportedMockRegion(lower) ? lower : 'in';
+}
+
+export function suggestCageNameForRegion(
+  countryCode: string,
+  customCountryName?: string,
+  detectedCity?: string | null
+): string {
+  const inferred = inferRegionDefaultsFromCountry(countryCode);
+  const baseRegion =
+    customCountryName && customCountryName.trim()
+      ? customCountryName.trim()
+      : inferred.countryNameZh;
+  const cleanCity = (detectedCity ?? '').trim();
+  if (
+    cleanCity &&
+    cleanCity.toLowerCase() !== 'unknown' &&
+    cleanCity.toLowerCase() !== inferred.countryName.toLowerCase() &&
+    cleanCity !== baseRegion
+  ) {
+    return `${baseRegion}-${cleanCity}号`;
+  }
+  return `${baseRegion}主力号`;
+}
+
+export function validateProxyFormBeforeSubmit(form: ProxyFormFields): string | null {
+  if (form.proxyMode === 'single') {
+    if (form.exitSource === 'pool') {
+      if (!form.exitNodeId.trim()) {
+        return '请先从节点池中选择一个出口节点，或切换至「单节点 → 手动填写」';
+      }
+      return null;
+    }
+    if (form.protocol === 'mock') {
+      return null;
+    }
+    if (!form.host.trim()) {
+      return form.proxyUiTab === 'import'
+        ? '请先在上方节点池导入并点击选择一个代理节点，或切换至「单节点」标签手动填写代理地址'
+        : '请填写代理服务器主机地址或 IP';
+    }
+    const parsedPort = Number(form.port.trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      return '请输入有效的代理端口（1–65535）';
+    }
+    return null;
+  }
+
+  if (form.relaySource === 'pool') {
+    if (!form.relayNodeId.trim()) {
+      return '请为第 1 跳（中转节点）选择一个节点池节点，或切换为手动填写';
+    }
+  } else {
+    if (!form.relayHost.trim()) {
+      return '请填写第 1 跳（中转节点）主机地址或 IP';
+    }
+    const parsedRelayPort = Number(form.relayPort.trim());
+    if (
+      !Number.isInteger(parsedRelayPort) ||
+      parsedRelayPort < 1 ||
+      parsedRelayPort > 65535
+    ) {
+      return '请输入有效的第 1 跳中转端口（1–65535）';
+    }
+  }
+
+  if (form.exitSource === 'pool') {
+    if (!form.exitNodeId.trim()) {
+      return '请为第 2 跳（最终出口）选择一个节点池节点，或切换为手动填写';
+    }
+  } else {
+    if (!form.host.trim()) {
+      return '请填写第 2 跳（最终出口）主机地址或 IP';
+    }
+    const parsedExitPort = Number(form.port.trim());
+    if (
+      !Number.isInteger(parsedExitPort) ||
+      parsedExitPort < 1 ||
+      parsedExitPort > 65535
+    ) {
+      return '请输入有效的第 2 跳出口端口（1–65535）';
+    }
+  }
+
+  return null;
+}
+
+export function buildProxyInputFromForm(form: ProxyFormFields): ProxyConfigInput {
+  if (form.proxyMode === 'single') {
+    if (form.exitSource === 'pool') {
+      return {
+        mode: 'single',
+        exitSource: 'pool',
+        exitNodeId: form.exitNodeId.trim(),
+        exitNodeName: form.exitNodeName.trim() || undefined,
+        exitNodeProtocol: form.exitNodeProtocol.trim() || undefined,
+        clearPassword: true
+      };
+    }
+    if (form.protocol === 'mock') {
+      return {
+        mode: 'single',
+        exitSource: 'manual',
+        protocol: 'mock',
+        host: form.mockRegion,
+        port: 0,
+        clearPassword: true
+      };
+    }
+    const parsedPort = Number(form.port.trim());
+    const singleManual: ProxyConfigInput = {
+      mode: 'single',
+      exitSource: 'manual',
+      protocol: form.protocol,
+      host: form.host.trim(),
+      port: parsedPort,
+      username: form.username.trim() || undefined
+    };
+    if (form.clearSavedPassword) {
+      singleManual.clearPassword = true;
+    } else if (form.password.length > 0) {
+      singleManual.password = form.password;
+    }
+    return singleManual;
+  }
+
+  // form.proxyMode === 'chain'
+  const chainOut: ProxyConfigInput = {
+    mode: 'chain',
+    exitSource: form.exitSource,
+    relaySource: form.relaySource
+  };
+
+  if (form.exitSource === 'pool') {
+    chainOut.exitNodeId = form.exitNodeId.trim();
+    chainOut.exitNodeName = form.exitNodeName.trim() || undefined;
+    chainOut.exitNodeProtocol = form.exitNodeProtocol.trim() || undefined;
+    chainOut.clearPassword = true;
+  } else {
+    const exitProtocol: ProxyProtocol =
+      form.protocol === 'mock' ? 'socks5' : form.protocol;
+    const parsedPort = Number(form.port.trim());
+    chainOut.protocol = exitProtocol;
+    chainOut.host = form.host.trim();
+    chainOut.port = parsedPort;
+    chainOut.username = form.username.trim() || undefined;
+    if (form.clearSavedPassword) {
+      chainOut.clearPassword = true;
+    } else if (form.password.length > 0) {
+      chainOut.password = form.password;
+    }
+  }
+
+  if (form.relaySource === 'pool') {
+    chainOut.relayNodeId = form.relayNodeId.trim();
+    chainOut.relayNodeName = form.relayNodeName.trim() || undefined;
+    chainOut.relayNodeProtocol = form.relayNodeProtocol.trim() || undefined;
+    chainOut.relay = null;
+  } else {
+    const parsedRelayPort = Number(form.relayPort.trim());
+    chainOut.relay = {
+      protocol: form.relayProtocol,
+      host: form.relayHost.trim(),
+      port: parsedRelayPort,
+      username: form.relayUsername.trim() || undefined,
+      ...(form.clearSavedRelayPassword
+        ? { clearPassword: true }
+        : form.relayPassword.length > 0
+          ? { password: form.relayPassword }
+          : {})
+    };
+  }
+  return chainOut;
 }
 
 export interface ProxyConfigSectionProps {

@@ -105,7 +105,10 @@ import {
 } from './verifyStep31';
 import { runStep32Verification } from './verifyStep32';
 import { runStep33Verification } from './verifyStep33';
-import { runStep41Verification } from './verifyStep41';
+import {
+  runStep41Verification,
+  type Step41VerifyPhase
+} from './verifyStep41';
 import { runStep42Verification } from './verifyStep42';
 import { runStep43Verification } from './verifyStep43';
 import { runStep43ChainVerification } from './verifyStep43Chain';
@@ -157,6 +160,7 @@ interface CliOptions {
   screenshotDir?: string;
   healthCheckIntervalMs?: number;
   verifyPhase: Step31VerifyPhase;
+  verifyStep41Phase: Step41VerifyPhase;
   verifyStep44Phase: Step44VerifyPhase;
   verifyExpectedLayout?: string;
   verifyOutput?: string;
@@ -206,6 +210,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let screenshotDir: string | undefined;
   let healthCheckIntervalMs: number | undefined;
   let verifyPhase: Step31VerifyPhase = 'single';
+  let verifyStep41Phase: Step41VerifyPhase = 'single';
   let verifyStep44Phase: Step44VerifyPhase = 'red-blue';
   let verifyExpectedLayout: string | undefined;
   let verifyOutput: string | undefined;
@@ -309,6 +314,15 @@ function parseCliOptions(argv: string[]): CliOptions {
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
         verifyPhase = p;
       }
+      if (
+        p === 'pass1' ||
+        p === 'pass2' ||
+        p === 'pool-chain' ||
+        p === 'legacy-upgrade' ||
+        p === 'single'
+      ) {
+        verifyStep41Phase = p;
+      }
       if (p === 'red-blue' || p === 'standalone-smoke') {
         verifyStep44Phase = p;
       }
@@ -322,6 +336,15 @@ function parseCliOptions(argv: string[]): CliOptions {
       const p = arg.slice('--verify-phase='.length);
       if (p === 'pass1' || p === 'pass2' || p === 'single') {
         verifyPhase = p;
+      }
+      if (
+        p === 'pass1' ||
+        p === 'pass2' ||
+        p === 'pool-chain' ||
+        p === 'legacy-upgrade' ||
+        p === 'single'
+      ) {
+        verifyStep41Phase = p;
       }
       if (p === 'red-blue' || p === 'standalone-smoke') {
         verifyStep44Phase = p;
@@ -457,6 +480,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     screenshotDir,
     healthCheckIntervalMs,
     verifyPhase,
+    verifyStep41Phase,
     verifyStep44Phase,
     verifyExpectedLayout,
     verifyOutput,
@@ -2195,7 +2219,14 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('profiles:test-proxy', async (_event, input: DraftProxyProbeInput) => {
-    return requireBrowserManager().testDraftProxyPreflight(input);
+    const manager =
+      browserManager ??
+      (onboardingService?.isEngineInstalled() && onboardingService.getActiveEngineDir()
+        ? await ensureEngineRuntimeStarted(onboardingService.getActiveEngineDir()!, {
+            onboardingOverlayActive: onboardingService.isOnboardingActive()
+          })
+        : requireBrowserManager());
+    return manager.testDraftProxyPreflight(input);
   });
 
   // ===========================================================================
@@ -2760,8 +2791,8 @@ function registerIpcHandlers(): void {
 
       if (input.mode === 'demo-cages') {
         await profileStore.seedDefaultDemoProfiles({ liveMode: cliOptions.liveMode });
-        manager.syncNewProfilesFromStore();
       }
+      manager.syncNewProfilesFromStore();
 
       const onboardingSnap = onboardingService.markOnboardingCompleted();
       manager.setOnboardingOverlayOpen(false);
@@ -3391,6 +3422,7 @@ async function bootstrap(): Promise<void> {
     explicitEngineDir: cliOptions.explicitEngineDir,
     simulateFreshInstall: cliOptions.simulateFreshInstall,
     forceOnboarding: cliOptions.forceOnboarding,
+    getExistingCageCount: () => (profileStore ? profileStore.listProfiles().length : -1),
     onProgress: (progress) => {
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
         mainWindow.webContents.send('onboarding:progress', progress);
@@ -4067,13 +4099,16 @@ async function bootstrap(): Promise<void> {
       true
     );
     const report = await runStep41Verification({
-      phase: cliOptions.verifyPhase,
+      phase: cliOptions.verifyStep41Phase,
       mainWindow,
       onboardingService,
       getEngineClient: () => engineClient,
       getBrowserManager: () => browserManager,
       profileStore,
       keychainStore,
+      scanner: proxyClientScanner ?? undefined,
+      poolService: proxyNodePoolService ?? undefined,
+      mihomoService: managedMihomoService ?? undefined,
       repoRoot: cliOptions.repoRoot,
       userDataDir: resolvedUserDataDir,
       outputPath: cliOptions.verifyOutput

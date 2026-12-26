@@ -619,6 +619,8 @@ export interface OnboardingStateSnapshot {
   onboardingCompleted: boolean;
   completedAt: string | null;
   simulateFreshInstall: boolean;
+  existingCageCount?: number;
+  legacyEngineUpgrade?: boolean;
   engineInstalled: boolean;
   engineFilesVerified?: boolean;
   engineReady?: boolean;

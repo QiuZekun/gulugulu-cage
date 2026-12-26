@@ -114,11 +114,14 @@ import {
   type ProxyUiTab
 } from './ProxyNodePoolPanel';
 import {
+  buildProxyInputFromForm,
   formatSidebarProxyBadge,
   formatStatusbarTunnelLabel,
   isKeychainLockedErrorMessage,
   KeychainLockedGuideCard,
   ProxyConfigSection,
+  suggestCageNameForRegion,
+  toMockRegionForCountry,
   type ProxyFormFields
 } from './ProxyConfigSection';
 
@@ -389,33 +392,6 @@ function persistLocalLayoutState(next: WorkbenchLayoutState): void {
   }
 }
 
-function toMockRegionForCountry(countryCode: string): SupportedMockRegion {
-  const lower = countryCode.trim().toLowerCase();
-  return isSupportedMockRegion(lower) ? lower : 'in';
-}
-
-function suggestCageNameForRegion(
-  countryCode: string,
-  customCountryName?: string,
-  detectedCity?: string | null
-): string {
-  const inferred = inferRegionDefaultsFromCountry(countryCode);
-  const baseRegion =
-    customCountryName && customCountryName.trim()
-      ? customCountryName.trim()
-      : inferred.countryNameZh;
-  const cleanCity = (detectedCity ?? '').trim();
-  if (
-    cleanCity &&
-    cleanCity.toLowerCase() !== 'unknown' &&
-    cleanCity.toLowerCase() !== inferred.countryName.toLowerCase() &&
-    cleanCity !== baseRegion
-  ) {
-    return `${baseRegion}-${cleanCity}号`;
-  }
-  return `${baseRegion}主力号`;
-}
-
 function generateBrowserFingerprintSeedHex(excludeSeeds?: Iterable<string>): string {
   const excluded = new Set<string>();
   const usedSlots = new Set<number>();
@@ -597,94 +573,6 @@ function buildEditFormState(profile: CageProfileDTO): ProfileFormState {
     clearSavedPassword: false,
     workspaceMounts: (profile.workspaceMounts ?? []).map((m) => ({ ...m }))
   };
-}
-
-function buildProxyInputFromForm(form: ProfileFormState): ProxyConfigInput {
-  if (form.proxyMode === 'single') {
-    if (form.exitSource === 'pool') {
-      return {
-        mode: 'single',
-        exitSource: 'pool',
-        exitNodeId: form.exitNodeId.trim(),
-        exitNodeName: form.exitNodeName.trim() || undefined,
-        exitNodeProtocol: form.exitNodeProtocol.trim() || undefined,
-        clearPassword: true
-      };
-    }
-    if (form.protocol === 'mock') {
-      return {
-        mode: 'single',
-        exitSource: 'manual',
-        protocol: 'mock',
-        host: form.mockRegion,
-        port: 0,
-        clearPassword: true
-      };
-    }
-    const parsedPort = Number(form.port.trim());
-    const singleManual: ProxyConfigInput = {
-      mode: 'single',
-      exitSource: 'manual',
-      protocol: form.protocol,
-      host: form.host.trim(),
-      port: parsedPort,
-      username: form.username.trim() || undefined
-    };
-    if (form.clearSavedPassword) {
-      singleManual.clearPassword = true;
-    } else if (form.password.length > 0) {
-      singleManual.password = form.password;
-    }
-    return singleManual;
-  }
-
-  // form.proxyMode === 'chain'
-  const chainOut: ProxyConfigInput = {
-    mode: 'chain',
-    exitSource: form.exitSource,
-    relaySource: form.relaySource
-  };
-
-  if (form.exitSource === 'pool') {
-    chainOut.exitNodeId = form.exitNodeId.trim();
-    chainOut.exitNodeName = form.exitNodeName.trim() || undefined;
-    chainOut.exitNodeProtocol = form.exitNodeProtocol.trim() || undefined;
-    chainOut.clearPassword = true;
-  } else {
-    const exitProtocol: ProxyProtocol =
-      form.protocol === 'mock' ? 'socks5' : form.protocol;
-    const parsedPort = Number(form.port.trim());
-    chainOut.protocol = exitProtocol;
-    chainOut.host = form.host.trim();
-    chainOut.port = parsedPort;
-    chainOut.username = form.username.trim() || undefined;
-    if (form.clearSavedPassword) {
-      chainOut.clearPassword = true;
-    } else if (form.password.length > 0) {
-      chainOut.password = form.password;
-    }
-  }
-
-  if (form.relaySource === 'pool') {
-    chainOut.relayNodeId = form.relayNodeId.trim();
-    chainOut.relayNodeName = form.relayNodeName.trim() || undefined;
-    chainOut.relayNodeProtocol = form.relayNodeProtocol.trim() || undefined;
-    chainOut.relay = null;
-  } else {
-    const parsedRelayPort = Number(form.relayPort.trim());
-    chainOut.relay = {
-      protocol: form.relayProtocol,
-      host: form.relayHost.trim(),
-      port: parsedRelayPort,
-      username: form.relayUsername.trim() || undefined,
-      ...(form.clearSavedRelayPassword
-        ? { clearPassword: true }
-        : form.relayPassword.length > 0
-          ? { password: form.relayPassword }
-          : {})
-    };
-  }
-  return chainOut;
 }
 
 export function App(): React.JSX.Element {
@@ -3598,12 +3486,19 @@ export function App(): React.JSX.Element {
         progress={onboardingProgress ?? state.onboarding.progress}
         liveMode={state.liveMode}
         theme={theme}
+        pool={proxyPool}
+        poolLoaded={proxyPoolLoaded}
+        onPoolChange={(nextPool) => {
+          setProxyPool(nextPool);
+          setProxyPoolLoaded(true);
+        }}
         onToggleTheme={() =>
           setThemePreference(theme === 'dark' ? 'light' : 'dark')
         }
         onCompleted={(nextState) => {
           setOnboardingProgress(null);
           setState(nextState);
+          void refreshProxyPoolSnapshot();
         }}
       />
     );

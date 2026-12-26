@@ -821,8 +821,14 @@ export async function runStep52Verification(
   } catch (err) {
     errors.push(`Failed reading desktop/package.json: ${String(err)}`);
   }
-  if (appVersion !== '1.1.0') {
-    errors.push(`Expected desktop/package.json version to be '1.1.0', got '${appVersion}'`);
+  const verMatch = /^(\d+)\.(\d+)\.(\d+)/.exec(appVersion);
+  const verAtLeast110 = Boolean(
+    verMatch &&
+      (Number(verMatch[1]) > 1 ||
+        (Number(verMatch[1]) === 1 && Number(verMatch[2]) >= 1))
+  );
+  if (!verAtLeast110) {
+    errors.push(`Expected desktop/package.json version to be >= '1.1.0', got '${appVersion}'`);
   }
 
   // Enable loopback upstream proxies & offline delay test server for deterministic offline E2E

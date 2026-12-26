@@ -53,7 +53,7 @@ if [[ "${LIVE_MODE}" -eq 1 ]]; then
     fi
 fi
 
-echo "==> [1/5] Syntax-checking bundles (node --check), entitlements & stripped PATH=/usr/bin:/bin zero-zstd precondition..."
+echo "==> [1/7] Syntax-checking bundles (node --check), entitlements & stripped PATH=/usr/bin:/bin zero-zstd precondition..."
 node --check "${MAIN_BUNDLE}"
 node --check "${PRELOAD_BUNDLE}"
 codesign --verify --strict "${ENGINE_HOST_BIN}"
@@ -70,14 +70,19 @@ echo "    PASS: node --check, virtualization entitlements & stripped PATH=/usr/b
 
 WORK_DIR="$(mktemp -d /tmp/gulugulu-4.1.XXXXXX)"
 SHARED_USERDATA="${WORK_DIR}/fresh-userdata"
+POOL_CHAIN_USERDATA="${WORK_DIR}/pool-chain-userdata"
+LEGACY_UPGRADE_USERDATA="${WORK_DIR}/legacy-upgrade-userdata"
 KEYCHAIN_DIR="${WORK_DIR}/kc"
 SHARED_KEYCHAIN="${KEYCHAIN_DIR}/step41-verify.keychain-db"
 PASS1_REPORT_JSON="${WORK_DIR}/step41-pass1-report.json"
 PASS2_REPORT_JSON="${WORK_DIR}/step41-pass2-report.json"
+POOL_CHAIN_REPORT_JSON="${WORK_DIR}/step41-pool-chain-report.json"
+LEGACY_UPGRADE_REPORT_JSON="${WORK_DIR}/step41-legacy-upgrade-report.json"
 export GULUGULU_KEYCHAIN_SERVICE="com.gulugulu.cage.proxy.verify41.$$"
 export GULUGULU_KEYCHAIN_PASSPHRASE="gulu-verify41-kc-$$"
 
 cleanup() {
+    pkill -9 -f "${WORK_DIR}" >/dev/null 2>&1 || true
     if [[ -f "${SHARED_KEYCHAIN}" ]]; then
         security delete-keychain "${SHARED_KEYCHAIN}" >/dev/null 2>&1 || true
     fi
@@ -85,9 +90,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "${SHARED_USERDATA}" "${KEYCHAIN_DIR}"
+mkdir -p "${SHARED_USERDATA}" "${POOL_CHAIN_USERDATA}" "${LEGACY_UPGRADE_USERDATA}" "${KEYCHAIN_DIR}"
 
-echo "==> [2/5] Running Step 4.1 Pass 1 under stripped PATH=/usr/bin:/bin (fresh install wizard, tampered SHA-256 block, HTTP 206 Range resume, zero-Homebrew streaming zstd/tar extract + tar-slip guard, offline import, 3-Principles card & first cage boot)..."
+echo "==> [2/7] Running Step 4.1 Pass 1 under stripped PATH=/usr/bin:/bin (fresh install wizard, tampered SHA-256 block, HTTP 206 Range resume, zero-Homebrew streaming zstd/tar extract + tar-slip guard, offline import, 3-Principles card & first cage boot)..."
 python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${SHARED_USERDATA}" "${SHARED_KEYCHAIN}" "${PASS1_REPORT_JSON}" "${LIVE_MODE}" <<'PY'
 from __future__ import annotations
 
@@ -211,7 +216,7 @@ print(
 print("----------------------------------------------------------------------")
 PY
 
-echo "==> [3/5] Running Step 4.1 Pass 2 (cold restart reusing identical --user-data-dir + --simulate-fresh-install to assert Onboarding skipped & instant Workbench boot)..."
+echo "==> [3/7] Running Step 4.1 Pass 2 (cold restart reusing identical --user-data-dir + --simulate-fresh-install to assert Onboarding skipped & instant Workbench boot)..."
 python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${SHARED_USERDATA}" "${SHARED_KEYCHAIN}" "${PASS2_REPORT_JSON}" "${LIVE_MODE}" <<'PY'
 from __future__ import annotations
 
@@ -294,15 +299,261 @@ print(
 print("----------------------------------------------------------------------")
 PY
 
-echo "==> [4/5] Verifying zero orphan verification processes & pristine .build/engine manifest cache HIT..."
-if pgrep -f "${SHARED_USERDATA}" >/dev/null 2>&1; then
-    echo "FAIL: Orphan Electron/daemon process detected referencing ${SHARED_USERDATA}" >&2
-    pgrep -fl "${SHARED_USERDATA}" >&2 || true
-    exit 1
-fi
+echo "==> [4/7] Running Step 4.1 Pass 3 (Onboarding Step 2 ProxyConfigSection: Clash/Stash client scan + subscription/share-link pool import + mihomo speedtest + 2-hop chain completeOnboarding)..."
+python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${POOL_CHAIN_USERDATA}" "${SHARED_KEYCHAIN}" "${POOL_CHAIN_REPORT_JSON}" <<'PY'
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+
+(
+    electron_bin,
+    desktop_dir,
+    repo_root,
+    user_data_dir,
+    keychain_path,
+    report_json,
+) = sys.argv[1:7]
+
+cmd = [
+    electron_bin,
+    desktop_dir,
+    "--repo-root",
+    repo_root,
+    "--verify-step-4.1",
+    "--verify-phase",
+    "pool-chain",
+    "--simulate-fresh-install",
+    "--user-data-dir",
+    user_data_dir,
+    "--keychain-path",
+    keychain_path,
+    "--verify-output",
+    report_json,
+]
+
+env = os.environ.copy()
+env["PATH"] = "/usr/bin:/bin"
+env["GULUGULU_OFFLINE_PROBE_URL"] = "http://whoami.cage.test/json"
+env["GULUGULU_ALLOW_TEST_LOOPBACK_UPSTREAM"] = "1"
+env["GULUGULU_MIHOMO_DISABLE_NIC_BIND"] = "1"
+env["GULUGULU_VERIFY_TIMEOUT_MS"] = "90000"
+
+proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+try:
+    rc = proc.wait(timeout=105.0)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    print("FAIL: Step 4.1 Pass 3 (pool-chain) timed out after 105s (process group killed).", file=sys.stderr)
+    sys.exit(1)
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+if rc != 0 or not os.path.isfile(report_json):
+    print(f"FAIL: Step 4.1 Pass 3 (pool-chain) exited with rc={rc}", file=sys.stderr)
+    sys.exit(1)
+
+rep = json.load(open(report_json, "r", encoding="utf-8"))
+if not rep.get("ok"):
+    print(f"FAIL: Step 4.1 Pass 3 (pool-chain) report failed:\n{json.dumps(rep, indent=2, ensure_ascii=False)}", file=sys.stderr)
+    sys.exit(1)
+
+pc = rep["poolChainOnboarding"]
+assert pc["proxyConfigSectionRenderedInStep2"] is True
+assert pc["discoveredClashClientsDuringOnboarding"] >= 2
+assert pc["importedClashNodeCount"] >= 1 and pc["importedSubscriptionNodeCount"] >= 1 and pc["importedShareLinkNodeCount"] >= 1
+assert pc["latencyTestedDuringOnboardingOk"] is True
+assert pc["autoMatchedRegionOnNodeSelect"] is True
+assert pc["singlePoolNodePreflightOk"] is True and pc["hybridPoolManualChainPreflightOk"] is True
+assert pc["poolToPoolChainFirstCageCreated"] is True and pc["mihomoRunningForFirstCage"] is True
+assert pc["relayAuthenticatedTunnels"] >= 2 and pc["directBypassToGuardedExit"] == 0
+assert pc["enteredWorkbenchWithMountedWebView"] is True
+assert pc["webViewVerifiedChainExitIp"] == "103.21.244.79" and pc["webViewVerifiedTimezone"] == "Asia/Kolkata"
+
+print("----------------------------------------------------------------------")
+print(
+    f"  Onboarding Pool+Chain : clientsScanned={pc['discoveredClashClientsDuringOnboarding']} | "
+    f"imported(clash/sub/link)={pc['importedClashNodeCount']}/{pc['importedSubscriptionNodeCount']}/{pc['importedShareLinkNodeCount']} | "
+    f"speedtest=OK | singlePoolProbe=OK | hybridProbe=OK | "
+    f"chainCage={pc['createdCageId']} (relayTunnels={pc['relayAuthenticatedTunnels']}, directBypass={pc['directBypassToGuardedExit']}, ip={pc['webViewVerifiedChainExitIp']})"
+)
+print("----------------------------------------------------------------------")
+PY
+
+echo "==> [5/7] Running Step 4.1 Pass 4 (Existing User with 2 Cages + Legacy v0.2.0 Engine -> Step 1 Upgrade to v0.2.2 -> Auto-Exit Wizard Directly into Workbench without Step 2)..."
+mkdir -p "${LEGACY_UPGRADE_USERDATA}/engine"
+for artifact in vmlinuz initrd.img rootfs.ext4; do
+    cp -c "${ENGINE_DIR}/${artifact}" "${LEGACY_UPGRADE_USERDATA}/engine/${artifact}" 2>/dev/null \
+        || cp "${ENGINE_DIR}/${artifact}" "${LEGACY_UPGRADE_USERDATA}/engine/${artifact}"
+done
+
+python3 - "${ENGINE_DIR}/manifest.json" "${LEGACY_UPGRADE_USERDATA}" <<'PY'
+import json, os, sys
+src_manifest_path, legacy_userdata = sys.argv[1:3]
+m = json.load(open(src_manifest_path, "r", encoding="utf-8"))
+m["imageVersion"] = "0.2.0"
+with open(os.path.join(legacy_userdata, "engine", "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump(m, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+
+profiles_doc = {
+    "version": 1,
+    "profiles": [
+        {
+            "id": "cage-legacy-in",
+            "name": "印度老用户主力笼",
+            "flag": "🇮🇳",
+            "countryCode": "IN",
+            "countryName": "India",
+            "timezone": "Asia/Kolkata",
+            "locale": "en-IN",
+            "acceptLanguage": "en-IN,en;q=0.9",
+            "startUrl": "http://whoami.cage.test/inspect",
+            "proxy": {"mode": "single", "exitSource": "manual", "protocol": "mock", "host": "in", "port": 0},
+            "workspaceMounts": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+        },
+        {
+            "id": "cage-legacy-us",
+            "name": "美国老用户开发笼",
+            "flag": "🇺🇸",
+            "countryCode": "US",
+            "countryName": "United States",
+            "timezone": "America/Los_Angeles",
+            "locale": "en-US",
+            "acceptLanguage": "en-US,en;q=0.9",
+            "startUrl": "http://whoami.cage.test/inspect",
+            "proxy": {"mode": "single", "exitSource": "manual", "protocol": "mock", "host": "us", "port": 0},
+            "workspaceMounts": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+        },
+    ],
+}
+with open(os.path.join(legacy_userdata, "profiles.json"), "w", encoding="utf-8") as f:
+    json.dump(profiles_doc, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+
+with open(os.path.join(legacy_userdata, "onboarding-state.json"), "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "schemaVersion": 1,
+            "onboardingCompleted": True,
+            "completedAt": "2026-01-01T00:00:00.000Z",
+            "engineSource": "userdata-engine",
+            "installedImageVersion": "0.2.0",
+        },
+        f,
+        indent=2,
+    )
+    f.write("\n")
+PY
+
+python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${LEGACY_UPGRADE_USERDATA}" "${SHARED_KEYCHAIN}" "${LEGACY_UPGRADE_REPORT_JSON}" <<'PY'
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+
+(
+    electron_bin,
+    desktop_dir,
+    repo_root,
+    user_data_dir,
+    keychain_path,
+    report_json,
+) = sys.argv[1:7]
+
+cmd = [
+    electron_bin,
+    desktop_dir,
+    "--repo-root",
+    repo_root,
+    "--verify-step-4.1",
+    "--verify-phase",
+    "legacy-upgrade",
+    "--simulate-fresh-install",
+    "--user-data-dir",
+    user_data_dir,
+    "--keychain-path",
+    keychain_path,
+    "--verify-output",
+    report_json,
+]
+
+env = os.environ.copy()
+env["PATH"] = "/usr/bin:/bin"
+env["GULUGULU_VERIFY_TIMEOUT_MS"] = "95000"
+
+proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+try:
+    rc = proc.wait(timeout=110.0)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    print("FAIL: Step 4.1 Pass 4 (legacy-upgrade) timed out after 110s (process group killed).", file=sys.stderr)
+    sys.exit(1)
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+if rc != 0 or not os.path.isfile(report_json):
+    print(f"FAIL: Step 4.1 Pass 4 (legacy-upgrade) exited with rc={rc}", file=sys.stderr)
+    sys.exit(1)
+
+rep = json.load(open(report_json, "r", encoding="utf-8"))
+if not rep.get("ok"):
+    print(f"FAIL: Step 4.1 Pass 4 (legacy-upgrade) report failed:\n{json.dumps(rep, indent=2, ensure_ascii=False)}", file=sys.stderr)
+    sys.exit(1)
+
+lu = rep["legacyUpgradeFastReturn"]
+assert lu["bootDetectedLegacy020Engine"] is True and lu["bootErrorCode"] == "ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED"
+assert lu["existingCageCountOnBoot"] == 2 and lu["legacyEngineUpgradeFlagOnBoot"] is True
+assert lu["daemonNotStartedOnLegacy020"] is True
+assert lu["step1UpgradeCopyRendered"] is True
+assert lu["step2NeverMountedDuringUpgrade"] is True
+assert lu["autoExitedWizardIntoWorkbench"] is True
+assert lu["headlessVmRunningWithDataDisk"] is True
+assert lu["preservedCageCount"] == 2 and set(lu["preservedCageNames"]) == {"印度老用户主力笼", "美国老用户开发笼"}
+assert lu["activeCageMountedAndLocked"] is True and lu["onboardingCompletedPersisted"] is True
+
+print("----------------------------------------------------------------------")
+print(
+    f"  Legacy Upgrade Return : legacy020Detected={lu['bootDetectedLegacy020Engine']} (cages={lu['existingCageCountOnBoot']}) | "
+    f"step2NeverShown={lu['step2NeverMountedDuringUpgrade']} | autoEnteredWorkbench={lu['autoExitedWizardIntoWorkbench']} | "
+    f"upgradedVer=v{lu['upgradedImageVersion']} | preservedCages={lu['preservedCageNames']}"
+)
+print("----------------------------------------------------------------------")
+PY
+
+echo "==> [6/7] Verifying zero orphan verification processes & pristine .build/engine manifest cache HIT..."
+for check_dir in "${SHARED_USERDATA}" "${POOL_CHAIN_USERDATA}" "${LEGACY_UPGRADE_USERDATA}"; do
+    if pgrep -f "${check_dir}" >/dev/null 2>&1; then
+        echo "FAIL: Orphan Electron/daemon process detected referencing ${check_dir}" >&2
+        pgrep -fl "${check_dir}" >&2 || true
+        exit 1
+    fi
+done
 make -C "${REPO_ROOT}" check-engine-cache
 
-echo "==> [5/5] Step 4.1 verification complete."
+echo "==> [7/7] Step 4.1 verification complete."
 echo "======================================================================"
 echo " ALL STEP 4.1 (ZERO-DEP ONBOARDING, HTTP 206 & 3-PRINCIPLES) PASSED"
 echo "======================================================================"

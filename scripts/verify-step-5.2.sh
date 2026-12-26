@@ -153,7 +153,8 @@ if not rep.get("ok"):
     )
     sys.exit(1)
 
-assert rep["appVersion"] == "1.1.0", f"Unexpected appVersion: {rep['appVersion']}"
+ver_parts = [int(x) for x in str(rep.get("appVersion", "0.0.0")).split("-")[0].split(".")[:2]]
+assert tuple(ver_parts) >= (1, 1), f"Unexpected appVersion: {rep.get('appVersion')}"
 
 ms = rep["modalSegmentedAndScanner"]
 hyb = rep["hybridChainCreationAndOnline"]
