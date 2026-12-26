@@ -164,8 +164,8 @@ flowchart TB
    > xattr -cr "/Applications/Gulugulu Cage.app"
    > ```
 3. 打开 **Gulugulu Cage**：
-   - 首次启动会自动进入 **Onboarding 引导向导**，一键高速下载（支持断点续传与四重 `SHA-256` 强校验）或离线导入 `gulugulu-engine-arm64.tar.zst`，数秒内免重启自动拉起无头微内核底座；
-   - 点击 **「新建笼子」**，可直接点 **「订阅导入」** 一键只读扫描复用你电脑上的 **Clash Verge Rev / ClashX / Clash Party / FlClash / Surge** 节点，或直接配置 **「机场节点中转 → 自购静态住宅 SOCKS5/HTTP 出口」** 2 跳混搭链式代理，点击 **「⚡ 检测节点并自动匹配地区与时区」** 自动锁定国家、城市时区与语言，即可开启 120fps Gemini 网页版养号与 `agy` CLI 隔离开发！
+   - 首次启动会自动进入 **Onboarding 引导向导**：Step 1 一键高速下载（支持断点续传与四重 `SHA-256` 强校验）或离线导入 `gulugulu-engine-arm64.tar.zst`，数秒内免重启自动拉起无头微内核底座（若您是从 `v1.1.x` 升级的老用户，升级安全引擎完成后会自动恢复全部原有笼子直接返回主工作台，无需重复建笼）；
+   - 新用户在 Onboarding Step 2（及工作台 **「新建谷歌笼子」**）中，可直接点 **「订阅导入」** 一键只读扫描复用电脑上的 **Clash Verge Rev / ClashX / Clash Party / FlClash / Stash / Surge** 节点，导入机场订阅或分享链接，或配置 **「机场节点中转 → 自购静态住宅 SOCKS5/HTTP 出口」** 2 跳混搭链式代理，点击 **「⚡ 检测节点并自动匹配地区与时区」** / **「先测速 & 验证出口国家」** 自动锁定国家、城市时区与语言，即可开启 120fps Gemini 网页版养号与 `agy` CLI 隔离开发！
 
 ### 内置「应用 + 无头引擎」双层一键安全更新
 

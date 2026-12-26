@@ -78,7 +78,7 @@
 #### 模块 1：超轻量无头共享微内核底座与多 Google 账号笼子管理
 - **首次引导（Onboarding）与零依赖轻量化无头 Engine 镜像部署**：
   - 面向零命令行/零虚拟机经验的新手：软件内嵌 Swift `gulugulu-engine-host` 并直接调用 macOS 14+ 原生 `Virtualization.framework`，**无需安装 Docker、Xcode 或任何外部运行环境**。
-  - 首次打开检测到本地尚未部署底座时，弹出新手引导向导一键自动下载（支持断点续传、`SHA-256` 强校验与离线包导入）极简无头 `linux_arm64` 引擎镜像：底座彻底剥离 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 以及预装开箱即用的官方 `agy` CLI、Node.js LTS、Python 3、Git（完整预装工具链 `zstd` 压缩包仅 **~230MB**，比传统多 GB VM 镜像小 90%+）；就绪后衔接创建首个笼子并展示「Google 账号防改区三原则」提示卡。
+  - 首次打开检测到本地尚未部署底座时，弹出新手引导向导一键自动下载（支持断点续传、`SHA-256` 强校验与离线包导入）极简无头 `linux_arm64` 引擎镜像：底座彻底剥离 `sway`、`seatd`、`chromium`、`fcitx5`、`fonts-noto-cjk` 等全部图形与输入法包，仅保留 Linux 6.12 `arm64-16k` 内核、`gulugulu-engined`、`hev-socks5-tunnel`、`nftables` 以及预装开箱即用的官方 `agy` CLI、Node.js LTS、Python 3、Git（完整预装工具链 `zstd` 压缩包仅 **~230MB**，比传统多 GB VM 镜像小 90%+）；就绪后：若为首次安装新用户（本地 `0` 个笼子），直接衔接集成「一键扫描 Clash/Stash/Surge 客户端 + 机场订阅节点池 + 2 跳混搭链式代理」的首笼创建步骤并展示「Google 账号防改区三原则」提示卡；若为已有持久化笼子的老用户跨版本升级安全引擎（如 `v0.2.0 → v0.2.2+`），则在引擎升级启动就绪后自动退出向导并无损恢复原有笼子返回主工作台。
   - 由常驻守护进程 **`gulugulu-engine-host`**（基于 Swift `GuluguluCore` + `Virtualization.framework`）静默拉起唯一的共享无头微内核底座（冷启动 **< 1 秒**，空载物理内存稳定压在 **~200MB**，配合 Virtio Memory Balloon 实时动态伸缩），通过本地 Unix Domain Socket（JSON-RPC + PTY 流）向 Electron 主进程提供服务。
 - **节点优先自动识区、任意自定义地区与秒级新建笼子**：
   - 新建/编辑笼子采用「先填名称与节点 → 一键检测自动匹配出口国、精确城市 IANA 时区与语言 Locale」流程：除内置 🇮🇳 印度、🇺🇸 美国、🇯🇵 日本、🇸🇬 新加坡、🇹🇷 土耳其、🇹🇼 台湾、🇬🇧 英国、🇰🇷 韩国、🇩🇪 德国 9 国模板外，支持任意 ISO-2 国家自动生成国旗/时区/Locale 与 `+ 自定义地区`。

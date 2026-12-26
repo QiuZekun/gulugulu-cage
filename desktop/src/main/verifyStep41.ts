@@ -1,7 +1,8 @@
-import type { BrowserWindow } from 'electron';
+import { app, type BrowserWindow } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -13,7 +14,11 @@ import {
 import {
   MOCK_INSPECT_URL,
   type OnboardingPhase,
-  type OnboardingProgressPayload
+  type OnboardingProgressPayload,
+  type PreflightResult,
+  type ProxyClientScanResult,
+  type ProxyLatencyTestResult,
+  type ProxyPoolImportResult
 } from '../shared/types';
 import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
@@ -21,12 +26,44 @@ import type { EngineHostClient } from './engineHostClient';
 import {
   EngineOnboardingService,
   extractEngineTarZstZeroDep,
+  isEnginePersistentDataDiskVersionSupported,
   parseEngineManifest,
   verifyEngineDirectoryIntegrity
 } from './engineOnboardingService';
 import type { KeychainSecretStore } from './keychainSecretStore';
+import type { ManagedMihomoService } from './managedMihomoService';
+import type { ProxyClientScanner } from './proxyClientScanner';
+import type { ProxyNodePoolService } from './proxyNodePoolService';
 
-export type Step41VerifyPhase = 'pass1' | 'pass2' | 'single';
+if (
+  process.argv.includes('--verify-step-4.1') ||
+  process.argv.includes('--verify-step-4.1-electron')
+) {
+  process.on('uncaughtException', (err) => {
+    console.error('[verify-step-4.1] uncaughtException:', err);
+    app.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[verify-step-4.1] unhandledRejection:', reason);
+    app.exit(1);
+  });
+  const hardTimeoutMs = Math.max(
+    45000,
+    Number(process.env.GULUGULU_VERIFY_TIMEOUT_MS || '140000')
+  );
+  const topLevelHardTimer = setTimeout(() => {
+    console.error(`[verify-step-4.1] HARD TIMEOUT (${hardTimeoutMs}ms)`);
+    app.exit(1);
+  }, hardTimeoutMs);
+  topLevelHardTimer.unref();
+}
+
+export type Step41VerifyPhase =
+  | 'pass1'
+  | 'pass2'
+  | 'pool-chain'
+  | 'legacy-upgrade'
+  | 'single';
 
 export interface Step41VerificationContext {
   phase: Step41VerifyPhase;
@@ -36,6 +73,9 @@ export interface Step41VerificationContext {
   getBrowserManager: () => CageBrowserManager | null;
   profileStore: CageProfileStore;
   keychainStore: KeychainSecretStore;
+  scanner?: ProxyClientScanner;
+  poolService?: ProxyNodePoolService;
+  mihomoService?: ManagedMihomoService;
   repoRoot: string;
   userDataDir: string;
   outputPath?: string;
@@ -123,6 +163,41 @@ export interface Step41VerificationReport {
     headlessVmRunning: boolean;
     persistedFirstCageRestoredAndMounted: boolean;
     coldRestartReadyCheckMs: number;
+  };
+  poolChainOnboarding?: {
+    proxyConfigSectionRenderedInStep2: boolean;
+    discoveredClashClientsDuringOnboarding: number;
+    importedClashNodeCount: number;
+    importedSubscriptionNodeCount: number;
+    importedShareLinkNodeCount: number;
+    latencyTestedDuringOnboardingOk: boolean;
+    autoMatchedRegionOnNodeSelect: boolean;
+    singlePoolNodePreflightOk: boolean;
+    hybridPoolManualChainPreflightOk: boolean;
+    poolToPoolChainFirstCageCreated: boolean;
+    createdCageId: string;
+    mihomoRunningForFirstCage: boolean;
+    relayAuthenticatedTunnels: number;
+    directBypassToGuardedExit: number;
+    enteredWorkbenchWithMountedWebView: boolean;
+    webViewVerifiedChainExitIp: string | null;
+    webViewVerifiedTimezone: string | null;
+  };
+  legacyUpgradeFastReturn?: {
+    bootDetectedLegacy020Engine: boolean;
+    bootErrorCode: string | null;
+    existingCageCountOnBoot: number;
+    legacyEngineUpgradeFlagOnBoot: boolean;
+    daemonNotStartedOnLegacy020: boolean;
+    step1UpgradeCopyRendered: boolean;
+    step2NeverMountedDuringUpgrade: boolean;
+    autoExitedWizardIntoWorkbench: boolean;
+    upgradedImageVersion: string | null;
+    headlessVmRunningWithDataDisk: boolean;
+    preservedCageCount: number;
+    preservedCageNames: string[];
+    activeCageMountedAndLocked: boolean;
+    onboardingCompletedPersisted: boolean;
   };
   errors: string[];
 }
@@ -559,6 +634,10 @@ export async function runStep41Verification(
   try {
     if (ctx.phase === 'pass2') {
       await runPass2ColdRestartAssertions(ctx, report, errors);
+    } else if (ctx.phase === 'pool-chain') {
+      await runPoolChainOnboardingAssertions(ctx, report, errors);
+    } else if (ctx.phase === 'legacy-upgrade') {
+      await runLegacyUpgradeFastReturnAssertions(ctx, report, errors);
     } else {
       await runPass1FullOnboardingAssertions(ctx, report, errors, liveMode);
     }
@@ -1398,4 +1477,1198 @@ async function runPass2ColdRestartAssertions(
     persistedFirstCageRestoredAndMounted,
     coldRestartReadyCheckMs: Math.round(performance.now() - t0)
   };
+}
+
+// =============================================================================
+// Loopback SOCKS5 Relay & Exit Responders for Offline Onboarding Pool/Chain E2E
+// =============================================================================
+
+function parseSocks5ConnectReq(
+  buf: Buffer
+): { cmd: number; atyp: number; host: string; port: number; consumed: number } | 'need_more' | null {
+  if (buf.length < 4) return 'need_more';
+  if (buf[0] !== 0x05) return null;
+  const cmd = buf[1];
+  const atyp = buf[3];
+  if (atyp === 0x01) {
+    if (buf.length < 10) return 'need_more';
+    const host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+    const port = (buf[8] << 8) | buf[9];
+    return { cmd, atyp, host, port, consumed: 10 };
+  }
+  if (atyp === 0x03) {
+    if (buf.length < 5) return 'need_more';
+    const len = buf[4];
+    const total = 5 + len + 2;
+    if (buf.length < total) return 'need_more';
+    const host = buf.subarray(5, 5 + len).toString('utf8');
+    const port = (buf[5 + len] << 8) | buf[6 + len];
+    return { cmd, atyp, host, port, consumed: total };
+  }
+  if (atyp === 0x04) {
+    if (buf.length < 22) return 'need_more';
+    const parts: string[] = [];
+    for (let i = 0; i < 16; i += 2) {
+      parts.push(((buf[4 + i] << 8) | buf[5 + i]).toString(16));
+    }
+    const port = (buf[20] << 8) | buf[21];
+    return { cmd, atyp, host: parts.join(':'), port, consumed: 22 };
+  }
+  return null;
+}
+
+interface LoopbackMockIdentity {
+  country: string;
+  city: string;
+  timezone: string;
+  ip: string;
+  asn: string;
+  org: string;
+  dnsPop: string;
+  resolvedTargetIPv4: string;
+  username?: string;
+  password?: string;
+}
+
+function buildMockDnsReply(query: Buffer, identity: LoopbackMockIdentity): Buffer {
+  if (query.length < 16) {
+    return Buffer.from([0, 0, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0]);
+  }
+  const tx0 = query[0];
+  const tx1 = query[1];
+  let idx = 12;
+  while (idx < query.length) {
+    const ln = query[idx];
+    if (ln === 0) {
+      idx += 1;
+      break;
+    }
+    if ((ln & 0xc0) === 0xc0) {
+      idx += 2;
+      break;
+    }
+    idx += 1 + ln;
+  }
+  const qEnd = idx + 4;
+  if (qEnd > query.length) {
+    return Buffer.from([tx0, tx1, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0]);
+  }
+  const qtype = (query[qEnd - 4] << 8) | query[qEnd - 3];
+  const question = query.subarray(12, qEnd);
+
+  let answer = Buffer.alloc(0);
+  let anCount = 0;
+  if (qtype === 1) {
+    const octets = identity.resolvedTargetIPv4.split('.').map((x) => Number(x));
+    anCount = 1;
+    answer = Buffer.from([
+      0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+      octets[0], octets[1], octets[2], octets[3]
+    ]);
+  } else if (qtype === 16) {
+    const txt = Buffer.from(`dns_pop=${identity.dnsPop};country=${identity.country}`, 'utf8');
+    anCount = 1;
+    const rdataLen = 1 + txt.length;
+    answer = Buffer.concat([
+      Buffer.from([
+        0xc0, 0x0c, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+        (rdataLen >> 8) & 0xff, rdataLen & 0xff, txt.length
+      ]),
+      txt
+    ]);
+  }
+
+  const header = Buffer.from([
+    tx0, tx1, 0x81, 0x80, 0x00, 0x01,
+    (anCount >> 8) & 0xff, anCount & 0xff,
+    0x00, 0x00, 0x00, 0x00
+  ]);
+  return Buffer.concat([header, question, answer]);
+}
+
+class Step41MockRelayServer {
+  private server: net.Server | null = null;
+  public boundPort = 0;
+  public authenticatedTunnels = 0;
+  public readonly outboundLocalPorts = new Set<number>();
+  private readonly activeSockets = new Set<net.Socket>();
+
+  constructor(
+    private readonly username: string,
+    private readonly password: string
+  ) {}
+
+  public async start(): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
+      const srv = net.createServer((client) => {
+        this.activeSockets.add(client);
+        client.setNoDelay(true);
+        client.on('close', () => this.activeSockets.delete(client));
+        client.on('error', () => {});
+        this.handleClient(client);
+      });
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed binding Step41MockRelayServer'));
+          return;
+        }
+        this.server = srv;
+        this.boundPort = addr.port;
+        resolve(this.boundPort);
+      });
+    });
+  }
+
+  public async stop(): Promise<void> {
+    for (const sock of [...this.activeSockets]) {
+      try {
+        sock.destroy();
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeSockets.clear();
+    const srv = this.server;
+    this.server = null;
+    if (srv) {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }
+
+  private handleClient(client: net.Socket): void {
+    let stage: 'greeting' | 'auth' | 'connect' | 'piping' = 'greeting';
+    let buf = Buffer.alloc(0);
+
+    const onData = (chunk: Buffer) => {
+      if (stage === 'piping') return;
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        if (stage === 'greeting') {
+          if (buf.length < 2) return;
+          if (buf[0] !== 0x05) {
+            client.destroy();
+            return;
+          }
+          const nMethods = buf[1];
+          if (buf.length < 2 + nMethods) return;
+          const methods = buf.subarray(2, 2 + nMethods);
+          buf = buf.subarray(2 + nMethods);
+          if (this.username) {
+            if (!methods.includes(0x02)) {
+              client.end(Buffer.from([0x05, 0xff]));
+              return;
+            }
+            client.write(Buffer.from([0x05, 0x02]));
+            stage = 'auth';
+          } else {
+            client.write(Buffer.from([0x05, 0x00]));
+            stage = 'connect';
+          }
+          continue;
+        }
+        if (stage === 'auth') {
+          if (buf.length < 2) return;
+          const uLen = buf[1];
+          if (buf.length < 2 + uLen + 1) return;
+          const pLen = buf[2 + uLen];
+          const total = 2 + uLen + 1 + pLen;
+          if (buf.length < total) return;
+          const u = buf.subarray(2, 2 + uLen).toString('utf8');
+          const p = buf.subarray(3 + uLen, total).toString('utf8');
+          buf = buf.subarray(total);
+          if (u !== this.username || p !== this.password) {
+            client.end(Buffer.from([0x01, 0x01]));
+            return;
+          }
+          client.write(Buffer.from([0x01, 0x00]));
+          stage = 'connect';
+          continue;
+        }
+        if (stage === 'connect') {
+          const parsed = parseSocks5ConnectReq(buf);
+          if (parsed === 'need_more') return;
+          if (!parsed || parsed.cmd !== 0x01) {
+            client.end(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+            return;
+          }
+          buf = buf.subarray(parsed.consumed);
+          const pending = buf;
+          buf = Buffer.alloc(0);
+          stage = 'piping';
+          client.removeListener('data', onData);
+          client.pause();
+
+          // Forward local loopback delay test directly when mihomo speed-tests the relay node itself
+          const upstream = net.createConnection({ host: parsed.host, port: parsed.port });
+          this.activeSockets.add(upstream);
+          upstream.setNoDelay(true);
+          upstream.on('close', () => this.activeSockets.delete(upstream));
+          upstream.once('connect', () => {
+            if (typeof upstream.localPort === 'number') {
+              this.outboundLocalPorts.add(upstream.localPort);
+            }
+            this.authenticatedTunnels += 1;
+            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+            if (pending.length > 0) {
+              upstream.write(pending);
+            }
+            client.pipe(upstream);
+            upstream.pipe(client);
+            client.resume();
+          });
+          upstream.on('error', () => {
+            if (!client.destroyed) {
+              client.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+            }
+          });
+          client.on('close', () => upstream.destroy());
+          return;
+        }
+      }
+    };
+    client.on('data', onData);
+  }
+}
+
+class Step41MockExitServer {
+  private server: net.Server | null = null;
+  public boundPort = 0;
+  public authenticatedSessions = 0;
+  public directNonRelayConnections = 0;
+  private readonly activeSockets = new Set<net.Socket>();
+
+  constructor(
+    public readonly identity: LoopbackMockIdentity,
+    private readonly allowedRelayPortSets?: ReadonlyArray<ReadonlySet<number>>
+  ) {}
+
+  public async start(): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
+      const srv = net.createServer((client) => {
+        this.activeSockets.add(client);
+        client.setNoDelay(true);
+        if (this.allowedRelayPortSets && this.allowedRelayPortSets.length > 0) {
+          const remotePort = client.remotePort ?? -1;
+          const allowedSets = this.allowedRelayPortSets;
+          setImmediate(() => {
+            const viaRelay = allowedSets.some((s) => s.has(remotePort));
+            if (!viaRelay) {
+              this.directNonRelayConnections += 1;
+            }
+          });
+        }
+        client.on('close', () => this.activeSockets.delete(client));
+        client.on('error', () => {});
+        this.handleClient(client);
+      });
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed binding Step41MockExitServer'));
+          return;
+        }
+        this.server = srv;
+        this.boundPort = addr.port;
+        resolve(this.boundPort);
+      });
+    });
+  }
+
+  public async stop(): Promise<void> {
+    for (const sock of [...this.activeSockets]) {
+      try {
+        sock.destroy();
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeSockets.clear();
+    const srv = this.server;
+    this.server = null;
+    if (srv) {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }
+
+  private handleClient(client: net.Socket): void {
+    let stage: 'greeting' | 'auth' | 'connect' | 'dns' | 'http' | 'forward' = 'greeting';
+    let buf = Buffer.alloc(0);
+    let targetHost = '';
+    let targetPort = 0;
+
+    client.on('data', (chunk: Buffer) => {
+      if (stage === 'forward') return;
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        if (stage === 'greeting') {
+          if (buf.length < 2) return;
+          if (buf[0] !== 0x05) {
+            client.destroy();
+            return;
+          }
+          const nMethods = buf[1];
+          if (buf.length < 2 + nMethods) return;
+          const methods = buf.subarray(2, 2 + nMethods);
+          buf = buf.subarray(2 + nMethods);
+          if (this.identity.username) {
+            if (!methods.includes(0x02)) {
+              client.end(Buffer.from([0x05, 0xff]));
+              return;
+            }
+            client.write(Buffer.from([0x05, 0x02]));
+            stage = 'auth';
+          } else {
+            client.write(Buffer.from([0x05, 0x00]));
+            stage = 'connect';
+          }
+          continue;
+        }
+        if (stage === 'auth') {
+          if (buf.length < 2) return;
+          const uLen = buf[1];
+          if (buf.length < 2 + uLen + 1) return;
+          const pLen = buf[2 + uLen];
+          const total = 2 + uLen + 1 + pLen;
+          if (buf.length < total) return;
+          const u = buf.subarray(2, 2 + uLen).toString('utf8');
+          const p = buf.subarray(3 + uLen, total).toString('utf8');
+          buf = buf.subarray(total);
+          if (u !== this.identity.username || p !== this.identity.password) {
+            client.end(Buffer.from([0x01, 0x01]));
+            return;
+          }
+          client.write(Buffer.from([0x01, 0x00]));
+          stage = 'connect';
+          continue;
+        }
+        if (stage === 'connect') {
+          const parsed = parseSocks5ConnectReq(buf);
+          if (parsed === 'need_more') return;
+          if (!parsed || parsed.cmd !== 0x01) {
+            client.end(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+            return;
+          }
+          buf = buf.subarray(parsed.consumed);
+          targetHost = parsed.host;
+          targetPort = parsed.port;
+          this.authenticatedSessions += 1;
+
+          if (targetHost === '127.0.0.1' || targetHost === 'localhost') {
+            const pending = buf;
+            buf = Buffer.alloc(0);
+            stage = 'forward';
+            const localUp = net.createConnection({ host: '127.0.0.1', port: targetPort });
+            this.activeSockets.add(localUp);
+            localUp.on('close', () => this.activeSockets.delete(localUp));
+            localUp.once('connect', () => {
+              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+              if (pending.length > 0) {
+                localUp.write(pending);
+              }
+              client.pipe(localUp);
+              localUp.pipe(client);
+            });
+            localUp.on('error', () => {
+              if (!client.destroyed) {
+                client.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+              }
+            });
+            client.on('close', () => localUp.destroy());
+            return;
+          }
+
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          stage = targetPort === 53 ? 'dns' : 'http';
+          continue;
+        }
+        if (stage === 'dns') {
+          if (buf.length < 2) return;
+          const dnsLen = (buf[0] << 8) | buf[1];
+          if (buf.length < 2 + dnsLen) return;
+          const query = buf.subarray(2, 2 + dnsLen);
+          buf = buf.subarray(2 + dnsLen);
+          const reply = buildMockDnsReply(query, this.identity);
+          const prefix = Buffer.from([(reply.length >> 8) & 0xff, reply.length & 0xff]);
+          client.write(Buffer.concat([prefix, reply]));
+          continue;
+        }
+        if (stage === 'http') {
+          if (buf.length === 0) return;
+          const raw = buf.toString('latin1');
+          const headerEnd = raw.indexOf('\r\n\r\n');
+          if (headerEnd === -1) return;
+          const reqLine = buf.subarray(0, headerEnd).toString('utf8').split('\r\n')[0] || '';
+          const reqPath = reqLine.split(' ')[1] || '/';
+          buf = Buffer.alloc(0);
+
+          const payloadObj = {
+            country: this.identity.country,
+            country_code: this.identity.country,
+            city: this.identity.city,
+            timezone: this.identity.timezone,
+            ip: this.identity.ip,
+            asn: this.identity.asn,
+            org: this.identity.org,
+            dns_pop: this.identity.dnsPop,
+            socks_target_host: targetHost
+          };
+
+          if (reqPath.startsWith('/inspect')) {
+            const html = `<!doctype html><html><head><meta charset="utf-8"><title>Onboarding Chain (${this.identity.country})</title></head><body><script>window.__ONBOARDING_CHAIN_PROBE__ = Object.assign(${JSON.stringify(
+              payloadObj
+            )}, { browser_tz: Intl.DateTimeFormat().resolvedOptions().timeZone });</script><div>${
+              this.identity.ip
+            }</div></body></html>`;
+            const bodyBuf = Buffer.from(html, 'utf8');
+            client.end(
+              `HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n\r\n` +
+                html
+            );
+            return;
+          }
+
+          const jsonStr = JSON.stringify(payloadObj);
+          client.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(
+              jsonStr
+            )}\r\nConnection: close\r\n\r\n${jsonStr}`
+          );
+          return;
+        }
+      }
+    });
+  }
+}
+
+async function runPoolChainOnboardingAssertions(
+  ctx: Step41VerificationContext,
+  report: Step41VerificationReport,
+  errors: string[]
+): Promise<void> {
+  const { mainWindow, onboardingService, scanner, mihomoService, repoRoot, userDataDir } = ctx;
+  if (!scanner || !mihomoService) {
+    throw new Error('ProxyClientScanner or ManagedMihomoService missing in Step 4.1 pool-chain phase');
+  }
+
+  process.env.GULUGULU_ALLOW_TEST_LOOPBACK_UPSTREAM = '1';
+  process.env.GULUGULU_MIHOMO_DISABLE_NIC_BIND = '1';
+  process.env.GULUGULU_OFFLINE_PROBE_URL = 'http://whoami.cage.test/json';
+
+  const RELAY_USER = 'ob-hk-relay';
+  const RELAY_PASS = 'ob-hk-pass-1';
+  const POOL_USER = 'ob-pool-exit';
+  const POOL_PASS = 'ob-pool-pass-2';
+  const GUARDED_USER = 'ob-guarded-exit';
+  const GUARDED_PASS = 'ob-guarded-pass-3';
+
+  const hkRelayServer = new Step41MockRelayServer(RELAY_USER, RELAY_PASS);
+  const inSinglePoolServer = new Step41MockExitServer({
+    country: 'IN',
+    city: 'Mumbai',
+    timezone: 'Asia/Kolkata',
+    ip: '103.21.244.61',
+    asn: 'AS45609',
+    org: 'Airtel India Pool',
+    dnsPop: 'BOM-Pool',
+    resolvedTargetIPv4: '198.18.188.61',
+    username: POOL_USER,
+    password: POOL_PASS
+  });
+  const inGuardedChainExitServer = new Step41MockExitServer(
+    {
+      country: 'IN',
+      city: 'Mumbai',
+      timezone: 'Asia/Kolkata',
+      ip: '103.21.244.79',
+      asn: 'AS55836',
+      org: 'Reliance Jio Residential Landing',
+      dnsPop: 'BOM-Jio',
+      resolvedTargetIPv4: '198.18.188.79',
+      username: GUARDED_USER,
+      password: GUARDED_PASS
+    },
+    [hkRelayServer.outboundLocalPorts]
+  );
+
+  let delay204Server: http.Server | null = null;
+  let subHttpServer: http.Server | null = null;
+
+  try {
+    const hkRelayPort = await hkRelayServer.start();
+    const inSinglePort = await inSinglePoolServer.start();
+    const inGuardedPort = await inGuardedChainExitServer.start();
+
+    delay204Server = http.createServer((req, res) => {
+      if ((req.url ?? '').startsWith('/generate_204')) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    const delayPort = await new Promise<number>((resolve, reject) => {
+      delay204Server!.once('error', reject);
+      delay204Server!.listen(0, '127.0.0.1', () => {
+        const addr = delay204Server!.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed binding delay204Server'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+    process.env.GULUGULU_MIHOMO_DELAY_TEST_URL = `http://127.0.0.1:${delayPort}/generate_204`;
+
+    // 1. Deploy engine via offline directory import so we enter Onboarding Step 2 cleanly with real headless VM booted
+    const sourceEngineDir = path.join(repoRoot, '.build', 'engine');
+    const sourceManifestPath = path.join(sourceEngineDir, 'manifest.json');
+    const importSnap = await onboardingService.importOfflineEngine({
+      directoryPath: sourceEngineDir,
+      manifestPath: sourceManifestPath
+    });
+    if (!importSnap.engineInstalled || importSnap.progress.phase !== 'ready') {
+      throw new Error(
+        `Engine offline directory deploy failed in pool-chain phase: ${JSON.stringify(importSnap)}`
+      );
+    }
+
+    // 2. Assert Onboarding Step 2 renders shared ProxyConfigSection
+    const step2Ui = await waitForDomCondition<{
+      hasStep2Stage: boolean;
+      hasProxySection: boolean;
+      hasImportTab: boolean;
+      hasSingleTab: boolean;
+      hasChainTab: boolean;
+    }>(
+      mainWindow,
+      `(() => ({
+        hasStep2Stage: Boolean(document.querySelector('[data-testid="onboarding-first-cage-stage"]')),
+        hasProxySection: Boolean(document.querySelector('[data-testid="modal-step-proxy"]')),
+        hasImportTab: Boolean(document.querySelector('[data-testid="modal-proxy-mode-import"]')),
+        hasSingleTab: Boolean(document.querySelector('[data-testid="modal-proxy-mode-single"]')),
+        hasChainTab: Boolean(document.querySelector('[data-testid="modal-proxy-mode-chain"]'))
+      }))()`,
+      (v) => v.hasStep2Stage && v.hasProxySection && v.hasImportTab && v.hasSingleTab && v.hasChainTab,
+      15000
+    );
+
+    // 3. Seed fake Clash Verge Rev + Stash directories and scan/import directly during Onboarding Step 2!
+    const fakeClientHome = path.join(userDataDir, 'fake-clash-home');
+    const vergeDir = path.join(
+      fakeClientHome,
+      'Library',
+      'Application Support',
+      'io.github.clash-verge-rev.clash-verge-rev'
+    );
+    fs.mkdirSync(path.join(vergeDir, 'profiles'), { recursive: true });
+    const clashYaml = [
+      'mixed-port: 7897',
+      'proxies:',
+      `  - { name: "🇭🇰 HK-Relay-Verge", type: socks5, server: 127.0.0.1, port: ${hkRelayPort}, username: "${RELAY_USER}", password: "${RELAY_PASS}" }`
+    ].join('\n');
+    fs.writeFileSync(
+      path.join(vergeDir, 'profiles.yaml'),
+      [
+        'current: verge_ob',
+        'items:',
+        '  - uid: verge_ob',
+        '    type: remote',
+        '    name: Onboarding Clash 专线',
+        '    file: verge_ob.yaml'
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(vergeDir, 'profiles', 'verge_ob.yaml'), clashYaml + '\n', 'utf8');
+
+    const stashDir = path.join(
+      fakeClientHome,
+      'Library',
+      'Application Support',
+      'ws.stash.app.mac'
+    );
+    fs.mkdirSync(stashDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stashDir, 'config.yaml'),
+      [
+        'proxies:',
+        `  - { name: "🇸🇬 SG-Stash-01", type: socks5, server: 127.0.0.1, port: ${hkRelayPort}, username: "${RELAY_USER}", password: "${RELAY_PASS}" }`
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    scanner.setTestScanOverrides({
+      homeDir: fakeClientHome,
+      allowLoopbackForTesting: true
+    });
+
+    // Subscription HTTP server for `proxyPoolImportUrl` during Onboarding
+    const subYaml = [
+      'proxies:',
+      `  - { name: "🇮🇳 IN-Sub-Single-01", type: socks5, server: 127.0.0.1, port: ${inSinglePort}, username: "${POOL_USER}", password: "${POOL_PASS}" }`
+    ].join('\n');
+    subHttpServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
+      res.end(subYaml);
+    });
+    const subPort = await new Promise<number>((resolve, reject) => {
+      subHttpServer!.once('error', reject);
+      subHttpServer!.listen(0, '127.0.0.1', () => {
+        const addr = subHttpServer!.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed binding subHttpServer'));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    // Invoke `proxyPoolScanClients` + `proxyPoolImportDiscovered` + `proxyPoolImportUrl` + `proxyPoolImportLinks`
+    // directly from renderer while `onboardingActive === true`!
+    const scanRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.proxyPoolScanClients()`,
+      true
+    )) as ProxyClientScanResult;
+    const vergeDiscovered = scanRes.configs.find((c) => c.client === 'Clash Verge Rev');
+    const stashDiscovered = scanRes.configs.find((c) => c.client === 'Stash');
+    if (!vergeDiscovered || !stashDiscovered) {
+      throw new Error(
+        `Expected both Clash Verge Rev & Stash discovered during Onboarding, got ${JSON.stringify(
+          scanRes.configs
+        )}`
+      );
+    }
+
+    const importClashRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.proxyPoolImportDiscovered(${JSON.stringify({
+        sessionHandleId: scanRes.sessionHandleId,
+        configId: vergeDiscovered.id
+      })})`,
+      true
+    )) as ProxyPoolImportResult;
+
+    const importSubRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.proxyPoolImportUrl(${JSON.stringify({
+        url: `http://127.0.0.1:${subPort}/sub.yaml`,
+        name: 'Onboarding 机场订阅'
+      })})`,
+      true
+    )) as ProxyPoolImportResult;
+
+    const shareLink = `socks5://${encodeURIComponent(GUARDED_USER)}:${encodeURIComponent(
+      GUARDED_PASS
+    )}@127.0.0.1:${inGuardedPort}#${encodeURIComponent('🇮🇳 IN-Chain-Landing')}`;
+    const importLinksRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.proxyPoolImportLinks(${JSON.stringify({
+        content: shareLink,
+        name: 'Onboarding 住宅落地链接'
+      })})`,
+      true
+    )) as ProxyPoolImportResult;
+
+    const hkRelayNode = importLinksRes.pool.nodes.find((n) =>
+      n.name.includes('HK-Relay-Verge')
+    );
+    const inSingleNode = importLinksRes.pool.nodes.find((n) =>
+      n.name.includes('IN-Sub-Single-01')
+    );
+    const inChainLandingNode = importLinksRes.pool.nodes.find((n) =>
+      n.name.includes('IN-Chain-Landing')
+    );
+    if (!hkRelayNode || !inSingleNode || !inChainLandingNode) {
+      throw new Error(
+        `Expected all 3 imported pool nodes present, got ${JSON.stringify(
+          importLinksRes.pool.nodes
+        )}`
+      );
+    }
+
+    // 4. Test `proxyPoolTestLatency` via managed `mihomo` during Onboarding Step 2!
+    const latencyRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.proxyPoolTestLatency(${JSON.stringify({
+        nodeIds: [hkRelayNode.id, inSingleNode.id]
+      })})`,
+      true
+    )) as ProxyLatencyTestResult;
+    const latencyTestedDuringOnboardingOk =
+      latencyRes.results.length === 2 &&
+      latencyRes.results.every(
+        (r) => r.ok === true && typeof r.latencyMs === 'number' && r.latencyMs >= 0
+      );
+
+    // Refresh Step 2 UI pool state by re-triggering scan button & selecting the India node in UI
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="modal-proxy-mode-single"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="modal-proxy-mode-import"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+    // Remount Step 2 pool list via pool refresh or clicking scan
+    if (importSubRes.source?.id) {
+      await mainWindow.webContents.executeJavaScript(
+        `document.querySelector('[data-testid="pool-scan-clients-btn"]')?.click(); true;`,
+        true
+      );
+    }
+    // Trigger state sync so App/OnboardingWizard picks up latest pool
+    ctx.getBrowserManager()?.emitSnapshotNow();
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        // Switch to single -> pool to auto- refresh or click imported Clash config in UI if not yet reflected
+        const importBtn = document.querySelector('[data-testid^="pool-import-client-"]');
+        if (importBtn && !importBtn.disabled) importBtn.click();
+        return true;
+      })()`,
+      true
+    );
+
+    const regionAutoMatchedDom = await waitForDomCondition<{
+      foundRow: boolean;
+      summaryText: string;
+      timezoneVal: string;
+    }>(
+      mainWindow,
+      `(() => {
+        const rows = Array.from(document.querySelectorAll('.pool-node-row'));
+        const inRow = rows.find((r) => (r.textContent || '').includes('IN-Sub-Single-01') || (r.textContent || '').includes('IN-Chain-Landing'));
+        if (inRow && !inRow.classList.contains('selected')) {
+          inRow.click();
+        }
+        const sum = document.querySelector('[data-testid="onboarding-region-summary"]');
+        const tzInput = document.querySelector('[data-testid="onboarding-timezone-input"]');
+        return {
+          foundRow: Boolean(inRow),
+          summaryText: sum ? sum.textContent || '' : '',
+          timezoneVal: tzInput ? tzInput.value || '' : ''
+        };
+      })()`,
+      (v) =>
+        v.foundRow &&
+        v.summaryText.includes('(IN)') &&
+        v.timezoneVal === 'Asia/Kolkata',
+      10000
+    );
+    const autoMatchedRegionOnNodeSelect =
+      regionAutoMatchedDom.summaryText.includes('(IN)') &&
+      regionAutoMatchedDom.timezoneVal === 'Asia/Kolkata';
+
+    // 5. Verify Single Pool Node & Hybrid Pool->Manual Chain `testProxyPreflight` during Onboarding Step 2
+    const singlePoolProbe = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.testProxyPreflight(${JSON.stringify({
+        expectedCountry: 'IN',
+        proxy: {
+          mode: 'single',
+          exitSource: 'pool',
+          exitNodeId: inSingleNode.id,
+          exitNodeName: inSingleNode.name,
+          exitNodeProtocol: inSingleNode.type
+        }
+      })})`,
+      true
+    )) as PreflightResult;
+    const singlePoolNodePreflightOk =
+      singlePoolProbe.ok === true &&
+      !singlePoolProbe.blocked &&
+      singlePoolProbe.actualCountry === 'IN' &&
+      singlePoolProbe.exitIp === '103.21.244.61';
+
+    const hybridChainProbe = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.testProxyPreflight(${JSON.stringify({
+        expectedCountry: 'IN',
+        proxy: {
+          mode: 'chain',
+          relaySource: 'pool',
+          relayNodeId: hkRelayNode.id,
+          relayNodeName: hkRelayNode.name,
+          relayNodeProtocol: hkRelayNode.type,
+          exitSource: 'manual',
+          protocol: 'socks5',
+          host: '127.0.0.1',
+          port: inGuardedPort,
+          username: GUARDED_USER,
+          password: GUARDED_PASS
+        }
+      })})`,
+      true
+    )) as PreflightResult;
+    const hybridPoolManualChainPreflightOk =
+      hybridChainProbe.ok === true &&
+      !hybridChainProbe.blocked &&
+      hybridChainProbe.actualCountry === 'IN' &&
+      hybridChainProbe.exitIp === '103.21.244.79' &&
+      inGuardedChainExitServer.directNonRelayConnections === 0;
+
+    // 6. Complete Onboarding creating the first cage with Pool->Pool 2-Hop Chain (`hkRelayNode` -> `inChainLandingNode`)!
+    const inPreset = getRegionPreset('IN')!;
+    const completeChainRes = (await mainWindow.webContents.executeJavaScript(
+      `window.gulugulu.onboardingComplete(${JSON.stringify({
+        mode: 'create-cage',
+        profile: {
+          name: '印度节点池链式首笼',
+          countryCode: 'IN',
+          timezone: inPreset.defaultTimezone,
+          locale: inPreset.locale,
+          acceptLanguage: inPreset.acceptLanguage,
+          startUrl: 'http://chain-probe.example.test/inspect',
+          proxy: {
+            mode: 'chain',
+            relaySource: 'pool',
+            relayNodeId: hkRelayNode.id,
+            relayNodeName: hkRelayNode.name,
+            relayNodeProtocol: hkRelayNode.type,
+            exitSource: 'pool',
+            exitNodeId: inChainLandingNode.id,
+            exitNodeName: inChainLandingNode.name,
+            exitNodeProtocol: inChainLandingNode.type
+          }
+        }
+      })})`,
+      true
+    )) as { ok: boolean; activeCageId: string; preflight: PreflightResult | null };
+
+    if (!completeChainRes.ok || !completeChainRes.activeCageId) {
+      throw new Error(
+        `Pool->Pool 2-hop chain onboardingComplete failed: ${JSON.stringify(completeChainRes)}`
+      );
+    }
+
+    const workbenchReady = await waitForDomCondition<{
+      wizardGone: boolean;
+      sidebarVisible: boolean;
+      hudText: string;
+      protoBadge: string;
+    }>(
+      mainWindow,
+      `(() => {
+        const wizard = document.querySelector('[data-testid="onboarding-wizard"]');
+        const sidebar = document.querySelector('[data-testid="workbench-sidebar"]');
+        const hud = document.querySelector('[data-testid="region-lock-hud"]');
+        const badge = document.querySelector('[data-testid^="cage-proto-badge-"]');
+        return {
+          wizardGone: !wizard,
+          sidebarVisible: Boolean(sidebar),
+          hudText: hud ? hud.textContent || '' : '',
+          protoBadge: badge ? badge.textContent || '' : ''
+        };
+      })()`,
+      (v) => v.wizardGone && v.sidebarVisible && v.hudText.includes('India Locked'),
+      15000
+    );
+
+    const manager = ctx.getBrowserManager();
+    const firstCage = completeChainRes.activeCageId
+      ? manager?.findManagedCage(completeChainRes.activeCageId)
+      : undefined;
+    let webViewVerifiedChainExitIp: string | null = null;
+    let webViewVerifiedTimezone: string | null = null;
+
+    if (firstCage && firstCage.tabs.length > 0) {
+      const wc = firstCage.tabs[0].view.webContents;
+      const probeInPage = await waitForDomCondition<{
+        ip?: string;
+        browser_tz?: string;
+      } | null>(
+        { webContents: wc } as unknown as BrowserWindow,
+        `window.__ONBOARDING_CHAIN_PROBE__ || null`,
+        (v) => Boolean(v && v.ip),
+        12000
+      );
+      webViewVerifiedChainExitIp = probeInPage?.ip ?? null;
+      webViewVerifiedTimezone = probeInPage?.browser_tz ?? null;
+    }
+
+    const mihomoRunningForFirstCage = mihomoService.getEngineStatus().running === true;
+    const enteredWorkbenchWithMountedWebView =
+      workbenchReady.wizardGone &&
+      workbenchReady.sidebarVisible &&
+      workbenchReady.protoBadge.includes('CHAIN') &&
+      Boolean(manager?.getMountedView()) &&
+      mainWindow.contentView.children.length === 1;
+
+    report.poolChainOnboarding = {
+      proxyConfigSectionRenderedInStep2:
+        step2Ui.hasProxySection &&
+        step2Ui.hasImportTab &&
+        step2Ui.hasSingleTab &&
+        step2Ui.hasChainTab,
+      discoveredClashClientsDuringOnboarding: scanRes.configs.length,
+      importedClashNodeCount: importClashRes.importedCount,
+      importedSubscriptionNodeCount: importSubRes.importedCount,
+      importedShareLinkNodeCount: importLinksRes.importedCount,
+      latencyTestedDuringOnboardingOk,
+      autoMatchedRegionOnNodeSelect,
+      singlePoolNodePreflightOk,
+      hybridPoolManualChainPreflightOk,
+      poolToPoolChainFirstCageCreated: Boolean(
+        completeChainRes.ok && completeChainRes.activeCageId
+      ),
+      createdCageId: completeChainRes.activeCageId || '',
+      mihomoRunningForFirstCage,
+      relayAuthenticatedTunnels: hkRelayServer.authenticatedTunnels,
+      directBypassToGuardedExit: inGuardedChainExitServer.directNonRelayConnections,
+      enteredWorkbenchWithMountedWebView,
+      webViewVerifiedChainExitIp,
+      webViewVerifiedTimezone
+    };
+
+    const pc = report.poolChainOnboarding;
+    if (
+      !pc.proxyConfigSectionRenderedInStep2 ||
+      pc.discoveredClashClientsDuringOnboarding < 2 ||
+      pc.importedClashNodeCount < 1 ||
+      pc.importedSubscriptionNodeCount < 1 ||
+      pc.importedShareLinkNodeCount < 1 ||
+      !pc.latencyTestedDuringOnboardingOk ||
+      !pc.autoMatchedRegionOnNodeSelect ||
+      !pc.singlePoolNodePreflightOk ||
+      !pc.hybridPoolManualChainPreflightOk ||
+      !pc.poolToPoolChainFirstCageCreated ||
+      !pc.mihomoRunningForFirstCage ||
+      pc.relayAuthenticatedTunnels < 2 ||
+      pc.directBypassToGuardedExit !== 0 ||
+      !pc.enteredWorkbenchWithMountedWebView ||
+      pc.webViewVerifiedChainExitIp !== '103.21.244.79' ||
+      pc.webViewVerifiedTimezone !== 'Asia/Kolkata'
+    ) {
+      errors.push(
+        `Onboarding Proxy Pool & 2-Hop Chain verification failed: ${JSON.stringify(pc)}`
+      );
+    }
+  } finally {
+    scanner.setTestScanOverrides(null);
+    await hkRelayServer.stop().catch(() => {});
+    await inSinglePoolServer.stop().catch(() => {});
+    await inGuardedChainExitServer.stop().catch(() => {});
+    if (delay204Server) {
+      await new Promise<void>((resolve) => delay204Server!.close(() => resolve()));
+    }
+    if (subHttpServer) {
+      await new Promise<void>((resolve) => subHttpServer!.close(() => resolve()));
+    }
+  }
+}
+
+async function runLegacyUpgradeFastReturnAssertions(
+  ctx: Step41VerificationContext,
+  report: Step41VerificationReport,
+  errors: string[]
+): Promise<void> {
+  const { mainWindow, onboardingService, repoRoot, userDataDir } = ctx;
+  const sourceEngineDir = path.join(repoRoot, '.build', 'engine');
+  const sourceManifestPath = path.join(sourceEngineDir, 'manifest.json');
+  const rawManifestText = fs.readFileSync(sourceManifestPath, 'utf8');
+  const sourceManifest = parseEngineManifest(rawManifestText);
+
+  // 1. Assert initial startup detected 2 persisted cages + legacy v0.2.0 engine and entered Legacy Upgrade Step 1
+  const initialSnap = onboardingService.getStateSnapshot();
+  const bootDetectedLegacy020Engine =
+    initialSnap.onboardingRequired === true &&
+    initialSnap.onboardingActive === true &&
+    initialSnap.engineInstalled === false &&
+    initialSnap.progress.errorCode === 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED';
+  const existingCageCountOnBoot = initialSnap.existingCageCount ?? 0;
+  const legacyEngineUpgradeFlagOnBoot = initialSnap.legacyEngineUpgrade === true;
+  const daemonNotStartedOnLegacy020 = ctx.getEngineClient() === null;
+
+  const step1UpgradeDom = await waitForDomCondition<{
+    hasEngineStage: boolean;
+    legacyAttr: string | null;
+    heroText: string;
+    hasUpgradeBtn: boolean;
+    upgradeBtnText: string;
+    hasStep2Stage: boolean;
+  }>(
+    mainWindow,
+    `(() => {
+      // Install a MutationObserver to strictly ensure Step 2 ('onboarding-first-cage-stage') NEVER renders!
+      window.__guluSawStep2DuringLegacyUpgrade = Boolean(
+        document.querySelector('[data-testid="onboarding-first-cage-stage"]')
+      );
+      if (!window.__guluStep2Observer) {
+        window.__guluStep2Observer = new MutationObserver(() => {
+          if (document.querySelector('[data-testid="onboarding-first-cage-stage"]')) {
+            window.__guluSawStep2DuringLegacyUpgrade = true;
+          }
+        });
+        window.__guluStep2Observer.observe(document.body, { childList: true, subtree: true });
+      }
+      const stage = document.querySelector('[data-testid="onboarding-engine-stage"]');
+      const hero = document.querySelector('[data-testid="onboarding-legacy-upgrade-hero"]');
+      const btn = document.querySelector('[data-testid="onboarding-retry-download-btn"]');
+      return {
+        hasEngineStage: Boolean(stage),
+        legacyAttr: stage ? stage.getAttribute('data-legacy-upgrade') : null,
+        heroText: hero ? hero.textContent || '' : '',
+        hasUpgradeBtn: Boolean(btn && !btn.disabled),
+        upgradeBtnText: btn ? btn.textContent || '' : '',
+        hasStep2Stage: Boolean(document.querySelector('[data-testid="onboarding-first-cage-stage"]'))
+      };
+    })()`,
+    (v) => v.hasEngineStage && v.hasUpgradeBtn,
+    10000
+  );
+
+  const step1UpgradeCopyRendered =
+    step1UpgradeDom.legacyAttr === 'true' &&
+    step1UpgradeDom.heroText.includes('正在为现有笼子升级至安全持久化引擎') &&
+    step1UpgradeDom.heroText.includes('2 个笼子') &&
+    step1UpgradeDom.heroText.includes('自动返回工作台') &&
+    step1UpgradeDom.upgradeBtnText.includes('一键升级兼容隔离引擎') &&
+    !step1UpgradeDom.hasStep2Stage;
+
+  // 2. Serve genuine v0.2.2+ engine archive over local HTTP and click upgrade button in real Step 1 UI
+  const archiveFilePath = path.join(sourceEngineDir, sourceManifest.archive.filename);
+  const feedServer = http.createServer((req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/upgrade/manifest.json') {
+      const m = {
+        ...(JSON.parse(rawManifestText) as Record<string, unknown>),
+        archive: {
+          ...sourceManifest.archive,
+          downloadUrl: `/upgrade/${sourceManifest.archive.filename}`
+        }
+      };
+      const body = JSON.stringify(m, null, 2);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body)
+      });
+      res.end(body);
+      return;
+    }
+    if (pathname === `/upgrade/${sourceManifest.archive.filename}`) {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': sourceManifest.archive.sizeBytes
+      });
+      const rs = fs.createReadStream(archiveFilePath, { highWaterMark: 4 * 1024 * 1024 });
+      rs.pipe(res);
+      res.on('close', () => rs.destroy());
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  const feedPort = await new Promise<number>((resolve, reject) => {
+    feedServer.once('error', reject);
+    feedServer.listen(0, '127.0.0.1', () => {
+      const addr = feedServer.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed binding legacy upgrade feedServer'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+
+  try {
+    await onboardingService.setCustomManifestUrl(
+      `http://127.0.0.1:${feedPort}/upgrade/manifest.json`
+    );
+
+    // Click the real Step 1 upgrade CTA button — DO NOT click anything in Step 2!
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-testid="onboarding-retry-download-btn"]')?.click(); true;`,
+      true
+    );
+
+    // Wait for automatic exit from OnboardingWizard straight into Main Workbench!
+    const afterUpgradeDom = await waitForDomCondition<{
+      wizardGone: boolean;
+      sidebarVisible: boolean;
+      sawStep2: boolean;
+      hudText: string;
+      sidebarText: string;
+    }>(
+      mainWindow,
+      `(() => {
+        const wizard = document.querySelector('[data-testid="onboarding-wizard"]');
+        const sidebar = document.querySelector('[data-testid="workbench-sidebar"]');
+        const hud = document.querySelector('[data-testid="region-lock-hud"]');
+        return {
+          wizardGone: !wizard,
+          sidebarVisible: Boolean(sidebar),
+          sawStep2: Boolean(window.__guluSawStep2DuringLegacyUpgrade),
+          hudText: hud ? hud.textContent || '' : '',
+          sidebarText: sidebar ? sidebar.textContent || '' : ''
+        };
+      })()`,
+      (v) => v.wizardGone && v.sidebarVisible && v.hudText.includes('India Locked'),
+      45000
+    );
+
+    const manager = ctx.getBrowserManager();
+    const client = ctx.getEngineClient();
+    const vmSt = client ? await client.getStatus(true) : null;
+    const diskManifest = parseEngineManifest(
+      fs.readFileSync(path.join(userDataDir, 'engine', 'manifest.json'), 'utf8')
+    );
+    const persistedStateJson = JSON.parse(
+      fs.readFileSync(path.join(userDataDir, 'onboarding-state.json'), 'utf8')
+    ) as { onboardingCompleted?: boolean; legacyEngineUpgradePending?: boolean };
+
+    const profilesAfter = ctx.profileStore.listProfiles();
+    const preservedCageNames = profilesAfter.map((p) => p.name);
+
+    report.legacyUpgradeFastReturn = {
+      bootDetectedLegacy020Engine,
+      bootErrorCode: initialSnap.progress.errorCode ?? null,
+      existingCageCountOnBoot,
+      legacyEngineUpgradeFlagOnBoot,
+      daemonNotStartedOnLegacy020,
+      step1UpgradeCopyRendered,
+      step2NeverMountedDuringUpgrade: afterUpgradeDom.sawStep2 === false,
+      autoExitedWizardIntoWorkbench:
+        afterUpgradeDom.wizardGone && afterUpgradeDom.sidebarVisible,
+      upgradedImageVersion: diskManifest.imageVersion,
+      headlessVmRunningWithDataDisk: Boolean(
+        vmSt?.vm_running && vmSt?.guest_status?.data_disk_mounted === true
+      ),
+      preservedCageCount: profilesAfter.length,
+      preservedCageNames,
+      activeCageMountedAndLocked:
+        Boolean(manager?.getMountedView()) &&
+        mainWindow.contentView.children.length === 1 &&
+        afterUpgradeDom.hudText.includes('India Locked'),
+      onboardingCompletedPersisted:
+        persistedStateJson.onboardingCompleted === true &&
+        !persistedStateJson.legacyEngineUpgradePending
+    };
+
+    const lu = report.legacyUpgradeFastReturn;
+    if (
+      !lu.bootDetectedLegacy020Engine ||
+      lu.existingCageCountOnBoot !== 2 ||
+      !lu.legacyEngineUpgradeFlagOnBoot ||
+      !lu.daemonNotStartedOnLegacy020 ||
+      !lu.step1UpgradeCopyRendered ||
+      !lu.step2NeverMountedDuringUpgrade ||
+      !lu.autoExitedWizardIntoWorkbench ||
+      !isEnginePersistentDataDiskVersionSupported(lu.upgradedImageVersion) ||
+      !lu.headlessVmRunningWithDataDisk ||
+      lu.preservedCageCount !== 2 ||
+      !lu.preservedCageNames.includes('印度老用户主力笼') ||
+      !lu.preservedCageNames.includes('美国老用户开发笼') ||
+      !lu.activeCageMountedAndLocked ||
+      !lu.onboardingCompletedPersisted
+    ) {
+      errors.push(
+        `Legacy user engine upgrade fast-return verification failed: ${JSON.stringify(lu)}`
+      );
+    }
+  } finally {
+    await new Promise<void>((resolve) => feedServer.close(() => resolve()));
+  }
 }

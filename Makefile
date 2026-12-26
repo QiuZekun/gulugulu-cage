@@ -145,7 +145,7 @@ verify-3.2: ensure-engine build-engine-host build-desktop
 verify-3.3: ensure-engine build-engine-host build-desktop
 	./scripts/verify-step-3.3.sh $(VERIFY_ARGS)
 
-verify-4.1: ensure-engine build-engine-host build-desktop
+verify-4.1: ensure-engine build-engine-host ensure-mihomo build-desktop
 	./scripts/verify-step-4.1.sh $(VERIFY_ARGS)
 
 verify-4.2: ensure-engine build-engine-host build-desktop

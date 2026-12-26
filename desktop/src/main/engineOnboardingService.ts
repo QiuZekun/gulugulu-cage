@@ -99,6 +99,7 @@ interface PersistedOnboardingDiskState {
   customManifestUrl?: string;
   engineSource?: EngineResolutionSource;
   installedImageVersion?: string | null;
+  legacyEngineUpgradePending?: boolean;
 }
 
 interface StagingPartMetadata {
@@ -129,6 +130,7 @@ export interface EngineOnboardingServiceOptions {
   explicitEngineDir?: string;
   simulateFreshInstall?: boolean;
   forceOnboarding?: boolean;
+  getExistingCageCount?: () => number;
   onProgress?: (progress: OnboardingProgressPayload) => void;
   onStateChanged?: (snapshot: OnboardingStateSnapshot) => void;
   onEngineReadyToBoot?: (params: {
@@ -1419,6 +1421,7 @@ export class EngineOnboardingService {
   private onboardingActive = false;
   private onboardingCompleted = false;
   private completedAt: string | null = null;
+  private legacyEngineUpgradePending = false;
   private customManifestUrl = '';
   private engineInstalled = false;
   private engineFilesVerified = false;
@@ -1501,6 +1504,9 @@ export class EngineOnboardingService {
       if (typeof raw.customManifestUrl === 'string') {
         this.customManifestUrl = raw.customManifestUrl.trim();
       }
+      if (typeof raw.legacyEngineUpgradePending === 'boolean') {
+        this.legacyEngineUpgradePending = raw.legacyEngineUpgradePending;
+      }
     } catch {
       // Ignore corrupt onboarding-state.json and fall back to fresh state
     }
@@ -1514,6 +1520,7 @@ export class EngineOnboardingService {
         onboardingCompleted: this.onboardingCompleted,
         completedAt: this.completedAt,
         ...(this.customManifestUrl ? { customManifestUrl: this.customManifestUrl } : {}),
+        ...(this.legacyEngineUpgradePending ? { legacyEngineUpgradePending: true } : {}),
         engineSource: this.engineSource,
         installedImageVersion: this.installedManifest?.imageVersion ?? null
       };
@@ -1526,6 +1533,41 @@ export class EngineOnboardingService {
     } catch {
       // Ignore transient disk write failures during shutdown
     }
+  }
+
+  public resolveExistingCageCount(): number {
+    try {
+      const fromHook = this.options.getExistingCageCount?.();
+      if (typeof fromHook === 'number' && Number.isInteger(fromHook) && fromHook >= 0) {
+        return fromHook;
+      }
+    } catch {
+      // Fall back to reading persisted profiles.json directly
+    }
+    try {
+      const profilesFile = path.join(this.options.userDataDir, 'profiles.json');
+      if (!fs.existsSync(profilesFile)) {
+        return 0;
+      }
+      const st = fs.lstatSync(profilesFile);
+      if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 16 * 1024 * 1024) {
+        return 0;
+      }
+      const parsed = JSON.parse(fs.readFileSync(profilesFile, 'utf8')) as {
+        profiles?: unknown;
+      };
+      return Array.isArray(parsed?.profiles) ? parsed.profiles.length : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  public isLegacyEngineUpgradeActive(): boolean {
+    return (
+      !this.options.forceOnboarding &&
+      this.resolveExistingCageCount() > 0 &&
+      this.legacyEngineUpgradePending
+    );
   }
 
   private detectAnyExistingPartBytes(): number {
@@ -1683,11 +1725,23 @@ export class EngineOnboardingService {
       this.installedManifest = userEngineCheck.manifest;
 
       const hasPersistedFile = fs.existsSync(this.stateFilePath);
+      const existingCages = this.resolveExistingCageCount();
+      if (
+        !this.options.forceOnboarding &&
+        existingCages > 0 &&
+        this.legacyEngineUpgradePending
+      ) {
+        this.legacyEngineUpgradePending = false;
+        this.onboardingCompleted = true;
+        this.completedAt = this.completedAt ?? new Date().toISOString();
+        this.persistState();
+      }
       const mustShowOnboarding =
         Boolean(this.options.forceOnboarding) ||
         (hasPersistedFile && !this.onboardingCompleted);
 
       if (!mustShowOnboarding && !this.onboardingCompleted) {
+        this.legacyEngineUpgradePending = false;
         this.onboardingCompleted = true;
         this.completedAt = this.completedAt ?? new Date().toISOString();
         this.persistState();
@@ -1759,6 +1813,7 @@ export class EngineOnboardingService {
     }
 
     // Priority 4: Brand-new user / --simulate-fresh-install -> enter Onboarding Wizard!
+    const existingCagesInP4 = this.resolveExistingCageCount();
     this.engineFilesVerified = false;
     this.engineInstalled = false;
     this.engineReady = false;
@@ -1769,6 +1824,9 @@ export class EngineOnboardingService {
     this.onboardingActive = true;
     this.onboardingCompleted = false;
     this.completedAt = null;
+    if (!this.options.forceOnboarding && existingCagesInP4 > 0) {
+      this.legacyEngineUpgradePending = true;
+    }
     this.persistState();
 
     return {
@@ -1850,6 +1908,7 @@ export class EngineOnboardingService {
       ''
     );
     const fullError = `ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED: ${cleanDetail}`;
+    const existingCages = this.resolveExistingCageCount();
     this.engineFilesVerified = false;
     this.engineInstalled = false;
     this.engineReady = false;
@@ -1858,6 +1917,9 @@ export class EngineOnboardingService {
     this.onboardingRequired = true;
     this.onboardingActive = true;
     this.onboardingCompleted = false;
+    if (!this.options.forceOnboarding && existingCages > 0) {
+      this.legacyEngineUpgradePending = true;
+    }
     this.persistState();
     this.emitProgress(
       {
@@ -1870,7 +1932,10 @@ export class EngineOnboardingService {
         canRetryBoot: false,
         errorCode: 'ENGINE_PERSISTENT_DATA_DISK_UNSUPPORTED',
         error: fullError,
-        message: `检测到旧版引擎不支持持久化数据盘保护（${cleanDetail}），已阻断写入临时盘，请点击下方按钮一键升级引擎至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
+        message:
+          existingCages > 0 && !this.options.forceOnboarding
+            ? `检测到本地旧版引擎（${cleanDetail}），您原有的 ${existingCages} 个笼子、Cookie 与代理配置均已完整保留；点击下方按钮升级至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+ 后将自动返回工作台`
+            : `检测到旧版引擎不支持持久化数据盘保护（${cleanDetail}），已阻断写入临时盘，请点击下方按钮一键升级引擎至 v${MIN_PERSISTENT_DATA_DISK_ENGINE_VERSION}+`
       },
       true
     );
@@ -1893,6 +1958,9 @@ export class EngineOnboardingService {
       this.onboardingRequired = true;
       this.onboardingActive = true;
       this.onboardingCompleted = false;
+      if (!this.options.forceOnboarding && this.resolveExistingCageCount() > 0) {
+        this.legacyEngineUpgradePending = true;
+      }
       this.persistState();
       this.emitProgress(
         {
@@ -1925,6 +1993,9 @@ export class EngineOnboardingService {
       this.onboardingRequired = true;
       this.onboardingActive = true;
       this.onboardingCompleted = false;
+      if (!this.options.forceOnboarding && this.resolveExistingCageCount() > 0) {
+        this.legacyEngineUpgradePending = true;
+      }
       this.persistState();
       this.emitProgress(
         {
@@ -2218,6 +2289,7 @@ export class EngineOnboardingService {
   }
 
   public markOnboardingCompleted(): OnboardingStateSnapshot {
+    this.legacyEngineUpgradePending = false;
     this.onboardingCompleted = true;
     this.onboardingActive = false;
     this.onboardingRequired = false;
@@ -2258,12 +2330,18 @@ export class EngineOnboardingService {
       effectiveUrl = this.customManifestUrl || DEFAULT_ENGINE_MANIFEST_URL;
     }
 
+    const existingCageCount = this.resolveExistingCageCount();
     return {
       onboardingRequired: this.onboardingRequired,
       onboardingActive: this.onboardingActive,
       onboardingCompleted: this.onboardingCompleted,
       completedAt: this.completedAt,
       simulateFreshInstall: Boolean(this.options.simulateFreshInstall),
+      existingCageCount,
+      legacyEngineUpgrade:
+        !this.options.forceOnboarding &&
+        existingCageCount > 0 &&
+        this.legacyEngineUpgradePending,
       engineInstalled: this.engineInstalled,
       engineFilesVerified: this.engineFilesVerified,
       engineReady: this.engineReady,
@@ -2564,7 +2642,9 @@ export class EngineOnboardingService {
           canRetryBoot: false,
           imageVersion: manifest.imageVersion,
           archiveFilename: manifest.archive.filename,
-          message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
+          message: this.isLegacyEngineUpgradeActive()
+            ? '安全持久化隔离引擎已升级就绪！正在恢复原有笼子并自动返回工作台…'
+            : '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
           error: null,
           errorCode: null
         },
@@ -4122,7 +4202,9 @@ export class EngineOnboardingService {
           canRetryBoot: false,
           imageVersion: manifest.imageVersion,
           archiveFilename: manifest.archive.filename,
-          message: '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
+          message: this.isLegacyEngineUpgradeActive()
+            ? '安全持久化隔离引擎已升级就绪！正在恢复原有笼子并自动返回工作台…'
+            : '内置 AI 隔离引擎已就绪！现在可以创建你的第一个锁区 Google 笼子。',
           error: null,
           errorCode: null
         },

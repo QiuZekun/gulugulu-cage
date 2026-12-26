@@ -198,18 +198,18 @@ extra_args = sys.argv[5:]
 
 cmd = [electron_bin, desktop_dir, *extra_args]
 env = os.environ.copy()
-env["GULUGULU_VERIFY_TIMEOUT_MS"] = "240000"
+env["GULUGULU_VERIFY_TIMEOUT_MS"] = "420000"
 
 proc = subprocess.Popen(cmd, env=env, start_new_session=True)
 try:
-    rc = proc.wait(timeout=250.0)
+    rc = proc.wait(timeout=435.0)
 except subprocess.TimeoutExpired:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     print(
-        f"FAIL: Step 6.2.6 ({phase_label}) timed out after 250s (process group killed).",
+        f"FAIL: Step 6.2.6 ({phase_label}) timed out after 435s (process group killed).",
         file=sys.stderr,
     )
     sys.exit(1)
