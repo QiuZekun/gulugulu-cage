@@ -52,7 +52,8 @@ import {
   type WorkspaceFsEntryKind,
   type WorkspaceLayoutMode,
   type WorkspaceMount,
-  type WorkspaceSelectedFile
+  type WorkspaceSelectedFile,
+  type YieldedViewportSnapshot
 } from '../shared/types';
 import {
   MonacoEditorPanel,
@@ -1794,6 +1795,33 @@ export function App(): React.JSX.Element {
     shieldPopoverOpen ||
     settingsPopoverOpen ||
     isVisualizerHoldingWebView;
+
+  const lastYieldedSnapshotRef = useRef<YieldedViewportSnapshot | null>(null);
+  if (
+    state?.yieldedViewportSnapshot &&
+    activeCage &&
+    state.yieldedViewportSnapshot.cageId === activeCage.id &&
+    state.yieldedViewportSnapshot.dataUrl
+  ) {
+    lastYieldedSnapshotRef.current = state.yieldedViewportSnapshot;
+  } else if (
+    state?.webViewMounted ||
+    !activeCage ||
+    lastYieldedSnapshotRef.current?.cageId !== activeCage.id
+  ) {
+    lastYieldedSnapshotRef.current = null;
+  }
+
+  const activeYieldSnapshot =
+    activeCage &&
+    state?.yieldedViewportSnapshot?.cageId === activeCage.id &&
+    state.yieldedViewportSnapshot.dataUrl
+      ? state.yieldedViewportSnapshot
+      : activeCage &&
+          !state?.webViewMounted &&
+          lastYieldedSnapshotRef.current?.cageId === activeCage.id
+        ? lastYieldedSnapshotRef.current
+        : null;
 
   useEffect(() => {
     void window.gulugulu.setModalOpen(isModalOpen);
@@ -3896,7 +3924,7 @@ export function App(): React.JSX.Element {
                   ? `发现新版本 v${updaterState.remoteAppVersion}`
                   : updaterState?.engineUpdateAvailable && updaterState.remoteEngineVersion
                     ? `发现新版本 v${updaterState.remoteEngineVersion}（无头引擎底座）`
-                    : '全局工作台设置（外观主题、分屏布局、快捷书签、引擎与软件更新）'
+                    : '全局工作台设置'
               }
               aria-label="全局工作台设置"
             >
@@ -4614,23 +4642,25 @@ export function App(): React.JSX.Element {
                   />
                 )}
 
-              {/* Calm viewport placeholder while a topbar Popover or Modal is open and native WebContentsView has yielded */}
+              {/* Seamless frozen webpage frame while native WebContentsView temporarily yields to Popovers or Modals */}
               {activeCage &&
+                activeCage.preflightStatus === 'passed' &&
+                !activeCage.hibernated &&
                 isBrowserActive &&
                 !isVisualizerHoldingWebView &&
                 activeHealthState !== 'sleep_guard_revalidating' &&
-                (shieldPopoverOpen || settingsPopoverOpen || proxyPoolModalOpen) && (
+                !isOnboardingActive &&
+                (isModalOpen || Boolean(activeYieldSnapshot)) && (
                   <div className="viewport-yield-surface" data-testid="viewport-yield-surface">
-                    <div className="viewport-yield-caption">
-                      <span>
-                        {activeCage.profile.flag}{' '}
-                        {stripLeadingFlagEmoji(
-                          activeTab?.title || activeTab?.url || activeCage.profile.name
-                        )}
-                      </span>
-                      <span>·</span>
-                      <span>120fps 原生视口已临时让位避免遮挡浮层，点击空白处即刻恢复</span>
-                    </div>
+                    {activeYieldSnapshot && (
+                      <img
+                        className="viewport-yield-snapshot"
+                        data-testid="viewport-yield-snapshot"
+                        src={activeYieldSnapshot.dataUrl}
+                        alt=""
+                        draggable={false}
+                      />
+                    )}
                   </div>
                 )}
             </main>

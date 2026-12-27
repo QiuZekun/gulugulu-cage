@@ -522,11 +522,52 @@ export async function runUpdaterVerification(params: {
       errors.push('Topbar update dot remained visible even when app & engine are up-to-date');
     }
 
-    // Assertion 3b: Independent Engine SHA-256 change detection (when App is already 1.0.1)
+    // Assertion 3b: Same-version sourceDigest anti-false-positive guard + genuine rebuild SHA-256 detection (when App is already 1.0.1)
     appUpdateService.updateSettings({
       customFeedUrl: `${baseOrigin}/api/releases/engine-sha-changed`
     });
-    const shaChangedSnap = await appUpdateService.checkForUpdates({ silent: false });
+    const localManifestFile = path.join(userEngineDir, 'manifest.json');
+    const origLocalManifestRaw = fs.readFileSync(localManifestFile, 'utf8');
+    const origLocalManifestObj = JSON.parse(origLocalManifestRaw) as Record<string, unknown>;
+    const hasNonEmptySourceDigest =
+      typeof origLocalManifestObj.sourceDigest === 'string' &&
+      origLocalManifestObj.sourceDigest.trim().length > 0;
+
+    if (hasNonEmptySourceDigest) {
+      // Same imageVersion + identical sourceDigest MUST suppress archive timestamp SHA-256 drift
+      const sameSourceDigestSnap = await appUpdateService.checkForUpdates({ silent: false });
+      if (sameSourceDigestSnap.engineUpdateAvailable) {
+        errors.push(
+          `Same-version identical sourceDigest unexpectedly triggered engine update: ${JSON.stringify({
+            engAvail: sameSourceDigestSnap.engineUpdateAvailable,
+            reason: sameSourceDigestSnap.engineUpdateReason
+          })}`
+        );
+      }
+    }
+
+    let shaChangedSnap = await (async () => {
+      if (!hasNonEmptySourceDigest) {
+        return appUpdateService.checkForUpdates({ silent: false });
+      }
+      try {
+        const curDigest = String(origLocalManifestObj.sourceDigest).trim().toLowerCase();
+        const mutatedManifestObj = {
+          ...origLocalManifestObj,
+          sourceDigest: `${curDigest[0] === 'a' ? 'b' : 'a'}${curDigest.slice(1)}`
+        };
+        fs.writeFileSync(
+          localManifestFile,
+          JSON.stringify(mutatedManifestObj, null, 2) + '\n',
+          'utf8'
+        );
+        return await appUpdateService.checkForUpdates({ silent: false });
+      } finally {
+        fs.writeFileSync(localManifestFile, origLocalManifestRaw, 'utf8');
+        appUpdateService.syncWithDeployedEngineManifest({ emit: false });
+      }
+    })();
+
     const engineShaChangedDetected =
       !shaChangedSnap.appUpdateAvailable &&
       shaChangedSnap.engineUpdateAvailable &&

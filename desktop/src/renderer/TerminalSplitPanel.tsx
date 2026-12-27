@@ -1528,10 +1528,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             className="terminal-ai-cli-menu"
           >
             <div className="ai-cli-menu-header" data-testid="ai-cli-menu-note">
-              <IconShield size={13} className="ai-cli-note-shield" />
-              <span className="ai-cli-note-text">
-                按笼独立安装并强制走本笼锁区代理，凭证跨笼 100% 隔离
-              </span>
+              <span className="ai-cli-note-text">AI CLI</span>
               <button
                 type="button"
                 data-testid="ai-cli-refresh-btn"
@@ -1681,7 +1678,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   <span className="ai-cli-tool-copy">
                     <span className="ai-cli-tool-name mono-text">bash</span>
                     <span className="ai-cli-tool-status bash-sub">
-                      隔离登录终端 · 已注入本笼 CLI PATH
+                      隔离登录终端
                     </span>
                   </span>
                 </button>

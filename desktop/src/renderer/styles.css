@@ -1135,7 +1135,7 @@ a:focus-visible {
   top: 0;
   z-index: 5;
   margin: 0 -16px;
-  padding: 16px 16px 12px;
+  padding: 12px 16px;
   background: var(--bg-modal);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1225,6 +1225,29 @@ a:focus-visible {
 .popover-chip-btn:disabled {
   opacity: 0.58;
   cursor: not-allowed;
+}
+
+.popover-chip-btn.hold-width-btn {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.hold-width-cell {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.hold-width-cell.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.settings-hint:empty {
+  display: none;
 }
 
 .popover-chip-tag {
@@ -1927,42 +1950,22 @@ a:focus-visible {
 }
 
 .viewport-yield-surface {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  position: relative;
   width: 100%;
   height: 100%;
-  padding: 24px;
+  padding: 0;
+  overflow: hidden;
   background: var(--bg-viewport);
 }
 
-.viewport-yield-caption {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  max-width: min(440px, 100%);
-  padding: 12px 18px;
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-  line-height: 1.5;
-  text-align: center;
-}
-
-.viewport-yield-caption > span:first-child {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-secondary);
-  font-weight: 600;
-}
-
-.viewport-yield-caption > span:nth-child(2) {
-  display: none;
+.viewport-yield-snapshot {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: left top;
+  user-select: none;
+  pointer-events: none;
 }
 
 /* =============================================================================
@@ -6950,23 +6953,20 @@ button:disabled {
 .ai-cli-menu-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 6px 8px 6px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-1);
-}
-
-.ai-cli-note-shield {
-  flex-shrink: 0;
-  color: var(--accent-green);
 }
 
 .ai-cli-note-text {
   flex: 1 1 auto;
   min-width: 0;
   font-size: var(--text-xs);
-  line-height: 1.5;
-  color: var(--text-secondary);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-muted);
 }
 
 .ai-cli-refresh-btn {
