@@ -21,6 +21,7 @@ import type {
 } from '../shared/types';
 import {
   computeStreamingSha256,
+  normalizeValidSourceDigest,
   parseEngineManifest
 } from './engineOnboardingService';
 
@@ -920,8 +921,8 @@ export class AppUpdateService {
     if (!localEngine || !remoteEngine) {
       return { hasNewerEngine: false, engineReason: 'none' };
     }
-    const localDigest = localEngine.sourceDigest?.trim().toLowerCase() || '';
-    const remoteDigest = remoteEngine.sourceDigest?.trim().toLowerCase() || '';
+    const localDigest = normalizeValidSourceDigest(localEngine.sourceDigest);
+    const remoteDigest = normalizeValidSourceDigest(remoteEngine.sourceDigest);
     const localSha = localEngine.archive.sha256.trim().toLowerCase();
     const remoteSha = remoteEngine.archive.sha256.trim().toLowerCase();
 
@@ -929,11 +930,8 @@ export class AppUpdateService {
       hasNewerEngine: boolean;
       engineReason: 'none' | 'sha256-changed';
     } => {
-      if (localDigest && remoteDigest) {
-        if (localDigest === remoteDigest) {
-          return { hasNewerEngine: false, engineReason: 'none' };
-        }
-        return { hasNewerEngine: true, engineReason: 'sha256-changed' };
+      if (localDigest && remoteDigest && localDigest === remoteDigest) {
+        return { hasNewerEngine: false, engineReason: 'none' };
       }
       if (remoteSha !== localSha) {
         return { hasNewerEngine: true, engineReason: 'sha256-changed' };

@@ -76,6 +76,7 @@ export interface Step41VerificationContext {
   scanner?: ProxyClientScanner;
   poolService?: ProxyNodePoolService;
   mihomoService?: ManagedMihomoService;
+  getProxyPoolListIpcCount?: () => number;
   repoRoot: string;
   userDataDir: string;
   outputPath?: string;
@@ -144,6 +145,11 @@ export interface Step41VerificationReport {
     principlesAndFirstCageClosedLoop: {
       firstCageStageRendered: boolean;
       threePrinciplesRenderedInOnboarding: boolean;
+      step2IdleDurationMs: number;
+      proxyPoolListCallsBeforeIdle: number;
+      proxyPoolListCallsAfterIdle: number;
+      proxyPoolListIdleDelta: number;
+      proxyPoolListCallsAfterParentRerender: number;
       createdCageId: string;
       preflightPassedCountry: string | null;
       onboardingCompletedPersisted: boolean;
@@ -166,6 +172,12 @@ export interface Step41VerificationReport {
   };
   poolChainOnboarding?: {
     proxyConfigSectionRenderedInStep2: boolean;
+    step2IdleDurationMs: number;
+    proxyPoolListCallsBeforeIdle: number;
+    proxyPoolListCallsAfterIdle: number;
+    proxyPoolListIdleDelta: number;
+    proxyPoolListCallsAfterParentRerender: number;
+    proxyPoolListCallsAfterPoolMutations: number;
     discoveredClashClientsDuringOnboarding: number;
     importedClashNodeCount: number;
     importedSubscriptionNodeCount: number;
@@ -204,6 +216,46 @@ export interface Step41VerificationReport {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function auditOnboardingStep2ProxyPoolListIdle(
+  ctx: Step41VerificationContext,
+  minIdleMs = 1600
+): Promise<{
+  idleDurationMs: number;
+  callsBeforeIdle: number;
+  callsAfterIdle: number;
+  idleDelta: number;
+  callsAfterParentRerender: number;
+}> {
+  // Let the single Step 2 entry proxyPoolList() IPC settle before measuring quiet idle window
+  await sleep(150);
+  const callsBeforeIdle = ctx.getProxyPoolListIpcCount
+    ? ctx.getProxyPoolListIpcCount()
+    : 0;
+  const t0 = performance.now();
+  await sleep(minIdleMs);
+  const idleDurationMs = Math.round(performance.now() - t0);
+  const callsAfterIdle = ctx.getProxyPoolListIpcCount
+    ? ctx.getProxyPoolListIpcCount()
+    : 0;
+  const idleDelta = callsAfterIdle - callsBeforeIdle;
+
+  // Trigger an explicit parent WorkbenchStateSnapshot re-render to ensure App.tsx
+  // callback references remain stable and never re-trigger OnboardingWizard's Step 2 fetch.
+  ctx.getBrowserManager()?.emitSnapshotNow();
+  await sleep(200);
+  const callsAfterParentRerender = ctx.getProxyPoolListIpcCount
+    ? ctx.getProxyPoolListIpcCount()
+    : 0;
+
+  return {
+    idleDurationMs,
+    callsBeforeIdle,
+    callsAfterIdle,
+    idleDelta,
+    callsAfterParentRerender
+  };
 }
 
 async function waitForDomCondition<T>(
@@ -1202,6 +1254,24 @@ async function runPass1FullOnboardingAssertions(
       );
     }
 
+    // P1-01 Regression Guard: Sit idle on Onboarding Step 2 for >= 1.5s and verify
+    // proxyPoolList IPC count remains strictly bounded (<= 2) with 0 quiet-idle delta!
+    const pass1Step2PoolIdle = await auditOnboardingStep2ProxyPoolListIdle(ctx, 1600);
+    if (
+      pass1Step2PoolIdle.idleDurationMs < 1500 ||
+      pass1Step2PoolIdle.callsBeforeIdle < 1 ||
+      pass1Step2PoolIdle.callsBeforeIdle > 2 ||
+      pass1Step2PoolIdle.callsAfterIdle > 2 ||
+      pass1Step2PoolIdle.idleDelta !== 0 ||
+      pass1Step2PoolIdle.callsAfterParentRerender !== pass1Step2PoolIdle.callsAfterIdle
+    ) {
+      errors.push(
+        `P1-01 regression in Pass 1 Onboarding Step 2 proxyPoolList IPC loop guard: ${JSON.stringify(
+          pass1Step2PoolIdle
+        )}`
+      );
+    }
+
     // Create first locked India cage right from Onboarding completion flow
     const inPreset = getRegionPreset('IN')!;
     const firstCageProxy = liveMode
@@ -1370,6 +1440,12 @@ async function runPass1FullOnboardingAssertions(
       principlesAndFirstCageClosedLoop: {
         firstCageStageRendered: step2Dom.firstCageStage,
         threePrinciplesRenderedInOnboarding,
+        step2IdleDurationMs: pass1Step2PoolIdle.idleDurationMs,
+        proxyPoolListCallsBeforeIdle: pass1Step2PoolIdle.callsBeforeIdle,
+        proxyPoolListCallsAfterIdle: pass1Step2PoolIdle.callsAfterIdle,
+        proxyPoolListIdleDelta: pass1Step2PoolIdle.idleDelta,
+        proxyPoolListCallsAfterParentRerender:
+          pass1Step2PoolIdle.callsAfterParentRerender,
         createdCageId: completeRes.activeCageId ?? '',
         preflightPassedCountry: completeRes.preflight?.actualCountry ?? null,
         onboardingCompletedPersisted,
@@ -2056,6 +2132,24 @@ async function runPoolChainOnboardingAssertions(
       15000
     );
 
+    // 2b. P1-01 Regression Guard: Sit idle on Onboarding Step 2 for >= 1.5s and assert
+    // proxyPoolList IPC count remains <= 2 with strictly 0 idle delta (no infinite refresh loop).
+    const step2PoolIdle = await auditOnboardingStep2ProxyPoolListIdle(ctx, 1600);
+    if (
+      step2PoolIdle.idleDurationMs < 1500 ||
+      step2PoolIdle.callsBeforeIdle < 1 ||
+      step2PoolIdle.callsBeforeIdle > 2 ||
+      step2PoolIdle.callsAfterIdle > 2 ||
+      step2PoolIdle.idleDelta !== 0 ||
+      step2PoolIdle.callsAfterParentRerender !== step2PoolIdle.callsAfterIdle
+    ) {
+      errors.push(
+        `P1-01 regression in Pass 3 Onboarding Step 2 proxyPoolList IPC loop guard: ${JSON.stringify(
+          step2PoolIdle
+        )}`
+      );
+    }
+
     // 3. Seed fake Clash Verge Rev + Stash directories and scan/import directly during Onboarding Step 2!
     const fakeClientHome = path.join(userDataDir, 'fake-clash-home');
     const vergeDir = path.join(
@@ -2221,16 +2315,19 @@ async function runPoolChainOnboardingAssertions(
         true
       );
     }
-    // Trigger state sync so App/OnboardingWizard picks up latest pool
+    // Trigger state sync & click UI import button so ProxyNodePoolPanel -> OnboardingWizard -> App
+    // synchronizes the latest pool via onPoolChange without re-fetching proxyPoolList in a loop!
     ctx.getBrowserManager()?.emitSnapshotNow();
-    await mainWindow.webContents.executeJavaScript(
+    await waitForDomCondition<boolean>(
+      mainWindow,
       `(() => {
-        // Switch to single -> pool to auto- refresh or click imported Clash config in UI if not yet reflected
-        const importBtn = document.querySelector('[data-testid^="pool-import-client-"]');
-        if (importBtn && !importBtn.disabled) importBtn.click();
+        const importBtn = document.querySelector('[data-testid^="pool-import-client-"]:not(:disabled)');
+        if (!importBtn) return false;
+        importBtn.click();
         return true;
       })()`,
-      true
+      (clicked) => clicked === true,
+      5000
     );
 
     const regionAutoMatchedDom = await waitForDomCondition<{
@@ -2396,12 +2493,23 @@ async function runPoolChainOnboardingAssertions(
       Boolean(manager?.getMountedView()) &&
       mainWindow.contentView.children.length === 1;
 
+    const proxyPoolListCallsAfterPoolMutations = ctx.getProxyPoolListIpcCount
+      ? ctx.getProxyPoolListIpcCount()
+      : 0;
+
     report.poolChainOnboarding = {
       proxyConfigSectionRenderedInStep2:
         step2Ui.hasProxySection &&
         step2Ui.hasImportTab &&
         step2Ui.hasSingleTab &&
         step2Ui.hasChainTab,
+      step2IdleDurationMs: step2PoolIdle.idleDurationMs,
+      proxyPoolListCallsBeforeIdle: step2PoolIdle.callsBeforeIdle,
+      proxyPoolListCallsAfterIdle: step2PoolIdle.callsAfterIdle,
+      proxyPoolListIdleDelta: step2PoolIdle.idleDelta,
+      proxyPoolListCallsAfterParentRerender:
+        step2PoolIdle.callsAfterParentRerender,
+      proxyPoolListCallsAfterPoolMutations,
       discoveredClashClientsDuringOnboarding: scanRes.configs.length,
       importedClashNodeCount: importClashRes.importedCount,
       importedSubscriptionNodeCount: importSubRes.importedCount,
@@ -2425,6 +2533,12 @@ async function runPoolChainOnboardingAssertions(
     const pc = report.poolChainOnboarding;
     if (
       !pc.proxyConfigSectionRenderedInStep2 ||
+      pc.step2IdleDurationMs < 1500 ||
+      pc.proxyPoolListCallsBeforeIdle > 2 ||
+      pc.proxyPoolListCallsAfterIdle > 2 ||
+      pc.proxyPoolListIdleDelta !== 0 ||
+      pc.proxyPoolListCallsAfterParentRerender !== pc.proxyPoolListCallsAfterIdle ||
+      pc.proxyPoolListCallsAfterPoolMutations > 2 ||
       pc.discoveredClashClientsDuringOnboarding < 2 ||
       pc.importedClashNodeCount < 1 ||
       pc.importedSubscriptionNodeCount < 1 ||

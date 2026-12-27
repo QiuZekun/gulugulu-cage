@@ -3508,6 +3508,24 @@ export function App(): React.JSX.Element {
       Boolean(activeCage!.networkHealth?.reconnecting) ||
       activeHealthState === 'sleep_guard_revalidating');
 
+  const handleOnboardingPoolChange = useCallback((nextPool: ProxyPoolSnapshot) => {
+    setProxyPool(nextPool);
+    setProxyPoolLoaded(true);
+  }, []);
+
+  const handleOnboardingToggleTheme = useCallback(() => {
+    setThemePreference(theme === 'dark' ? 'light' : 'dark');
+  }, [theme]);
+
+  const handleOnboardingCompleted = useCallback(
+    (nextState: WorkbenchStateSnapshot) => {
+      setOnboardingProgress(null);
+      setState(nextState);
+      void refreshProxyPoolSnapshot();
+    },
+    [refreshProxyPoolSnapshot]
+  );
+
   if (isOnboardingActive && state?.onboarding) {
     return (
       <OnboardingWizard
@@ -3517,18 +3535,9 @@ export function App(): React.JSX.Element {
         theme={theme}
         pool={proxyPool}
         poolLoaded={proxyPoolLoaded}
-        onPoolChange={(nextPool) => {
-          setProxyPool(nextPool);
-          setProxyPoolLoaded(true);
-        }}
-        onToggleTheme={() =>
-          setThemePreference(theme === 'dark' ? 'light' : 'dark')
-        }
-        onCompleted={(nextState) => {
-          setOnboardingProgress(null);
-          setState(nextState);
-          void refreshProxyPoolSnapshot();
-        }}
+        onPoolChange={handleOnboardingPoolChange}
+        onToggleTheme={handleOnboardingToggleTheme}
+        onCompleted={handleOnboardingCompleted}
       />
     );
   }

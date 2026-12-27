@@ -182,6 +182,10 @@ assert rr["daemonStartedPointingToUserDataEngine"] and rr["headlessVmColdBootedW
 assert rr["tarSlipTraversalBlocked"] and rr["tarAbsolutePathBlocked"] and rr["tarSymlinkBlocked"]
 assert oi["tamperedOfflineArchiveBlocked"] and oi["cleanOfflineArchiveDeployed4of4Sha256"]
 assert cl["threePrinciplesRenderedInOnboarding"] and cl["onboardingCompletedPersisted"]
+assert cl["step2IdleDurationMs"] >= 1500
+assert 1 <= cl["proxyPoolListCallsBeforeIdle"] <= 2 and cl["proxyPoolListCallsAfterIdle"] <= 2
+assert cl["proxyPoolListIdleDelta"] == 0
+assert cl["proxyPoolListCallsAfterParentRerender"] == cl["proxyPoolListCallsAfterIdle"]
 assert cl["enteredWorkbenchWithoutRestart"] and cl["webViewMountedAfterOnboarding"]
 assert cl["guideModalReopenedAndEngineReverified"] and cl["newCageModalPrinciplesExpandVerified"]
 
@@ -369,6 +373,11 @@ if not rep.get("ok"):
 
 pc = rep["poolChainOnboarding"]
 assert pc["proxyConfigSectionRenderedInStep2"] is True
+assert pc["step2IdleDurationMs"] >= 1500
+assert 1 <= pc["proxyPoolListCallsBeforeIdle"] <= 2 and pc["proxyPoolListCallsAfterIdle"] <= 2
+assert pc["proxyPoolListIdleDelta"] == 0
+assert pc["proxyPoolListCallsAfterParentRerender"] == pc["proxyPoolListCallsAfterIdle"]
+assert pc["proxyPoolListCallsAfterPoolMutations"] <= 2
 assert pc["discoveredClashClientsDuringOnboarding"] >= 2
 assert pc["importedClashNodeCount"] >= 1 and pc["importedSubscriptionNodeCount"] >= 1 and pc["importedShareLinkNodeCount"] >= 1
 assert pc["latencyTestedDuringOnboardingOk"] is True
@@ -381,7 +390,8 @@ assert pc["webViewVerifiedChainExitIp"] == "103.21.244.79" and pc["webViewVerifi
 
 print("----------------------------------------------------------------------")
 print(
-    f"  Onboarding Pool+Chain : clientsScanned={pc['discoveredClashClientsDuringOnboarding']} | "
+    f"  Onboarding Pool+Chain : step2Idle={pc['step2IdleDurationMs']}ms (proxyPoolList={pc['proxyPoolListCallsBeforeIdle']}->{pc['proxyPoolListCallsAfterIdle']}, delta={pc['proxyPoolListIdleDelta']}) | "
+    f"clientsScanned={pc['discoveredClashClientsDuringOnboarding']} | "
     f"imported(clash/sub/link)={pc['importedClashNodeCount']}/{pc['importedSubscriptionNodeCount']}/{pc['importedShareLinkNodeCount']} | "
     f"speedtest=OK | singlePoolProbe=OK | hybridProbe=OK | "
     f"chainCage={pc['createdCageId']} (relayTunnels={pc['relayAuthenticatedTunnels']}, directBypass={pc['directBypassToGuardedExit']}, ip={pc['webViewVerifiedChainExitIp']})"

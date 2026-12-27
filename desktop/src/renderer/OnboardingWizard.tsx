@@ -456,17 +456,18 @@ export function OnboardingWizard({
   const effectivePool = externalPool ?? localPool;
   const effectivePoolLoaded = externalPoolLoaded ?? localPoolLoaded;
 
-  const handlePoolChange = useCallback(
-    (nextPool: ProxyPoolSnapshot) => {
-      if (externalOnPoolChange) {
-        externalOnPoolChange(nextPool);
-      } else {
-        setLocalPool(nextPool);
-        setLocalPoolLoaded(true);
-      }
-    },
-    [externalOnPoolChange]
-  );
+  const externalOnPoolChangeRef = useRef(externalOnPoolChange);
+  externalOnPoolChangeRef.current = externalOnPoolChange;
+
+  const handlePoolChange = useCallback((nextPool: ProxyPoolSnapshot) => {
+    const onPoolChange = externalOnPoolChangeRef.current;
+    if (onPoolChange) {
+      onPoolChange(nextPool);
+    } else {
+      setLocalPool(nextPool);
+      setLocalPoolLoaded(true);
+    }
+  }, []);
 
   // Step 2: Create First Locked Cage state (100% aligned with ProxyConfigSection & App.tsx)
   const [cageForm, setCageForm] = useState<FirstCageFormState>(
@@ -536,7 +537,7 @@ export function OnboardingWizard({
   const activeStep: 1 | 2 =
     !isLegacyEngineUpgrade && isEngineReadyForNextStage ? 2 : 1;
 
-  // Refresh proxy pool snapshot whenever entering Step 2
+  // Refresh proxy pool snapshot strictly once upon entering Step 2
   useEffect(() => {
     if (activeStep !== 2) {
       return;
@@ -548,17 +549,23 @@ export function OnboardingWizard({
         if (!mounted) {
           return;
         }
-        handlePoolChange(snap);
+        const onPoolChange = externalOnPoolChangeRef.current;
+        if (onPoolChange) {
+          onPoolChange(snap);
+        } else {
+          setLocalPool(snap);
+          setLocalPoolLoaded(true);
+        }
       })
       .catch(() => {
-        if (mounted && !externalOnPoolChange) {
+        if (mounted && !externalOnPoolChangeRef.current) {
           setLocalPoolLoaded(true);
         }
       });
     return () => {
       mounted = false;
     };
-  }, [activeStep, externalOnPoolChange, handlePoolChange]);
+  }, [activeStep]);
 
   const handleReturnToWorkbench = useCallback(async () => {
     setAutoReturnError(null);
