@@ -69,6 +69,22 @@ export function formatBytesHuman(bytes: number): string {
   return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
 }
 
+function renderUnitSafeText(text: string): React.ReactNode {
+  const parts = text.split(/(\d+(?:\.\d+)?\s+(?:B|KB|MB|GB|TB)\)?)/g);
+  if (parts.length <= 1) {
+    return text;
+  }
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <span key={idx} className="u-nowrap">
+        {part}
+      </span>
+    ) : (
+      part
+    )
+  );
+}
+
 export function formatEtaHuman(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
     return '计算中…';
@@ -1150,7 +1166,7 @@ export function OnboardingWizard({
                 </h1>
                 <p className="onboarding-hero-desc">
                   复用苹果系统原生虚拟化底座，<strong>无需安装 Docker、Xcode 或命令行工具</strong>。一键拉取约{' '}
-                  <strong>230 MB</strong> 隔离环境包（内置 <code>agy</code>、Node.js、Python 3 与 Git），同步锁定网页与终端归属地。
+                  <strong className="u-nowrap">230 MB</strong> 隔离环境包（内置 <code>agy</code>、Node.js、Python 3 与 Git），同步锁定网页与终端归属地。
                 </p>
               </div>
             )}
@@ -1199,7 +1215,7 @@ export function OnboardingWizard({
                     </div>
                     <div className="env-check-body">
                       <div className="env-check-title">{item.title}</div>
-                      <div className="env-check-summary">{item.summary}</div>
+                      <div className="env-check-summary">{renderUnitSafeText(item.summary)}</div>
                     </div>
                   </div>
                 ))}
@@ -1298,7 +1314,7 @@ export function OnboardingWizard({
                   <div>
                     <strong>
                       安全持久化隔离引擎已升级就绪（v
-                      {onboarding.installedManifest?.imageVersion ?? '0.2.2'}）！
+                      {onboarding.installedManifest?.imageVersion ?? '0.2.2'}）
                     </strong>
                     <span>
                       {returningToWorkbench
@@ -1617,10 +1633,10 @@ export function OnboardingWizard({
               <div>
                 <strong>
                   内置无头隔离引擎已部署并自动启动就绪（v
-                  {onboarding.installedManifest?.imageVersion ?? '0.2.2'}，无需重启软件）！
+                  {onboarding.installedManifest?.imageVersion ?? '0.2.2'}，无需重启软件）
                 </strong>
                 <span>
-                  下面先花 15 秒了解防改区铁律，随后导入本机 Clash / 订阅节点或配置链式代理，一键创建第一个专属锁区笼子。
+                  请先阅读下方防改区三原则，随后完成首个锁区笼子配置
                 </span>
               </div>
             </div>
@@ -1634,7 +1650,7 @@ export function OnboardingWizard({
                 <div>
                   <h2 className="onboarding-card-title">创建你的第一个锁区 Google 笼子</h2>
                   <p className="onboarding-card-sub">
-                    支持从本机 Clash / Surge 一键导入节点、机场订阅与「机场中转 × 住宅落地」链式代理，自动匹配目标国家、时区与独立 Cookie 分区
+                    每个笼子拥有独立的代理路由、目标国时区语言与持久化 Cookie 分区
                   </p>
                 </div>
               </div>

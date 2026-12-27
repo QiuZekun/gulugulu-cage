@@ -1,4 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
+import { stripLeadingFlagEmoji } from './ProxyNodePoolPanel';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type ITheme } from '@xterm/xterm';
@@ -31,8 +32,10 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconCross,
+  IconPlus,
   IconRefresh,
   IconShield,
+  IconSparkle,
   IconSpinner,
   IconTerminalPrompt,
   IconTrash,
@@ -1451,7 +1454,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
               }}
               title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity (内置 agy CLI)"
             >
-              <span>✦</span>
+              <IconSparkle size={11.5} />
               <span>Antigravity</span>
             </button>
 
@@ -1729,7 +1732,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             <div className="terminal-empty-overlay" data-testid="terminal-empty-state">
               <div className="terminal-empty-card">
                 <div className="terminal-empty-title">
-                  {activeCage.profile.flag} {activeCage.profile.name} · 五重 Namespace 隔离终端
+                  {activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)} · 五重 Namespace 隔离终端
                 </div>
                 <p className="terminal-empty-desc">
                   与右侧浏览器 100% 共享同一出口代理网关、<code>{activeCage.profile.timezone}</code>{' '}
@@ -1739,10 +1742,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   <button
                     type="button"
                     data-testid="empty-launch-agy-btn"
-                    className="btn-primary small"
+                    className="btn-secondary small"
                     onClick={() => void openTabForCage(activeCage.id, 'agy')}
                   >
-                    ✦ 启动 Antigravity
+                    <IconSparkle size={12} />
+                    <span>启动 Antigravity</span>
                   </button>
                   <button
                     type="button"
@@ -1750,7 +1754,8 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     className="btn-secondary small"
                     onClick={() => void openTabForCage(activeCage.id, 'bash')}
                   >
-                    + 新建 bash 终端
+                    <IconPlus size={12} />
+                    <span>新建 bash 终端</span>
                   </button>
                 </div>
               </div>

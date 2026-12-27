@@ -111,6 +111,7 @@ import { CageSyncModal } from './CageSyncModal';
 import {
   formatShortProtocolCode,
   ProxyPoolManagerModal,
+  stripLeadingFlagEmoji,
   type ProxyUiTab
 } from './ProxyNodePoolPanel';
 import {
@@ -3071,7 +3072,7 @@ export function App(): React.JSX.Element {
     const { cageId, fromEditModal } = deleteCageConfirmState;
     const cageSnap = stateRef.current?.cages[cageId];
     const cageLabel = cageSnap
-      ? `${cageSnap.profile.flag} ${cageSnap.profile.name}`
+      ? `${cageSnap.profile.flag} ${stripLeadingFlagEmoji(cageSnap.profile.name)}`
       : cageId;
     setDeleteCageConfirmState((prev) =>
       prev ? { ...prev, errorMessage: null } : null
@@ -3567,12 +3568,12 @@ export function App(): React.JSX.Element {
                       void handleCageSwitch(cid);
                     }
                   }}
-                  title={`${cage.profile.flag} ${cage.profile.name} (${cage.profile.countryCode}) · ${statusVis.shortLabel}\n分区: ${cage.partition}\n代理: ${cage.profile.redactedProxyUrl}\n右键打开更多操作`}
+                  title={`${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)} (${cage.profile.countryCode}) · ${statusVis.shortLabel}\n分区: ${cage.partition}\n代理: ${cage.profile.redactedProxyUrl}\n右键打开更多操作`}
                 >
                   <div className="cage-card-top">
                     <span className={`cage-dot ${statusVis.dotClass}`} />
                     <span className="cage-card-flag">{cage.profile.flag}</span>
-                    <span className="cage-card-name">{cage.profile.name}</span>
+                    <span className="cage-card-name">{stripLeadingFlagEmoji(cage.profile.name)}</span>
                     <span className="cage-country-code mono-text">
                       {cage.profile.countryCode}
                     </span>
@@ -4284,7 +4285,9 @@ export function App(): React.JSX.Element {
                         <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
                           {tab.isLoading ? <IconSpinner size={11} /> : activeCage.profile.flag}
                         </span>
-                        <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
+                        <span className="tab-title">
+                          {stripLeadingFlagEmoji(tab.title || tab.url || 'New Tab')}
+                        </span>
                         <button
                           type="button"
                           className="tab-close-btn"
@@ -4518,7 +4521,7 @@ export function App(): React.JSX.Element {
                   <div className="guard-stage" data-testid="preflight-idle-panel">
                     <div className="guard-card neutral">
                       <h2>
-                        {activeCage.profile.flag} {activeCage.profile.name} 待启动锁区预检
+                        {activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)} 待启动锁区预检
                       </h2>
                       <p className="guard-desc">
                         目标国家 <strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
@@ -4552,7 +4555,7 @@ export function App(): React.JSX.Element {
                   <div className="guard-stage" data-testid="cage-hibernated-panel">
                     <div className="guard-card neutral">
                       <h2>
-                        「{activeCage.profile.flag} {activeCage.profile.name}」浏览器视图已休眠省内存
+                        「{activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)}」浏览器视图已休眠省内存
                       </h2>
                       <p className="guard-desc">
                         已释放该笼 Chromium 渲染进程内存，独立会话分区{' '}
@@ -4618,9 +4621,12 @@ export function App(): React.JSX.Element {
                 activeHealthState !== 'sleep_guard_revalidating' &&
                 (shieldPopoverOpen || settingsPopoverOpen || proxyPoolModalOpen) && (
                   <div className="viewport-yield-surface" data-testid="viewport-yield-surface">
-                    <div className="viewport-yield-caption mono-text">
+                    <div className="viewport-yield-caption">
                       <span>
-                        {activeCage.profile.flag} {activeTab?.title || activeTab?.url || activeCage.profile.name}
+                        {activeCage.profile.flag}{' '}
+                        {stripLeadingFlagEmoji(
+                          activeTab?.title || activeTab?.url || activeCage.profile.name
+                        )}
                       </span>
                       <span>·</span>
                       <span>120fps 原生视口已临时让位避免遮挡浮层，点击空白处即刻恢复</span>
@@ -5395,10 +5401,11 @@ export function App(): React.JSX.Element {
          ===================================================================== */}
       {deleteCageConfirmState && (() => {
         const targetCage = state?.cages[deleteCageConfirmState.cageId] ?? null;
+        const cleanTargetName = targetCage ? stripLeadingFlagEmoji(targetCage.profile.name) : '';
         const cageDisplayName = targetCage
-          ? targetCage.profile.name.endsWith(`(${targetCage.profile.countryCode})`)
-            ? `${targetCage.profile.flag} ${targetCage.profile.name}`
-            : `${targetCage.profile.flag} ${targetCage.profile.name} (${targetCage.profile.countryCode})`
+          ? cleanTargetName.endsWith(`(${targetCage.profile.countryCode})`)
+            ? `${targetCage.profile.flag} ${cleanTargetName}`
+            : `${targetCage.profile.flag} ${cleanTargetName} (${targetCage.profile.countryCode})`
           : deleteCageConfirmState.cageId;
         const activePtyCount = (targetCage?.ptySessions ?? []).filter(
           (s) => !s.exited

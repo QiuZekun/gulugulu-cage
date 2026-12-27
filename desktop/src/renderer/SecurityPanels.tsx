@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { countryCodeToFlag } from '../shared/regionPresets';
+import { stripLeadingFlagEmoji } from './ProxyNodePoolPanel';
 import type {
   AppUpdaterStateSnapshot,
   BookmarkPreset,
@@ -262,22 +263,17 @@ export function PreflightSecurityVisualizer({
           <div className="pfv-title-col">
             <h2 className="pfv-heading" data-testid="preflight-visualizer-heading">
               {isBlocked
-                ? `已拦截「${cage.profile.flag} ${cage.profile.name}」启动 · 0 脏流量出网`
+                ? `已拦截「${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)}」启动 · 0 脏流量出网`
                 : isPassedHold
-                  ? (
-                      <span className="gc-with-icon">
-                        <IconShield size={15} className="gc-tone-ok" />
-                        <span>锁区校验通过 · 安全放行</span>
-                      </span>
-                    )
-                  : `正在核验「${cage.profile.flag} ${cage.profile.name}」六维锁区安全态势`}
+                  ? '锁区校验通过 · 安全放行'
+                  : `正在核验「${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)}」六维锁区安全态势`}
             </h2>
             <p className="pfv-subtitle">
               {isBlocked
-                ? '启动前锁区一致性熔断器已死锁网关，WebContentsView 未挂载，目标业务网页 0 请求发出。'
+                ? '启动前锁区一致性熔断器已死锁网关，WebContentsView 未挂载，目标业务网页 0 请求发出'
                 : isPassedHold
                   ? `六维防泄漏护盾已锁定（${cage.profile.countryName} · ${cage.profile.timezone}），即将挂载原生视口`
-                  : `Gate-before-Mount 零信任核验中（代理 ${cage.profile.redactedProxyUrl}），通过前严禁挂载网页视口。`}
+                  : `Gate-before-Mount 零信任核验中（代理 ${cage.profile.redactedProxyUrl}），通过前严禁挂载网页视口`}
             </p>
           </div>
 
@@ -339,7 +335,7 @@ export function PreflightSecurityVisualizer({
                 <span className="pfv-compare-label">实测出口</span>
                 <strong data-testid="cb-actual-country">
                   {pf?.actualCountry
-                    ? `${countryCodeToFlag(pf.actualCountry)} 实测出口国 ${pf.actualCountry}（冲突）`
+                    ? `${countryCodeToFlag(pf.actualCountry)} ${pf.actualCountry}（冲突）`
                     : '未建立有效代理连接'}
                 </strong>
               </div>
@@ -447,7 +443,7 @@ export function ShieldPosturePopover({
           <div className="popover-title-row">
             <span className="popover-flag">{cage.profile.flag}</span>
             <div>
-              <h3 className="popover-heading">{cage.profile.name} · 六维锁区态势</h3>
+              <h3 className="popover-heading">{stripLeadingFlagEmoji(cage.profile.name)} · 六维锁区态势</h3>
               <div className="popover-submeta">
                 <span className="mono-text" data-testid="hud-timezone">
                   {cage.profile.timezone}
@@ -965,7 +961,7 @@ export function WorkbenchSettingsPopover({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">外观主题</span>
-              <span className="settings-hint">同步窗口、Monaco 编辑器与 xterm.js 终端配色</span>
+              <span className="settings-hint">同步窗口、编辑器与终端配色</span>
             </div>
             <div className="theme-segmented" role="radiogroup" aria-label="外观主题">
               <button
@@ -1511,8 +1507,11 @@ export function WorkbenchSettingsPopover({
               </span>
               <span className="settings-hint mono-text">
                 {manifest ? `v${manifest.imageVersion} (${manifest.kernelVersion})` : 'Apple Virtualization'}{' '}
-                · 底座 {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '待命'} · 总内存{' '}
-                {memShortText}
+                ·{' '}
+                <span className="u-nowrap">
+                  底座 {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '待命'}
+                </span>{' '}
+                · <span className="u-nowrap">总内存 {memShortText}</span>
               </span>
             </div>
 
