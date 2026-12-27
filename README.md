@@ -10,7 +10,7 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-macOS%2014.0%2B%20(Sonoma)-0f172a?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20(arm64)-059669?style=flat-square&logo=apple&logoColor=white" alt="Apple Silicon arm64" />
-    <img src="https://img.shields.io/badge/Release-v1.2.0-10b981?style=flat-square" alt="v1.2.0" />
+    <img src="https://img.shields.io/badge/Release-v1.2.1-10b981?style=flat-square" alt="v1.2.1" />
     <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
   </p>
 
@@ -142,7 +142,7 @@ flowchart TB
 | **4 国全功能并发整机物理内存** | **`1,049.41 MB` (`1.03 GB`)** | `≤ 2,867.2 MB` (`2.8 GB`)<br>（多 VM 竞品约 `12–16 GB`） | `/usr/bin/footprint` + `proc_pid_rusage` 实测 🇮🇳/🇺🇸/🇯🇵/🇫🇷 4 笼同时在线（8 个 Electron 进程 `623.56 MB` + `gulugulu-engine-host` `15.13 MB` + `VirtualMachine` `410.72 MB`） |
 | **无头 Linux 6.12 微内核冷启动** | **`0.72 s`** | `< 2.0 s` | 独立 `.dmg` 安装包首次流式部署引擎后免重启冷启动至 `AF_VSOCK` 容器编排就绪 |
 | **预装全套工具链引擎分发包体积** | **`232.99 MiB` (`244.30 MB`)** | 轻量免 Docker 分发 | `gulugulu-engine-arm64.tar.zst`（`v0.2.2`，含 Linux `6.12.122+deb13-arm64-16k`、`/dev/vdb` 独立持久化数据盘、`agy 1.5.30`、Node `22.24.0`、Python `3.13.5`、Git `2.47`、`ripgrep 14.1`） |
-| **独立桌面安装包体积 (`.dmg`)** | **`142.06 MiB` (`148.96 MB`, `v1.2.0`)** | 原生 `arm64` 独立包 | `Gulugulu-Cage-1.2.0-arm64.dmg`（内嵌签名 `gulugulu-engine-host`、受控 `mihomo v1.19.35`、离线 `Monaco Editor` 与 `xterm.js`） |
+| **独立桌面安装包体积 (`.dmg`)** | **`141.75 MiB` (`148.63 MB`, `v1.2.1`)** | 原生 `arm64` 独立包 | `Gulugulu-Cage-1.2.1-arm64.dmg`（内嵌签名 `gulugulu-engine-host`、受控 `mihomo v1.19.35`、离线 `Monaco Editor` 与 `xterm.js`） |
 | **已在线多国笼子切换延迟** | **`< 15 ms`** | `< 50 ms`（零重检打断） | 左侧边栏或 `Cmd+1..9` 瞬切活跃 `WebContentsView` 与终端上下文 |
 | **4 国并发跨笼隔离与零宿主机泄漏** | **`0` 泄漏 / `4×4` 全异** | **架构绝对红线** | 出口 IP、远端 TCP DNS、时区、8 大 `Intl.*([])`、Web Worker/iframe、Canvas/WebGL/Audio 指纹、`/etc/machine-id`、`127.0.0.1`、`/workspace` 100% 隔离，`0` 处 `Europe/London` 或 `en-GB`/`zh-CN` 泄漏 |
 | **Hypervisor 与宿主逃逸套接字审计** | **`0` 个非代理公网套接字** | **`0` 逃逸红线** | `lsof` 审计 `com.apple.Virtualization.VirtualMachine` 公网套接字 = `0`，Linux Root Namespace 仅 `lo` 且 `0` 路由 |
@@ -157,7 +157,7 @@ flowchart TB
 
 ### 小白三步开箱安装
 
-1. 前往 [GitHub Releases](../../releases) 下载最新 `Gulugulu-Cage-1.2.0-arm64.dmg`（约 `142 MiB` / `149 MB`；网络受限环境可同时下载同目录下的 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 供离线导入）。
+1. 前往 [GitHub Releases](../../releases) 下载最新 `Gulugulu-Cage-1.2.1-arm64.dmg`（约 `142 MiB` / `149 MB`；网络受限环境可同时下载同目录下的 `gulugulu-engine-arm64.tar.zst` 与 `manifest.json` 供离线导入）。
 2. 双击打开 `.dmg`，将 **`Gulugulu Cage.app`** 拖入 **`Applications`（应用程序）** 文件夹。
    > **提示（开源自签名版首次打开放行）**：若你下载的是未附加付费 Apple Developer ID 公证的社区构建版（或自行执行 `make package-dmg` 产出的本地包），首次打开前请在「终端（Terminal）」执行一次以下命令移除下载隔离属性：
    > ```bash
@@ -212,8 +212,8 @@ make run-desktop
 # 5. 重新从源 SVG 生成 macOS 高清应用图标 (Resources/GuluguluCage.icns)
 make build-icon
 
-# 6. 一键打包独立 Gulugulu Cage.app + Release 安装镜像 dist/release/Gulugulu-Cage-1.2.0-arm64.dmg
-#    （同步生成 dist/release/{Gulugulu-Cage-1.2.0-arm64.dmg, gulugulu-engine-arm64.tar.zst, manifest.json, SHA256SUMS.txt}）
+# 6. 一键打包独立 Gulugulu Cage.app + Release 安装镜像 dist/release/Gulugulu-Cage-1.2.1-arm64.dmg
+#    （同步生成 dist/release/{Gulugulu-Cage-1.2.1-arm64.dmg, gulugulu-engine-arm64.tar.zst, manifest.json, SHA256SUMS.txt}）
 make package-dmg
 ```
 
