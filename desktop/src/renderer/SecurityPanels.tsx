@@ -1106,8 +1106,8 @@ export function WorkbenchSettingsPopover({
               <div className="settings-section-heading">纯代码布局偏好</div>
 
               <div className="settings-row compact">
-                <span className="settings-sublabel">排布方向</span>
-                <div className="theme-segmented" role="radiogroup" aria-label="排布方向">
+                <span className="settings-sublabel">代码区排列方向</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="代码区排列方向">
                   <button
                     type="button"
                     role="radio"
@@ -1136,8 +1136,8 @@ export function WorkbenchSettingsPopover({
               </div>
 
               <div className="settings-row compact">
-                <span className="settings-sublabel">面板顺序</span>
-                <div className="theme-segmented" role="radiogroup" aria-label="面板顺序">
+                <span className="settings-sublabel">编辑与终端顺序</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="编辑与终端顺序">
                   <button
                     type="button"
                     role="radio"
