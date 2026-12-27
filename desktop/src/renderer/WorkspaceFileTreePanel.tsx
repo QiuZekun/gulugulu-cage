@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { stripLeadingFlagEmoji } from './ProxyNodePoolPanel';
 import type {
   CageId,
   CageProfileDTO,
@@ -23,6 +24,7 @@ import {
   IconFolder,
   IconFolderPlus,
   IconLink,
+  IconPlus,
   IconRefresh
 } from './Icons';
 
@@ -751,7 +753,7 @@ export function WorkspaceFileTreePanel(
     if (!curCage || curCage.id !== cageId) {
       return;
     }
-    const cageLabel = `${curCage.profile.flag} ${curCage.profile.name}`.trim();
+    const cageLabel = `${curCage.profile.flag} ${stripLeadingFlagEmoji(curCage.profile.name)}`.trim();
     setTreeError(null);
     setInlineCreate(null);
     setInlineRename(null);
@@ -1342,7 +1344,7 @@ export function WorkspaceFileTreePanel(
             title="挂载本地项目目录至当前笼子"
             aria-label="挂载本地目录"
           >
-            ＋
+            <IconPlus size={12} />
           </button>
         </div>
       </div>
@@ -1574,7 +1576,7 @@ export function WorkspaceFileTreePanel(
           onClick={onQuickMountDirectory}
           title="选择本地项目文件夹并通过 VirtioFS 隔离挂载至当前笼子 /workspace/<名称>"
         >
-          <span>＋</span>
+          <IconPlus size={12} />
           <span>{mountingDirQuick ? '授权挂载中…' : '挂载本地目录'}</span>
         </button>
       </div>

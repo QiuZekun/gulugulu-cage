@@ -581,6 +581,7 @@ export interface EngineManifestSummary {
   headless: boolean;
   architecture: string;
   kernelVersion: string;
+  sourceDigest?: string;
   builtAtUTC?: string;
   archive: EngineArtifactManifestEntry;
   artifacts: {
@@ -1470,6 +1471,14 @@ export interface FindInPageState {
   matches: number;
 }
 
+export interface YieldedViewportSnapshot {
+  cageId: CageId;
+  tabId: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
 export interface WorkbenchStateSnapshot {
   liveMode: boolean;
   verifyMode?: boolean;
@@ -1486,6 +1495,7 @@ export interface WorkbenchStateSnapshot {
   findInPage: FindInPageState;
   layout: WorkbenchLayoutState;
   webViewMounted: boolean;
+  yieldedViewportSnapshot?: YieldedViewportSnapshot | null;
   engineRuntime: EngineRuntimeStatus;
   memoryFootprint: HostMemoryFootprintSnapshot | null;
   powerState?: PowerStateSnapshot;

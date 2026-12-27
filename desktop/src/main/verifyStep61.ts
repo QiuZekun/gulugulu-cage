@@ -1635,7 +1635,7 @@ print(json.dumps({
                 !geminiItem &&
                 agyItem.includes('Antigravity') &&
                 agyStatus.includes('内置 agy CLI') &&
-                note.includes('按笼独立安装并强制走本笼锁区代理，凭证跨笼 100% 隔离') &&
+                note.includes('AI CLI') &&
                 cStatus.includes('未安装 · 点击一键启用')
             );
           })()`,

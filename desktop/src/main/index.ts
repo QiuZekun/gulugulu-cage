@@ -1960,9 +1960,9 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('workbench:set-modal-open', (_event, open: boolean) => {
+  ipcMain.handle('workbench:set-modal-open', async (_event, open: boolean) => {
     if (browserManager) {
-      browserManager.setModalOverlayOpen(Boolean(open));
+      await browserManager.setModalOverlayOpen(Boolean(open));
     }
   });
 
@@ -2724,7 +2724,9 @@ function registerIpcHandlers(): void {
       if (!onboardingService) {
         throw new Error('Onboarding 服务尚未初始化');
       }
-      return onboardingService.importOfflineEngine(input);
+      const snap = await onboardingService.importOfflineEngine(input);
+      appUpdateService?.syncWithDeployedEngineManifest();
+      return snap;
     }
   );
 
@@ -2732,7 +2734,9 @@ function registerIpcHandlers(): void {
     if (!onboardingService) {
       throw new Error('Onboarding 服务尚未初始化');
     }
-    return onboardingService.reverifyActiveEngine();
+    const res = await onboardingService.reverifyActiveEngine();
+    appUpdateService?.syncWithDeployedEngineManifest();
+    return res;
   });
 
   ipcMain.handle(
@@ -2774,6 +2778,7 @@ function registerIpcHandlers(): void {
 
         const created = await manager.createCageProfile(input.profile);
         const onboardingSnap = onboardingService.markOnboardingCompleted();
+        appUpdateService?.syncWithDeployedEngineManifest();
         manager.setOnboardingOverlayOpen(false);
         manager.switchCage(created.id);
         const activatedPreflight = await manager.activateCage(created.id);
@@ -2795,6 +2800,7 @@ function registerIpcHandlers(): void {
       manager.syncNewProfilesFromStore();
 
       const onboardingSnap = onboardingService.markOnboardingCompleted();
+      appUpdateService?.syncWithDeployedEngineManifest();
       manager.setOnboardingOverlayOpen(false);
       if (manager.getCageOrder().length > 0) {
         await manager.initializeAllCages();
@@ -3429,7 +3435,13 @@ async function bootstrap(): Promise<void> {
       }
     },
     onStateChanged: () => {
+      const syncedUpdaterSnap = appUpdateService
+        ? appUpdateService.syncWithDeployedEngineManifest({ emit: false })
+        : null;
       if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        if (syncedUpdaterSnap) {
+          mainWindow.webContents.send('updater:state-changed', syncedUpdaterSnap);
+        }
         mainWindow.webContents.send('workbench:state-changed', getCurrentWorkbenchSnapshot());
       }
     },
@@ -3441,6 +3453,7 @@ async function bootstrap(): Promise<void> {
           requireFreshColdBoot
         });
         browserManager.recordEngineBootStatus(vmStatus);
+        appUpdateService?.syncWithDeployedEngineManifest();
         return;
       }
       await ensureEngineRuntimeStarted(engineDir, {
@@ -3450,6 +3463,7 @@ async function bootstrap(): Promise<void> {
         requireFreshColdBoot,
         allowDuringEngineUpgrade: true
       });
+      appUpdateService?.syncWithDeployedEngineManifest();
     },
     onStopEngineBeforeRollback: async () => {
       // P1-02: NEVER swallow stop failures before swapping directories back on rollback!

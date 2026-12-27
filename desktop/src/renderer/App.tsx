@@ -52,7 +52,8 @@ import {
   type WorkspaceFsEntryKind,
   type WorkspaceLayoutMode,
   type WorkspaceMount,
-  type WorkspaceSelectedFile
+  type WorkspaceSelectedFile,
+  type YieldedViewportSnapshot
 } from '../shared/types';
 import {
   MonacoEditorPanel,
@@ -111,6 +112,7 @@ import { CageSyncModal } from './CageSyncModal';
 import {
   formatShortProtocolCode,
   ProxyPoolManagerModal,
+  stripLeadingFlagEmoji,
   type ProxyUiTab
 } from './ProxyNodePoolPanel';
 import {
@@ -1794,6 +1796,33 @@ export function App(): React.JSX.Element {
     settingsPopoverOpen ||
     isVisualizerHoldingWebView;
 
+  const lastYieldedSnapshotRef = useRef<YieldedViewportSnapshot | null>(null);
+  if (
+    state?.yieldedViewportSnapshot &&
+    activeCage &&
+    state.yieldedViewportSnapshot.cageId === activeCage.id &&
+    state.yieldedViewportSnapshot.dataUrl
+  ) {
+    lastYieldedSnapshotRef.current = state.yieldedViewportSnapshot;
+  } else if (
+    state?.webViewMounted ||
+    !activeCage ||
+    lastYieldedSnapshotRef.current?.cageId !== activeCage.id
+  ) {
+    lastYieldedSnapshotRef.current = null;
+  }
+
+  const activeYieldSnapshot =
+    activeCage &&
+    state?.yieldedViewportSnapshot?.cageId === activeCage.id &&
+    state.yieldedViewportSnapshot.dataUrl
+      ? state.yieldedViewportSnapshot
+      : activeCage &&
+          !state?.webViewMounted &&
+          lastYieldedSnapshotRef.current?.cageId === activeCage.id
+        ? lastYieldedSnapshotRef.current
+        : null;
+
   useEffect(() => {
     void window.gulugulu.setModalOpen(isModalOpen);
   }, [isModalOpen]);
@@ -3071,7 +3100,7 @@ export function App(): React.JSX.Element {
     const { cageId, fromEditModal } = deleteCageConfirmState;
     const cageSnap = stateRef.current?.cages[cageId];
     const cageLabel = cageSnap
-      ? `${cageSnap.profile.flag} ${cageSnap.profile.name}`
+      ? `${cageSnap.profile.flag} ${stripLeadingFlagEmoji(cageSnap.profile.name)}`
       : cageId;
     setDeleteCageConfirmState((prev) =>
       prev ? { ...prev, errorMessage: null } : null
@@ -3567,12 +3596,12 @@ export function App(): React.JSX.Element {
                       void handleCageSwitch(cid);
                     }
                   }}
-                  title={`${cage.profile.flag} ${cage.profile.name} (${cage.profile.countryCode}) · ${statusVis.shortLabel}\n分区: ${cage.partition}\n代理: ${cage.profile.redactedProxyUrl}\n右键打开更多操作`}
+                  title={`${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)} (${cage.profile.countryCode}) · ${statusVis.shortLabel}\n分区: ${cage.partition}\n代理: ${cage.profile.redactedProxyUrl}\n右键打开更多操作`}
                 >
                   <div className="cage-card-top">
                     <span className={`cage-dot ${statusVis.dotClass}`} />
                     <span className="cage-card-flag">{cage.profile.flag}</span>
-                    <span className="cage-card-name">{cage.profile.name}</span>
+                    <span className="cage-card-name">{stripLeadingFlagEmoji(cage.profile.name)}</span>
                     <span className="cage-country-code mono-text">
                       {cage.profile.countryCode}
                     </span>
@@ -3895,7 +3924,7 @@ export function App(): React.JSX.Element {
                   ? `发现新版本 v${updaterState.remoteAppVersion}`
                   : updaterState?.engineUpdateAvailable && updaterState.remoteEngineVersion
                     ? `发现新版本 v${updaterState.remoteEngineVersion}（无头引擎底座）`
-                    : '全局工作台设置（外观主题、分屏布局、快捷书签、引擎与软件更新）'
+                    : '全局工作台设置'
               }
               aria-label="全局工作台设置"
             >
@@ -4284,7 +4313,9 @@ export function App(): React.JSX.Element {
                         <span className={`tab-favicon ${tab.isLoading ? 'loading' : ''}`}>
                           {tab.isLoading ? <IconSpinner size={11} /> : activeCage.profile.flag}
                         </span>
-                        <span className="tab-title">{tab.title || tab.url || 'New Tab'}</span>
+                        <span className="tab-title">
+                          {stripLeadingFlagEmoji(tab.title || tab.url || 'New Tab')}
+                        </span>
                         <button
                           type="button"
                           className="tab-close-btn"
@@ -4518,7 +4549,7 @@ export function App(): React.JSX.Element {
                   <div className="guard-stage" data-testid="preflight-idle-panel">
                     <div className="guard-card neutral">
                       <h2>
-                        {activeCage.profile.flag} {activeCage.profile.name} 待启动锁区预检
+                        {activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)} 待启动锁区预检
                       </h2>
                       <p className="guard-desc">
                         目标国家 <strong>{activeCage.profile.countryCode}</strong> · 时区{' '}
@@ -4552,7 +4583,7 @@ export function App(): React.JSX.Element {
                   <div className="guard-stage" data-testid="cage-hibernated-panel">
                     <div className="guard-card neutral">
                       <h2>
-                        「{activeCage.profile.flag} {activeCage.profile.name}」浏览器视图已休眠省内存
+                        「{activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)}」浏览器视图已休眠省内存
                       </h2>
                       <p className="guard-desc">
                         已释放该笼 Chromium 渲染进程内存，独立会话分区{' '}
@@ -4611,20 +4642,25 @@ export function App(): React.JSX.Element {
                   />
                 )}
 
-              {/* Calm viewport placeholder while a topbar Popover or Modal is open and native WebContentsView has yielded */}
+              {/* Seamless frozen webpage frame while native WebContentsView temporarily yields to Popovers or Modals */}
               {activeCage &&
+                activeCage.preflightStatus === 'passed' &&
+                !activeCage.hibernated &&
                 isBrowserActive &&
                 !isVisualizerHoldingWebView &&
                 activeHealthState !== 'sleep_guard_revalidating' &&
-                (shieldPopoverOpen || settingsPopoverOpen || proxyPoolModalOpen) && (
+                !isOnboardingActive &&
+                (isModalOpen || Boolean(activeYieldSnapshot)) && (
                   <div className="viewport-yield-surface" data-testid="viewport-yield-surface">
-                    <div className="viewport-yield-caption mono-text">
-                      <span>
-                        {activeCage.profile.flag} {activeTab?.title || activeTab?.url || activeCage.profile.name}
-                      </span>
-                      <span>·</span>
-                      <span>120fps 原生视口已临时让位避免遮挡浮层，点击空白处即刻恢复</span>
-                    </div>
+                    {activeYieldSnapshot && (
+                      <img
+                        className="viewport-yield-snapshot"
+                        data-testid="viewport-yield-snapshot"
+                        src={activeYieldSnapshot.dataUrl}
+                        alt=""
+                        draggable={false}
+                      />
+                    )}
                   </div>
                 )}
             </main>
@@ -5395,10 +5431,11 @@ export function App(): React.JSX.Element {
          ===================================================================== */}
       {deleteCageConfirmState && (() => {
         const targetCage = state?.cages[deleteCageConfirmState.cageId] ?? null;
+        const cleanTargetName = targetCage ? stripLeadingFlagEmoji(targetCage.profile.name) : '';
         const cageDisplayName = targetCage
-          ? targetCage.profile.name.endsWith(`(${targetCage.profile.countryCode})`)
-            ? `${targetCage.profile.flag} ${targetCage.profile.name}`
-            : `${targetCage.profile.flag} ${targetCage.profile.name} (${targetCage.profile.countryCode})`
+          ? cleanTargetName.endsWith(`(${targetCage.profile.countryCode})`)
+            ? `${targetCage.profile.flag} ${cleanTargetName}`
+            : `${targetCage.profile.flag} ${cleanTargetName} (${targetCage.profile.countryCode})`
           : deleteCageConfirmState.cageId;
         const activePtyCount = (targetCage?.ptySessions ?? []).filter(
           (s) => !s.exited

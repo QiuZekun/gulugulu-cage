@@ -523,7 +523,7 @@ export function CageSyncModal({
               </span>
               {status && (
                 <span className="cage-sync-device-meta" data-testid="cage-sync-device-name">
-                  本机: {status.deviceName}
+                  本机：{status.deviceName}
                 </span>
               )}
             </div>
@@ -693,8 +693,8 @@ export function CageSyncModal({
                     {offlinePreview.header.cageName} ({offlinePreview.header.countryCode})
                   </strong>
                   <div className="cage-sync-meta-line">
-                    来源设备: {offlinePreview.header.sourceDeviceName} · 导出时间:{' '}
-                    {formatSyncTimestamp(offlinePreview.header.updatedAt)} · 体积:{' '}
+                    来源设备：{offlinePreview.header.sourceDeviceName} · 导出时间：
+                    {formatSyncTimestamp(offlinePreview.header.updatedAt)} · 体积：
                     {formatSnapshotBytes(offlinePreview.sizeBytes)} · Cookie{' '}
                     {offlinePreview.header.cookieCount ?? 0} 条 / CLI 凭证{' '}
                     {offlinePreview.header.cliFileCount ?? 0} 项
@@ -796,7 +796,7 @@ export function CageSyncModal({
 
                         <div className="cage-sync-meta-line">
                           <span>
-                            本机:{' '}
+                            本机：
                             {item.hasLocal
                               ? formatSyncTimestamp(item.localUpdatedAt)
                               : '尚未导入本机'}
@@ -805,7 +805,7 @@ export function CageSyncModal({
 
                         <div className="cage-sync-meta-line">
                           <span>
-                            云端:{' '}
+                            云端：
                             {item.hasCloud
                               ? `${formatSyncTimestamp(item.cloudUpdatedAt)}（来自 ${
                                   item.cloudSourceDeviceName ?? 'Mac'
@@ -817,7 +817,7 @@ export function CageSyncModal({
                         {item.hasCloud && (
                           <div className="cage-sync-meta-line subtle">
                             <span>
-                              快照摘要: Cookie {item.cloudCookieCount ?? 0} 条 · CLI 凭证{' '}
+                              快照摘要：Cookie {item.cloudCookieCount ?? 0} 条 · CLI 凭证{' '}
                               {item.cloudCliFileCount ?? 0} 项 ·{' '}
                               {item.cloudHasProxySecrets ? '含代理密钥' : '不含代理密钥'} ·{' '}
                               {formatSnapshotBytes(item.cloudSizeBytes)}
@@ -908,13 +908,13 @@ export function CageSyncModal({
                               本机版本（{status.deviceName}）
                             </div>
                             <div className="cage-sync-conflict-detail">
-                              名称: {item.localCageName ?? item.cageName}
+                              名称：{item.localCageName ?? item.cageName}
                             </div>
                             <div className="cage-sync-conflict-detail">
-                              更新时间: {formatSyncTimestamp(item.localUpdatedAt)}
+                              更新时间：{formatSyncTimestamp(item.localUpdatedAt)}
                             </div>
                             <div className="cage-sync-conflict-detail mono-text">
-                              代理: {item.localRedactedProxy ?? '—'}
+                              代理：{item.localRedactedProxy ?? '—'}
                               {item.localFingerprintPrefix
                                 ? ` · FP:${item.localFingerprintPrefix}`
                                 : ''}
@@ -926,10 +926,10 @@ export function CageSyncModal({
                               云端版本（{item.cloudSourceDeviceName ?? '其他 Mac'}）
                             </div>
                             <div className="cage-sync-conflict-detail">
-                              名称: {item.cloudCageName ?? item.cageName}
+                              名称：{item.cloudCageName ?? item.cageName}
                             </div>
                             <div className="cage-sync-conflict-detail">
-                              更新时间: {formatSyncTimestamp(item.cloudUpdatedAt)}
+                              更新时间：{formatSyncTimestamp(item.cloudUpdatedAt)}
                             </div>
                             <div className="cage-sync-conflict-detail mono-text">
                               Cookie {item.cloudCookieCount ?? 0} 条 · CLI{' '}
@@ -989,7 +989,7 @@ export function CageSyncModal({
             <div className="modal-footer-right">
               <button
                 type="button"
-                className="btn-primary"
+                className="btn-secondary"
                 data-testid="cage-sync-done-btn"
                 disabled={Boolean(busyActionKey)}
                 onClick={onClose}

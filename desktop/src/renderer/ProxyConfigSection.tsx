@@ -496,7 +496,7 @@ export function KeychainLockedGuideCard({
         </span>
       </div>
       <p className="keychain-guide-desc">
-        系统钥匙串拒绝后台写入代理密钥（Gulugulu 坚持密码零明文落盘）。请打开系统「钥匙串访问」解锁“登录（login）”钥匙串，或在终端执行下方命令解锁后重新点击保存：
+        系统钥匙串拒绝后台写入代理密钥（Gulugulu 坚持密码零明文落盘）。请打开系统「钥匙串访问」解锁「登录（login）」钥匙串，或在终端执行下方命令解锁后重新点击保存：
       </p>
       <div className="keychain-cmd-row">
         <code
@@ -507,7 +507,7 @@ export function KeychainLockedGuideCard({
         </code>
         <button
           type="button"
-          className="popover-chip-btn primary keychain-copy-btn"
+          className={`popover-chip-btn keychain-copy-btn ${copied ? 'active' : ''}`}
           data-testid="modal-keychain-copy-cmd-btn"
           onClick={() => void handleCopyCommand()}
         >
@@ -602,10 +602,10 @@ function HopPoolNodeSelector({
 
       {nodes.length === 0 ? (
         <div className="hop-pool-empty-bar">
-          <span>当前节点池暂无已导入节点，请先从本机客户端或订阅链接导入。</span>
+          <span>当前节点池暂无已导入节点，请先从本机客户端或订阅链接导入</span>
           <button
             type="button"
-            className="popover-chip-btn primary"
+            className="popover-chip-btn"
             data-testid={gotoImportTestId}
             onClick={onGotoImportTab}
           >
@@ -613,89 +613,64 @@ function HopPoolNodeSelector({
           </button>
         </div>
       ) : (
-        <>
-          {selectedNode && (
-            <div className="hop-selected-summary" data-testid={summaryTestId}>
-              <div className="hop-selected-left">
-                <span className="pool-node-flag">
-                  {countryCodeToFlag(selectedNode.countryCodeHint)}
-                </span>
-                <span className="hop-selected-name">
-                  {stripLeadingFlagEmoji(selectedNode.name)}
-                </span>
-                <span className="hop-selected-meta">
-                  {selectedNode.sourceName} ·{' '}
-                  <span className="mono-text">
-                    {formatProtocolDisplay(selectedNode.type)}
-                  </span>
-                </span>
-              </div>
-              <div className="hop-selected-right">
-                <span
-                  className={`pool-latency-pill tier-${
-                    classifyNodeLatency(selectedNode).tier
-                  } mono-text`}
-                >
-                  {classifyNodeLatency(selectedNode).label}
-                </span>
-                <button
-                  type="button"
-                  className="popover-chip-btn"
-                  data-testid={gotoImportTestId}
-                  onClick={onGotoImportTab}
-                >
-                  {gotoImportLabel}
-                </button>
-              </div>
-            </div>
-          )}
+        <div className="hop-pool-picker-row">
+          <input
+            type="text"
+            className="form-input hop-pool-search-input"
+            data-testid={searchTestId}
+            placeholder={searchPlaceholder}
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+              }
+            }}
+          />
 
-          <div className="hop-pool-picker-row">
-            <input
-              type="text"
-              className="form-input hop-pool-search-input"
-              data-testid={searchTestId}
-              placeholder={searchPlaceholder}
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                }
-              }}
-            />
+          <select
+            className="form-select hop-pool-select"
+            data-testid={selectTestId}
+            value={selectedNode ? selectedNode.id : ''}
+            onChange={(e) => {
+              const hit = nodes.find((n) => n.id === e.target.value);
+              if (hit) {
+                onSelectNode(hit);
+              }
+            }}
+          >
+            <option value="" disabled>
+              {candidateNodes.length === 0
+                ? '无匹配节点（请修改搜索词）'
+                : `从节点池选择节点（共 ${candidateNodes.length} 项）…`}
+            </option>
+            {candidateNodes.map((n) => {
+              const flag = countryCodeToFlag(n.countryCodeHint);
+              const clean = stripLeadingFlagEmoji(n.name);
+              const proto = formatProtocolDisplay(n.type);
+              const lat = classifyNodeLatency(n);
+              return (
+                <option key={n.id} value={n.id}>
+                  {flag} {clean} · {proto} ({n.sourceName}
+                  {lat.tier !== 'untested' ? ` · ${lat.label}` : ''})
+                </option>
+              );
+            })}
+          </select>
 
-            <select
-              className="form-select hop-pool-select"
-              data-testid={selectTestId}
-              value={selectedNode ? selectedNode.id : ''}
-              onChange={(e) => {
-                const hit = nodes.find((n) => n.id === e.target.value);
-                if (hit) {
-                  onSelectNode(hit);
-                }
-              }}
-            >
-              <option value="" disabled>
-                {candidateNodes.length === 0
-                  ? '无匹配节点（请修改搜索词）'
-                  : `从节点池选择节点（共 ${candidateNodes.length} 项）…`}
-              </option>
-              {candidateNodes.map((n) => {
-                const flag = countryCodeToFlag(n.countryCodeHint);
-                const clean = stripLeadingFlagEmoji(n.name);
-                const proto = formatProtocolDisplay(n.type);
-                const lat = classifyNodeLatency(n);
-                return (
-                  <option key={n.id} value={n.id}>
-                    {flag} {clean} · {proto} ({n.sourceName}
-                    {lat.tier !== 'untested' ? ` · ${lat.label}` : ''})
-                  </option>
-                );
-              })}
-            </select>
-
-            {!selectedNode && (
+          {selectedNode ? (
+            <div className="hop-selected-summary-inline" data-testid={summaryTestId}>
+              <span className="sr-only-compat">
+                {stripLeadingFlagEmoji(selectedNode.name)} · {selectedNode.sourceName} ·{' '}
+                {formatProtocolDisplay(selectedNode.type)}
+              </span>
+              <span
+                className={`pool-latency-pill tier-${
+                  classifyNodeLatency(selectedNode).tier
+                } mono-text`}
+              >
+                {classifyNodeLatency(selectedNode).label}
+              </span>
               <button
                 type="button"
                 className="popover-chip-btn"
@@ -704,9 +679,18 @@ function HopPoolNodeSelector({
               >
                 {gotoImportLabel}
               </button>
-            )}
-          </div>
-        </>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="popover-chip-btn"
+              data-testid={gotoImportTestId}
+              onClick={onGotoImportTab}
+            >
+              {gotoImportLabel}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -1106,7 +1090,7 @@ export function ProxyConfigSection({
         <div className="wizard-title-stack">
           <label className="form-label">2. 上游代理配置</label>
           <span className="wizard-section-hint">
-            支持本机客户端一键导入、单节点直绑与「机场节点中转 × 静态住宅出口」自由混搭
+            支持本机客户端一键导入、单节点直绑与「机场中转 × 静态住宅出口」链式混搭
           </span>
         </div>
 
@@ -1404,7 +1388,7 @@ export function ProxyConfigSection({
             <div className="chain-hop-header">
               <div className="chain-hop-title-group">
                 <span className="chain-hop-title">
-                  ① 中转节点（Relay，机场节点或前置加速代理）
+                  1. 中转节点（Relay，机场节点或前置加速代理）
                 </span>
                 <span className="chain-hop-meta mono-text">第 1 跳</span>
               </div>
@@ -1598,7 +1582,7 @@ export function ProxyConfigSection({
             <div className="chain-hop-header">
               <div className="chain-hop-title-group">
                 <span className="chain-hop-title">
-                  ② 最终出口（Exit，静态住宅 ISP 或目标国落点）
+                  2. 最终出口（Exit，静态住宅 ISP 或目标国落点）
                 </span>
                 <span className="chain-hop-meta mono-text">第 2 跳 · 锁区落点</span>
               </div>

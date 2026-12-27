@@ -58,7 +58,8 @@ import {
   type WorkbenchStateSnapshot,
   type WorkspaceLayoutMode,
   type WorkspaceMount,
-  type WorkspaceMountInput
+  type WorkspaceMountInput,
+  type YieldedViewportSnapshot
 } from '../shared/types';
 import {
   CageHealthMonitor,
@@ -256,6 +257,8 @@ export class CageBrowserManager {
   private activeCageId: CageId = '';
   private mountedView: WebContentsView | null = null;
   private modalOverlayOpen = false;
+  private modalOverlayEpoch = 0;
+  private yieldedViewportSnapshot: YieldedViewportSnapshot | null = null;
   private onboardingOverlayOpen = false;
   private terminalFocused = false;
   private lastSwitchLatencyMs: number | null = null;
@@ -4389,11 +4392,88 @@ export class CageBrowserManager {
     }
   }
 
-  public setModalOverlayOpen(open: boolean): void {
-    if (this.modalOverlayOpen === open) {
+  public async setModalOverlayOpen(open: boolean): Promise<void> {
+    const nextOpen = Boolean(open);
+    const epoch = ++this.modalOverlayEpoch;
+
+    if (!nextOpen) {
+      const hadSnapshot = this.yieldedViewportSnapshot !== null;
+      if (!this.modalOverlayOpen && !hadSnapshot) {
+        return;
+      }
+      this.modalOverlayOpen = false;
+      this.yieldedViewportSnapshot = null;
+      this.mountActiveTabView();
+      this.emitState();
       return;
     }
-    this.modalOverlayOpen = open;
+
+    if (this.modalOverlayOpen) {
+      return;
+    }
+
+    let capturedSnapshot: YieldedViewportSnapshot | null = null;
+    const viewToCapture = this.mountedView;
+    const activeCageId = this.activeCageId;
+    const boundsSnap = { ...this.viewportBounds };
+    if (
+      viewToCapture &&
+      !viewToCapture.webContents.isDestroyed() &&
+      activeCageId &&
+      boundsSnap.width > 0 &&
+      boundsSnap.height > 0
+    ) {
+      const activeTabId = this.getActiveTab(activeCageId)?.id ?? '';
+      const captureWithShortRetry = async (): Promise<Electron.NativeImage | null> => {
+        if (viewToCapture.webContents.isDestroyed()) {
+          return null;
+        }
+        const first = await viewToCapture.webContents.capturePage().catch(() => null);
+        if (first && !first.isEmpty()) {
+          return first;
+        }
+        await new Promise<void>((resolve) => {
+          const retryTimer = setTimeout(resolve, 24);
+          retryTimer.unref();
+        });
+        if (epoch !== this.modalOverlayEpoch || viewToCapture.webContents.isDestroyed()) {
+          return null;
+        }
+        return viewToCapture.webContents.capturePage().catch(() => null);
+      };
+      try {
+        const img = await Promise.race<Electron.NativeImage | null>([
+          captureWithShortRetry(),
+          new Promise<null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 120);
+            timer.unref();
+          })
+        ]);
+        if (epoch !== this.modalOverlayEpoch) {
+          return;
+        }
+        if (img && !img.isEmpty()) {
+          const jpegBuf = img.toJPEG(92);
+          if (jpegBuf.length > 0) {
+            capturedSnapshot = {
+              cageId: activeCageId,
+              tabId: activeTabId,
+              dataUrl: `data:image/jpeg;base64,${jpegBuf.toString('base64')}`,
+              width: boundsSnap.width,
+              height: boundsSnap.height
+            };
+          }
+        }
+      } catch {
+        // Degrade silently without blocking popover or modal open
+      }
+      if (epoch !== this.modalOverlayEpoch) {
+        return;
+      }
+    }
+
+    this.yieldedViewportSnapshot = capturedSnapshot;
+    this.modalOverlayOpen = true;
     this.mountActiveTabView();
     this.emitState();
   }
@@ -4687,6 +4767,7 @@ export class CageBrowserManager {
       findInPage: { ...this.findInPageState },
       layout: { ...this.layoutState },
       webViewMounted: this.mountedView !== null,
+      yieldedViewportSnapshot: this.yieldedViewportSnapshot,
       engineRuntime,
       memoryFootprint: this.memoryFootprint,
       powerState: { ...this.powerState },
@@ -4769,6 +4850,7 @@ export class CageBrowserManager {
 
   public dispose(): void {
     this.disposed = true;
+    this.yieldedViewportSnapshot = null;
     this.clearAutoReclaimTimers();
     this.powerCycleEpoch += 1;
     nativeTheme.removeListener('updated', this.onNativeThemeUpdated);

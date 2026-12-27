@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { countryCodeToFlag } from '../shared/regionPresets';
+import { stripLeadingFlagEmoji } from './ProxyNodePoolPanel';
 import type {
   AppUpdaterStateSnapshot,
   BookmarkPreset,
@@ -26,6 +27,7 @@ import {
   IconRefresh,
   IconShield,
   IconShieldAlert,
+  IconSpinner,
   IconTrash,
   IconXCircle
 } from './Icons';
@@ -262,22 +264,17 @@ export function PreflightSecurityVisualizer({
           <div className="pfv-title-col">
             <h2 className="pfv-heading" data-testid="preflight-visualizer-heading">
               {isBlocked
-                ? `已拦截「${cage.profile.flag} ${cage.profile.name}」启动 · 0 脏流量出网`
+                ? `已拦截「${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)}」启动 · 0 脏流量出网`
                 : isPassedHold
-                  ? (
-                      <span className="gc-with-icon">
-                        <IconShield size={15} className="gc-tone-ok" />
-                        <span>锁区校验通过 · 安全放行</span>
-                      </span>
-                    )
-                  : `正在核验「${cage.profile.flag} ${cage.profile.name}」六维锁区安全态势`}
+                  ? '锁区校验通过 · 安全放行'
+                  : `正在核验「${cage.profile.flag} ${stripLeadingFlagEmoji(cage.profile.name)}」六维锁区安全态势`}
             </h2>
             <p className="pfv-subtitle">
               {isBlocked
-                ? '启动前锁区一致性熔断器已死锁网关，WebContentsView 未挂载，目标业务网页 0 请求发出。'
+                ? '启动前锁区一致性熔断器已死锁网关，WebContentsView 未挂载，目标业务网页 0 请求发出'
                 : isPassedHold
                   ? `六维防泄漏护盾已锁定（${cage.profile.countryName} · ${cage.profile.timezone}），即将挂载原生视口`
-                  : `Gate-before-Mount 零信任核验中（代理 ${cage.profile.redactedProxyUrl}），通过前严禁挂载网页视口。`}
+                  : `Gate-before-Mount 零信任核验中（代理 ${cage.profile.redactedProxyUrl}），通过前严禁挂载网页视口`}
             </p>
           </div>
 
@@ -339,7 +336,7 @@ export function PreflightSecurityVisualizer({
                 <span className="pfv-compare-label">实测出口</span>
                 <strong data-testid="cb-actual-country">
                   {pf?.actualCountry
-                    ? `${countryCodeToFlag(pf.actualCountry)} 实测出口国 ${pf.actualCountry}（冲突）`
+                    ? `${countryCodeToFlag(pf.actualCountry)} ${pf.actualCountry}（冲突）`
                     : '未建立有效代理连接'}
                 </strong>
               </div>
@@ -447,7 +444,7 @@ export function ShieldPosturePopover({
           <div className="popover-title-row">
             <span className="popover-flag">{cage.profile.flag}</span>
             <div>
-              <h3 className="popover-heading">{cage.profile.name} · 六维锁区态势</h3>
+              <h3 className="popover-heading">{stripLeadingFlagEmoji(cage.profile.name)} · 六维锁区态势</h3>
               <div className="popover-submeta">
                 <span className="mono-text" data-testid="hud-timezone">
                   {cage.profile.timezone}
@@ -636,6 +633,8 @@ export function WorkbenchSettingsPopover({
   );
   const onSyncStatusChangeRef = useRef(onSyncStatusChange);
   onSyncStatusChangeRef.current = onSyncStatusChange;
+  const onUpdaterStateChangeRef = useRef(onUpdaterStateChange);
+  onUpdaterStateChangeRef.current = onUpdaterStateChange;
   const [switchingNic, setSwitchingNic] = useState<boolean>(false);
   const [nicError, setNicError] = useState<string | null>(null);
 
@@ -670,9 +669,10 @@ export function WorkbenchSettingsPopover({
       window.gulugulu.proxyPoolGetEngineStatus(),
       window.gulugulu.proxyPoolListNics(),
       window.gulugulu.proxyPoolList(),
-      window.gulugulu.syncGetStatus()
+      window.gulugulu.syncGetStatus(),
+      window.gulugulu.updaterGetState()
     ])
-      .then(([engineSnap, nicSnap, poolSnap, syncSnap]) => {
+      .then(([engineSnap, nicSnap, poolSnap, syncSnap, updaterSnap]) => {
         if (!active) {
           return;
         }
@@ -681,6 +681,9 @@ export function WorkbenchSettingsPopover({
         setLivePoolCount(poolSnap.totalNodes);
         setLiveSyncStatus(syncSnap);
         onSyncStatusChangeRef.current?.(syncSnap);
+        if (updaterSnap) {
+          onUpdaterStateChangeRef.current(updaterSnap);
+        }
       })
       .catch(() => {
         // Ignore transient IPC refresh error while closing
@@ -933,12 +936,7 @@ export function WorkbenchSettingsPopover({
         aria-hidden={!open}
       >
           <div className="popover-header">
-          <div>
-            <h3 className="popover-heading">全局工作台设置</h3>
-            <div className="popover-submeta">
-              <span>外观主题 · 内置代理核心 · 快捷书签 · 引擎与更新</span>
-            </div>
-          </div>
+          <h3 className="popover-heading">全局工作台设置</h3>
           <button
             type="button"
             className="icon-ghost-btn"
@@ -965,7 +963,6 @@ export function WorkbenchSettingsPopover({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">外观主题</span>
-              <span className="settings-hint">同步窗口、Monaco 编辑器与 xterm.js 终端配色</span>
             </div>
             <div className="theme-segmented" role="radiogroup" aria-label="外观主题">
               <button
@@ -1009,9 +1006,6 @@ export function WorkbenchSettingsPopover({
           <div className="settings-row">
             <div className="settings-row-info">
               <span className="settings-label">纯代码模式省内存挂起</span>
-              <span className="settings-hint">
-                切至「纯代码」隐藏网页时启用后台渲染节流，切回 0 刷新秒回
-              </span>
             </div>
             <button
               type="button"
@@ -1112,8 +1106,8 @@ export function WorkbenchSettingsPopover({
               <div className="settings-section-heading">纯代码布局偏好</div>
 
               <div className="settings-row compact">
-                <span className="settings-sublabel">排布方向</span>
-                <div className="theme-segmented" role="radiogroup" aria-label="排布方向">
+                <span className="settings-sublabel">代码区排列方向</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="代码区排列方向">
                   <button
                     type="button"
                     role="radio"
@@ -1142,8 +1136,8 @@ export function WorkbenchSettingsPopover({
               </div>
 
               <div className="settings-row compact">
-                <span className="settings-sublabel">面板顺序</span>
-                <div className="theme-segmented" role="radiogroup" aria-label="面板顺序">
+                <span className="settings-sublabel">编辑与终端顺序</span>
+                <div className="theme-segmented" role="radiogroup" aria-label="编辑与终端顺序">
                   <button
                     type="button"
                     role="radio"
@@ -1287,10 +1281,10 @@ export function WorkbenchSettingsPopover({
                 data-testid="settings-sync-status-text"
               >
                 {liveSyncStatus?.syncMode === 'custom'
-                  ? `自定义目录就绪 · AES-256-GCM 零明文`
+                  ? '自定义目录已启用'
                   : liveSyncStatus?.iCloudAvailable
-                    ? `iCloud Drive 就绪 · AES-256-GCM 零明文`
-                    : `支持自选目录与 .gulucage 离线加密迁移`}
+                    ? 'iCloud Drive 已就绪'
+                    : ''}
               </span>
             </div>
 
@@ -1325,7 +1319,7 @@ export function WorkbenchSettingsPopover({
               onOpenSyncModal();
             }}
           >
-            <span>打开云端同步与备份迁移面板</span>
+            <span>管理云端同步与备份</span>
           </button>
         </div>
 
@@ -1407,9 +1401,7 @@ export function WorkbenchSettingsPopover({
 
           <div className="settings-bookmarks-list" data-testid="settings-bookmarks-list">
             {bookmarks.length === 0 ? (
-              <div className="settings-bookmarks-empty">
-                暂无快捷书签，可点击上方「+ 新增书签」或「恢复默认」。
-              </div>
+              <div className="settings-bookmarks-empty">暂无快捷书签</div>
             ) : (
               bookmarks.map((bm) =>
                 editingId === bm.id ? (
@@ -1511,8 +1503,11 @@ export function WorkbenchSettingsPopover({
               </span>
               <span className="settings-hint mono-text">
                 {manifest ? `v${manifest.imageVersion} (${manifest.kernelVersion})` : 'Apple Virtualization'}{' '}
-                · 底座 {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '待命'} · 总内存{' '}
-                {memShortText}
+                ·{' '}
+                <span className="u-nowrap">
+                  底座 {engineBaseMB !== null ? `${Math.round(engineBaseMB)} MB` : '待命'}
+                </span>{' '}
+                · <span className="u-nowrap">总内存 {memShortText}</span>
               </span>
             </div>
 
@@ -1520,7 +1515,7 @@ export function WorkbenchSettingsPopover({
               <button
                 type="button"
                 data-testid="settings-reclaim-memory-btn"
-                className="popover-chip-btn"
+                className="popover-chip-btn hold-width-btn"
                 disabled={reclaimingMemory}
                 onClick={() => void handleReclaimEngineMemory()}
                 title={
@@ -1529,23 +1524,39 @@ export function WorkbenchSettingsPopover({
                     : '无头底座当前待命，暂无闲置缓存需要释放'
                 }
               >
-                {reclaimingMemory ? (
-                  '释放中…'
-                ) : (
-                  <span className="gc-with-icon">
-                    <IconBroom size={12.5} />
-                    <span>一键释放闲置缓存</span>
+                <span
+                  className={`hold-width-cell ${reclaimingMemory ? 'is-hidden' : ''}`}
+                  aria-hidden={reclaimingMemory || undefined}
+                >
+                  <IconBroom size={12.5} />
+                  <span>一键释放闲置缓存</span>
+                </span>
+                {reclaimingMemory && (
+                  <span className="hold-width-cell">
+                    <IconSpinner size={11.5} />
+                    <span>释放中…</span>
                   </span>
                 )}
               </button>
               <button
                 type="button"
                 data-testid="settings-verify-engine-btn"
-                className="popover-chip-btn"
+                className="popover-chip-btn hold-width-btn"
                 disabled={verifyingEngine}
                 onClick={() => void handleQuickVerifySha256()}
               >
-                {verifyingEngine ? '校验中…' : 'SHA-256 校验'}
+                <span
+                  className={`hold-width-cell ${verifyingEngine ? 'is-hidden' : ''}`}
+                  aria-hidden={verifyingEngine || undefined}
+                >
+                  <span>SHA-256 校验</span>
+                </span>
+                {verifyingEngine && (
+                  <span className="hold-width-cell">
+                    <IconSpinner size={11.5} />
+                    <span>校验中…</span>
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1646,12 +1657,23 @@ export function WorkbenchSettingsPopover({
             <button
               type="button"
               data-testid="updater-check-btn"
-              className="popover-chip-btn"
+              className="popover-chip-btn hold-width-btn"
               disabled={isUpdaterBusy}
               onClick={() => void handleCheckForUpdates()}
             >
-              <IconRefresh size={11.5} />
-              <span>{updaterPhase === 'checking' ? '检查中…' : '检查更新'}</span>
+              <span
+                className={`hold-width-cell ${updaterPhase === 'checking' ? 'is-hidden' : ''}`}
+                aria-hidden={updaterPhase === 'checking' || undefined}
+              >
+                <IconRefresh size={11.5} />
+                <span>检查更新</span>
+              </span>
+              {updaterPhase === 'checking' && (
+                <span className="hold-width-cell">
+                  <IconSpinner size={11.5} />
+                  <span>检查中…</span>
+                </span>
+              )}
             </button>
           </div>
 

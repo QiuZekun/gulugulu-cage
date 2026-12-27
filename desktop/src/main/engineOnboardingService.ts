@@ -285,6 +285,10 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
   // P0-02 Strict Invariant: NEVER backfill a default version when `imageVersion` is missing!
   const rawImageVersion =
     typeof rec.imageVersion === 'string' ? rec.imageVersion.trim() : '';
+  const rawSourceDigest =
+    typeof rec.sourceDigest === 'string' && rec.sourceDigest.trim()
+      ? rec.sourceDigest.trim().toLowerCase()
+      : undefined;
 
   return {
     schemaVersion,
@@ -293,6 +297,7 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
     headless: true,
     architecture,
     kernelVersion: String(rec.kernelVersion ?? 'linux-arm64-16k').trim(),
+    ...(rawSourceDigest ? { sourceDigest: rawSourceDigest } : {}),
     ...(typeof rec.builtAtUTC === 'string' ? { builtAtUTC: rec.builtAtUTC } : {}),
     archive,
     artifacts: {

@@ -1,4 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
+import { stripLeadingFlagEmoji } from './ProxyNodePoolPanel';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal, type ITheme } from '@xterm/xterm';
@@ -31,8 +32,10 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconCross,
+  IconPlus,
   IconRefresh,
   IconShield,
+  IconSparkle,
   IconSpinner,
   IconTerminalPrompt,
   IconTrash,
@@ -1451,7 +1454,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
               }}
               title="在当前笼子五重 Namespace 内新建并启动 Google Antigravity (内置 agy CLI)"
             >
-              <span>✦</span>
+              <IconSparkle size={11.5} />
               <span>Antigravity</span>
             </button>
 
@@ -1525,10 +1528,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             className="terminal-ai-cli-menu"
           >
             <div className="ai-cli-menu-header" data-testid="ai-cli-menu-note">
-              <IconShield size={13} className="ai-cli-note-shield" />
-              <span className="ai-cli-note-text">
-                按笼独立安装并强制走本笼锁区代理，凭证跨笼 100% 隔离
-              </span>
+              <span className="ai-cli-note-text">AI CLI</span>
               <button
                 type="button"
                 data-testid="ai-cli-refresh-btn"
@@ -1678,7 +1678,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   <span className="ai-cli-tool-copy">
                     <span className="ai-cli-tool-name mono-text">bash</span>
                     <span className="ai-cli-tool-status bash-sub">
-                      隔离登录终端 · 已注入本笼 CLI PATH
+                      隔离登录终端
                     </span>
                   </span>
                 </button>
@@ -1729,7 +1729,7 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
             <div className="terminal-empty-overlay" data-testid="terminal-empty-state">
               <div className="terminal-empty-card">
                 <div className="terminal-empty-title">
-                  {activeCage.profile.flag} {activeCage.profile.name} · 五重 Namespace 隔离终端
+                  {activeCage.profile.flag} {stripLeadingFlagEmoji(activeCage.profile.name)} · 五重 Namespace 隔离终端
                 </div>
                 <p className="terminal-empty-desc">
                   与右侧浏览器 100% 共享同一出口代理网关、<code>{activeCage.profile.timezone}</code>{' '}
@@ -1739,10 +1739,11 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                   <button
                     type="button"
                     data-testid="empty-launch-agy-btn"
-                    className="btn-primary small"
+                    className="btn-secondary small"
                     onClick={() => void openTabForCage(activeCage.id, 'agy')}
                   >
-                    ✦ 启动 Antigravity
+                    <IconSparkle size={12} />
+                    <span>启动 Antigravity</span>
                   </button>
                   <button
                     type="button"
@@ -1750,7 +1751,8 @@ export const TerminalSplitPanel = forwardRef<TerminalSplitPanelHandle, TerminalS
                     className="btn-secondary small"
                     onClick={() => void openTabForCage(activeCage.id, 'bash')}
                   >
-                    + 新建 bash 终端
+                    <IconPlus size={12} />
+                    <span>新建 bash 终端</span>
                   </button>
                 </div>
               </div>

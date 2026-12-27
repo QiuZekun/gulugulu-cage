@@ -848,8 +848,124 @@ export class AppUpdateService {
     return this.options.getLocalEngineManifest();
   }
 
+  private reconcileEngineUpdateWithLocal(
+    localEngine: EngineManifestSummary | null
+  ): boolean {
+    if (
+      !localEngine ||
+      !this.remoteEngineManifest ||
+      !this.engineUpdateAvailable ||
+      this.progress.phase === 'updating-engine'
+    ) {
+      return false;
+    }
+    const { hasNewerEngine, engineReason } = AppUpdateService.compareEngineManifests(
+      localEngine,
+      this.remoteEngineManifest
+    );
+    if (hasNewerEngine) {
+      if (this.engineUpdateReason !== engineReason) {
+        this.engineUpdateReason = engineReason;
+        return true;
+      }
+      return false;
+    }
+
+    this.engineUpdateAvailable = false;
+    this.engineUpdateReason = 'none';
+    if (!this.appUpdateAvailable) {
+      if (this.progress.phase === 'available' || this.progress.phase === 'up-to-date') {
+        this.progress = {
+          ...this.progress,
+          phase: this.progress.phase === 'up-to-date' ? 'up-to-date' : 'idle',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 100,
+          speedBytesPerSec: 0,
+          etaSeconds: null,
+          error: null,
+          errorCode: null,
+          message: `当前已是最新版本（应用 v${this.options.currentAppVersion} · 引擎 v${localEngine.imageVersion}）`,
+          updatedAt: new Date().toISOString()
+        };
+      }
+    } else if (this.remoteRelease && this.progress.phase === 'available') {
+      this.progress = {
+        ...this.progress,
+        message: `发现可用更新：应用 v${this.remoteRelease.version}`,
+        updatedAt: new Date().toISOString()
+      };
+    }
+    return true;
+  }
+
+  public syncWithDeployedEngineManifest(options?: {
+    emit?: boolean;
+  }): AppUpdaterStateSnapshot {
+    const localEngine = this.readDeployedEngineManifest();
+    this.reconcileEngineUpdateWithLocal(localEngine);
+    if (options?.emit === false) {
+      return this.getStateSnapshot();
+    }
+    return this.emitStateSnapshot();
+  }
+
+  public static compareEngineManifests(
+    localEngine: EngineManifestSummary | null,
+    remoteEngine: EngineManifestSummary | null
+  ): {
+    hasNewerEngine: boolean;
+    engineReason: 'none' | 'version-bump' | 'sha256-changed';
+  } {
+    if (!localEngine || !remoteEngine) {
+      return { hasNewerEngine: false, engineReason: 'none' };
+    }
+    const localDigest = localEngine.sourceDigest?.trim().toLowerCase() || '';
+    const remoteDigest = remoteEngine.sourceDigest?.trim().toLowerCase() || '';
+    const localSha = localEngine.archive.sha256.trim().toLowerCase();
+    const remoteSha = remoteEngine.archive.sha256.trim().toLowerCase();
+
+    const compareSameVersion = (): {
+      hasNewerEngine: boolean;
+      engineReason: 'none' | 'sha256-changed';
+    } => {
+      if (localDigest && remoteDigest) {
+        if (localDigest === remoteDigest) {
+          return { hasNewerEngine: false, engineReason: 'none' };
+        }
+        return { hasNewerEngine: true, engineReason: 'sha256-changed' };
+      }
+      if (remoteSha !== localSha) {
+        return { hasNewerEngine: true, engineReason: 'sha256-changed' };
+      }
+      return { hasNewerEngine: false, engineReason: 'none' };
+    };
+
+    const localVerParsed = parseSemver(localEngine.imageVersion);
+    const remoteVerParsed = parseSemver(remoteEngine.imageVersion);
+    if (localVerParsed && remoteVerParsed) {
+      const engCmp = compareSemver(
+        remoteEngine.imageVersion,
+        localEngine.imageVersion
+      );
+      if (engCmp > 0) {
+        return { hasNewerEngine: true, engineReason: 'version-bump' };
+      }
+      if (engCmp < 0) {
+        return { hasNewerEngine: false, engineReason: 'none' };
+      }
+      return compareSameVersion();
+    }
+
+    if (remoteEngine.imageVersion !== localEngine.imageVersion) {
+      return { hasNewerEngine: true, engineReason: 'version-bump' };
+    }
+    return compareSameVersion();
+  }
+
   public getStateSnapshot(): AppUpdaterStateSnapshot {
     const localEngine = this.readDeployedEngineManifest();
+    this.reconcileEngineUpdateWithLocal(localEngine);
     let effectiveFeedUrl = DEFAULT_GITHUB_RELEASES_LATEST_URL;
     try {
       effectiveFeedUrl = this.getEffectiveFeedUrl();
@@ -1073,40 +1189,10 @@ export class AppUpdateService {
       }
 
       const localEngine = this.readDeployedEngineManifest();
-      let hasNewerEngine = false;
-      let engineReason: 'none' | 'version-bump' | 'sha256-changed' = 'none';
-
-      if (localEngine && fetchedRemoteEngine) {
-        const localVerParsed = parseSemver(localEngine.imageVersion);
-        const remoteVerParsed = parseSemver(fetchedRemoteEngine.imageVersion);
-
-        if (localVerParsed && remoteVerParsed) {
-          const engCmp = compareSemver(
-            fetchedRemoteEngine.imageVersion,
-            localEngine.imageVersion
-          );
-          if (engCmp > 0) {
-            hasNewerEngine = true;
-            engineReason = 'version-bump';
-          } else if (
-            engCmp === 0 &&
-            fetchedRemoteEngine.archive.sha256.toLowerCase() !==
-              localEngine.archive.sha256.toLowerCase()
-          ) {
-            hasNewerEngine = true;
-            engineReason = 'sha256-changed';
-          }
-        } else if (
-          fetchedRemoteEngine.archive.sha256.toLowerCase() !==
-          localEngine.archive.sha256.toLowerCase()
-        ) {
-          hasNewerEngine = true;
-          engineReason =
-            fetchedRemoteEngine.imageVersion !== localEngine.imageVersion
-              ? 'version-bump'
-              : 'sha256-changed';
-        }
-      }
+      const { hasNewerEngine, engineReason } = AppUpdateService.compareEngineManifests(
+        localEngine,
+        fetchedRemoteEngine
+      );
 
       this.remoteRelease = release;
       this.appUpdateAvailable = hasNewerApp;

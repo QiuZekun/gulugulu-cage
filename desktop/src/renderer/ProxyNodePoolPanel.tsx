@@ -625,6 +625,13 @@ export function ProxyNodePoolPanel({
                 {discoveredConfigs.map((cfg) => {
                   const isError = Boolean(cfg.error) || cfg.nodeCount <= 0;
                   const isImporting = importingConfigId === cfg.id;
+                  const isAlreadyImported =
+                    !isError &&
+                    pool.sources.some(
+                      (s) =>
+                        s.kind === 'client' &&
+                        (s.name === `${cfg.client} · ${cfg.name}` || s.name === cfg.name)
+                    );
                   const configTitle = cfg.current
                     ? cfg.name.includes('当前生效')
                       ? `${cfg.client} · ${cfg.name}`
@@ -670,7 +677,9 @@ export function ProxyNodePoolPanel({
 
                       <button
                         type="button"
-                        className="popover-chip-btn primary pool-import-btn"
+                        className={`popover-chip-btn pool-import-btn ${
+                          isAlreadyImported ? 'is-imported' : ''
+                        }`}
                         data-testid={`pool-import-client-${cfg.id}`}
                         disabled={isError || importingConfigId !== null}
                         onClick={() => void handleImportDiscovered(cfg)}
@@ -679,7 +688,9 @@ export function ProxyNodePoolPanel({
                           ? '导入中…'
                           : isError
                             ? '暂不可导入'
-                            : '导入此配置'}
+                            : isAlreadyImported
+                              ? '已导入 · 更新'
+                              : '导入此配置'}
                       </button>
                     </div>
                   );
@@ -1263,7 +1274,7 @@ export function ProxyPoolManagerModal({
             <div className="modal-footer-right">
               <button
                 type="button"
-                className="btn-primary"
+                className="btn-secondary"
                 data-testid="done-proxy-pool-modal-btn"
                 onClick={onClose}
               >
