@@ -1,8 +1,8 @@
 import { app, BrowserWindow } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppUpdateService } from './appUpdateService';
 import {
+  AppUpdateService,
   fetchTextWithRedirects,
   resolveCurrentAppBundlePath
 } from './appUpdateService';
@@ -10,12 +10,22 @@ import type { CageBrowserManager } from './cageBrowserManager';
 import type { CageProfileStore } from './cageProfileStore';
 import type { EngineHostClient } from './engineHostClient';
 import {
+  normalizeValidSourceDigest,
+  parseEngineManifest,
   verifyEngineDirectoryIntegrity,
   type EngineOnboardingService
 } from './engineOnboardingService';
 import type { KeychainSecretStore } from './keychainSecretStore';
 
 export type UpdaterVerifyPhase = 'upgrade' | 'post-relaunch' | 'dev-mode';
+
+export interface SourceDigestRegressionAudit {
+  malformedFallbackToArchiveSha256: boolean;
+  testedMalformedValues: string[];
+  identicalValid64HexDeduplicated: boolean;
+  distinctValid64HexDetectedUpdate: boolean;
+  liveHttpMalformedFallbackVerified?: boolean;
+}
 
 export interface UpdaterVerificationReport {
   ok: boolean;
@@ -55,6 +65,7 @@ export interface UpdaterVerificationReport {
     upToDateAfterUpgrade: boolean;
     topbarDotClearedWhenUpToDate: boolean;
     engineShaChangedDetected: boolean;
+    sourceDigestRegressionAudit: SourceDigestRegressionAudit;
     engineVersionBumpDetected: boolean;
     engineHotUpgradedTo021: boolean;
     allFourSha256VerifiedAfterUpgrade: boolean;
@@ -75,6 +86,7 @@ export interface UpdaterVerificationReport {
     canOpenDmg: boolean;
     message: string;
     verifiedDmgExists: boolean;
+    sourceDigestRegressionAudit: SourceDigestRegressionAudit;
   };
   errors: string[];
 }
@@ -110,6 +122,162 @@ async function waitForDom<T>(
 function resolveFeedBaseOrigin(feedUrl: string): string {
   const parsed = new URL(feedUrl);
   return `${parsed.protocol}//${parsed.host}`;
+}
+
+function runSourceDigestValidationRegressionChecks(
+  errors: string[]
+): SourceDigestRegressionAudit {
+  const makeRawManifest = (archiveSha: string, sourceDigest?: unknown) => ({
+    schemaVersion: 2,
+    name: 'gulugulu-engine',
+    imageVersion: '0.2.2',
+    headless: true,
+    architecture: 'arm64',
+    kernelVersion: '6.6.74-arm64-16k',
+    ...(sourceDigest !== undefined ? { sourceDigest } : {}),
+    archive: {
+      filename: 'gulugulu-engine-arm64.tar.zst',
+      sizeBytes: 240000000,
+      sha256: archiveSha,
+      compression: 'zstd'
+    },
+    artifacts: {
+      vmlinuz: {
+        filename: 'vmlinuz',
+        sizeBytes: 16000000,
+        sha256: '1'.repeat(64)
+      },
+      initrd: {
+        filename: 'initrd.img',
+        sizeBytes: 8000000,
+        sha256: '2'.repeat(64)
+      },
+      rootfs: {
+        filename: 'rootfs.ext4',
+        sizeBytes: 2147483648,
+        sha256: '3'.repeat(64)
+      }
+    }
+  });
+
+  const shaA = 'a'.repeat(64);
+  const shaB = 'b'.repeat(64);
+  const malformedValues = [
+    'unknown',
+    'not-a-sha',
+    '',
+    '   ',
+    'deadbeef',
+    ` ${'c'.repeat(64)} `
+  ];
+
+  let malformedFallbackToArchiveSha256 = true;
+  for (const bad of malformedValues) {
+    if (normalizeValidSourceDigest(bad) !== undefined) {
+      malformedFallbackToArchiveSha256 = false;
+      errors.push(`Expected normalizeValidSourceDigest(${JSON.stringify(bad)}) === undefined`);
+    }
+    const parsedLocal = parseEngineManifest(makeRawManifest(shaA, bad));
+    const parsedRemoteDiff = parseEngineManifest(makeRawManifest(shaB, bad));
+    const parsedRemoteSame = parseEngineManifest(makeRawManifest(shaA, bad));
+    if (parsedLocal.sourceDigest !== undefined || parsedRemoteDiff.sourceDigest !== undefined) {
+      malformedFallbackToArchiveSha256 = false;
+      errors.push(
+        `parseEngineManifest failed to strip malformed sourceDigest=${JSON.stringify(bad)}`
+      );
+    }
+
+    // 1a. Parsed manifests with identical malformed sourceDigest & different archive.sha256 -> MUST report update!
+    const cmpParsed = AppUpdateService.compareEngineManifests(
+      parsedLocal,
+      parsedRemoteDiff
+    );
+    if (!cmpParsed.hasNewerEngine || cmpParsed.engineReason !== 'sha256-changed') {
+      malformedFallbackToArchiveSha256 = false;
+      errors.push(
+        `P1-02 regression (parsed): sourceDigest=${JSON.stringify(bad)} with distinct archive.sha256 returned ${JSON.stringify(
+          cmpParsed
+        )}`
+      );
+    }
+
+    // 1b. Unparsed in-memory summaries with identical malformed sourceDigest & different archive.sha256 -> MUST report update!
+    const cmpRaw = AppUpdateService.compareEngineManifests(
+      { ...parsedLocal, sourceDigest: bad },
+      { ...parsedRemoteDiff, sourceDigest: bad }
+    );
+    if (!cmpRaw.hasNewerEngine || cmpRaw.engineReason !== 'sha256-changed') {
+      malformedFallbackToArchiveSha256 = false;
+      errors.push(
+        `P1-02 regression (raw summary): sourceDigest=${JSON.stringify(bad)} with distinct archive.sha256 returned ${JSON.stringify(
+          cmpRaw
+        )}`
+      );
+    }
+
+    // 1c. Same archive.sha256 fallback -> no update
+    const cmpSameSha = AppUpdateService.compareEngineManifests(
+      { ...parsedLocal, sourceDigest: bad },
+      { ...parsedRemoteSame, sourceDigest: bad }
+    );
+    if (cmpSameSha.hasNewerEngine || cmpSameSha.engineReason !== 'none') {
+      malformedFallbackToArchiveSha256 = false;
+      errors.push(
+        `P1-02 regression (same archive.sha256 fallback): sourceDigest=${JSON.stringify(
+          bad
+        )} returned ${JSON.stringify(cmpSameSha)}`
+      );
+    }
+  }
+
+  // 2. Same 0.2.2 + distinct archive.sha256 + identical valid 64-char hex sourceDigest (case-insensitive) -> hasNewerEngine === false
+  const validHexUpper = 'A1B2C3D4'.repeat(8);
+  const validHexLower = validHexUpper.toLowerCase();
+  const validLocal = parseEngineManifest(makeRawManifest(shaA, validHexUpper));
+  const validRemoteSameDigest = parseEngineManifest(
+    makeRawManifest(shaB, validHexLower)
+  );
+  const cmpSameValidDigest = AppUpdateService.compareEngineManifests(
+    validLocal,
+    validRemoteSameDigest
+  );
+  const identicalValid64HexDeduplicated =
+    validLocal.sourceDigest === validHexLower &&
+    cmpSameValidDigest.hasNewerEngine === false &&
+    cmpSameValidDigest.engineReason === 'none';
+  if (!identicalValid64HexDeduplicated) {
+    errors.push(
+      `P1-02 regression: identical valid 64-char hex sourceDigest failed deduplication: ${JSON.stringify(
+        cmpSameValidDigest
+      )}`
+    );
+  }
+
+  // 3. Same 0.2.2 + distinct archive.sha256 + distinct valid 64-char hex sourceDigest -> hasNewerEngine === true
+  const validRemoteDiffDigest = parseEngineManifest(
+    makeRawManifest(shaB, 'e5f60718'.repeat(8))
+  );
+  const cmpDiffValidDigest = AppUpdateService.compareEngineManifests(
+    validLocal,
+    validRemoteDiffDigest
+  );
+  const distinctValid64HexDetectedUpdate =
+    cmpDiffValidDigest.hasNewerEngine === true &&
+    cmpDiffValidDigest.engineReason === 'sha256-changed';
+  if (!distinctValid64HexDetectedUpdate) {
+    errors.push(
+      `P1-02 regression: distinct valid 64-char hex sourceDigest failed update detection: ${JSON.stringify(
+        cmpDiffValidDigest
+      )}`
+    );
+  }
+
+  return {
+    malformedFallbackToArchiveSha256,
+    testedMalformedValues: malformedValues,
+    identicalValid64HexDeduplicated,
+    distinctValid64HexDetectedUpdate
+  };
 }
 
 function writeReportSync(
@@ -196,6 +364,8 @@ export async function runUpdaterVerification(params: {
       }
 
       const installSnap = await appUpdateService.downloadAndInstallAppUpdate();
+      const sourceDigestRegressionAudit =
+        runSourceDigestValidationRegressionChecks(errors);
       const verifiedDmgExists = Boolean(
         installSnap.downloadedDmgPath && fs.existsSync(installSnap.downloadedDmgPath)
       );
@@ -204,7 +374,8 @@ export async function runUpdaterVerification(params: {
         phase: installSnap.progress.phase,
         canOpenDmg: installSnap.canOpenDmg,
         message: installSnap.progress.message,
-        verifiedDmgExists
+        verifiedDmgExists,
+        sourceDigestRegressionAudit
       };
 
       if (
@@ -522,19 +693,22 @@ export async function runUpdaterVerification(params: {
       errors.push('Topbar update dot remained visible even when app & engine are up-to-date');
     }
 
-    // Assertion 3b: Same-version sourceDigest anti-false-positive guard + genuine rebuild SHA-256 detection (when App is already 1.0.1)
+    // Assertion 3b: Same-version sourceDigest anti-false-positive guard + P1-02 malformed sourceDigest fallback + genuine rebuild SHA-256 detection (when App is already 1.0.1)
+    const sourceDigestRegressionAudit =
+      runSourceDigestValidationRegressionChecks(errors);
+
     appUpdateService.updateSettings({
       customFeedUrl: `${baseOrigin}/api/releases/engine-sha-changed`
     });
     const localManifestFile = path.join(userEngineDir, 'manifest.json');
     const origLocalManifestRaw = fs.readFileSync(localManifestFile, 'utf8');
     const origLocalManifestObj = JSON.parse(origLocalManifestRaw) as Record<string, unknown>;
-    const hasNonEmptySourceDigest =
-      typeof origLocalManifestObj.sourceDigest === 'string' &&
-      origLocalManifestObj.sourceDigest.trim().length > 0;
+    const hasValidSourceDigest = Boolean(
+      normalizeValidSourceDigest(origLocalManifestObj.sourceDigest)
+    );
 
-    if (hasNonEmptySourceDigest) {
-      // Same imageVersion + identical sourceDigest MUST suppress archive timestamp SHA-256 drift
+    if (hasValidSourceDigest) {
+      // Same imageVersion + identical valid 64-char hex sourceDigest MUST suppress archive timestamp SHA-256 drift
       const sameSourceDigestSnap = await appUpdateService.checkForUpdates({ silent: false });
       if (sameSourceDigestSnap.engineUpdateAvailable) {
         errors.push(
@@ -546,12 +720,59 @@ export async function runUpdaterVerification(params: {
       }
     }
 
+    // Live HTTP end-to-end verification for malformed sourceDigest values ("unknown", "not-a-sha", ""):
+    // When both local and remote manifests are 0.2.2 with distinct archive.sha256 and identical malformed sourceDigest,
+    // checkForUpdates MUST fall back to archive.sha256 and report engineUpdateAvailable === true!
+    let liveHttpMalformedFallbackVerified = true;
+    try {
+      for (const badVal of ['unknown', 'not-a-sha', '']) {
+        const badLocalObj = {
+          ...origLocalManifestObj,
+          imageVersion: '0.2.2',
+          sourceDigest: badVal
+        };
+        fs.writeFileSync(
+          localManifestFile,
+          JSON.stringify(badLocalObj, null, 2) + '\n',
+          'utf8'
+        );
+        appUpdateService.updateSettings({
+          customFeedUrl: `${baseOrigin}/api/releases/engine-malformed-digest?digest=${encodeURIComponent(
+            badVal
+          )}`
+        });
+        const badSnap = await appUpdateService.checkForUpdates({ silent: false });
+        if (
+          !badSnap.engineUpdateAvailable ||
+          badSnap.engineUpdateReason !== 'sha256-changed'
+        ) {
+          liveHttpMalformedFallbackVerified = false;
+          errors.push(
+            `P1-02 live HTTP checkForUpdates failed for malformed sourceDigest=${JSON.stringify(
+              badVal
+            )}: ${JSON.stringify({
+              engAvail: badSnap.engineUpdateAvailable,
+              reason: badSnap.engineUpdateReason
+            })}`
+          );
+        }
+      }
+    } finally {
+      fs.writeFileSync(localManifestFile, origLocalManifestRaw, 'utf8');
+      appUpdateService.updateSettings({
+        customFeedUrl: `${baseOrigin}/api/releases/engine-sha-changed`
+      });
+      appUpdateService.syncWithDeployedEngineManifest({ emit: false });
+    }
+    sourceDigestRegressionAudit.liveHttpMalformedFallbackVerified =
+      liveHttpMalformedFallbackVerified;
+
     let shaChangedSnap = await (async () => {
-      if (!hasNonEmptySourceDigest) {
+      if (!hasValidSourceDigest) {
         return appUpdateService.checkForUpdates({ silent: false });
       }
       try {
-        const curDigest = String(origLocalManifestObj.sourceDigest).trim().toLowerCase();
+        const curDigest = normalizeValidSourceDigest(origLocalManifestObj.sourceDigest)!;
         const mutatedManifestObj = {
           ...origLocalManifestObj,
           sourceDigest: `${curDigest[0] === 'a' ? 'b' : 'a'}${curDigest.slice(1)}`
@@ -732,6 +953,7 @@ export async function runUpdaterVerification(params: {
       upToDateAfterUpgrade,
       topbarDotClearedWhenUpToDate,
       engineShaChangedDetected,
+      sourceDigestRegressionAudit,
       engineVersionBumpDetected,
       engineHotUpgradedTo021,
       allFourSha256VerifiedAfterUpgrade,

@@ -198,6 +198,7 @@ import json
 import os
 import plistlib
 import re
+import urllib.parse
 import signal
 import socket
 import socketserver
@@ -410,7 +411,7 @@ class ReleaseAPIHandler(BaseAssetHTTPHandler):
     def do_GET(self):
         host = self.headers.get("Host", f"127.0.0.1:{self.server.server_address[1]}")
         base = f"http://{host}"
-        p = self.path.split("?", 1)[0]
+        p, _, q = self.path.partition("?")
 
         if p == "/api/test-metrics":
             with metrics_lock:
@@ -418,7 +419,13 @@ class ReleaseAPIHandler(BaseAssetHTTPHandler):
             self._send_json_bytes(snap_bytes)
             return
 
-        if p in ("/api/releases/latest", "/api/releases/tampered", "/api/releases/engine-bump", "/api/releases/engine-sha-changed"):
+        if p in (
+            "/api/releases/latest",
+            "/api/releases/tampered",
+            "/api/releases/engine-bump",
+            "/api/releases/engine-sha-changed",
+            "/api/releases/engine-malformed-digest",
+        ):
             dmg_route = (
                 f"{base}/assets/tampered/{valid_dmg_name}"
                 if p == "/api/releases/tampered"
@@ -428,6 +435,12 @@ class ReleaseAPIHandler(BaseAssetHTTPHandler):
                 manifest_route = f"{base}/releases/latest/download/manifest.json"
             elif p == "/api/releases/engine-sha-changed":
                 manifest_route = f"{base}/assets/engine-sha-changed/manifest.json"
+            elif p == "/api/releases/engine-malformed-digest":
+                manifest_route = (
+                    f"{base}/assets/engine-malformed-digest/manifest.json?{q}"
+                    if q
+                    else f"{base}/assets/engine-malformed-digest/manifest.json"
+                )
             else:
                 manifest_route = f"{base}/assets/valid/manifest.json"
 
@@ -511,6 +524,16 @@ class ReleaseAPIHandler(BaseAssetHTTPHandler):
         if p == "/assets/engine-sha-changed/manifest.json":
             self._send_json_bytes(sha_changed_manifest_bytes)
             return
+        if p == "/assets/engine-malformed-digest/manifest.json":
+            qs = urllib.parse.parse_qs(q, keep_blank_values=True)
+            bad_digest = qs.get("digest", ["unknown"])[0]
+            malformed_manifest = json.loads(json.dumps(sha_changed_manifest))
+            malformed_manifest["imageVersion"] = "0.2.2"
+            malformed_manifest["sourceDigest"] = bad_digest
+            self._send_json_bytes(
+                (json.dumps(malformed_manifest, indent=2) + "\n").encode("utf-8")
+            )
+            return
 
         self.send_error(404, f"Unknown route: {p}")
 
@@ -573,6 +596,10 @@ try:
     assert dev_rc == 0 and os.path.isfile(dev_report_json), f"Dev-mode check failed rc={dev_rc}"
     dev_rep = json.load(open(dev_report_json, "r", encoding="utf-8"))
     assert dev_rep.get("ok") is True, f"Dev-mode report error: {json.dumps(dev_rep, indent=2)}"
+    dev_sd = dev_rep["devModeAudit"]["sourceDigestRegressionAudit"]
+    assert dev_sd["malformedFallbackToArchiveSha256"] is True
+    assert dev_sd["identicalValid64HexDeduplicated"] is True
+    assert dev_sd["distinctValid64HexDetectedUpdate"] is True
     assert os.path.isfile(electron_bin), "Dev-mode Electron binary must remain untouched!"
 
     # -------------------------------------------------------------------------
@@ -673,6 +700,11 @@ try:
     assert pa["upToDateAfterUpgrade"] is True
     assert pa["topbarDotClearedWhenUpToDate"] is True
     assert pa["engineShaChangedDetected"] is True
+    sd_audit = pa["sourceDigestRegressionAudit"]
+    assert sd_audit["malformedFallbackToArchiveSha256"] is True
+    assert sd_audit["identicalValid64HexDeduplicated"] is True
+    assert sd_audit["distinctValid64HexDetectedUpdate"] is True
+    assert sd_audit["liveHttpMalformedFallbackVerified"] is True
     assert pa["engineVersionBumpDetected"] is True
     assert pa["engineHotUpgradedTo021"] is True
     assert pa["allFourSha256VerifiedAfterUpgrade"] is True
@@ -710,6 +742,8 @@ try:
     )
     print(
         f"  Assertion 3 (Engine)  : appOnlySkipsEngine=True | shaChangeDetected=True | "
+        f"malformedSourceDigestFallback=True ({sd_audit['testedMalformedValues'][:3]}) | "
+        f"valid64HexDedup={sd_audit['identicalValid64HexDeduplicated']} | "
         f"302Redirect+Range206=OK (forbiddenCdnReqs=0) | 4/4_SHA256=True | "
         f"hotUpgradedEngine=v{base_engine_version}->v{bumped_engine_version} (VM hot-rebooted=True)"
     )

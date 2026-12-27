@@ -228,6 +228,13 @@ function parseCanonicalBootArtifactEntry(
   );
 }
 
+export function normalizeValidSourceDigest(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  return SHA256_HEX_REGEX.test(raw) ? raw.toLowerCase() : undefined;
+}
+
 export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
   const parsed =
     typeof rawInput === 'string' ? (JSON.parse(rawInput) as unknown) : rawInput;
@@ -285,10 +292,7 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
   // P0-02 Strict Invariant: NEVER backfill a default version when `imageVersion` is missing!
   const rawImageVersion =
     typeof rec.imageVersion === 'string' ? rec.imageVersion.trim() : '';
-  const rawSourceDigest =
-    typeof rec.sourceDigest === 'string' && rec.sourceDigest.trim()
-      ? rec.sourceDigest.trim().toLowerCase()
-      : undefined;
+  const normalizedSourceDigest = normalizeValidSourceDigest(rec.sourceDigest);
 
   return {
     schemaVersion,
@@ -297,7 +301,7 @@ export function parseEngineManifest(rawInput: unknown): EngineManifestSummary {
     headless: true,
     architecture,
     kernelVersion: String(rec.kernelVersion ?? 'linux-arm64-16k').trim(),
-    ...(rawSourceDigest ? { sourceDigest: rawSourceDigest } : {}),
+    ...(normalizedSourceDigest ? { sourceDigest: normalizedSourceDigest } : {}),
     ...(typeof rec.builtAtUTC === 'string' ? { builtAtUTC: rec.builtAtUTC } : {}),
     archive,
     artifacts: {

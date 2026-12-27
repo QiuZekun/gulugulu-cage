@@ -643,6 +643,7 @@ let activeQuitGuardSession: ActiveQuitGuardSession | null = null;
 const cancelledQuitGuardRequestIds = new Set<string>();
 const seenVmBootInstanceIds = new Set<string>();
 let queuedVerifyCageContextAction: CageContextAction | null | undefined = undefined;
+let proxyPoolListIpcCallCount = 0;
 let queuedVerifyWorkspaceContextAction: WorkspaceTreeContextAction | null | undefined =
   undefined;
 
@@ -3049,6 +3050,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('proxy-pool:list', () => {
+    proxyPoolListIpcCallCount += 1;
     const { pool } = requireProxyPoolServices();
     return pool.getSnapshot();
   });
@@ -4123,6 +4125,7 @@ async function bootstrap(): Promise<void> {
       scanner: proxyClientScanner ?? undefined,
       poolService: proxyNodePoolService ?? undefined,
       mihomoService: managedMihomoService ?? undefined,
+      getProxyPoolListIpcCount: () => proxyPoolListIpcCallCount,
       repoRoot: cliOptions.repoRoot,
       userDataDir: resolvedUserDataDir,
       outputPath: cliOptions.verifyOutput
