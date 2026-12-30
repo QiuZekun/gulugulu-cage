@@ -10,6 +10,7 @@ import {
   type SupportedMockRegion
 } from '../shared/regionPresets';
 import {
+  DEFAULT_PASSKEY_SECURITY_SETTINGS_URL,
   DEFAULT_WORKBENCH_LAYOUT_STATE,
   MAX_BROWSER_SPLIT_RATIO,
   MAX_CODE_MODE_HORIZONTAL_RATIO,
@@ -22,6 +23,8 @@ import {
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
   APPLE_SILICON_HARDWARE_PROFILES,
+  isGooglePasskeyChallengeUrl,
+  isStrictHttpsUrl,
   isValidFingerprintSeed,
   resolveFingerprintHardwareProfile,
   resolveFingerprintHardwareSlotIndex,
@@ -88,6 +91,7 @@ import {
   IconEditorPane,
   IconFileTree,
   IconGlobe,
+  IconKey,
   IconKillSwitch,
   IconLock,
   IconMoon,
@@ -1891,7 +1895,176 @@ export function App(): React.JSX.Element {
     }
   }, [activeTab?.id, activeTab?.url, activeCage?.id, addressFocused]);
 
-  // Immediate layout-phase viewport synchronization whenever 3-state mode, splitters, sidebar, or findbar changes
+  // Step 6.3.2: Restrained Passkey Degradation & Locked-Region Temporary Chrome Banner State
+  const [dismissedPasskeyByTab, setDismissedPasskeyByTab] = useState<Record<string, string>>(
+    {}
+  );
+  const [passkeyErrorByCage, setPasskeyErrorByCage] = useState<Record<CageId, string>>({});
+  const [passkeyBusyCageId, setPasskeyBusyCageId] = useState<CageId | null>(null);
+
+  const activeTabUrl = activeTab?.url ?? '';
+  const activeTabIsHttps = isStrictHttpsUrl(activeTabUrl);
+  const activeTabHitsPasskeyUrl = isGooglePasskeyChallengeUrl(activeTabUrl);
+  const activeTabPasskeySeq = activeTab?.passkeyChallengeSeq ?? 0;
+  const activeTabHasRecentPasskeyChallenge = useMemo(() => {
+    const detectedIso = activeTab?.passkeyChallengeDetectedAt;
+    if (!detectedIso) {
+      return false;
+    }
+    const detectedMs = Date.parse(detectedIso);
+    return Number.isFinite(detectedMs) && Date.now() - detectedMs < 15 * 60 * 1000;
+  }, [activeTab?.passkeyChallengeDetectedAt, activeTabPasskeySeq]);
+
+  const currentPasskeyPromptToken = activeTab
+    ? `${activeTab.id}::seq=${activeTabPasskeySeq}::url=${
+        activeTabHitsPasskeyUrl ? activeTabUrl : ''
+      }`
+    : '';
+
+  // Auto-reset per-tab dismissal & stale inline error when tab navigates to a non-challenge page
+  useEffect(() => {
+    if (!activeTab) {
+      return;
+    }
+    if (!activeTabHitsPasskeyUrl && !activeTabHasRecentPasskeyChallenge) {
+      setDismissedPasskeyByTab((prev) => {
+        if (!(activeTab.id in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[activeTab.id];
+        return next;
+      });
+      if (activeCage?.id) {
+        const cid = activeCage.id;
+        setPasskeyErrorByCage((prev) => {
+          if (!(cid in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[cid];
+          return next;
+        });
+      }
+    }
+  }, [
+    activeCage?.id,
+    activeTab?.id,
+    activeTabUrl,
+    activeTabHitsPasskeyUrl,
+    activeTabHasRecentPasskeyChallenge
+  ]);
+
+  const activePasskeySession = activeCage?.passkeyChromeSession ?? null;
+  const activePasskeyError = activeCage ? passkeyErrorByCage[activeCage.id] ?? null : null;
+  const isPasskeyPromptTriggered =
+    Boolean(activeCage) &&
+    Boolean(activeTab) &&
+    (activeTabHitsPasskeyUrl || activeTabHasRecentPasskeyChallenge) &&
+    dismissedPasskeyByTab[activeTab!.id] !== currentPasskeyPromptToken;
+
+  const isPasskeyBannerVisible = Boolean(
+    activeCage &&
+      (activePasskeySession !== null ||
+        isPasskeyPromptTriggered ||
+        activePasskeyError !== null)
+  );
+
+  const handleDismissPasskeyBanner = useCallback(() => {
+    if (activeTab && currentPasskeyPromptToken) {
+      setDismissedPasskeyByTab((prev) => ({
+        ...prev,
+        [activeTab.id]: currentPasskeyPromptToken
+      }));
+    }
+    if (activeCage) {
+      const cid = activeCage.id;
+      setPasskeyErrorByCage((prev) => {
+        if (!(cid in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+    }
+    scheduleViewportBoundsSync();
+  }, [activeCage, activeTab, currentPasskeyPromptToken, scheduleViewportBoundsSync]);
+
+  const handleLaunchPasskeyChrome = useCallback(
+    async (cageId: CageId, targetUrl: string) => {
+      if (!cageId || passkeyBusyCageId === cageId) {
+        return;
+      }
+      setPasskeyBusyCageId(cageId);
+      setPasskeyErrorByCage((prev) => {
+        if (!(cageId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[cageId];
+        return next;
+      });
+      try {
+        const res = await window.gulugulu.passkeyLaunchChrome({
+          cageId,
+          targetUrl
+        });
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setPasskeyErrorByCage((prev) => ({
+            ...prev,
+            [cageId]: res.error || '启动锁区 Chrome 失败'
+          }));
+        }
+      } catch (err) {
+        setPasskeyErrorByCage((prev) => ({
+          ...prev,
+          [cageId]: err instanceof Error ? err.message : String(err)
+        }));
+      } finally {
+        setPasskeyBusyCageId((prev) => (prev === cageId ? null : prev));
+        scheduleViewportBoundsSync();
+      }
+    },
+    [passkeyBusyCageId, scheduleViewportBoundsSync]
+  );
+
+  const handleClosePasskeyChrome = useCallback(
+    async (cageId: CageId) => {
+      if (!cageId || passkeyBusyCageId === cageId) {
+        return;
+      }
+      setPasskeyBusyCageId(cageId);
+      try {
+        const res = await window.gulugulu.passkeyCloseChrome(cageId);
+        if (res.state) {
+          setState(res.state);
+        }
+        setPasskeyErrorByCage((prev) => {
+          if (!(cageId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[cageId];
+          return next;
+        });
+      } catch (err) {
+        setPasskeyErrorByCage((prev) => ({
+          ...prev,
+          [cageId]: err instanceof Error ? err.message : String(err)
+        }));
+      } finally {
+        setPasskeyBusyCageId((prev) => (prev === cageId ? null : prev));
+        scheduleViewportBoundsSync();
+      }
+    },
+    [passkeyBusyCageId, scheduleViewportBoundsSync]
+  );
+
+  // Immediate layout-phase viewport synchronization whenever 3-state mode, splitters, sidebar, findbar, or passkey banner changes
   useLayoutEffect(() => {
     const stageEl = splitStageRef.current;
     if (stageEl) {
@@ -1913,6 +2086,9 @@ export function App(): React.JSX.Element {
     scheduleViewportBoundsSync,
     sidebarCollapsed,
     findVisible,
+    isPasskeyBannerVisible,
+    activePasskeySession?.sessionId,
+    activePasskeyError,
     layout.layoutMode,
     layout.fileTreeVisible,
     layout.editorVisible,
@@ -4468,6 +4644,110 @@ export function App(): React.JSX.Element {
                   )}
                 </div>
               </div>
+
+              {/* Step 6.3.2: Restrained Single-Row Passkey Degradation & Locked-Region Chrome Assistant Bar */}
+              {isPasskeyBannerVisible && activeCage && (
+                <div
+                  className={`passkey-assistant-bar ${
+                    activePasskeySession ? 'is-running' : ''
+                  }`}
+                  data-testid="passkey-assistant-bar"
+                  data-passkey-mode={activePasskeySession ? 'running' : 'prompt'}
+                >
+                  {activePasskeySession ? (
+                    <>
+                      <div className="passkey-bar-main">
+                        <span
+                          className="passkey-status-dot"
+                          data-testid="passkey-running-dot"
+                          aria-hidden="true"
+                        />
+                        <span
+                          className="passkey-bar-label"
+                          data-testid="passkey-running-text"
+                          title={`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}） · 关闭窗口自动清除数据`}
+                        >
+                          {`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}） · 关闭窗口自动清除数据`}
+                        </span>
+                      </div>
+                      <div className="passkey-bar-actions">
+                        <button
+                          type="button"
+                          className="passkey-action-btn"
+                          data-testid="passkey-close-chrome-btn"
+                          disabled={passkeyBusyCageId === activeCage.id}
+                          onClick={() => void handleClosePasskeyChrome(activeCage.id)}
+                        >
+                          关闭并清理
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="passkey-bar-main">
+                        <IconKey size={12.5} className="passkey-bar-icon" />
+                        <span
+                          className="passkey-bar-label"
+                          data-testid="passkey-banner-text"
+                        >
+                          内置内核无法直接唤起系统通行密钥
+                        </span>
+                        {activePasskeyError && (
+                          <span
+                            className="passkey-bar-error"
+                            data-testid="passkey-banner-error"
+                            title={activePasskeyError}
+                          >
+                            <IconAlertTriangle size={12} />
+                            <span>{activePasskeyError}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="passkey-bar-actions">
+                        <button
+                          type="button"
+                          className="passkey-action-btn"
+                          data-testid="passkey-open-security-btn"
+                          disabled={passkeyBusyCageId === activeCage.id}
+                          onClick={() =>
+                            void handleLaunchPasskeyChrome(
+                              activeCage.id,
+                              DEFAULT_PASSKEY_SECURITY_SETTINGS_URL
+                            )
+                          }
+                          title="使用当前笼子锁区代理与时区在独立临时 Chrome 中打开 Google 账号安全设置"
+                        >
+                          去安全设置添加 2FA
+                        </button>
+                        {activeTabIsHttps && activeTab && (
+                          <button
+                            type="button"
+                            className="passkey-action-btn"
+                            data-testid="passkey-open-current-btn"
+                            disabled={passkeyBusyCageId === activeCage.id}
+                            onClick={() =>
+                              void handleLaunchPasskeyChrome(activeCage.id, activeTab.url)
+                            }
+                            title="使用当前笼子锁区代理与时区在独立临时 Chrome 中打开当前 HTTPS 页面"
+                          >
+                            在锁区 Chrome 打开当前页
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="passkey-dismiss-btn"
+                          data-testid="passkey-dismiss-btn"
+                          onClick={handleDismissPasskeyBanner}
+                          title="关闭提示"
+                          aria-label="关闭通行密钥提示"
+                        >
+                          <IconCross size={11} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* Optional Find-in-Page Bar (Cmd+F) */}
               {findVisible && (

@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_REAL_NEW_TAB_URL,
   DEFAULT_WORKBENCH_LAYOUT_STATE,
+  isGooglePasskeyChallengeUrl,
   isThemePreference,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
@@ -45,6 +46,9 @@ import {
   type HostMemoryFootprintSnapshot,
   type KillSwitchLockReason,
   type OnboardingStateSnapshot,
+  type PasskeyAssistantCloseResult,
+  type PasskeyAssistantLaunchInput,
+  type PasskeyAssistantLaunchResult,
   type PowerStateSnapshot,
   type PreflightFailureCode,
   type PreflightResult,
@@ -94,6 +98,10 @@ import {
   type EnsureCagePtyReadyRpcResult
 } from './engineHostClient';
 import { WorkspaceFileService } from './workspaceFileService';
+import {
+  PasskeyChromeAssistant,
+  type ActivePasskeySessionDebugInfo
+} from './passkeyChromeAssistant';
 
 interface ManagedTab {
   id: string;
@@ -104,6 +112,9 @@ interface ManagedTab {
   isLoading: boolean;
   lastError: string | null;
   gateAudit: GateAuditRecord;
+  passkeyChallengeDetectedAt: string | null;
+  passkeyChallengeUrl: string | null;
+  passkeyChallengeSeq: number;
 }
 
 export interface ManagedCage {
@@ -148,6 +159,10 @@ export interface ManagedCage {
   lastObservedUserAgent: string | null;
   lastObservedSecChUa: string | null;
   lastObservedSecChUaFullVersionList: string | null;
+  passkeyChallengeDetectedAt: string | null;
+  passkeyChallengeUrl: string | null;
+  passkeyChallengeTabId: string | null;
+  passkeyChallengeSeq: number;
 }
 
 export interface PendingCagePurgeRecord {
@@ -223,6 +238,7 @@ export class CageBrowserManager {
   public readonly ptyManager: CagePtyManager;
   public readonly cliToolService: CageCliToolService;
   public readonly workspaceFileService: WorkspaceFileService;
+  public readonly passkeyAssistant: PasskeyChromeAssistant;
   public readonly liveMode: boolean;
   private readonly verifyMode: boolean;
   private readonly isEngineUpgradeInProgressFn?: () => boolean;
@@ -263,6 +279,7 @@ export class CageBrowserManager {
   private terminalFocused = false;
   private lastSwitchLatencyMs: number | null = null;
   private nextTabSeq = 1;
+  private nextPasskeyChallengeSeq = 1;
   private themePreference: ThemePreference = 'dark';
   private themeMode: ResolvedThemeMode = 'dark';
   private layoutState: WorkbenchLayoutState;
@@ -462,6 +479,14 @@ export class CageBrowserManager {
           !this.mainWindow.webContents.isDestroyed()
         ) {
           this.mainWindow.webContents.send('workspace-fs:changed', evt);
+        }
+      }
+    });
+
+    this.passkeyAssistant = new PasskeyChromeAssistant({
+      onSessionsChanged: () => {
+        if (!this.disposed) {
+          this.emitState();
         }
       }
     });
@@ -805,7 +830,11 @@ export class CageBrowserManager {
       lastObservedAcceptLanguage: null,
       lastObservedUserAgent: null,
       lastObservedSecChUa: null,
-      lastObservedSecChUaFullVersionList: null
+      lastObservedSecChUaFullVersionList: null,
+      passkeyChallengeDetectedAt: null,
+      passkeyChallengeUrl: null,
+      passkeyChallengeTabId: null,
+      passkeyChallengeSeq: 0
     };
   }
 
@@ -1065,6 +1094,7 @@ export class CageBrowserManager {
     cage: ManagedCage,
     preflight: PreflightResult
   ): Promise<void> {
+    await this.passkeyAssistant.closeForCage(cage.id).catch(() => false);
     this.ptyManager.closeAllForCage(cage.id);
     this.teardownCageTabs(cage);
     if (cage.hibernatedTabUrls.length > 0) {
@@ -1358,7 +1388,7 @@ export class CageBrowserManager {
     const fingerprintIsolationEnabled = cage.profile.fingerprintIsolationEnabled !== false;
     const fingerprintSeed = cage.profile.fingerprintSeed ?? '';
     const preloadSig = JSON.stringify({
-      v: 5,
+      v: 6,
       tz: cage.preset.timezone,
       locale: cage.preset.locale,
       languages,
@@ -1683,6 +1713,25 @@ export class CageBrowserManager {
       // Remove generated per-cage session preload file under `<userData>/cage-session-preloads/`
       if (/^[A-Za-z0-9._-]+$/.test(cageId) && !cageId.includes('..')) {
         const preloadRoot = path.resolve(this.preloadBaseDir);
+        const safePreloadId = cageId.replace(/[^A-Za-z0-9._-]/g, '_');
+        try {
+          if (fs.existsSync(preloadRoot)) {
+            for (const entry of await fs.promises.readdir(preloadRoot)) {
+              if (
+                entry === `cage-web-lock-${safePreloadId}.cjs` ||
+                (entry.startsWith(`cage-web-lock-${safePreloadId}-`) &&
+                  entry.endsWith('.cjs'))
+              ) {
+                const candidatePath = path.resolve(preloadRoot, entry);
+                if (candidatePath.startsWith(`${preloadRoot}${path.sep}`)) {
+                  await fs.promises.rm(candidatePath, { force: true }).catch(() => {});
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore preload dir scan race
+        }
         for (const candidateName of [
           `cage-${cageId}-preload.cjs`,
           `${cageId}-preload.cjs`,
@@ -1715,6 +1764,7 @@ export class CageBrowserManager {
       lastError: null
     });
 
+    await this.passkeyAssistant.closeForCage(cageId).catch(() => false);
     if (cage) {
       this.ptyManager.closeAllForCage(cageId);
       this.teardownCageTabs(cage);
@@ -1849,6 +1899,7 @@ export class CageBrowserManager {
       return;
     }
 
+    await this.passkeyAssistant.closeForCage(cageId).catch(() => false);
     this.ptyManager.closeAllForCage(cageId);
     this.teardownCageTabs(cage);
     if (this.activeCageId === cageId) {
@@ -1961,6 +2012,9 @@ export class CageBrowserManager {
     }
     cage.tabs = [];
     cage.activeTabId = '';
+    cage.passkeyChallengeDetectedAt = null;
+    cage.passkeyChallengeUrl = null;
+    cage.passkeyChallengeTabId = null;
   }
 
   /**
@@ -2152,7 +2206,10 @@ export class CageBrowserManager {
         debuggerAttached: false,
         firstNavigateAtMs,
         gateBeforeNavigateSatisfied: gateSatisfied
-      }
+      },
+      passkeyChallengeDetectedAt: null,
+      passkeyChallengeUrl: null,
+      passkeyChallengeSeq: 0
     };
 
     this.installWebContentsListeners(cage, tab);
@@ -2233,6 +2290,15 @@ export class CageBrowserManager {
 
     wc.on('did-navigate', (_event, url) => {
       tab.url = url;
+      if (tab.passkeyChallengeDetectedAt && !isGooglePasskeyChallengeUrl(url)) {
+        tab.passkeyChallengeDetectedAt = null;
+        tab.passkeyChallengeUrl = null;
+        if (cage.passkeyChallengeTabId === tab.id) {
+          cage.passkeyChallengeDetectedAt = null;
+          cage.passkeyChallengeUrl = null;
+          cage.passkeyChallengeTabId = null;
+        }
+      }
       guardNoDebuggerOnGoogleAuth(url);
       void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
       this.emitState();
@@ -2241,6 +2307,29 @@ export class CageBrowserManager {
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (isMainFrame) {
         tab.url = url;
+        if (tab.passkeyChallengeDetectedAt && !isGooglePasskeyChallengeUrl(url)) {
+          let changedRoute = true;
+          try {
+            if (tab.passkeyChallengeUrl) {
+              const prevParsed = new URL(tab.passkeyChallengeUrl);
+              const nextParsed = new URL(url);
+              changedRoute =
+                prevParsed.origin !== nextParsed.origin ||
+                prevParsed.pathname !== nextParsed.pathname;
+            }
+          } catch {
+            changedRoute = true;
+          }
+          if (changedRoute) {
+            tab.passkeyChallengeDetectedAt = null;
+            tab.passkeyChallengeUrl = null;
+            if (cage.passkeyChallengeTabId === tab.id) {
+              cage.passkeyChallengeDetectedAt = null;
+              cage.passkeyChallengeUrl = null;
+              cage.passkeyChallengeTabId = null;
+            }
+          }
+        }
         this.emitState();
       }
     });
@@ -2749,6 +2838,7 @@ export class CageBrowserManager {
     cage.hibernatedActiveIndex = activeIdx;
     cage.hibernated = true;
 
+    await this.passkeyAssistant.closeForCage(cageId).catch(() => false);
     this.teardownCageTabs(cage);
     if (this.activeCageId === cageId) {
       this.unmountCurrentView();
@@ -3073,6 +3163,11 @@ export class CageBrowserManager {
     if (cage.tabs.length === 1) {
       const replacement = await this.createTab(cageId, this.getNewTabDefaultUrl(cageId), true);
       const [removed] = cage.tabs.splice(idx, 1);
+      if (cage.passkeyChallengeTabId === removed.id) {
+        cage.passkeyChallengeDetectedAt = null;
+        cage.passkeyChallengeUrl = null;
+        cage.passkeyChallengeTabId = null;
+      }
       cage.activeTabId = replacement.id;
       this.destroyTabView(removed);
       if (cageId === this.activeCageId) {
@@ -3083,6 +3178,11 @@ export class CageBrowserManager {
     }
 
     const [removed] = cage.tabs.splice(idx, 1);
+    if (cage.passkeyChallengeTabId === removed.id) {
+      cage.passkeyChallengeDetectedAt = null;
+      cage.passkeyChallengeUrl = null;
+      cage.passkeyChallengeTabId = null;
+    }
     if (cage.activeTabId === removed.id) {
       const nextIdx = Math.min(idx, cage.tabs.length - 1);
       cage.activeTabId = cage.tabs[nextIdx].id;
@@ -3172,6 +3272,9 @@ export class CageBrowserManager {
     }
     if (!cage.gateway) {
       await this.ensureCageSessionLocked(cageId);
+    }
+    if (engaged) {
+      await this.passkeyAssistant.closeForCage(cageId).catch(() => false);
     }
     // Strictly manipulate ONLY the user's `'manual'` lock reason — never clears protective locks!
     const res = await this.engineClient.setKillSwitch(cageId, engaged, {
@@ -3287,6 +3390,7 @@ export class CageBrowserManager {
     preflight: PreflightResult,
     consecutiveFailures: number
   ): Promise<void> {
+    await this.passkeyAssistant.closeForCage(cage.id).catch(() => false);
     const lockReason: KillSwitchLockReason =
       trippedState === 'region_drift' ? 'region_drift' : 'proxy_dropped';
 
@@ -3562,6 +3666,7 @@ export class CageBrowserManager {
     const nowIso = new Date().toISOString();
 
     if (event === 'suspend') {
+      await this.passkeyAssistant.closeAll(800).catch(() => {});
       this.clearAutoReclaimTimers();
       this.powerCycleEpoch += 1;
       this.powerState = {
@@ -4732,6 +4837,95 @@ export class CageBrowserManager {
     return null;
   }
 
+  // ===========================================================================
+  // Step 6.3.2: Passkey Challenge Detection & Locked-Region Temporary Chrome Assistant
+  // ===========================================================================
+
+  public recordPasskeyChallengeByWebContentsId(
+    webContentsId: number,
+    payload?: { kind?: string; url?: string }
+  ): boolean {
+    if (!Number.isInteger(webContentsId) || webContentsId <= 0) {
+      return false;
+    }
+    for (const cage of this.cages.values()) {
+      for (const tab of cage.tabs) {
+        const wc = tab.view.webContents;
+        if (!wc.isDestroyed() && wc.id === webContentsId) {
+          const nowIso = new Date().toISOString();
+          const seq = this.nextPasskeyChallengeSeq++;
+          const rawPayloadUrl =
+            typeof payload?.url === 'string' ? payload.url.trim() : '';
+          const liveUrl = wc.getURL() || tab.url || rawPayloadUrl;
+          tab.passkeyChallengeDetectedAt = nowIso;
+          tab.passkeyChallengeUrl = liveUrl;
+          tab.passkeyChallengeSeq = seq;
+          cage.passkeyChallengeDetectedAt = nowIso;
+          cage.passkeyChallengeUrl = liveUrl;
+          cage.passkeyChallengeTabId = tab.id;
+          cage.passkeyChallengeSeq = seq;
+          this.emitState();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public async launchPasskeyChrome(
+    input: PasskeyAssistantLaunchInput
+  ): Promise<PasskeyAssistantLaunchResult> {
+    const cageId = typeof input?.cageId === 'string' ? input.cageId.trim() : '';
+    const cage = cageId ? this.cages.get(cageId) : undefined;
+    const gateCtx = cage
+      ? {
+          id: cage.id,
+          exists: true,
+          preflightStatus: cage.preflightStatus,
+          sessionLocked: cage.sessionLocked,
+          hibernated: cage.hibernated,
+          killSwitchEngaged: cage.killSwitchEngaged,
+          localProxyPort: cage.gateway?.local_proxy_port ?? 0,
+          timezone: cage.preset.timezone,
+          locale: cage.preset.locale
+        }
+      : null;
+
+    const res = await this.passkeyAssistant.launchForCage({
+      cage: gateCtx,
+      isSystemSuspendedOrRevalidating:
+        this.powerState.suspended || this.powerState.revalidating,
+      targetUrl: input?.targetUrl,
+      replaceExisting: input?.replaceExisting
+    });
+
+    return {
+      ...res,
+      state: this.getSnapshot()
+    };
+  }
+
+  public async closePasskeyChrome(cageId: CageId): Promise<PasskeyAssistantCloseResult> {
+    const cleanId = typeof cageId === 'string' ? cageId.trim() : '';
+    const closed = cleanId ? await this.passkeyAssistant.closeForCage(cleanId) : false;
+    return {
+      ok: true,
+      closed,
+      cageId: cleanId,
+      state: this.getSnapshot()
+    };
+  }
+
+  public async closeAllPasskeyAssistants(): Promise<void> {
+    await this.passkeyAssistant.closeAll();
+  }
+
+  public getPasskeyDebugSessionInfo(
+    cageId: CageId
+  ): ActivePasskeySessionDebugInfo | null {
+    return this.passkeyAssistant.getDebugSessionInfo(cageId);
+  }
+
   public getSnapshot(): WorkbenchStateSnapshot {
     const cagesRecord: Record<CageId, CageStateSnapshot> = {};
     let activeGatewayCount = 0;
@@ -4795,7 +4989,10 @@ export class CageBrowserManager {
         canGoBack: alive ? tab.view.webContents.navigationHistory.canGoBack() : false,
         canGoForward: alive ? tab.view.webContents.navigationHistory.canGoForward() : false,
         lastError: tab.lastError,
-        backgroundThrottling: alive ? tab.view.webContents.getBackgroundThrottling() : false
+        backgroundThrottling: alive ? tab.view.webContents.getBackgroundThrottling() : false,
+        passkeyChallengeDetectedAt: tab.passkeyChallengeDetectedAt,
+        passkeyChallengeUrl: tab.passkeyChallengeUrl,
+        passkeyChallengeSeq: tab.passkeyChallengeSeq
       };
     });
 
@@ -4838,7 +5035,12 @@ export class CageBrowserManager {
       lastObservedAcceptLanguage: cage.lastObservedAcceptLanguage,
       lastObservedUserAgent: cage.lastObservedUserAgent,
       lastObservedSecChUa: cage.lastObservedSecChUa,
-      lastObservedSecChUaFullVersionList: cage.lastObservedSecChUaFullVersionList
+      lastObservedSecChUaFullVersionList: cage.lastObservedSecChUaFullVersionList,
+      passkeyChallengeDetectedAt: cage.passkeyChallengeDetectedAt,
+      passkeyChallengeUrl: cage.passkeyChallengeUrl,
+      passkeyChallengeTabId: cage.passkeyChallengeTabId,
+      passkeyChallengeSeq: cage.passkeyChallengeSeq,
+      passkeyChromeSession: this.passkeyAssistant.getSessionSnapshot(cage.id)
     };
   }
 
@@ -4863,6 +5065,7 @@ export class CageBrowserManager {
     }
     this.workspaceFileService.dispose();
     this.ptyManager.dispose();
+    this.passkeyAssistant.disposeSync();
     this.unmountCurrentView();
     for (const cage of this.cages.values()) {
       this.teardownCageTabs(cage);

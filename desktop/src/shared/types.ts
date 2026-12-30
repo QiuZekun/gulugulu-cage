@@ -1408,6 +1408,9 @@ export interface TabSnapshot {
   canGoForward: boolean;
   lastError: string | null;
   backgroundThrottling?: boolean;
+  passkeyChallengeDetectedAt?: string | null;
+  passkeyChallengeUrl?: string | null;
+  passkeyChallengeSeq?: number;
 }
 
 export interface GateAuditRecord {
@@ -1453,6 +1456,11 @@ export interface CageStateSnapshot {
   lastObservedUserAgent: string | null;
   lastObservedSecChUa?: string | null;
   lastObservedSecChUaFullVersionList?: string | null;
+  passkeyChallengeDetectedAt?: string | null;
+  passkeyChallengeUrl?: string | null;
+  passkeyChallengeTabId?: string | null;
+  passkeyChallengeSeq?: number;
+  passkeyChromeSession?: PasskeyChromeSessionSnapshot | null;
 }
 
 export interface ViewportBounds {
@@ -1804,6 +1812,114 @@ export interface GuluguluWorkbenchAPI {
   onSetEditorQuitLock: (
     callback: (payload: { locked: boolean; requestId?: string }) => void
   ) => () => void;
+
+  // Step 6.3.2: Passkey Graceful Degradation & Locked-Region Temporary Chrome Assistant IPCs
+  passkeyLaunchChrome: (
+    input: PasskeyAssistantLaunchInput
+  ) => Promise<PasskeyAssistantLaunchResult>;
+  passkeyCloseChrome: (cageId: CageId) => Promise<PasskeyAssistantCloseResult>;
+}
+
+// =============================================================================
+// Step 6.3.2: Passkey Graceful Degradation & Locked-Region Temporary Chrome Assistant
+// =============================================================================
+
+export const DEFAULT_PASSKEY_SECURITY_SETTINGS_URL =
+  'https://myaccount.google.com/security';
+
+export type PasskeyAssistantErrorCode =
+  | 'CAGE_NOT_FOUND'
+  | 'CAGE_NOT_ACTIVATED'
+  | 'CAGE_HIBERNATED'
+  | 'KILL_SWITCH_ENGAGED'
+  | 'PROXY_GATEWAY_UNAVAILABLE'
+  | 'INVALID_TARGET_URL'
+  | 'CHROME_NOT_FOUND'
+  | 'SPAWN_FAILED';
+
+export interface PasskeyChromeSessionSnapshot {
+  sessionId: string;
+  cageId: CageId;
+  pid: number;
+  browserName: string;
+  localProxyPort: number;
+  timezone: string;
+  locale: string;
+  targetUrl: string;
+  startedAt: string;
+}
+
+export interface PasskeyAssistantLaunchInput {
+  cageId: CageId;
+  targetUrl?: string;
+  replaceExisting?: boolean;
+}
+
+export interface PasskeyAssistantLaunchResult {
+  ok: boolean;
+  alreadyRunning?: boolean;
+  session: PasskeyChromeSessionSnapshot | null;
+  errorCode?: PasskeyAssistantErrorCode;
+  error?: string;
+  state: WorkbenchStateSnapshot;
+}
+
+export interface PasskeyAssistantCloseResult {
+  ok: boolean;
+  closed: boolean;
+  cageId: CageId;
+  state: WorkbenchStateSnapshot;
+}
+
+/**
+ * Strictly validates that `rawUrl` is a well-formed `https://` URL with a non-empty host
+ * and zero CLI flag / whitespace / control-character injection vectors.
+ */
+export function isStrictHttpsUrl(rawUrl: string | undefined | null): boolean {
+  if (typeof rawUrl !== 'string') {
+    return false;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\s\r\n\0]/.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Matches Google Sign-In Passkey / Security Key challenge routes (`/challenge/pk`, `/challenge/sk`,
+ * `/signin/v2/challenge/pk`, `/v3/signin/challenge/pk`, etc.) on `accounts.google.com` /
+ * `*.accounts.google.com` / `accounts.youtube.com` as well as loopback/offline mock challenge routes.
+ */
+export function isGooglePasskeyChallengeUrl(rawUrl: string | undefined | null): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const isGoogleHost =
+      host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      host === 'accounts.youtube.com';
+    const isMockOrLoopbackHost =
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === 'whoami.cage.test' ||
+      host.endsWith('.cage.test');
+    if (!isGoogleHost && !isMockOrLoopbackHost) {
+      return false;
+    }
+    const p = (parsed.pathname || '/').toLowerCase();
+    return /\/challenge\/(?:pk|sk|fido|webauthn)(?:\/|$)/.test(p);
+  } catch {
+    return false;
+  }
 }
 
 // =============================================================================

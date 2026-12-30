@@ -1312,9 +1312,9 @@ export async function runFingerprintIsolationVerification(params: {
       ? (JSON.parse(managedA.registeredPreloadSignature) as { v?: number; fpSeed?: string })
       : null;
     const preloadSigVersion = parsedSigA?.v ?? null;
-    if (preloadSigVersion !== 5 || !isValidFingerprintSeed(parsedSigA?.fpSeed)) {
+    if (preloadSigVersion !== 6 || !isValidFingerprintSeed(parsedSigA?.fpSeed)) {
       errors.push(
-        `Expected preloadSig v=5 with 64-hex fpSeed, got ${managedA.registeredPreloadSignature}`
+        `Expected preloadSig v=6 with 64-hex fpSeed, got ${managedA.registeredPreloadSignature}`
       );
     }
 
