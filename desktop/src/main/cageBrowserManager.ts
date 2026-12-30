@@ -18,6 +18,7 @@ import {
   DEFAULT_REAL_NEW_TAB_URL,
   DEFAULT_WORKBENCH_LAYOUT_STATE,
   isGooglePasskeyChallengeUrl,
+  isStrictHttpsUrl,
   isThemePreference,
   MOCK_INSPECT_URL,
   PRESET_BOOKMARKS,
@@ -49,6 +50,7 @@ import {
   type PasskeyAssistantCloseResult,
   type PasskeyAssistantLaunchInput,
   type PasskeyAssistantLaunchResult,
+  type PasskeyAssistantSyncResult,
   type PowerStateSnapshot,
   type PreflightFailureCode,
   type PreflightResult,
@@ -4912,6 +4914,83 @@ export class CageBrowserManager {
       ok: true,
       closed,
       cageId: cleanId,
+      state: this.getSnapshot()
+    };
+  }
+
+  private resolvePostPasskeySyncContinueUrl(rawUrl: string): string | null {
+    if (!isGooglePasskeyChallengeUrl(rawUrl)) {
+      return null;
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      for (const paramKey of ['continue', 'followup']) {
+        const candidate = parsed.searchParams.get(paramKey)?.trim();
+        if (candidate && isStrictHttpsUrl(candidate) && !isGooglePasskeyChallengeUrl(candidate)) {
+          return new URL(candidate).toString();
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  public async syncPasskeyChromeToCage(
+    cageId: CageId
+  ): Promise<PasskeyAssistantSyncResult> {
+    const cleanId = typeof cageId === 'string' ? cageId.trim() : '';
+    const cage = cleanId ? this.cages.get(cleanId) : undefined;
+    const gateCtx = cage
+      ? {
+          id: cage.id,
+          exists: true,
+          preflightStatus: cage.preflightStatus,
+          sessionLocked: cage.sessionLocked,
+          hibernated: cage.hibernated,
+          killSwitchEngaged: cage.killSwitchEngaged,
+          localProxyPort: cage.gateway?.local_proxy_port ?? 0,
+          timezone: cage.preset.timezone,
+          locale: cage.preset.locale
+        }
+      : null;
+
+    const targetSession = cage
+      ? cage.session ?? session.fromPartition(cage.partition)
+      : null;
+
+    const syncRes = await this.passkeyAssistant.syncCookiesToCageAndClose({
+      cage: gateCtx,
+      targetSession,
+      isSystemSuspendedOrRevalidating:
+        this.powerState.suspended || this.powerState.revalidating
+    });
+
+    if (syncRes.ok && cage) {
+      // Clear active Passkey challenge prompt state on this cage's tabs now that auth cookies arrived
+      cage.passkeyChallengeDetectedAt = null;
+      cage.passkeyChallengeUrl = null;
+      cage.passkeyChallengeTabId = null;
+      for (const t of cage.tabs) {
+        t.passkeyChallengeDetectedAt = null;
+        t.passkeyChallengeUrl = null;
+      }
+
+      const activeTab = this.getActiveTab(cage.id);
+      if (activeTab && !activeTab.view.webContents.isDestroyed()) {
+        const currentUrl = activeTab.view.webContents.getURL() || activeTab.url;
+        const redirectTarget = this.resolvePostPasskeySyncContinueUrl(currentUrl);
+        if (redirectTarget) {
+          void this.navigateActiveTab(redirectTarget, cage.id).catch(() => {});
+        } else if (currentUrl && currentUrl !== 'about:blank') {
+          this.reload(false, cage.id);
+        }
+      }
+      this.emitState();
+    }
+
+    return {
+      ...syncRes,
       state: this.getSnapshot()
     };
   }

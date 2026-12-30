@@ -1817,6 +1817,7 @@ export interface GuluguluWorkbenchAPI {
   passkeyLaunchChrome: (
     input: PasskeyAssistantLaunchInput
   ) => Promise<PasskeyAssistantLaunchResult>;
+  passkeySyncCookies: (cageId: CageId) => Promise<PasskeyAssistantSyncResult>;
   passkeyCloseChrome: (cageId: CageId) => Promise<PasskeyAssistantCloseResult>;
 }
 
@@ -1835,7 +1836,11 @@ export type PasskeyAssistantErrorCode =
   | 'PROXY_GATEWAY_UNAVAILABLE'
   | 'INVALID_TARGET_URL'
   | 'CHROME_NOT_FOUND'
-  | 'SPAWN_FAILED';
+  | 'SPAWN_FAILED'
+  | 'NO_RUNNING_SESSION'
+  | 'CDP_CONNECT_FAILED'
+  | 'NO_COOKIES_TO_SYNC'
+  | 'COOKIE_IMPORT_FAILED';
 
 export interface PasskeyChromeSessionSnapshot {
   sessionId: string;
@@ -1868,6 +1873,17 @@ export interface PasskeyAssistantCloseResult {
   ok: boolean;
   closed: boolean;
   cageId: CageId;
+  state: WorkbenchStateSnapshot;
+}
+
+export interface PasskeyAssistantSyncResult {
+  ok: boolean;
+  cageId: CageId;
+  importedCount: number;
+  googleCookieCount: number;
+  closedChrome: boolean;
+  errorCode?: PasskeyAssistantErrorCode;
+  error?: string;
   state: WorkbenchStateSnapshot;
 }
 

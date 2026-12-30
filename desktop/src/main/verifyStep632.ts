@@ -1,5 +1,6 @@
-import { app, type BrowserWindow, type WebContents } from 'electron';
+import { app, session, type BrowserWindow, type WebContents } from 'electron';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
@@ -38,7 +39,7 @@ export interface Step632BannerGeometrySample {
   theme: ThemeMode;
   windowWidth: number;
   windowHeight: number;
-  mode: 'prompt' | 'running';
+  mode: 'prompt' | 'running' | 'synced';
   bannerFound: boolean;
   bannerHeightPx: number;
   singleRowHeightOk: boolean;
@@ -107,6 +108,9 @@ export interface Step632VerificationReport {
     hostResolverRulesExactMatch: boolean;
     disableQuicArgPresent: boolean;
     disableAsyncDnsAndDohArgPresent: boolean;
+    remoteDebuggingPortArgPresent: boolean;
+    remoteDebuggingAddressLoopbackExact: boolean;
+    zeroEnableAutomationFlag: boolean;
     userDataDirUnderTmpPrefix: boolean;
     userDataDirModeOctal: string;
     tzEnvExactMatch: boolean;
@@ -117,6 +121,29 @@ export interface Step632VerificationReport {
     uiCloseBtnKilledAndCleanedTempDir: boolean;
     hibernateCageKilledAndCleanedTempDir: boolean;
     deleteCageKilledAndCleanedTempDir: boolean;
+  };
+  cdpCookieSyncAndIsolation: {
+    zeroCdpRequestsAfter500MsLoginIdle: boolean;
+    cdpRequestsDuringLoginIdle: number;
+    emptyCookieSyncProtectedWithoutClosing: boolean;
+    emptyCookieBannerMessageMatched: boolean;
+    chromeStayedAliveAfterEmptySync: boolean;
+    syncButtonHoldWidthIdlePx: number;
+    syncButtonHoldWidthLoadingPx: number;
+    syncButtonZeroWidthJitter: boolean;
+    validCookieSyncSucceeded: boolean;
+    importedCookieCount: number;
+    googleCookieCount: number;
+    hostPrefixGapsStrictlyHostOnly: boolean;
+    domainWildcardSidAnd1PsidExact: boolean;
+    sessionCookieHostOnlyAndStrictExact: boolean;
+    invalidNonHttpCookiesFilteredOut: boolean;
+    otherCagesZeroCrossTalkCookies: boolean;
+    tempChromeAutoExitedOnSync: boolean;
+    tempDirAutoDeletedOnSync: boolean;
+    postSyncContinueRedirectedCleanly: boolean;
+    syncedSuccessBannerRenderedAndDismissible: boolean;
+    zeroPlaintextCookieValueInLogs: boolean;
   };
   visualGeometrySamples: Step632BannerGeometrySample[];
   quitCleanupTarget: {
@@ -132,7 +159,7 @@ function sleep(ms: number): Promise<void> {
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,
   timeoutMs = 8000,
-  pollMs = 45
+  pollMs = 40
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -226,7 +253,8 @@ class LocalOfflineHttpsGoogleChallengeServer {
     await new Promise<void>((resolve, reject) => {
       const srv = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
         const reqUrl = req.url || '/';
-        const isChallengePk = /\/challenge\/(?:pk|sk)/i.test(reqUrl);
+        const pathnameOnly = reqUrl.split('?')[0] || '/';
+        const isChallengePk = /\/challenge\/(?:pk|sk)/i.test(pathnameOnly);
         const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -296,7 +324,7 @@ class LocalOfflineHttpsGoogleChallengeServer {
 <body>
   <div class="top-anchor-marker" id="webview-top-marker">
     <span>accounts.google.com</span>
-    <span>${isChallengePk ? '/v3/signin/challenge/pk' : reqUrl}</span>
+    <span>${isChallengePk ? '/v3/signin/challenge/pk' : pathnameOnly}</span>
   </div>
   <div class="g-card">
     <h1 class="g-title">${isChallengePk ? 'Use your passkey to confirm it’s really you' : 'Google Account Home'}</h1>
@@ -520,34 +548,95 @@ interface StubLaunchRecord {
   argv: string[];
   tz: string;
   lang: string;
+  debugPort: number;
+  debugAddress: string;
   userDataDir: string;
   userDataDirExistsAtBoot: boolean;
   userDataDirModeOctal: string;
   startedAt: string;
 }
 
+interface StubCdpStats {
+  totalRequests: number;
+  httpVersionHits: number;
+  wsHandshakes: number;
+  storageGetCookiesCalls: number;
+}
+
+/**
+ * Executable temporary Chrome stub that:
+ * 1. Records all CLI args, `TZ`, `LANG`, and `0700` `--user-data-dir` permissions;
+ * 2. Binds a real loopback HTTP (`/json/version`) + RFC6455 WebSocket server on
+ *    `--remote-debugging-address` / `--remote-debugging-port`;
+ * 3. Tracks exact incoming CDP request counts so `verifyStep632` can assert `0` CDP connections
+ *    occurred during the login window prior to user clicking "同步登录态回笼子并关闭";
+ * 4. Serves dynamic `Storage.getCookies` fixtures from `cookiesFixturePath` (with optional `delayMs`
+ *    so `verifyStep632` can measure `.hold-width-btn` width during `同步中…` loading!).
+ */
 function createFakeChromeExecutableStub(workDir: string): {
   stubPath: string;
   logFilePath: string;
+  cdpStatsPath: string;
+  cookiesFixturePath: string;
   readRecords: () => StubLaunchRecord[];
+  readCdpStats: () => StubCdpStats;
+  writeCookiesFixture: (payload: {
+    delayMs?: number;
+    cookies: Array<Record<string, unknown>>;
+  }) => void;
 } {
   const stubPath = path.join(workDir, 'fake-google-chrome.py');
   const logFilePath = path.join(workDir, 'fake-chrome-launches.jsonl');
+  const cdpStatsPath = path.join(workDir, 'fake-chrome-cdp-stats.json');
+  const cookiesFixturePath = path.join(workDir, 'fake-chrome-cookies-fixture.json');
+
+  fs.writeFileSync(
+    cdpStatsPath,
+    JSON.stringify({
+      totalRequests: 0,
+      httpVersionHits: 0,
+      wsHandshakes: 0,
+      storageGetCookiesCalls: 0
+    }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    cookiesFixturePath,
+    JSON.stringify({ delayMs: 0, cookies: [] }),
+    'utf8'
+  );
 
   const script = `#!/usr/bin/env python3
+import base64
+import hashlib
 import json
 import os
 import signal
+import socket
+import struct
 import sys
+import threading
 import time
 
 log_path = ${JSON.stringify(logFilePath)}
+stats_path = ${JSON.stringify(cdpStatsPath)}
+fixture_path = ${JSON.stringify(cookiesFixturePath)}
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
 args = sys.argv[1:]
 user_data_dir = ""
+debug_port = 0
+debug_addr = "127.0.0.1"
 for a in args:
     if a.startswith("--user-data-dir="):
         user_data_dir = a.split("=", 1)[1]
-        break
+    elif a.startswith("--remote-debugging-port="):
+        try:
+            debug_port = int(a.split("=", 1)[1])
+        except ValueError:
+            debug_port = 0
+    elif a.startswith("--remote-debugging-address="):
+        debug_addr = a.split("=", 1)[1]
 
 exists_at_boot = os.path.isdir(user_data_dir) if user_data_dir else False
 mode_octal = ""
@@ -558,11 +647,196 @@ if exists_at_boot:
     with open(os.path.join(marker, "Cookies-ephemeral"), "w", encoding="utf-8") as cf:
         cf.write("ephemeral-locked-session")
 
+stats_lock = threading.Lock()
+stats = {
+    "totalRequests": 0,
+    "httpVersionHits": 0,
+    "wsHandshakes": 0,
+    "storageGetCookiesCalls": 0,
+}
+
+def bump_stat(key):
+    with stats_lock:
+        stats["totalRequests"] += 1
+        stats[key] = stats.get(key, 0) + 1
+        tmp = f"{stats_path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as sf:
+                json.dump(stats, sf)
+            os.replace(tmp, stats_path)
+        except OSError:
+            pass
+
+def encode_ws_text_frame(text_str):
+    data = text_str.encode("utf-8")
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, n])
+    elif n <= 0xFFFF:
+        hdr = bytes([0x81, 126]) + struct.pack("!H", n)
+    else:
+        hdr = bytes([0x81, 127]) + struct.pack("!Q", n)
+    return hdr + data
+
+def read_ws_frame(conn, initial_buf):
+    buf = initial_buf
+    while len(buf) < 2:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None, buf
+        buf += chunk
+    b0, b1 = buf[0], buf[1]
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    plen = b1 & 0x7F
+    off = 2
+    if plen == 126:
+        while len(buf) < 4:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return None, buf
+            buf += chunk
+        plen = struct.unpack("!H", buf[2:4])[0]
+        off = 4
+    elif plen == 127:
+        while len(buf) < 10:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return None, buf
+            buf += chunk
+        plen = struct.unpack("!Q", buf[2:10])[0]
+        off = 10
+    need = off + (4 if masked else 0) + plen
+    while len(buf) < need:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None, buf
+        buf += chunk
+    if masked:
+        mkey = buf[off:off + 4]
+        raw = bytearray(buf[off + 4:need])
+        for i in range(len(raw)):
+            raw[i] ^= mkey[i & 3]
+        payload = bytes(raw)
+    else:
+        payload = buf[off:need]
+    rest = buf[need:]
+    return (opcode, payload), rest
+
+def handle_conn(conn):
+    try:
+        conn.settimeout(5.0)
+        buf = b""
+        while b"\\r\\n\\r\\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        hdr_bytes, rest = buf.split(b"\\r\\n\\r\\n", 1)
+        lines = hdr_bytes.decode("latin1").split("\\r\\n")
+        req_line = lines[0] if lines else ""
+        parts = req_line.split(" ")
+        path_str = parts[1] if len(parts) > 1 else "/"
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        if headers.get("upgrade", "").lower() == "websocket":
+            bump_stat("wsHandshakes")
+            ws_key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\\r\\n"
+                "Upgrade: websocket\\r\\n"
+                "Connection: Upgrade\\r\\n"
+                f"Sec-WebSocket-Accept: {accept}\\r\\n\\r\\n"
+            )
+            conn.sendall(resp.encode("ascii"))
+            while True:
+                frame, rest = read_ws_frame(conn, rest)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:
+                    break
+                if opcode == 0x1:
+                    msg = json.loads(payload.decode("utf-8"))
+                    req_id = msg.get("id", 1)
+                    method = msg.get("method", "")
+                    if method == "Storage.getCookies":
+                        bump_stat("storageGetCookiesCalls")
+                        fixture = {"delayMs": 0, "cookies": []}
+                        try:
+                            with open(fixture_path, "r", encoding="utf-8") as ff:
+                                fixture = json.load(ff)
+                        except Exception:
+                            pass
+                        delay_ms = int(fixture.get("delayMs", 0) or 0)
+                        if delay_ms > 0:
+                            time.sleep(delay_ms / 1000.0)
+                        out_json = json.dumps({
+                            "id": req_id,
+                            "result": {"cookies": fixture.get("cookies", [])}
+                        }, ensure_ascii=False)
+                        conn.sendall(encode_ws_text_frame(out_json))
+                    else:
+                        conn.sendall(encode_ws_text_frame(json.dumps({
+                            "id": req_id,
+                            "error": {"code": -32601, "message": "Unsupported method"}
+                        })))
+            return
+
+        if path_str.startswith("/json/version"):
+            bump_stat("httpVersionHits")
+            body = json.dumps({
+                "Browser": "Chrome/136.0.0.0",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{debug_port}/devtools/browser/gulu-stub-browser"
+            }).encode("utf-8")
+            hdr = (
+                "HTTP/1.1 200 OK\\r\\n"
+                "Content-Type: application/json\\r\\n"
+                "Connection: close\\r\\n"
+                f"Content-Length: {len(body)}\\r\\n\\r\\n"
+            ).encode("ascii")
+            conn.sendall(hdr + body)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv_sock = None
+if debug_port > 0:
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind((debug_addr or "127.0.0.1", debug_port))
+    srv_sock.listen(16)
+    def accept_loop():
+        while True:
+            try:
+                c, _ = srv_sock.accept()
+                t = threading.Thread(target=handle_conn, args=(c,), daemon=True)
+                t.start()
+            except Exception:
+                break
+    threading.Thread(target=accept_loop, daemon=True).start()
+
 rec = {
     "pid": os.getpid(),
     "argv": args,
     "tz": os.environ.get("TZ", ""),
     "lang": os.environ.get("LANG", ""),
+    "debugPort": debug_port,
+    "debugAddress": debug_addr,
     "userDataDir": user_data_dir,
     "userDataDirExistsAtBoot": exists_at_boot,
     "userDataDirModeOctal": mode_octal,
@@ -574,13 +848,18 @@ with open(log_path, "a", encoding="utf-8") as lf:
     lf.flush()
 
 def _handle_term(signum, frame):
+    if srv_sock is not None:
+        try:
+            srv_sock.close()
+        except Exception:
+            pass
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, _handle_term)
 signal.signal(signal.SIGINT, _handle_term)
 
 while True:
-    time.sleep(0.2)
+    time.sleep(0.15)
 `;
   fs.writeFileSync(stubPath, script, { encoding: 'utf8', mode: 0o755 });
   fs.chmodSync(stubPath, 0o755);
@@ -597,7 +876,40 @@ while True:
       .map((l) => JSON.parse(l) as StubLaunchRecord);
   };
 
-  return { stubPath, logFilePath, readRecords };
+  const readCdpStats = (): StubCdpStats => {
+    try {
+      if (fs.existsSync(cdpStatsPath)) {
+        return JSON.parse(fs.readFileSync(cdpStatsPath, 'utf8')) as StubCdpStats;
+      }
+    } catch {
+      // Fall back
+    }
+    return {
+      totalRequests: 0,
+      httpVersionHits: 0,
+      wsHandshakes: 0,
+      storageGetCookiesCalls: 0
+    };
+  };
+
+  const writeCookiesFixture = (payload: {
+    delayMs?: number;
+    cookies: Array<Record<string, unknown>>;
+  }) => {
+    const tmp = `${cookiesFixturePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmp, cookiesFixturePath);
+  };
+
+  return {
+    stubPath,
+    logFilePath,
+    cdpStatsPath,
+    cookiesFixturePath,
+    readRecords,
+    readCdpStats,
+    writeCookiesFixture
+  };
 }
 
 async function setWindowSizeAndTheme(
@@ -627,7 +939,7 @@ async function auditAndCapturePasskeyBanner(params: {
   theme: ThemeMode;
   width: number;
   height: number;
-  expectedMode: 'prompt' | 'running';
+  expectedMode: 'prompt' | 'running' | 'synced';
   screenshotDir?: string;
   screenshots: string[];
 }): Promise<Step632BannerGeometrySample> {
@@ -746,6 +1058,47 @@ export async function runStep632Verification(params: {
   const httpsMockServer = new LocalOfflineHttpsGoogleChallengeServer();
   const prevChromeBinEnv = process.env.GULUGULU_PASSKEY_CHROME_BIN;
 
+  // High-entropy sentinel cookie secret tokens (NEVER stored in report; audited across stdout/stderr)
+  const sentinelPrefix = 'GULU_COOKIE_SECRET_632_';
+  const secretHostGaps = `${sentinelPrefix}HOST_GAPS_${crypto.randomBytes(8).toString('hex')}`;
+  const secretSid = `${sentinelPrefix}SID_${crypto.randomBytes(8).toString('hex')}`;
+  const secret1Psid = `${sentinelPrefix}1PSID_${crypto.randomBytes(8).toString('hex')}`;
+  const secretSession = `${sentinelPrefix}SESS_${crypto.randomBytes(8).toString('hex')}`;
+  const allSecretTokens = [secretHostGaps, secretSid, secret1Psid, secretSession];
+
+  let observedPlaintextSecretInProcessOutput = false;
+  const origStdoutWrite = process.stdout.write.bind(process.stdout);
+  const origStderrWrite = process.stderr.write.bind(process.stderr);
+  const inspectChunkForSecret = (chunk: unknown) => {
+    const str =
+      typeof chunk === 'string'
+        ? chunk
+        : Buffer.isBuffer(chunk)
+          ? chunk.toString('utf8')
+          : String(chunk ?? '');
+    if (
+      str.includes(sentinelPrefix) ||
+      allSecretTokens.some((tok) => str.includes(tok))
+    ) {
+      observedPlaintextSecretInProcessOutput = true;
+    }
+  };
+  process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+    inspectChunkForSecret(chunk);
+    return (origStdoutWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+    inspectChunkForSecret(chunk);
+    return (origStderrWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+
+  const onRendererConsoleMsg = (details: { message?: string }) => {
+    inspectChunkForSecret(details?.message ?? '');
+  };
+  if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.on('console-message', onRendererConsoleMsg);
+  }
+
   const report: Step632VerificationReport = {
     ok: false,
     timestamp: new Date().toISOString(),
@@ -802,6 +1155,9 @@ export async function runStep632Verification(params: {
       hostResolverRulesExactMatch: false,
       disableQuicArgPresent: false,
       disableAsyncDnsAndDohArgPresent: false,
+      remoteDebuggingPortArgPresent: false,
+      remoteDebuggingAddressLoopbackExact: false,
+      zeroEnableAutomationFlag: false,
       userDataDirUnderTmpPrefix: false,
       userDataDirModeOctal: '',
       tzEnvExactMatch: false,
@@ -812,6 +1168,29 @@ export async function runStep632Verification(params: {
       uiCloseBtnKilledAndCleanedTempDir: false,
       hibernateCageKilledAndCleanedTempDir: false,
       deleteCageKilledAndCleanedTempDir: false
+    },
+    cdpCookieSyncAndIsolation: {
+      zeroCdpRequestsAfter500MsLoginIdle: false,
+      cdpRequestsDuringLoginIdle: -1,
+      emptyCookieSyncProtectedWithoutClosing: false,
+      emptyCookieBannerMessageMatched: false,
+      chromeStayedAliveAfterEmptySync: false,
+      syncButtonHoldWidthIdlePx: 0,
+      syncButtonHoldWidthLoadingPx: 0,
+      syncButtonZeroWidthJitter: false,
+      validCookieSyncSucceeded: false,
+      importedCookieCount: 0,
+      googleCookieCount: 0,
+      hostPrefixGapsStrictlyHostOnly: false,
+      domainWildcardSidAnd1PsidExact: false,
+      sessionCookieHostOnlyAndStrictExact: false,
+      invalidNonHttpCookiesFilteredOut: false,
+      otherCagesZeroCrossTalkCookies: false,
+      tempChromeAutoExitedOnSync: false,
+      tempDirAutoDeletedOnSync: false,
+      postSyncContinueRedirectedCleanly: false,
+      syncedSuccessBannerRenderedAndDismissible: false,
+      zeroPlaintextCookieValueInLogs: false
     },
     visualGeometrySamples,
     quitCleanupTarget: null
@@ -1223,7 +1602,12 @@ export async function runStep632Verification(params: {
     // =========================================================================
     // 4. Layer 2: Fail-Closed Gates (Kill Switch / Hibernated / Circuit-Broken / Illegal URLs)
     // =========================================================================
-    const { stubPath, readRecords } = createFakeChromeExecutableStub(stubWorkDir);
+    const {
+      stubPath,
+      readRecords,
+      readCdpStats,
+      writeCookiesFixture
+    } = createFakeChromeExecutableStub(stubWorkDir);
     process.env.GULUGULU_PASSKEY_CHROME_BIN = stubPath;
 
     // 4a. Kill Switch engaged -> REJECT
@@ -1338,11 +1722,16 @@ export async function runStep632Verification(params: {
     );
     report.uiTriggerAndBoundsSync.httpsCurrentBtnHiddenOnHttpUrl = httpChallengeAppeared;
     if (!httpChallengeAppeared) {
-      errors.push('Expected [data-testid="passkey-open-current-btn"] to be hidden on non-https:// URL');
+      errors.push(
+        'Expected [data-testid="passkey-open-current-btn"] to be hidden on non-https:// URL'
+      );
     }
 
-    // 5b. On HTTPS `https://accounts.google.com/v3/signin/challenge/pk`, banner shows WITH `在锁区 Chrome 打开当前页`
-    const challengeHttpsUrl = 'https://accounts.google.com/v3/signin/challenge/pk';
+    // 5b. On HTTPS `https://accounts.google.com/v3/signin/challenge/pk?continue=...`, banner shows WITH `在锁区 Chrome 打开当前页`
+    const challengeContinueTarget = 'https://accounts.google.com/AccountHome';
+    const challengeHttpsUrl = `https://accounts.google.com/v3/signin/challenge/pk?continue=${encodeURIComponent(
+      challengeContinueTarget
+    )}`;
     await manager.navigateActiveTab(challengeHttpsUrl, 'cage-us-pk');
     await waitForWebContentsLoaded(tabPk.view.webContents);
 
@@ -1358,10 +1747,7 @@ export async function runStep632Verification(params: {
     report.uiTriggerAndBoundsSync.httpsCurrentBtnShownOnHttpsUrl = routeBannerAppeared;
 
     // Verify auto-collapse when navigating away to non-challenge URL, then return to `/v3/signin/challenge/pk`
-    await manager.navigateActiveTab(
-      'https://accounts.google.com/AccountHome',
-      'cage-us-pk'
-    );
+    await manager.navigateActiveTab(challengeContinueTarget, 'cage-us-pk');
     await waitForWebContentsLoaded(tabPk.view.webContents);
     const autoCollapsed = await waitForCondition(
       () =>
@@ -1422,8 +1808,10 @@ export async function runStep632Verification(params: {
     }
 
     // =========================================================================
-    // 6. Online Launch, Zero-Leak Args/Env/0700 Verification & Running-State Visual QA
+    // 6. Online Launch, Zero-BotGuard Idle CDP Audit, 0-Cookie Guard & Multi-Type Cookie Sync
     // =========================================================================
+    writeCookiesFixture({ delayMs: 0, cookies: [] });
+
     await mainWindow.webContents.executeJavaScript(
       `(() => {
         document.querySelector('[data-testid="passkey-open-current-btn"]')?.click();
@@ -1435,12 +1823,23 @@ export async function runStep632Verification(params: {
     const runningBannerReady = await waitForCondition(
       () =>
         mainWindow.webContents.executeJavaScript(
-          `document.querySelector('[data-testid="passkey-assistant-bar"]')?.getAttribute('data-passkey-mode') === 'running'`,
+          `document.querySelector('[data-testid="passkey-assistant-bar"]')?.getAttribute('data-passkey-mode') === 'running' && Boolean(document.querySelector('[data-testid="passkey-sync-cookies-btn"]'))`,
           true
         ),
       5000
     );
     await waitForCondition(() => readRecords().length >= 1, 4000);
+
+    // Assertion 1: Wait >= 500ms while temporary Chrome is running and assert ZERO CDP requests were made!
+    await sleep(550);
+    const idleCdpStats = readCdpStats();
+    report.cdpCookieSyncAndIsolation.cdpRequestsDuringLoginIdle =
+      idleCdpStats.totalRequests;
+    report.cdpCookieSyncAndIsolation.zeroCdpRequestsAfter500MsLoginIdle =
+      idleCdpStats.totalRequests === 0 &&
+      idleCdpStats.httpVersionHits === 0 &&
+      idleCdpStats.wsHandshakes === 0 &&
+      idleCdpStats.storageGetCookiesCalls === 0;
 
     const debugInfo1 = manager.getPasskeyDebugSessionInfo('cage-us-pk');
     const records1 = readRecords();
@@ -1461,6 +1860,16 @@ export async function runStep632Verification(params: {
         rec1.argv.includes('--disable-quic');
       report.chromeAssistantGatesAndLifecycle.disableAsyncDnsAndDohArgPresent =
         rec1.argv.includes('--disable-features=AsyncDns,DnsOverHttps');
+      report.chromeAssistantGatesAndLifecycle.remoteDebuggingPortArgPresent =
+        rec1.debugPort > 0 &&
+        rec1.debugPort === debugInfo1.debugPort &&
+        rec1.argv.includes(`--remote-debugging-port=${debugInfo1.debugPort}`);
+      report.chromeAssistantGatesAndLifecycle.remoteDebuggingAddressLoopbackExact =
+        rec1.debugAddress === '127.0.0.1' &&
+        rec1.argv.includes('--remote-debugging-address=127.0.0.1');
+      report.chromeAssistantGatesAndLifecycle.zeroEnableAutomationFlag = !rec1.argv.some(
+        (arg) => arg.toLowerCase().includes('enable-automation')
+      );
       report.chromeAssistantGatesAndLifecycle.userDataDirUnderTmpPrefix =
         rec1.userDataDir.startsWith('/tmp/gulu-passkey-') &&
         rec1.argv.includes(`--user-data-dir=${rec1.userDataDir}`);
@@ -1477,7 +1886,7 @@ export async function runStep632Verification(params: {
         cageId: 'cage-us-pk',
         targetUrl: DEFAULT_PASSKEY_SECURITY_SETTINGS_URL
       });
-      await sleep(120);
+      await sleep(100);
       report.chromeAssistantGatesAndLifecycle.singleInstancePerCageEnforced =
         secondCall.ok === true &&
         secondCall.alreadyRunning === true &&
@@ -1485,7 +1894,7 @@ export async function runStep632Verification(params: {
         readRecords().length === 1;
     }
 
-    // Capture 4 Running-State visual QA samples (Dark/Light x 1440x900 / 1080x680)
+    // Capture 4 Running-State visual QA samples (`同步登录态回笼子并关闭` + `仅关闭并清理`, Dark/Light x 1440x900 / 1080x680)
     const runningMatrix: Array<{ id: string; theme: ThemeMode; w: number; h: number }> = [
       { id: '05-dark-1440x900-passkey-running', theme: 'dark', w: 1440, h: 900 },
       { id: '06-light-1440x900-passkey-running', theme: 'light', w: 1440, h: 900 },
@@ -1517,16 +1926,338 @@ export async function runStep632Verification(params: {
       }
     }
 
+    await setWindowSizeAndTheme(mainWindow, manager, 1440, 900, 'dark');
+
+    // Assertion 2: 0-Cookie Protection (empty Cookie list -> prompt shown, temporary Chrome STAYS RUNNING!)
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="passkey-sync-cookies-btn"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+    const emptySyncErrShown = await waitForCondition(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="passkey-banner-error"]'))`,
+          true
+        ),
+      4000
+    );
+    const emptySyncErrText = (await mainWindow.webContents.executeJavaScript(
+      `(document.querySelector('[data-testid="passkey-banner-error"]')?.textContent || '').trim()`,
+      true
+    )) as string;
+    const chromeStillAliveAfterEmpty = Boolean(
+      rec1 &&
+        isProcessAlive(rec1.pid) &&
+        fs.existsSync(rec1.userDataDir) &&
+        manager.getPasskeyDebugSessionInfo('cage-us-pk')?.pid === rec1.pid
+    );
+    report.cdpCookieSyncAndIsolation.emptyCookieBannerMessageMatched =
+      emptySyncErrShown && emptySyncErrText.includes('暂未检测到已登录的会话 Cookie');
+    report.cdpCookieSyncAndIsolation.chromeStayedAliveAfterEmptySync =
+      chromeStillAliveAfterEmpty;
+    report.cdpCookieSyncAndIsolation.emptyCookieSyncProtectedWithoutClosing =
+      report.cdpCookieSyncAndIsolation.emptyCookieBannerMessageMatched &&
+      chromeStillAliveAfterEmpty;
+
+    // Assertion 3: Multi-Type Cookie Sync + Zero Width Jitter + Zero Cross-Cage Talk + Auto-Incinerate
+    const futureExpSec = Math.floor(Date.now() / 1000) + 86400 * 30;
+    writeCookiesFixture({
+      delayMs: 240,
+      cookies: [
+        {
+          name: '__Host-GAPS',
+          value: secretHostGaps,
+          domain: 'accounts.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: true,
+          secure: true,
+          session: false,
+          sameSite: 'Lax',
+          sourceScheme: 'Secure'
+        },
+        {
+          name: 'SID',
+          value: secretSid,
+          domain: '.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: false,
+          secure: false,
+          session: false,
+          sameSite: 'Lax',
+          sourceScheme: 'NonSecure'
+        },
+        {
+          name: '__Secure-1PSID',
+          value: secret1Psid,
+          domain: '.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: true,
+          secure: true,
+          session: false,
+          sameSite: 'None',
+          sourceScheme: 'Secure'
+        },
+        {
+          name: 'GULU_PASSKEY_SESS',
+          value: secretSession,
+          domain: 'myaccount.google.com',
+          path: '/security',
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          session: true,
+          sameSite: 'Strict',
+          sourceScheme: 'Secure'
+        },
+        // Non-HTTP / malformed entries that MUST be filtered out
+        {
+          name: 'EXT_PREF',
+          value: 'non-http-ext',
+          domain: 'abcdefghijklmnop',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: false,
+          secure: false,
+          session: false,
+          sourceScheme: 'ChromeExtension'
+        },
+        {
+          name: 'EMPTY_DOMAIN_COOKIE',
+          value: 'bad-empty-domain',
+          domain: '',
+          path: '/'
+        },
+        {
+          name: 'FILE_PROTOCOL_COOKIE',
+          value: 'bad-file-domain',
+          domain: 'file:///etc/passwd',
+          path: '/'
+        }
+      ]
+    });
+
+    // Measure `.hold-width-btn` idle width BEFORE clicking, then loading width DURING `同步中…`
+    const idleBtnWidth = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const btn = document.querySelector('[data-testid="passkey-sync-cookies-btn"]');
+        return btn ? Number(btn.getBoundingClientRect().width.toFixed(2)) : 0;
+      })()`,
+      true
+    )) as number;
+
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="passkey-sync-cookies-btn"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+
+    await waitForCondition(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('[data-testid="passkey-sync-cookies-btn"]')?.textContent?.includes('同步中…'))`,
+          true
+        ),
+      1500,
+      20
+    );
+    const loadingBtnWidth = (await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        const btn = document.querySelector('[data-testid="passkey-sync-cookies-btn"]');
+        return btn ? Number(btn.getBoundingClientRect().width.toFixed(2)) : 0;
+      })()`,
+      true
+    )) as number;
+
+    report.cdpCookieSyncAndIsolation.syncButtonHoldWidthIdlePx = idleBtnWidth;
+    report.cdpCookieSyncAndIsolation.syncButtonHoldWidthLoadingPx = loadingBtnWidth;
+    report.cdpCookieSyncAndIsolation.syncButtonZeroWidthJitter =
+      idleBtnWidth > 0 &&
+      loadingBtnWidth > 0 &&
+      Math.abs(loadingBtnWidth - idleBtnWidth) <= 0.5;
+
+    // Wait for synced success banner + temporary Chrome incineration
+    const syncedBannerReady = await waitForCondition(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `document.querySelector('[data-testid="passkey-assistant-bar"]')?.getAttribute('data-passkey-mode') === 'synced'`,
+          true
+        ),
+      5000
+    );
+    const syncedText = (await mainWindow.webContents.executeJavaScript(
+      `(document.querySelector('[data-testid="passkey-sync-success-text"]')?.textContent || '').trim()`,
+      true
+    )) as string;
+
+    const autoExited = rec1
+      ? await waitForCondition(
+          () => !isProcessAlive(rec1.pid) && !fs.existsSync(rec1.userDataDir),
+          4000
+        )
+      : false;
+    report.cdpCookieSyncAndIsolation.tempChromeAutoExitedOnSync = Boolean(
+      rec1 && !isProcessAlive(rec1.pid)
+    );
+    report.cdpCookieSyncAndIsolation.tempDirAutoDeletedOnSync = Boolean(
+      rec1 && !fs.existsSync(rec1.userDataDir)
+    );
+    report.cdpCookieSyncAndIsolation.validCookieSyncSucceeded =
+      syncedBannerReady && autoExited && syncedText.includes('已同步 4 条登录态');
+
+    // Verify active tab automatically followed `continue=https://accounts.google.com/AccountHome`
+    await waitForWebContentsLoaded(tabPk.view.webContents);
+    const postSyncRedirectOk = await waitForCondition(
+      () => tabPk.view.webContents.getURL() === challengeContinueTarget,
+      4000
+    );
+    report.cdpCookieSyncAndIsolation.postSyncContinueRedirectedCleanly =
+      postSyncRedirectOk;
+
+    // Capture 4 Synced-Success-State visual QA samples (Dark/Light x 1440x900 / 1080x680)
+    const syncedMatrix: Array<{ id: string; theme: ThemeMode; w: number; h: number }> = [
+      { id: '09-dark-1440x900-passkey-synced', theme: 'dark', w: 1440, h: 900 },
+      { id: '10-light-1440x900-passkey-synced', theme: 'light', w: 1440, h: 900 },
+      { id: '11-dark-1080x680-passkey-synced', theme: 'dark', w: 1080, h: 680 },
+      { id: '12-light-1080x680-passkey-synced', theme: 'light', w: 1080, h: 680 }
+    ];
+    for (const item of syncedMatrix) {
+      const sample = await auditAndCapturePasskeyBanner({
+        win: mainWindow,
+        manager,
+        id: item.id,
+        theme: item.theme,
+        width: item.w,
+        height: item.h,
+        expectedMode: 'synced',
+        screenshotDir,
+        screenshots
+      });
+      visualGeometrySamples.push(sample);
+      if (
+        !sample.bannerFound ||
+        !sample.singleRowHeightOk ||
+        !sample.labelNotTruncated ||
+        !sample.allButtonsVisibleAndUnclipped ||
+        !sample.noWindowHorizontalOverflow ||
+        !sample.zeroWebViewOcclusion
+      ) {
+        errors.push(`Visual geometry audit failed for ${item.id}: ${JSON.stringify(sample)}`);
+      }
+    }
+
+    // Dismiss synced success banner via `×`
+    await mainWindow.webContents.executeJavaScript(
+      `(() => {
+        document.querySelector('[data-testid="passkey-dismiss-btn"]')?.click();
+        return true;
+      })()`,
+      true
+    );
+    const syncedBannerDismissed = await waitForCondition(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `!document.querySelector('[data-testid="passkey-assistant-bar"]')`,
+          true
+        ),
+      3000
+    );
+    report.cdpCookieSyncAndIsolation.syncedSuccessBannerRenderedAndDismissible =
+      syncedBannerReady && syncedBannerDismissed;
+
+    // Audit imported cookies inside target cage `persist:cage-cage-us-pk` vs other cages `cage-a` & `cage-b`
+    const targetCookies = await managedHttpsCage.session!.cookies.get({});
+    const cHostGaps = targetCookies.find((c) => c.name === '__Host-GAPS');
+    const cSid = targetCookies.find((c) => c.name === 'SID');
+    const c1Psid = targetCookies.find((c) => c.name === '__Secure-1PSID');
+    const cSess = targetCookies.find((c) => c.name === 'GULU_PASSKEY_SESS');
+    const cIllegal = targetCookies.filter((c) =>
+      ['EXT_PREF', 'EMPTY_DOMAIN_COOKIE', 'FILE_PROTOCOL_COOKIE'].includes(c.name)
+    );
+
+    report.cdpCookieSyncAndIsolation.importedCookieCount = [
+      cHostGaps,
+      cSid,
+      c1Psid,
+      cSess
+    ].filter(Boolean).length;
+    report.cdpCookieSyncAndIsolation.googleCookieCount =
+      report.cdpCookieSyncAndIsolation.importedCookieCount;
+
+    report.cdpCookieSyncAndIsolation.hostPrefixGapsStrictlyHostOnly = Boolean(
+      cHostGaps &&
+        cHostGaps.value === secretHostGaps &&
+        cHostGaps.hostOnly === true &&
+        cHostGaps.domain === 'accounts.google.com' &&
+        cHostGaps.secure === true &&
+        cHostGaps.httpOnly === true &&
+        cHostGaps.path === '/'
+    );
+    report.cdpCookieSyncAndIsolation.domainWildcardSidAnd1PsidExact = Boolean(
+      cSid &&
+        cSid.value === secretSid &&
+        cSid.hostOnly === false &&
+        cSid.domain === '.google.com' &&
+        c1Psid &&
+        c1Psid.value === secret1Psid &&
+        c1Psid.hostOnly === false &&
+        c1Psid.domain === '.google.com' &&
+        c1Psid.secure === true &&
+        c1Psid.httpOnly === true &&
+        c1Psid.sameSite === 'no_restriction'
+    );
+    report.cdpCookieSyncAndIsolation.sessionCookieHostOnlyAndStrictExact = Boolean(
+      cSess &&
+        cSess.value === secretSession &&
+        cSess.hostOnly === true &&
+        cSess.domain === 'myaccount.google.com' &&
+        cSess.session === true &&
+        cSess.secure === true &&
+        cSess.httpOnly === true &&
+        cSess.sameSite === 'strict'
+    );
+    report.cdpCookieSyncAndIsolation.invalidNonHttpCookiesFilteredOut =
+      cIllegal.length === 0;
+
+    // Cross-cage isolation redline: `persist:cage-cage-a` and `persist:cage-cage-b` MUST have 0 synced cookies
+    const cageACookies = await session
+      .fromPartition('persist:cage-cage-a')
+      .cookies.get({});
+    const cageBCookies = await session
+      .fromPartition('persist:cage-cage-b')
+      .cookies.get({});
+    const syncedNames = new Set([
+      '__Host-GAPS',
+      'SID',
+      '__Secure-1PSID',
+      'GULU_PASSKEY_SESS'
+    ]);
+    report.cdpCookieSyncAndIsolation.otherCagesZeroCrossTalkCookies =
+      !cageACookies.some((c) => syncedNames.has(c.name)) &&
+      !cageBCookies.some((c) => syncedNames.has(c.name));
+
     // =========================================================================
-    // 7. Full Lifecycle Auto-Incineration Audits (Self-Exit, UI Close, Hibernate, Delete, App Quit)
+    // 7. Remaining Lifecycle Auto-Incineration Audits (Self-Exit, UI Close-Only, Hibernate, Delete, App Quit)
     // =========================================================================
-    // 7a. Simulate user closing the Chrome window (child process exits on its own)
-    if (rec1) {
-      process.kill(rec1.pid, 'SIGTERM');
+    // 7a. Simulate user closing the Chrome window directly (child process exits on its own)
+    const launchForSelfExit = await manager.launchPasskeyChrome({
+      cageId: 'cage-us-pk',
+      targetUrl: DEFAULT_PASSKEY_SECURITY_SETTINGS_URL
+    });
+    const debugSelfExit = manager.getPasskeyDebugSessionInfo('cage-us-pk');
+    if (launchForSelfExit.ok && debugSelfExit) {
+      process.kill(debugSelfExit.pid, 'SIGTERM');
       const exitedAndCleaned = await waitForCondition(
         () =>
-          !isProcessAlive(rec1.pid) &&
-          !fs.existsSync(rec1.userDataDir) &&
+          !isProcessAlive(debugSelfExit.pid) &&
+          !fs.existsSync(debugSelfExit.tempDir) &&
           manager.getPasskeyDebugSessionInfo('cage-us-pk') === null,
         4000
       );
@@ -1534,14 +2265,11 @@ export async function runStep632Verification(params: {
         exitedAndCleaned;
     }
 
-    // 7b. Active UI click on "关闭并清理" (`[data-testid="passkey-close-chrome-btn"]`)
-    await mainWindow.webContents.executeJavaScript(
-      `(() => {
-        document.querySelector('[data-testid="passkey-open-security-btn"]')?.click();
-        return true;
-      })()`,
-      true
-    );
+    // 7b. Active UI click on "仅关闭并清理" (`[data-testid="passkey-close-chrome-btn"]`)
+    await manager.launchPasskeyChrome({
+      cageId: 'cage-us-pk',
+      targetUrl: DEFAULT_PASSKEY_SECURITY_SETTINGS_URL
+    });
     await waitForCondition(
       () => manager.getPasskeyDebugSessionInfo('cage-us-pk') !== null,
       4000
@@ -1621,6 +2349,9 @@ export async function runStep632Verification(params: {
       };
     }
 
+    report.cdpCookieSyncAndIsolation.zeroPlaintextCookieValueInLogs =
+      !observedPlaintextSecretInProcessOutput;
+
     const cag = report.chromeAssistantGatesAndLifecycle;
     if (
       !cag.validLaunchSucceeded ||
@@ -1628,6 +2359,9 @@ export async function runStep632Verification(params: {
       !cag.hostResolverRulesExactMatch ||
       !cag.disableQuicArgPresent ||
       !cag.disableAsyncDnsAndDohArgPresent ||
+      !cag.remoteDebuggingPortArgPresent ||
+      !cag.remoteDebuggingAddressLoopbackExact ||
+      !cag.zeroEnableAutomationFlag ||
       !cag.userDataDirUnderTmpPrefix ||
       cag.userDataDirModeOctal !== '0700' ||
       !cag.tzEnvExactMatch ||
@@ -1643,23 +2377,54 @@ export async function runStep632Verification(params: {
         `Layer 2 Chrome assistant launch / lifecycle audit failed: ${JSON.stringify(cag)}`
       );
     }
+
+    const cdp = report.cdpCookieSyncAndIsolation;
+    if (
+      !cdp.zeroCdpRequestsAfter500MsLoginIdle ||
+      !cdp.emptyCookieSyncProtectedWithoutClosing ||
+      !cdp.syncButtonZeroWidthJitter ||
+      !cdp.validCookieSyncSucceeded ||
+      cdp.importedCookieCount !== 4 ||
+      cdp.googleCookieCount !== 4 ||
+      !cdp.hostPrefixGapsStrictlyHostOnly ||
+      !cdp.domainWildcardSidAnd1PsidExact ||
+      !cdp.sessionCookieHostOnlyAndStrictExact ||
+      !cdp.invalidNonHttpCookiesFilteredOut ||
+      !cdp.otherCagesZeroCrossTalkCookies ||
+      !cdp.tempChromeAutoExitedOnSync ||
+      !cdp.tempDirAutoDeletedOnSync ||
+      !cdp.postSyncContinueRedirectedCleanly ||
+      !cdp.syncedSuccessBannerRenderedAndDismissible ||
+      !cdp.zeroPlaintextCookieValueInLogs
+    ) {
+      errors.push(
+        `CDP Cookie sync & isolation audit failed: ${JSON.stringify(cdp)}`
+      );
+    }
   } catch (err) {
     errors.push(err instanceof Error ? err.stack || err.message : String(err));
   } finally {
+    process.stdout.write = origStdoutWrite;
+    process.stderr.write = origStderrWrite;
+    if (!mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.removeListener('console-message', onRendererConsoleMsg);
+    }
     if (prevChromeBinEnv === undefined) {
       delete process.env.GULUGULU_PASSKEY_CHROME_BIN;
     } else {
       process.env.GULUGULU_PASSKEY_CHROME_BIN = prevChromeBinEnv;
     }
     await httpsMockServer.stop().catch(() => {});
-    // Note: Keep `stubWorkDir` ONLY if `quitCleanupTarget` is still running? No — Python already
-    // loaded `fake-google-chrome.py` into memory so deleting `stubWorkDir` won't kill the running
-    // Python process, allowing `shutdownAllAndExit` to genuinely test killing `quitCleanupTarget.pid`!
     fs.rmSync(stubWorkDir, { recursive: true, force: true });
   }
 
   report.ok = errors.length === 0;
   if (outputPath) {
+    const serializedReport = JSON.stringify(report, null, 2) + '\n';
+    if (serializedReport.includes(sentinelPrefix)) {
+      report.ok = false;
+      report.errors.push('Plaintext cookie secret leaked into verification report JSON');
+    }
     fs.mkdirSync(path.dirname(path.resolve(outputPath)), {
       recursive: true,
       mode: 0o700

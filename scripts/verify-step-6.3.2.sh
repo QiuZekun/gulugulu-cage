@@ -32,7 +32,7 @@ done
 
 echo "======================================================================"
 echo " Gulugulu Cage - Step 6.3.2 (v1.2.2) Passkey Degradation & Assistant"
-echo " WebAuthn Anti-Hang + [native code] Stealth + Fail-Closed Chrome Stub"
+echo " WebAuthn Anti-Hang + Zero-BotGuard CDP Cookie Sync + Auto-Incinerate"
 echo "======================================================================"
 
 "${ENGINE_SRC_DIR}/build-engine-image.sh" --ensure "${ENGINE_DIR}"
@@ -56,6 +56,7 @@ USERDATA_DIR="${WORK_DIR}/userdata"
 KEYCHAIN_DIR="${WORK_DIR}/kc"
 ISOLATED_KEYCHAIN="${KEYCHAIN_DIR}/step632-verify.keychain-db"
 REPORT_JSON="${WORK_DIR}/step632-report.json"
+ELECTRON_COMBINED_LOG="${WORK_DIR}/electron-console.log"
 
 if [[ -n "${CUSTOM_SCREENSHOT_DIR}" ]]; then
     SCREENSHOT_DIR="${CUSTOM_SCREENSHOT_DIR}"
@@ -88,7 +89,7 @@ node --check "${PRELOAD_BUNDLE}"
 echo "    PASS: Main & Preload Electron bundles passed syntax pre-check."
 
 echo "==> [2/4] Running Electron Step 6.3.2 E2E Verification..."
-python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${USERDATA_DIR}" "${ISOLATED_KEYCHAIN}" "${SCREENSHOT_DIR}" "${REPORT_JSON}" <<'PY'
+python3 - "${ELECTRON_NATIVE_BIN}" "${DESKTOP_DIR}" "${REPO_ROOT}" "${USERDATA_DIR}" "${ISOLATED_KEYCHAIN}" "${SCREENSHOT_DIR}" "${REPORT_JSON}" "${ELECTRON_COMBINED_LOG}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -105,7 +106,8 @@ import sys
     keychain_path,
     screenshot_dir,
     report_json,
-) = sys.argv[1:8]
+    log_path,
+) = sys.argv[1:9]
 
 cmd = [
     electron_bin,
@@ -126,30 +128,58 @@ cmd = [
 env = os.environ.copy()
 env["GULUGULU_VERIFY_TIMEOUT_MS"] = "150000"
 
-proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-try:
-    rc = proc.wait(timeout=165.0)
-except subprocess.TimeoutExpired:
+with open(log_path, "wb") as log_fp:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        rc = proc.wait(timeout=165.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        print(
+            "FAIL: Step 6.3.2 Electron verification timed out after 165s (process group killed).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+log_text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+if log_text.strip():
+    sys.stdout.write(log_text)
+    if not log_text.endswith("\n"):
+        sys.stdout.write("\n")
+
+if "GULU_COOKIE_SECRET_632_" in log_text:
     print(
-        "FAIL: Step 6.3.2 Electron verification timed out after 165s (process group killed).",
+        "FAIL: Plaintext test Cookie secret leaked into Electron console/stdout/stderr!",
         file=sys.stderr,
     )
     sys.exit(1)
-finally:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 if rc != 0 or not os.path.isfile(report_json):
     print(f"FAIL: Step 6.3.2 Electron verification exited with rc={rc}", file=sys.stderr)
     sys.exit(1)
 
-rep = json.load(open(report_json, "r", encoding="utf-8"))
+raw_rep_text = open(report_json, "r", encoding="utf-8").read()
+if "GULU_COOKIE_SECRET_632_" in raw_rep_text:
+    print(
+        "FAIL: Plaintext test Cookie secret leaked into report JSON!",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+rep = json.loads(raw_rep_text)
 if not rep.get("ok"):
     print(
         f"FAIL: Step 6.3.2 verification report failed:\n{json.dumps(rep, indent=2, ensure_ascii=False)}",
@@ -158,7 +188,7 @@ if not rep.get("ok"):
     sys.exit(1)
 PY
 
-echo "==> [3/4] Auditing Step 6.3.2 assertions, App-quit incineration & zero orphan processes..."
+echo "==> [3/4] Auditing Step 6.3.2 assertions, Cookie sync redlines, App-quit incineration & zero orphan processes..."
 sleep 0.25
 if pgrep -f "${USERDATA_DIR}" >/dev/null 2>&1; then
     echo "FAIL: Orphan Electron/daemon process detected referencing ${USERDATA_DIR}!" >&2
@@ -187,6 +217,7 @@ rep = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 pds = rep["passkeyDegradationAndStealth"]
 ui = rep["uiTriggerAndBoundsSync"]
 cag = rep["chromeAssistantGatesAndLifecycle"]
+cdp = rep["cdpCookieSyncAndIsolation"]
 samples = rep["visualGeometrySamples"]
 quit_target = rep["quitCleanupTarget"]
 
@@ -210,13 +241,27 @@ assert all(
 ), ui
 
 assert cag["userDataDirModeOctal"] == "0700", cag
+assert cag["remoteDebuggingPortArgPresent"] is True, cag
+assert cag["remoteDebuggingAddressLoopbackExact"] is True, cag
+assert cag["zeroEnableAutomationFlag"] is True, cag
 assert all(
     v is True
     for k, v in cag.items()
     if isinstance(v, bool)
 ), cag
 
-assert len(samples) == 8, f"Expected 8 visual geometry samples, got {len(samples)}"
+assert cdp["cdpRequestsDuringLoginIdle"] == 0, cdp
+assert cdp["zeroCdpRequestsAfter500MsLoginIdle"] is True, cdp
+assert cdp["emptyCookieSyncProtectedWithoutClosing"] is True, cdp
+assert cdp["syncButtonZeroWidthJitter"] is True, cdp
+assert cdp["importedCookieCount"] == 4 and cdp["googleCookieCount"] == 4, cdp
+assert all(
+    v is True
+    for k, v in cdp.items()
+    if isinstance(v, bool)
+), cdp
+
+assert len(samples) == 12, f"Expected 12 visual geometry samples, got {len(samples)}"
 for s in samples:
     assert s["bannerFound"] is True, s
     assert s["singleRowHeightOk"] is True, s
@@ -226,7 +271,7 @@ for s in samples:
     assert s["zeroWebViewOcclusion"] is True, s
 
 shots = rep.get("screenshots", [])
-assert len(shots) == 8, f"Expected 8 PNG screenshots, got {len(shots)}"
+assert len(shots) == 12, f"Expected 12 PNG screenshots, got {len(shots)}"
 for shot in shots:
     assert os.path.isfile(shot) and os.path.getsize(shot) > 4096, f"Invalid screenshot: {shot}"
     with open(shot, "rb") as f:
@@ -253,17 +298,21 @@ print(
     f"dismissRestored={ui['restoredViewY']}px | routePk={ui['appearedOnChallengePkRoute']} | autoCollapse={ui['autoCollapsedOnNonChallengeNavigation']}"
 )
 print(
-    f"  3. Fail-Closed Gates          : ksBlocked={cag['rejectedWhenKillSwitchEngaged']} | "
-    f"hibBlocked={cag['rejectedWhenCageHibernated']} | mismatchBlocked={cag['rejectedWhenCageBlocked']} | "
-    f"urlWhitelist(file/http/js/chrome)=BLOCKED | missingChromeNoSafari={cag['missingChromeForbidsSafariFallback']}"
+    f"  3. Zero-BotGuard CDP & Guard  : idleCdpReqsAfter500ms={cdp['cdpRequestsDuringLoginIdle']} | "
+    f"noEnableAutomation={cag['zeroEnableAutomationFlag']} | loopbackOnly={cag['remoteDebuggingAddressLoopbackExact']} | "
+    f"empty0CookieKeptOpen={cdp['emptyCookieSyncProtectedWithoutClosing']}"
 )
 print(
-    f"  4. Zero-Leak Args & Cleanup   : mode={cag['userDataDirModeOctal']} | proxy+MAP~NOTFOUND+noQuic+noDoH+TZ=OK | "
-    f"selfExitClean={cag['childExitAutoCleanedTempDir']} | uiCloseClean={cag['uiCloseBtnKilledAndCleanedTempDir']} | "
-    f"hibClean={cag['hibernateCageKilledAndCleanedTempDir']} | delClean={cag['deleteCageKilledAndCleanedTempDir']} | appQuitClean=True"
+    f"  4. Multi-Type Cookie Sync     : imported={cdp['importedCookieCount']} (__Host-GAPS hostOnly={cdp['hostPrefixGapsStrictlyHostOnly']}, "
+    f".google.com SID/1PSID={cdp['domainWildcardSidAnd1PsidExact']}, sessionStrict={cdp['sessionCookieHostOnlyAndStrictExact']}, "
+    f"badFiltered={cdp['invalidNonHttpCookiesFilteredOut']}) | crossCageLeaks=0 | plaintextLogLeaks=0"
 )
 print(
-    f"  5. Dual-Theme Visual Matrix   : 8/8 PNGs (Light/Dark x 1440x900 & 1080x680 x Prompt/Running) zero truncation & zero occlusion"
+    f"  5. Auto-Incinerate & HoldBtn  : btnWidth={cdp['syncButtonHoldWidthIdlePx']}px->{cdp['syncButtonHoldWidthLoadingPx']}px (0px jitter) | "
+    f"syncAutoClean={cdp['tempChromeAutoExitedOnSync'] and cdp['tempDirAutoDeletedOnSync']} | selfExit/close/hib/del/quit=100% clean"
+)
+print(
+    f"  6. Dual-Theme Visual Matrix   : 12/12 PNGs (Light/Dark x 1440x900 & 1080x680 x Prompt/Running/Synced) zero truncation & zero occlusion"
 )
 print("----------------------------------------------------------------------")
 PY
@@ -271,5 +320,5 @@ PY
 make -C "${REPO_ROOT}" check-engine-cache
 echo "==> [4/4] Step 6.3.2 verification complete."
 echo "======================================================================"
-echo " ALL STEP 6.3.2 (PASSKEY DEGRADATION & LOCKED CHROME ASSISTANT) PASSED"
+echo " ALL STEP 6.3.2 (PASSKEY DEGRADATION & ZERO-BOTGUARD COOKIE SYNC) PASSED"
 echo "======================================================================"

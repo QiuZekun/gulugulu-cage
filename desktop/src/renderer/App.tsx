@@ -1900,7 +1900,30 @@ export function App(): React.JSX.Element {
     {}
   );
   const [passkeyErrorByCage, setPasskeyErrorByCage] = useState<Record<CageId, string>>({});
-  const [passkeyBusyCageId, setPasskeyBusyCageId] = useState<CageId | null>(null);
+  const [passkeySuccessByCage, setPasskeySuccessByCage] = useState<Record<CageId, string>>(
+    {}
+  );
+  const [passkeyBusyByCage, setPasskeyBusyByCage] = useState<
+    Record<CageId, 'launch' | 'sync' | 'close'>
+  >({});
+  const passkeySuccessTimersRef = useRef<Record<CageId, number>>({});
+
+  const clearPasskeySuccessTimer = useCallback((cageId: CageId) => {
+    const existingTimer = passkeySuccessTimersRef.current[cageId];
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      delete passkeySuccessTimersRef.current[cageId];
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const timerId of Object.values(passkeySuccessTimersRef.current)) {
+        window.clearTimeout(timerId);
+      }
+      passkeySuccessTimersRef.current = {};
+    };
+  }, []);
 
   const activeTabUrl = activeTab?.url ?? '';
   const activeTabIsHttps = isStrictHttpsUrl(activeTabUrl);
@@ -1935,7 +1958,7 @@ export function App(): React.JSX.Element {
         delete next[activeTab.id];
         return next;
       });
-      if (activeCage?.id) {
+      if (activeCage?.id && !activeCage.passkeyChromeSession) {
         const cid = activeCage.id;
         setPasskeyErrorByCage((prev) => {
           if (!(cid in prev)) {
@@ -1949,6 +1972,7 @@ export function App(): React.JSX.Element {
     }
   }, [
     activeCage?.id,
+    activeCage?.passkeyChromeSession,
     activeTab?.id,
     activeTabUrl,
     activeTabHitsPasskeyUrl,
@@ -1957,6 +1981,15 @@ export function App(): React.JSX.Element {
 
   const activePasskeySession = activeCage?.passkeyChromeSession ?? null;
   const activePasskeyError = activeCage ? passkeyErrorByCage[activeCage.id] ?? null : null;
+  const activePasskeySuccess = activeCage
+    ? passkeySuccessByCage[activeCage.id] ?? null
+    : null;
+  const activePasskeyBusyAction = activeCage
+    ? passkeyBusyByCage[activeCage.id] ?? null
+    : null;
+  const isPasskeyBusy = activePasskeyBusyAction !== null;
+  const isSyncingPasskey = activePasskeyBusyAction === 'sync';
+
   const isPasskeyPromptTriggered =
     Boolean(activeCage) &&
     Boolean(activeTab) &&
@@ -1966,6 +1999,7 @@ export function App(): React.JSX.Element {
   const isPasskeyBannerVisible = Boolean(
     activeCage &&
       (activePasskeySession !== null ||
+        activePasskeySuccess !== null ||
         isPasskeyPromptTriggered ||
         activePasskeyError !== null)
   );
@@ -1979,7 +2013,16 @@ export function App(): React.JSX.Element {
     }
     if (activeCage) {
       const cid = activeCage.id;
+      clearPasskeySuccessTimer(cid);
       setPasskeyErrorByCage((prev) => {
+        if (!(cid in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+      setPasskeySuccessByCage((prev) => {
         if (!(cid in prev)) {
           return prev;
         }
@@ -1989,14 +2032,29 @@ export function App(): React.JSX.Element {
       });
     }
     scheduleViewportBoundsSync();
-  }, [activeCage, activeTab, currentPasskeyPromptToken, scheduleViewportBoundsSync]);
+  }, [
+    activeCage,
+    activeTab,
+    clearPasskeySuccessTimer,
+    currentPasskeyPromptToken,
+    scheduleViewportBoundsSync
+  ]);
 
   const handleLaunchPasskeyChrome = useCallback(
     async (cageId: CageId, targetUrl: string) => {
-      if (!cageId || passkeyBusyCageId === cageId) {
+      if (!cageId || passkeyBusyByCage[cageId]) {
         return;
       }
-      setPasskeyBusyCageId(cageId);
+      clearPasskeySuccessTimer(cageId);
+      setPasskeyBusyByCage((prev) => ({ ...prev, [cageId]: 'launch' }));
+      setPasskeySuccessByCage((prev) => {
+        if (!(cageId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[cageId];
+        return next;
+      });
       setPasskeyErrorByCage((prev) => {
         if (!(cageId in prev)) {
           return prev;
@@ -2025,19 +2083,104 @@ export function App(): React.JSX.Element {
           [cageId]: err instanceof Error ? err.message : String(err)
         }));
       } finally {
-        setPasskeyBusyCageId((prev) => (prev === cageId ? null : prev));
+        setPasskeyBusyByCage((prev) => {
+          if (!(cageId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[cageId];
+          return next;
+        });
         scheduleViewportBoundsSync();
       }
     },
-    [passkeyBusyCageId, scheduleViewportBoundsSync]
+    [clearPasskeySuccessTimer, passkeyBusyByCage, scheduleViewportBoundsSync]
+  );
+
+  const handleSyncPasskeyCookies = useCallback(
+    async (cageId: CageId) => {
+      if (!cageId || passkeyBusyByCage[cageId]) {
+        return;
+      }
+      const tabSnapId = activeTab?.id ?? '';
+      const tokenSnap = currentPasskeyPromptToken;
+      clearPasskeySuccessTimer(cageId);
+      setPasskeyBusyByCage((prev) => ({ ...prev, [cageId]: 'sync' }));
+      setPasskeyErrorByCage((prev) => {
+        if (!(cageId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[cageId];
+        return next;
+      });
+      try {
+        const res = await window.gulugulu.passkeySyncCookies(cageId);
+        if (res.state) {
+          setState(res.state);
+        }
+        if (!res.ok) {
+          setPasskeyErrorByCage((prev) => ({
+            ...prev,
+            [cageId]: res.error || '同步登录态失败'
+          }));
+        } else {
+          if (tabSnapId && tokenSnap) {
+            setDismissedPasskeyByTab((prev) => ({
+              ...prev,
+              [tabSnapId]: tokenSnap
+            }));
+          }
+          const successMsg = `已同步 ${res.importedCount} 条登录态到当前笼子并销毁临时 Chrome`;
+          setPasskeySuccessByCage((prev) => ({
+            ...prev,
+            [cageId]: successMsg
+          }));
+          passkeySuccessTimersRef.current[cageId] = window.setTimeout(() => {
+            delete passkeySuccessTimersRef.current[cageId];
+            setPasskeySuccessByCage((prev) => {
+              if (!(cageId in prev)) {
+                return prev;
+              }
+              const next = { ...prev };
+              delete next[cageId];
+              return next;
+            });
+            scheduleViewportBoundsSync();
+          }, 10000);
+        }
+      } catch (err) {
+        setPasskeyErrorByCage((prev) => ({
+          ...prev,
+          [cageId]: err instanceof Error ? err.message : String(err)
+        }));
+      } finally {
+        setPasskeyBusyByCage((prev) => {
+          if (!(cageId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[cageId];
+          return next;
+        });
+        scheduleViewportBoundsSync();
+      }
+    },
+    [
+      activeTab?.id,
+      clearPasskeySuccessTimer,
+      currentPasskeyPromptToken,
+      passkeyBusyByCage,
+      scheduleViewportBoundsSync
+    ]
   );
 
   const handleClosePasskeyChrome = useCallback(
     async (cageId: CageId) => {
-      if (!cageId || passkeyBusyCageId === cageId) {
+      if (!cageId || passkeyBusyByCage[cageId]) {
         return;
       }
-      setPasskeyBusyCageId(cageId);
+      setPasskeyBusyByCage((prev) => ({ ...prev, [cageId]: 'close' }));
       try {
         const res = await window.gulugulu.passkeyCloseChrome(cageId);
         if (res.state) {
@@ -2057,11 +2200,18 @@ export function App(): React.JSX.Element {
           [cageId]: err instanceof Error ? err.message : String(err)
         }));
       } finally {
-        setPasskeyBusyCageId((prev) => (prev === cageId ? null : prev));
+        setPasskeyBusyByCage((prev) => {
+          if (!(cageId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[cageId];
+          return next;
+        });
         scheduleViewportBoundsSync();
       }
     },
-    [passkeyBusyCageId, scheduleViewportBoundsSync]
+    [passkeyBusyByCage, scheduleViewportBoundsSync]
   );
 
   // Immediate layout-phase viewport synchronization whenever 3-state mode, splitters, sidebar, findbar, or passkey banner changes
@@ -2089,6 +2239,7 @@ export function App(): React.JSX.Element {
     isPasskeyBannerVisible,
     activePasskeySession?.sessionId,
     activePasskeyError,
+    activePasskeySuccess,
     layout.layoutMode,
     layout.fileTreeVisible,
     layout.editorVisible,
@@ -4649,10 +4800,20 @@ export function App(): React.JSX.Element {
               {isPasskeyBannerVisible && activeCage && (
                 <div
                   className={`passkey-assistant-bar ${
-                    activePasskeySession ? 'is-running' : ''
+                    activePasskeySession
+                      ? 'is-running'
+                      : activePasskeySuccess
+                        ? 'is-synced'
+                        : ''
                   }`}
                   data-testid="passkey-assistant-bar"
-                  data-passkey-mode={activePasskeySession ? 'running' : 'prompt'}
+                  data-passkey-mode={
+                    activePasskeySession
+                      ? 'running'
+                      : activePasskeySuccess
+                        ? 'synced'
+                        : 'prompt'
+                  }
                 >
                   {activePasskeySession ? (
                     <>
@@ -4665,20 +4826,76 @@ export function App(): React.JSX.Element {
                         <span
                           className="passkey-bar-label"
                           data-testid="passkey-running-text"
-                          title={`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}） · 关闭窗口自动清除数据`}
+                          title={`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}）`}
                         >
-                          {`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}） · 关闭窗口自动清除数据`}
+                          {`锁区 Chrome 运行中（${activePasskeySession.timezone} · 127.0.0.1:${activePasskeySession.localProxyPort}）`}
+                        </span>
+                        {activePasskeyError && (
+                          <span
+                            className="passkey-bar-error"
+                            data-testid="passkey-banner-error"
+                            title={activePasskeyError}
+                          >
+                            <IconAlertTriangle size={12} />
+                            <span>{activePasskeyError}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="passkey-bar-actions">
+                        <button
+                          type="button"
+                          className="passkey-action-btn passkey-sync-primary-btn hold-width-btn"
+                          data-testid="passkey-sync-cookies-btn"
+                          disabled={isPasskeyBusy}
+                          onClick={() => void handleSyncPasskeyCookies(activeCage.id)}
+                          title="从锁区临时 Chrome 拉取已登录的会话 Cookie 写入当前笼子，并自动关闭清理临时 Chrome"
+                        >
+                          <span
+                            className={`hold-width-cell ${isSyncingPasskey ? 'is-hidden' : ''}`}
+                            aria-hidden={isSyncingPasskey || undefined}
+                          >
+                            <span>同步登录态回笼子并关闭</span>
+                          </span>
+                          {isSyncingPasskey && (
+                            <span className="hold-width-cell">
+                              <IconSpinner size={11} />
+                              <span>同步中…</span>
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="passkey-action-btn"
+                          data-testid="passkey-close-chrome-btn"
+                          disabled={isPasskeyBusy}
+                          onClick={() => void handleClosePasskeyChrome(activeCage.id)}
+                          title="不同步 Cookie，直接关闭临时 Chrome 并彻底清理临时数据目录"
+                        >
+                          仅关闭并清理
+                        </button>
+                      </div>
+                    </>
+                  ) : activePasskeySuccess ? (
+                    <>
+                      <div className="passkey-bar-main">
+                        <IconCheckCircle size={13} className="passkey-bar-ok-icon" />
+                        <span
+                          className="passkey-bar-label passkey-bar-success-text"
+                          data-testid="passkey-sync-success-text"
+                        >
+                          {activePasskeySuccess}
                         </span>
                       </div>
                       <div className="passkey-bar-actions">
                         <button
                           type="button"
-                          className="passkey-action-btn"
-                          data-testid="passkey-close-chrome-btn"
-                          disabled={passkeyBusyCageId === activeCage.id}
-                          onClick={() => void handleClosePasskeyChrome(activeCage.id)}
+                          className="passkey-dismiss-btn"
+                          data-testid="passkey-dismiss-btn"
+                          onClick={handleDismissPasskeyBanner}
+                          title="关闭提示"
+                          aria-label="关闭同步成功提示"
                         >
-                          关闭并清理
+                          <IconCross size={11} />
                         </button>
                       </div>
                     </>
@@ -4708,7 +4925,7 @@ export function App(): React.JSX.Element {
                           type="button"
                           className="passkey-action-btn"
                           data-testid="passkey-open-security-btn"
-                          disabled={passkeyBusyCageId === activeCage.id}
+                          disabled={isPasskeyBusy}
                           onClick={() =>
                             void handleLaunchPasskeyChrome(
                               activeCage.id,
@@ -4724,7 +4941,7 @@ export function App(): React.JSX.Element {
                             type="button"
                             className="passkey-action-btn"
                             data-testid="passkey-open-current-btn"
-                            disabled={passkeyBusyCageId === activeCage.id}
+                            disabled={isPasskeyBusy}
                             onClick={() =>
                               void handleLaunchPasskeyChrome(activeCage.id, activeTab.url)
                             }

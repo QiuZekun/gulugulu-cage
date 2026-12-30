@@ -2337,6 +2337,11 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
+.passkey-bar-ok-icon {
+  color: var(--shield-ok-text);
+  flex-shrink: 0;
+}
+
 .passkey-status-dot {
   width: 6px;
   height: 6px;
@@ -2356,10 +2361,16 @@ a:focus-visible {
   text-overflow: ellipsis;
 }
 
+.passkey-bar-success-text {
+  color: var(--shield-ok-text);
+  font-weight: 500;
+}
+
 .passkey-bar-error {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 1 1 120px;
   min-width: 0;
   padding-left: 8px;
   border-left: 1px solid var(--border-subtle);
@@ -2402,6 +2413,23 @@ a:focus-visible {
   transition: background-color var(--dur-fast) var(--ease-mac),
     border-color var(--dur-fast) var(--ease-mac),
     color var(--dur-fast) var(--ease-mac);
+}
+
+.passkey-action-btn.hold-width-btn {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.passkey-action-btn.passkey-sync-primary-btn {
+  background: var(--accent-soft);
+  border-color: var(--border-focus);
+  color: var(--text-primary);
+}
+
+.passkey-action-btn.passkey-sync-primary-btn:hover:not(:disabled) {
+  background: var(--accent-soft-strong);
+  border-color: var(--accent-primary);
 }
 
 .passkey-action-btn:hover:not(:disabled) {

@@ -46,6 +46,7 @@ import {
   type PasskeyAssistantCloseResult,
   type PasskeyAssistantLaunchInput,
   type PasskeyAssistantLaunchResult,
+  type PasskeyAssistantSyncResult,
   type ProxyLatencyTestInput,
   type ProxyPoolImportDiscoveredInput,
   type ProxyPoolImportFileInput,
@@ -3407,6 +3408,17 @@ function registerIpcHandlers(): void {
       input: PasskeyAssistantLaunchInput
     ): Promise<PasskeyAssistantLaunchResult> => {
       return requireBrowserManager().launchPasskeyChrome(input);
+    }
+  );
+
+  ipcMain.handle(
+    'passkey:sync-cookies',
+    async (
+      _event,
+      payload: { cageId?: CageId } | CageId
+    ): Promise<PasskeyAssistantSyncResult> => {
+      const cageId = typeof payload === 'string' ? payload : payload?.cageId ?? '';
+      return requireBrowserManager().syncPasskeyChromeToCage(cageId);
     }
   );
 

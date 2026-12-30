@@ -45,6 +45,7 @@ import type {
   PasskeyAssistantCloseResult,
   PasskeyAssistantLaunchInput,
   PasskeyAssistantLaunchResult,
+  PasskeyAssistantSyncResult,
   ProxyClientScanResult,
   ProxyLatencyTestInput,
   ProxyLatencyTestResult,
@@ -593,6 +594,8 @@ const api: GuluguluWorkbenchAPI = {
     input: PasskeyAssistantLaunchInput
   ): Promise<PasskeyAssistantLaunchResult> =>
     ipcRenderer.invoke('passkey:launch-chrome', input),
+  passkeySyncCookies: (cageId: CageId): Promise<PasskeyAssistantSyncResult> =>
+    ipcRenderer.invoke('passkey:sync-cookies', { cageId }),
   passkeyCloseChrome: (cageId: CageId): Promise<PasskeyAssistantCloseResult> =>
     ipcRenderer.invoke('passkey:close-chrome', { cageId })
 };
