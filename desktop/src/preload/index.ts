@@ -42,6 +42,10 @@ import type {
   OnboardingStartDownloadInput,
   OnboardingStateSnapshot,
   OnboardingVerifyEngineResult,
+  PasskeyAssistantCloseResult,
+  PasskeyAssistantLaunchInput,
+  PasskeyAssistantLaunchResult,
+  PasskeyAssistantSyncResult,
   ProxyClientScanResult,
   ProxyLatencyTestInput,
   ProxyLatencyTestResult,
@@ -583,7 +587,17 @@ const api: GuluguluWorkbenchAPI = {
     return () => {
       ipcRenderer.removeListener('workbench:set-editor-quit-lock', handler);
     };
-  }
+  },
+
+  // Step 6.3.2: Passkey Graceful Degradation & Locked-Region Temporary Chrome Assistant IPCs
+  passkeyLaunchChrome: (
+    input: PasskeyAssistantLaunchInput
+  ): Promise<PasskeyAssistantLaunchResult> =>
+    ipcRenderer.invoke('passkey:launch-chrome', input),
+  passkeySyncCookies: (cageId: CageId): Promise<PasskeyAssistantSyncResult> =>
+    ipcRenderer.invoke('passkey:sync-cookies', { cageId }),
+  passkeyCloseChrome: (cageId: CageId): Promise<PasskeyAssistantCloseResult> =>
+    ipcRenderer.invoke('passkey:close-chrome', { cageId })
 };
 
 contextBridge.exposeInMainWorld('gulugulu', api);

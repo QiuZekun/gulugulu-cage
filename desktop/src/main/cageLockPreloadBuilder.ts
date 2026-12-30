@@ -14,6 +14,8 @@ export interface CageWebLockConfig {
   googleSignInUserAgent?: string;
   fingerprintSeed?: string;
   fingerprintIsolationEnabled?: boolean;
+  passkeyGetEventToken?: string;
+  passkeyCreateEventToken?: string;
 }
 
 export function buildLanguageListFromPreset(locale: string, acceptLanguage: string): string[] {
@@ -76,6 +78,10 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
     webglAngleRenderer: hwProfile ? hwProfile.angleRenderer : '',
     hardwareConcurrency: hwProfile ? hwProfile.hardwareConcurrency : 0
   });
+  const serializedPasskeyGetToken = JSON.stringify(config.passkeyGetEventToken || '');
+  const serializedPasskeyCreateToken = JSON.stringify(
+    config.passkeyCreateEventToken || ''
+  );
 
   return `(() => {
   'use strict';
@@ -89,6 +95,34 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
   const NumberIsFinite = Number.isFinite;
   const parseIntFn = parseInt;
   const sharedPerturbedAudioBuffers = new WeakSet();
+  const cloakedFnToStrings = new WeakMap();
+  const PASSKEY_GET_TOKEN = ${serializedPasskeyGetToken};
+  const PASSKEY_CREATE_TOKEN = ${serializedPasskeyCreateToken};
+  const TopGlobal =
+    typeof globalThis !== 'undefined'
+      ? globalThis
+      : typeof self !== 'undefined'
+        ? self
+        : typeof window !== 'undefined'
+          ? window
+          : null;
+  const TopOrigEvent =
+    TopGlobal && typeof TopGlobal.Event === 'function' ? TopGlobal.Event : null;
+  const TopOrigDispatchEvent =
+    TopGlobal &&
+    TopGlobal.EventTarget &&
+    TopGlobal.EventTarget.prototype &&
+    typeof TopGlobal.EventTarget.prototype.dispatchEvent === 'function'
+      ? TopGlobal.EventTarget.prototype.dispatchEvent
+      : null;
+  const notifyPasskeyChallenge = (kind) => {
+    try {
+      const token = kind === 'create' ? PASSKEY_CREATE_TOKEN : PASSKEY_GET_TOKEN;
+      if (token && TopGlobal && TopOrigEvent && TopOrigDispatchEvent) {
+        TopOrigDispatchEvent.call(TopGlobal, new TopOrigEvent(token));
+      }
+    } catch (_) {}
+  };
 
   const isRealmAlreadyLocked = (targetWin) => {
     try {
@@ -132,6 +166,255 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
     const primaryLocale = cfg.locale;
     const GObject = G.Object || Object;
     const frozenLanguages = GObject.freeze(cfg.languages.slice());
+
+    const registerNativeToString = (wrappedFn, origFn, fallbackName) => {
+      if (typeof wrappedFn !== 'function') {
+        return wrappedFn;
+      }
+      let nativeSrc = '';
+      if (typeof origFn === 'function') {
+        try {
+          nativeSrc = FunctionToString.call(origFn);
+        } catch (_) {
+          nativeSrc = '';
+        }
+      }
+      if (!nativeSrc || nativeSrc.indexOf('[native code]') === -1) {
+        const fnName =
+          typeof fallbackName === 'string'
+            ? fallbackName
+            : typeof origFn === 'function' && typeof origFn.name === 'string'
+              ? origFn.name
+              : '';
+        nativeSrc = 'function ' + fnName + '() { [native code] }';
+      }
+      cloakedFnToStrings.set(wrappedFn, nativeSrc);
+      return wrappedFn;
+    };
+
+    try {
+      const GFunction = G.Function || Function;
+      const GFnProto = GFunction && GFunction.prototype ? GFunction.prototype : null;
+      if (GFnProto && typeof GFnProto.toString === 'function') {
+        const origToStringDesc = GObject.getOwnPropertyDescriptor(GFnProto, 'toString');
+        const origToString =
+          origToStringDesc && typeof origToStringDesc.value === 'function'
+            ? origToStringDesc.value
+            : GFnProto.toString;
+        if (!cloakedFnToStrings.has(origToString)) {
+          const tsNameDesc = GObject.getOwnPropertyDescriptor(origToString, 'name');
+          const tsLenDesc = GObject.getOwnPropertyDescriptor(origToString, 'length');
+          const wrappedToString = ({
+            toString() {
+              if (typeof this === 'function' && cloakedFnToStrings.has(this)) {
+                return cloakedFnToStrings.get(this);
+              }
+              return FunctionToString.apply(this, arguments);
+            }
+          }).toString;
+          if (tsNameDesc && tsNameDesc.configurable) {
+            GObject.defineProperty(wrappedToString, 'name', tsNameDesc);
+          }
+          if (tsLenDesc && tsLenDesc.configurable) {
+            GObject.defineProperty(wrappedToString, 'length', tsLenDesc);
+          }
+          registerNativeToString(wrappedToString, origToString, 'toString');
+          GObject.defineProperty(GFnProto, 'toString', {
+            value: wrappedToString,
+            writable: origToStringDesc ? Boolean(origToStringDesc.writable) : true,
+            enumerable: origToStringDesc ? Boolean(origToStringDesc.enumerable) : false,
+            configurable: origToStringDesc ? Boolean(origToStringDesc.configurable) : true
+          });
+        }
+      }
+    } catch (_) {}
+
+    // =========================================================================
+    // Layer 1: Passkey / WebAuthn Graceful Degradation (Prevent Electron Hang)
+    // =========================================================================
+    try {
+      const GPromise = G.Promise || Promise;
+      const GDOMException =
+        typeof G.DOMException === 'function'
+          ? G.DOMException
+          : typeof DOMException === 'function'
+            ? DOMException
+            : null;
+
+      const defineCloakedMethod = (targetObj, propName, buildFn) => {
+        if (!targetObj) {
+          return;
+        }
+        const desc = GObject.getOwnPropertyDescriptor(targetObj, propName);
+        const origFn =
+          desc && typeof desc.value === 'function'
+            ? desc.value
+            : typeof targetObj[propName] === 'function'
+              ? targetObj[propName]
+              : null;
+        if (!origFn || (desc && !desc.configurable && !desc.writable)) {
+          return;
+        }
+        const nameDesc = GObject.getOwnPropertyDescriptor(origFn, 'name');
+        const lenDesc = GObject.getOwnPropertyDescriptor(origFn, 'length');
+        const wrapped = buildFn(origFn);
+        if (nameDesc && nameDesc.configurable) {
+          GObject.defineProperty(wrapped, 'name', nameDesc);
+        }
+        if (lenDesc && lenDesc.configurable) {
+          GObject.defineProperty(wrapped, 'length', lenDesc);
+        }
+        registerNativeToString(wrapped, origFn, propName);
+        GObject.defineProperty(targetObj, propName, {
+          value: wrapped,
+          writable: desc ? Boolean(desc.writable) : true,
+          enumerable: desc ? Boolean(desc.enumerable) : true,
+          configurable: desc ? Boolean(desc.configurable) : true
+        });
+      };
+
+      if (typeof G.PublicKeyCredential === 'function') {
+        const PubKeyCred = G.PublicKeyCredential;
+
+        if (typeof PubKeyCred.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+          defineCloakedMethod(
+            PubKeyCred,
+            'isUserVerifyingPlatformAuthenticatorAvailable',
+            () =>
+              ({
+                isUserVerifyingPlatformAuthenticatorAvailable() {
+                  return GPromise.resolve(false);
+                }
+              }).isUserVerifyingPlatformAuthenticatorAvailable
+          );
+        }
+
+        if (typeof PubKeyCred.isConditionalMediationAvailable === 'function') {
+          defineCloakedMethod(
+            PubKeyCred,
+            'isConditionalMediationAvailable',
+            () =>
+              ({
+                isConditionalMediationAvailable() {
+                  return GPromise.resolve(false);
+                }
+              }).isConditionalMediationAvailable
+          );
+        }
+
+        if (typeof PubKeyCred.getClientCapabilities === 'function') {
+          defineCloakedMethod(
+            PubKeyCred,
+            'getClientCapabilities',
+            (origGetCaps) =>
+              ({
+                getClientCapabilities() {
+                  const applyDisabledFlags = (rawCaps) => {
+                    const out =
+                      rawCaps && typeof rawCaps === 'object'
+                        ? GObject.assign({}, rawCaps)
+                        : {};
+                    out.userVerifyingPlatformAuthenticator = false;
+                    out.conditionalGet = false;
+                    out.conditionalCreate = false;
+                    out.hybridTransport = false;
+                    out.passkeyPlatformAuthenticator = false;
+                    return out;
+                  };
+                  try {
+                    const nativePromise = GPromise.resolve(
+                      origGetCaps.apply(this, arguments)
+                    ).catch(() => ({}));
+                    const fallbackPromise = new GPromise((resolve) => {
+                      const setTimer =
+                        typeof G.setTimeout === 'function' ? G.setTimeout : setTimeout;
+                      setTimer(() => resolve({}), 120);
+                    });
+                    return GPromise.race([nativePromise, fallbackPromise]).then(
+                      applyDisabledFlags,
+                      () => applyDisabledFlags({})
+                    );
+                  } catch (_) {
+                    return GPromise.resolve(applyDisabledFlags({}));
+                  }
+                }
+              }).getClientCapabilities
+          );
+        }
+      }
+
+      const credProto =
+        typeof G.CredentialsContainer === 'function' && G.CredentialsContainer.prototype
+          ? G.CredentialsContainer.prototype
+          : G.navigator &&
+              G.navigator.credentials &&
+              typeof G.navigator.credentials === 'object'
+            ? GObject.getPrototypeOf(G.navigator.credentials)
+            : null;
+
+      if (credProto) {
+        const buildNotAllowedRejection = () => {
+          const msg = 'The operation either timed out or was not allowed.';
+          const err = GDOMException
+            ? new GDOMException(msg, 'NotAllowedError')
+            : GObject.assign(new (G.Error || Error)(msg), { name: 'NotAllowedError' });
+          return GPromise.reject(err);
+        };
+
+        const hasPublicKeyOption = (options) => {
+          try {
+            return Boolean(
+              options !== null &&
+                typeof options === 'object' &&
+                'publicKey' in options &&
+                options.publicKey
+            );
+          } catch (_) {
+            return false;
+          }
+        };
+
+        if (typeof credProto.get === 'function') {
+          defineCloakedMethod(credProto, 'get', (origGet) =>
+            ({
+              get(options) {
+                if (
+                  typeof G.CredentialsContainer === 'function' &&
+                  !(this instanceof G.CredentialsContainer)
+                ) {
+                  return origGet.apply(this, arguments);
+                }
+                if (hasPublicKeyOption(options)) {
+                  notifyPasskeyChallenge('get');
+                  return buildNotAllowedRejection();
+                }
+                return origGet.apply(this, arguments);
+              }
+            }).get
+          );
+        }
+
+        if (typeof credProto.create === 'function') {
+          defineCloakedMethod(credProto, 'create', (origCreate) =>
+            ({
+              create(options) {
+                if (
+                  typeof G.CredentialsContainer === 'function' &&
+                  !(this instanceof G.CredentialsContainer)
+                ) {
+                  return origCreate.apply(this, arguments);
+                }
+                if (hasPublicKeyOption(options)) {
+                  notifyPasskeyChallenge('create');
+                  return buildNotAllowedRejection();
+                }
+                return origCreate.apply(this, arguments);
+              }
+            }).create
+          );
+        }
+      }
+    } catch (_) {}
 
     try {
       const navProtos = [];
@@ -785,6 +1068,10 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
               NL +
               'const sharedPerturbedAudioBuffers = new WeakSet();' +
               NL +
+              'const cloakedFnToStrings = new WeakMap();' +
+              NL +
+              'const notifyPasskeyChallenge = () => {};' +
+              NL +
               'const isRealmAlreadyLocked = ' +
               FunctionToString.call(isRealmAlreadyLocked) +
               ';' +
@@ -1108,6 +1395,7 @@ export function buildMainWorldLockScript(config: CageWebLockConfig): string {
           if (lenDesc && lenDesc.configurable) {
             ObjectDefineProperty(wrapped, 'length', lenDesc);
           }
+          registerNativeToString(wrapped, origFn, methodName);
           ObjectDefineProperty(proto, methodName, {
             value: wrapped,
             writable: propDesc ? Boolean(propDesc.writable) : true,
@@ -1848,7 +2136,28 @@ export function writeCageSessionPreloadFile(
 ): string {
   fs.mkdirSync(preloadBaseDir, { recursive: true, mode: 0o700 });
   const safeId = config.cageId.replace(/[^A-Za-z0-9._-]/g, '_');
-  const mainWorldCode = buildMainWorldLockScript(config);
+  const tokenSeed = `${config.cageId}:${config.fingerprintSeed || config.timezone}:${config.locale}`;
+  const getToken =
+    config.passkeyGetEventToken ||
+    'pk_' +
+      crypto
+        .createHash('sha256')
+        .update(`passkey-get-v6:${tokenSeed}`, 'utf8')
+        .digest('hex')
+        .slice(0, 28);
+  const createToken =
+    config.passkeyCreateEventToken ||
+    'pk_' +
+      crypto
+        .createHash('sha256')
+        .update(`passkey-create-v6:${tokenSeed}`, 'utf8')
+        .digest('hex')
+        .slice(0, 28);
+  const mainWorldCode = buildMainWorldLockScript({
+    ...config,
+    passkeyGetEventToken: getToken,
+    passkeyCreateEventToken: createToken
+  });
   const digest8 = crypto
     .createHash('sha256')
     .update(mainWorldCode, 'utf8')
@@ -1864,7 +2173,42 @@ if (typeof process !== 'undefined' && process.type === 'service-worker') {
     ${mainWorldCode};
   } catch (_) {}
 } else {
-  const { webFrame } = require('electron');
+  const { ipcRenderer, webFrame } = require('electron');
+  if (
+    ipcRenderer &&
+    typeof ipcRenderer.send === 'function' &&
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    const forwardPasskeyChallenge = (kind) => {
+      try {
+        ipcRenderer.send('cage:passkey-challenge-detected', {
+          kind,
+          url: String(window.location && window.location.href ? window.location.href : '')
+        });
+      } catch (_) {}
+    };
+    window.addEventListener(
+      ${JSON.stringify(getToken)},
+      (ev) => {
+        if (ev && typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        forwardPasskeyChallenge('get');
+      },
+      true
+    );
+    window.addEventListener(
+      ${JSON.stringify(createToken)},
+      (ev) => {
+        if (ev && typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        forwardPasskeyChallenge('create');
+      },
+      true
+    );
+  }
   if (webFrame && typeof webFrame.executeJavaScript === 'function') {
     void webFrame.executeJavaScript(${JSON.stringify(mainWorldCode)}, true).catch(() => {});
   }

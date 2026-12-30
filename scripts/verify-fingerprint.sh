@@ -129,7 +129,7 @@ if not rep.get("ok"):
 
 assert rep["legacyMigrationVerified"] is True
 assert rep["preloadModeOctal"] == "0600"
-assert rep["preloadSigVersion"] == 5
+assert rep["preloadSigVersion"] == 6
 assert rep["sameCageStability"]["cageARun1EqualsRun2Reload"] is True
 for key, val in rep["crossCageUniqueness"].items():
     assert val is True, f"crossCageUniqueness.{key} failed"

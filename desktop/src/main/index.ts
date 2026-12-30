@@ -43,6 +43,10 @@ import {
   type OnboardingOfflineImportInput,
   type OnboardingPickedOfflineSource,
   type OnboardingStartDownloadInput,
+  type PasskeyAssistantCloseResult,
+  type PasskeyAssistantLaunchInput,
+  type PasskeyAssistantLaunchResult,
+  type PasskeyAssistantSyncResult,
   type ProxyLatencyTestInput,
   type ProxyPoolImportDiscoveredInput,
   type ProxyPoolImportFileInput,
@@ -126,6 +130,7 @@ import {
   type Step626VerifyPhase
 } from './verifyStep626';
 import { runStep627Verification } from './verifyStep627';
+import { runStep632Verification } from './verifyStep632';
 
 interface CliOptions {
   liveMode: boolean;
@@ -154,6 +159,7 @@ interface CliOptions {
   verifyStep625: boolean;
   verifyStep626: boolean;
   verifyStep627: boolean;
+  verifyStep632: boolean;
   verifyStep626Phase: Step626VerifyPhase;
   verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode';
   verifyPostRelaunchOutput?: string;
@@ -204,6 +210,7 @@ function parseCliOptions(argv: string[]): CliOptions {
   let verifyStep625 = false;
   let verifyStep626 = false;
   let verifyStep627 = false;
+  let verifyStep632 = false;
   let verifyStep626Phase: Step626VerifyPhase = 'pass1';
   let verifyUpdaterPhase: 'upgrade' | 'post-relaunch' | 'dev-mode' = 'upgrade';
   let verifyPostRelaunchOutput: string | undefined;
@@ -277,6 +284,8 @@ function parseCliOptions(argv: string[]): CliOptions {
       verifyStep626 = true;
     } else if (arg === '--verify-step-6.2.7' || arg === '--verify-step-6.2.7-electron') {
       verifyStep627 = true;
+    } else if (arg === '--verify-step-6.3.2' || arg === '--verify-step-6.3.2-electron') {
+      verifyStep632 = true;
     } else if (arg === '--verify-post-relaunch-output' && i + 1 < argv.length) {
       verifyPostRelaunchOutput = path.resolve(argv[++i]);
     } else if (arg.startsWith('--verify-post-relaunch-output=')) {
@@ -416,7 +425,8 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep62 ||
     verifyStep625 ||
     verifyStep626 ||
-    verifyStep627;
+    verifyStep627 ||
+    verifyStep632;
   const tag = crypto.randomBytes(4).toString('hex');
 
   let ephemeralUserDataDir: string | undefined;
@@ -474,6 +484,7 @@ function parseCliOptions(argv: string[]): CliOptions {
     verifyStep625,
     verifyStep626,
     verifyStep627,
+    verifyStep632,
     verifyStep626Phase,
     verifyUpdaterPhase,
     verifyPostRelaunchOutput,
@@ -525,7 +536,8 @@ const isAnyVerifyCliMode =
   cliOptions.verifyStep62 ||
   cliOptions.verifyStep625 ||
   cliOptions.verifyStep626 ||
-  cliOptions.verifyStep627;
+  cliOptions.verifyStep627 ||
+  cliOptions.verifyStep632;
 
 // Anti-Hang Hard Guards for Automated Electron Verification:
 // Suppress modal crash dialogs & enforce hard process timeout + uncaught exception exit.
@@ -540,7 +552,8 @@ if (isAnyVerifyCliMode) {
     cliOptions.verifyStep62 ||
     cliOptions.verifyStep625 ||
     cliOptions.verifyStep626 ||
-    cliOptions.verifyStep627
+    cliOptions.verifyStep627 ||
+    cliOptions.verifyStep632
       ? 180000
       : 120000;
   const hardTimeoutMs = Math.max(
@@ -1105,6 +1118,9 @@ async function shutdownAllAndExit(exitCode = 0): Promise<void> {
   }
 
   try {
+    if (browserManager) {
+      await browserManager.closeAllPasskeyAssistants().catch(() => {});
+    }
     browserManager?.dispose();
     browserManager = null;
   } catch {
@@ -3373,6 +3389,49 @@ function registerIpcHandlers(): void {
       return res;
     }
   );
+
+  // Step 6.3.2: Passkey Challenge Detection & Locked-Region Temporary Chrome Assistant IPCs
+  ipcMain.on(
+    'cage:passkey-challenge-detected',
+    (event, payload?: { kind?: string; url?: string }) => {
+      if (!browserManager || event.sender.isDestroyed()) {
+        return;
+      }
+      browserManager.recordPasskeyChallengeByWebContentsId(event.sender.id, payload);
+    }
+  );
+
+  ipcMain.handle(
+    'passkey:launch-chrome',
+    async (
+      _event,
+      input: PasskeyAssistantLaunchInput
+    ): Promise<PasskeyAssistantLaunchResult> => {
+      return requireBrowserManager().launchPasskeyChrome(input);
+    }
+  );
+
+  ipcMain.handle(
+    'passkey:sync-cookies',
+    async (
+      _event,
+      payload: { cageId?: CageId } | CageId
+    ): Promise<PasskeyAssistantSyncResult> => {
+      const cageId = typeof payload === 'string' ? payload : payload?.cageId ?? '';
+      return requireBrowserManager().syncPasskeyChromeToCage(cageId);
+    }
+  );
+
+  ipcMain.handle(
+    'passkey:close-chrome',
+    async (
+      _event,
+      payload: { cageId?: CageId } | CageId
+    ): Promise<PasskeyAssistantCloseResult> => {
+      const cageId = typeof payload === 'string' ? payload : payload?.cageId ?? '';
+      return requireBrowserManager().closePasskeyChrome(cageId);
+    }
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -4436,6 +4495,33 @@ async function bootstrap(): Promise<void> {
       await shutdownAllAndExit(0);
     } else {
       console.error('[verify-step-6.2.7] FAIL:');
+      for (const err of report.errors) {
+        console.error(`  - ${err}`);
+      }
+      await shutdownAllAndExit(1);
+    }
+    return;
+  }
+
+  if (cliOptions.verifyStep632) {
+    await mainWindow.webContents.executeJavaScript(
+      `window.__guluVerifyHeartbeat = setInterval(() => { window.gulugulu.getInitialState().catch(() => {}); }, 25); true;`,
+      true
+    );
+    const report = await runStep632Verification({
+      mainWindow,
+      manager: requireBrowserManager(),
+      screenshotDir: cliOptions.screenshotDir,
+      outputPath: cliOptions.verifyOutput
+    });
+
+    if (report.ok) {
+      console.log(
+        `[verify-step-6.3.2] PASS (getMs=${report.passkeyDegradationAndStealth.credentialsGetElapsedMs}ms, createMs=${report.passkeyDegradationAndStealth.credentialsCreateElapsedMs}ms, mode=${report.chromeAssistantGatesAndLifecycle.userDataDirModeOctal}, visualSamples=${report.visualGeometrySamples.length}, screenshots=${report.screenshots.length})`
+      );
+      await shutdownAllAndExit(0);
+    } else {
+      console.error('[verify-step-6.3.2] FAIL:');
       for (const err of report.errors) {
         console.error(`  - ${err}`);
       }
