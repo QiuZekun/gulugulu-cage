@@ -15,9 +15,12 @@ import {
   REGION_PRESETS
 } from '../shared/regionPresets';
 import {
+  DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL,
   DEFAULT_REAL_NEW_TAB_URL,
   DEFAULT_WORKBENCH_LAYOUT_STATE,
+  isCleanPasskeyEntryUrl,
   isGooglePasskeyChallengeUrl,
+  isGoogleSessionIntermediateUrl,
   isStrictHttpsUrl,
   isThemePreference,
   MOCK_INSPECT_URL,
@@ -114,6 +117,7 @@ interface ManagedTab {
   isLoading: boolean;
   lastError: string | null;
   gateAudit: GateAuditRecord;
+  lastCleanEntryUrl: string | null;
   passkeyChallengeDetectedAt: string | null;
   passkeyChallengeUrl: string | null;
   passkeyChallengeSeq: number;
@@ -2209,6 +2213,9 @@ export class CageBrowserManager {
         firstNavigateAtMs,
         gateBeforeNavigateSatisfied: gateSatisfied
       },
+      lastCleanEntryUrl: isCleanPasskeyEntryUrl(targetUrl)
+        ? new URL(targetUrl).toString()
+        : null,
       passkeyChallengeDetectedAt: null,
       passkeyChallengeUrl: null,
       passkeyChallengeSeq: 0
@@ -2237,6 +2244,20 @@ export class CageBrowserManager {
     return tab;
   }
 
+  private maybeRecordTabCleanEntryUrl(
+    tab: ManagedTab,
+    rawUrl: string | undefined | null
+  ): void {
+    if (!isCleanPasskeyEntryUrl(rawUrl)) {
+      return;
+    }
+    try {
+      tab.lastCleanEntryUrl = new URL(rawUrl!.trim()).toString();
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+
   private installWebContentsListeners(cage: ManagedCage, tab: ManagedTab): void {
     const wc = tab.view.webContents;
 
@@ -2251,6 +2272,7 @@ export class CageBrowserManager {
       const currentUrl = wc.getURL();
       if (currentUrl) {
         tab.url = currentUrl;
+        this.maybeRecordTabCleanEntryUrl(tab, currentUrl);
       }
       const currentTitle = wc.getTitle();
       if (currentTitle) {
@@ -2280,18 +2302,33 @@ export class CageBrowserManager {
       }
     };
 
-    wc.on('will-navigate', (_event, url) => {
-      guardNoDebuggerOnGoogleAuth(url);
-      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
+    wc.on('did-start-navigation', (details) => {
+      if (details.isMainFrame) {
+        this.maybeRecordTabCleanEntryUrl(tab, details.url);
+      }
     });
 
-    wc.on('will-redirect', (_event, url) => {
-      guardNoDebuggerOnGoogleAuth(url);
-      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, url);
+    wc.on('will-navigate', (details, url) => {
+      const navUrl = details.url || url;
+      if (details.isMainFrame !== false) {
+        this.maybeRecordTabCleanEntryUrl(tab, navUrl);
+      }
+      guardNoDebuggerOnGoogleAuth(navUrl);
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, navUrl);
+    });
+
+    wc.on('will-redirect', (details, url) => {
+      const redirectUrl = details.url || url;
+      if (details.isMainFrame !== false) {
+        this.maybeRecordTabCleanEntryUrl(tab, redirectUrl);
+      }
+      guardNoDebuggerOnGoogleAuth(redirectUrl);
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, redirectUrl);
     });
 
     wc.on('did-navigate', (_event, url) => {
       tab.url = url;
+      this.maybeRecordTabCleanEntryUrl(tab, url);
       if (tab.passkeyChallengeDetectedAt && !isGooglePasskeyChallengeUrl(url)) {
         tab.passkeyChallengeDetectedAt = null;
         tab.passkeyChallengeUrl = null;
@@ -2309,6 +2346,7 @@ export class CageBrowserManager {
     wc.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (isMainFrame) {
         tab.url = url;
+        this.maybeRecordTabCleanEntryUrl(tab, url);
         if (tab.passkeyChallengeDetectedAt && !isGooglePasskeyChallengeUrl(url)) {
           let changedRoute = true;
           try {
@@ -3225,6 +3263,7 @@ export class CageBrowserManager {
       return;
     }
     const targetUrl = this.normalizeInputUrl(rawUrl);
+    this.maybeRecordTabCleanEntryUrl(tab, targetUrl);
     guardDetachBeforeGoogleAuth(tab.view.webContents, targetUrl);
     await this.maybeRegisterOAuthCallbackFromUrl(cage.id, targetUrl);
     tab.url = targetUrl;
@@ -4874,6 +4913,46 @@ export class CageBrowserManager {
     return false;
   }
 
+  private resolveCleanEntryUrlForPasskeyLaunch(
+    cage: ManagedCage | undefined,
+    input: PasskeyAssistantLaunchInput
+  ): string | null {
+    if (!cage) {
+      return null;
+    }
+    const requestedTabId =
+      typeof input?.tabId === 'string' ? input.tabId.trim() : '';
+    if (requestedTabId) {
+      const byId = cage.tabs.find((t) => t.id === requestedTabId);
+      if (byId) {
+        return byId.lastCleanEntryUrl;
+      }
+    }
+    const activeTab = this.getActiveTab(cage.id);
+    const rawTarget =
+      typeof input?.targetUrl === 'string' ? input.targetUrl.trim() : '';
+    if (rawTarget) {
+      if (
+        activeTab &&
+        (activeTab.url === rawTarget ||
+          (!activeTab.view.webContents.isDestroyed() &&
+            activeTab.view.webContents.getURL() === rawTarget))
+      ) {
+        return activeTab.lastCleanEntryUrl;
+      }
+      const matchedTab = cage.tabs.find(
+        (t) =>
+          t.url === rawTarget ||
+          (!t.view.webContents.isDestroyed() &&
+            t.view.webContents.getURL() === rawTarget)
+      );
+      if (matchedTab) {
+        return matchedTab.lastCleanEntryUrl;
+      }
+    }
+    return activeTab?.lastCleanEntryUrl ?? null;
+  }
+
   public async launchPasskeyChrome(
     input: PasskeyAssistantLaunchInput
   ): Promise<PasskeyAssistantLaunchResult> {
@@ -4893,13 +4972,23 @@ export class CageBrowserManager {
         }
       : null;
 
+    const fallbackCleanEntryUrl = this.resolveCleanEntryUrlForPasskeyLaunch(
+      cage,
+      input
+    );
+
     const res = await this.passkeyAssistant.launchForCage({
       cage: gateCtx,
       isSystemSuspendedOrRevalidating:
         this.powerState.suspended || this.powerState.revalidating,
       targetUrl: input?.targetUrl,
+      fallbackCleanEntryUrl,
       replaceExisting: input?.replaceExisting
     });
+
+    if (res.ok && res.session?.targetUrl && cage) {
+      void this.maybeRegisterOAuthCallbackFromUrl(cage.id, res.session.targetUrl);
+    }
 
     return {
       ...res,
@@ -4918,22 +5007,45 @@ export class CageBrowserManager {
     };
   }
 
-  private resolvePostPasskeySyncContinueUrl(rawUrl: string): string | null {
-    if (!isGooglePasskeyChallengeUrl(rawUrl)) {
+  /**
+   * Resolves the clean destination URL to navigate the cage tab to after Passkey cookies
+   * have been written into `persist:cage-<id>`:
+   * - If the cage tab is sitting on a Google session-bound intermediate URL (`/challenge/pk`,
+   *   `/signin/oauth/.../consent`, or carrying `TL=`/`part=`/`dsh=`/`rapt=`/`flowName=`),
+   *   NEVER reload that dead intermediate token URL; instead navigate back to `tab.lastCleanEntryUrl`
+   *   (e.g. original `/o/oauth2/auth?...` or `https://gemini.google.com/app`), else a clean
+   *   `https://` `continue`/`followup` param, else `https://myaccount.google.com/`.
+   * - Returns `null` when `currentUrl` is already a clean non-intermediate page (safe to `reload()`).
+   */
+  private resolvePostPasskeySyncNavigationTarget(
+    tab: ManagedTab,
+    rawUrl: string
+  ): string | null {
+    if (
+      !isGoogleSessionIntermediateUrl(rawUrl) &&
+      !isGooglePasskeyChallengeUrl(rawUrl)
+    ) {
       return null;
+    }
+    if (isCleanPasskeyEntryUrl(tab.lastCleanEntryUrl)) {
+      return new URL(tab.lastCleanEntryUrl!.trim()).toString();
     }
     try {
       const parsed = new URL(rawUrl);
       for (const paramKey of ['continue', 'followup']) {
         const candidate = parsed.searchParams.get(paramKey)?.trim();
-        if (candidate && isStrictHttpsUrl(candidate) && !isGooglePasskeyChallengeUrl(candidate)) {
+        if (
+          candidate &&
+          isCleanPasskeyEntryUrl(candidate) &&
+          !isGooglePasskeyChallengeUrl(candidate)
+        ) {
           return new URL(candidate).toString();
         }
       }
     } catch {
-      return null;
+      // Fall through to default clean Google Account root
     }
-    return null;
+    return DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL;
   }
 
   public async syncPasskeyChromeToCage(
@@ -4979,7 +5091,10 @@ export class CageBrowserManager {
       const activeTab = this.getActiveTab(cage.id);
       if (activeTab && !activeTab.view.webContents.isDestroyed()) {
         const currentUrl = activeTab.view.webContents.getURL() || activeTab.url;
-        const redirectTarget = this.resolvePostPasskeySyncContinueUrl(currentUrl);
+        const redirectTarget = this.resolvePostPasskeySyncNavigationTarget(
+          activeTab,
+          currentUrl
+        );
         if (redirectTarget) {
           void this.navigateActiveTab(redirectTarget, cage.id).catch(() => {});
         } else if (currentUrl && currentUrl !== 'about:blank') {
@@ -5069,6 +5184,7 @@ export class CageBrowserManager {
         canGoForward: alive ? tab.view.webContents.navigationHistory.canGoForward() : false,
         lastError: tab.lastError,
         backgroundThrottling: alive ? tab.view.webContents.getBackgroundThrottling() : false,
+        lastCleanEntryUrl: tab.lastCleanEntryUrl,
         passkeyChallengeDetectedAt: tab.passkeyChallengeDetectedAt,
         passkeyChallengeUrl: tab.passkeyChallengeUrl,
         passkeyChallengeSeq: tab.passkeyChallengeSeq

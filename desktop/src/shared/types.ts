@@ -1408,6 +1408,7 @@ export interface TabSnapshot {
   canGoForward: boolean;
   lastError: string | null;
   backgroundThrottling?: boolean;
+  lastCleanEntryUrl?: string | null;
   passkeyChallengeDetectedAt?: string | null;
   passkeyChallengeUrl?: string | null;
   passkeyChallengeSeq?: number;
@@ -1828,6 +1829,12 @@ export interface GuluguluWorkbenchAPI {
 export const DEFAULT_PASSKEY_SECURITY_SETTINGS_URL =
   'https://myaccount.google.com/security';
 
+export const DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL =
+  'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmyaccount.google.com%2F';
+
+export const DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL =
+  'https://myaccount.google.com/';
+
 export type PasskeyAssistantErrorCode =
   | 'CAGE_NOT_FOUND'
   | 'CAGE_NOT_ACTIVATED'
@@ -1857,6 +1864,7 @@ export interface PasskeyChromeSessionSnapshot {
 export interface PasskeyAssistantLaunchInput {
   cageId: CageId;
   targetUrl?: string;
+  tabId?: string;
   replaceExisting?: boolean;
 }
 
@@ -1936,6 +1944,113 @@ export function isGooglePasskeyChallengeUrl(rawUrl: string | undefined | null): 
   } catch {
     return false;
   }
+}
+
+const GOOGLE_SESSION_BOUND_QUERY_KEYS = new Set([
+  'tl',
+  'part',
+  'dsh',
+  'rapt',
+  'ifkv'
+]);
+
+/**
+ * Identifies Google Sign-In / OAuth intermediate URLs on `accounts.google.com` that carry
+ * session-bound `__Host-GAPS` state tokens (`TL=`, `part=`, `dsh=`, `rapt=`, `flowName=`)
+ * or intermediate challenge / consent / identifier routes (`/signin/challenge/`,
+ * `/v3/signin/challenge/`, `/signin/v2/challenge/`, `/signin/oauth/v3/consent`,
+ * `/signin/oauth/consent`, etc.) which trigger `400 Bad Request` if opened directly
+ * in a fresh browser session.
+ */
+export function isGoogleSessionIntermediateUrl(
+  rawUrl: string | undefined | null
+): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const isGoogleAuthHost =
+      host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      host === 'accounts.youtube.com';
+    if (!isGoogleAuthHost) {
+      return false;
+    }
+
+    const p = (parsed.pathname || '/').toLowerCase();
+    if (
+      p.includes('/signin/challenge/') ||
+      p.endsWith('/signin/challenge') ||
+      p.includes('/v3/signin/challenge/') ||
+      p.endsWith('/v3/signin/challenge') ||
+      p.includes('/signin/v2/challenge/') ||
+      p.endsWith('/signin/v2/challenge') ||
+      /\/challenge\/(?:pk|sk|fido|webauthn|pwd|totp|ipp|iap|dp|az|selection)(?:\/|$)/.test(
+        p
+      ) ||
+      p.includes('/signin/oauth/v3/consent') ||
+      p.includes('/signin/oauth/consent') ||
+      p.includes('/signin/oauth/identifier') ||
+      p.includes('/signin/oauth/error') ||
+      p.includes('/signin/identifier') ||
+      p.includes('/v3/signin/identifier') ||
+      p.includes('/signin/v2/identifier') ||
+      p.includes('/signin/rejected') ||
+      p.includes('/oauthchooseaccount') ||
+      p.includes('/checkcookie')
+    ) {
+      return true;
+    }
+
+    const isDirectOAuthEntryPath =
+      p === '/o/oauth2/auth' || p === '/o/oauth2/v2/auth';
+
+    for (const [key] of parsed.searchParams) {
+      const lowerKey = key.toLowerCase();
+      if (GOOGLE_SESSION_BOUND_QUERY_KEYS.has(lowerKey)) {
+        return true;
+      }
+      if (lowerKey === 'flowname' && !isDirectOAuthEntryPath) {
+        return true;
+      }
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns `true` iff `rawUrl` is a strict `https://` URL and NOT a Google session-bound
+ * intermediate challenge / consent / `TL=` / `part=` URL.
+ */
+export function isCleanPasskeyEntryUrl(rawUrl: string | undefined | null): boolean {
+  return isStrictHttpsUrl(rawUrl) && !isGoogleSessionIntermediateUrl(rawUrl);
+}
+
+/**
+ * Sanitizes an `https://` target URL before launching temporary Chrome so stale Electron
+ * session-bound Google intermediate URLs (`TL=`, `part=`, `/challenge/pk`, `/consent`) are
+ * never passed to a blank Chrome profile (avoiding Google `400. That's an error.`).
+ */
+export function resolveCleanPasskeyLaunchUrl(
+  rawTargetUrl: string,
+  fallbackCleanEntryUrl?: string | null
+): string {
+  if (!isStrictHttpsUrl(rawTargetUrl)) {
+    return rawTargetUrl;
+  }
+  const normalizedTarget = new URL(rawTargetUrl.trim()).toString();
+  if (!isGoogleSessionIntermediateUrl(normalizedTarget)) {
+    return normalizedTarget;
+  }
+  if (isCleanPasskeyEntryUrl(fallbackCleanEntryUrl)) {
+    return new URL(fallbackCleanEntryUrl!.trim()).toString();
+  }
+  return DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL;
 }
 
 // =============================================================================

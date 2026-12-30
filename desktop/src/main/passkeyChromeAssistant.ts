@@ -9,6 +9,7 @@ import type { Session } from 'electron';
 import {
   DEFAULT_PASSKEY_SECURITY_SETTINGS_URL,
   isStrictHttpsUrl,
+  resolveCleanPasskeyLaunchUrl,
   type CageId,
   type PasskeyAssistantErrorCode,
   type PasskeyChromeSessionSnapshot
@@ -868,6 +869,7 @@ export class PasskeyChromeAssistant {
     cage: PasskeyGateCageContext | null;
     isSystemSuspendedOrRevalidating?: boolean;
     targetUrl?: string;
+    fallbackCleanEntryUrl?: string | null;
     replaceExisting?: boolean;
   }): Promise<PasskeyLaunchInternalResult> {
     if (this.disposed) {
@@ -909,6 +911,7 @@ export class PasskeyChromeAssistant {
     params: {
       isSystemSuspendedOrRevalidating?: boolean;
       targetUrl?: string;
+      fallbackCleanEntryUrl?: string | null;
       replaceExisting?: boolean;
     },
     cage: PasskeyGateCageContext
@@ -969,7 +972,10 @@ export class PasskeyChromeAssistant {
         error: '安全策略拦截：锁区临时 Chrome 仅允许打开 https:// 加密网址'
       };
     }
-    const validatedUrl = new URL(candidateUrl).toString();
+    const validatedUrl = resolveCleanPasskeyLaunchUrl(
+      candidateUrl,
+      params.fallbackCleanEntryUrl
+    );
 
     // 3. Single-Instance Per Cage Management
     const existing = this.reapStaleEntryIfDead(cage.id);
@@ -1032,7 +1038,8 @@ export class PasskeyChromeAssistant {
     const langEnv = toPosixLangUtf8(locale);
     // Security & Anti-BotGuard Invariant:
     // Include `--remote-debugging-port` & `--remote-debugging-address=127.0.0.1` ONLY,
-    // NEVER `--enable-automation`, and NEVER connect to `debugPort` until explicit user click!
+    // NEVER `--enable-automation`, NEVER `--password-store` (preserve native macOS Touch ID / Passkey),
+    // and NEVER connect to `debugPort` until explicit user click!
     const args: string[] = [
       `--user-data-dir=${tempDir}`,
       `--proxy-server=socks5://127.0.0.1:${localProxyPort}`,
@@ -1042,6 +1049,7 @@ export class PasskeyChromeAssistant {
       `--lang=${locale}`,
       '--no-first-run',
       '--no-default-browser-check',
+      '--no-service-autorun',
       '--disable-sync',
       `--remote-debugging-port=${debugPort}`,
       '--remote-debugging-address=127.0.0.1',

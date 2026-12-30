@@ -7,7 +7,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL,
   DEFAULT_PASSKEY_SECURITY_SETTINGS_URL,
+  DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL,
   MOCK_INSPECT_URL,
   type ThemeMode
 } from '../shared/types';
@@ -111,11 +113,16 @@ export interface Step632VerificationReport {
     remoteDebuggingPortArgPresent: boolean;
     remoteDebuggingAddressLoopbackExact: boolean;
     zeroEnableAutomationFlag: boolean;
+    noServiceAutorunArgPresent: boolean;
+    zeroPasswordStoreOverrideFlag: boolean;
     userDataDirUnderTmpPrefix: boolean;
     userDataDirModeOctal: string;
     tzEnvExactMatch: boolean;
     langEnvExactMatch: boolean;
+    cleanEntryRecordedBeforeRedirect: boolean;
+    targetUrlStrippedStaleTlAndPart: boolean;
     targetUrlExactMatch: boolean;
+    noHistoryFallbackToCleanServiceLogin: boolean;
     singleInstancePerCageEnforced: boolean;
     childExitAutoCleanedTempDir: boolean;
     uiCloseBtnKilledAndCleanedTempDir: boolean;
@@ -141,7 +148,9 @@ export interface Step632VerificationReport {
     otherCagesZeroCrossTalkCookies: boolean;
     tempChromeAutoExitedOnSync: boolean;
     tempDirAutoDeletedOnSync: boolean;
-    postSyncContinueRedirectedCleanly: boolean;
+    postSyncReturnedToCleanEntryUrl: boolean;
+    postSyncOAuthReceivedSyncedCookies: boolean;
+    postSyncNoHistoryEscapedDeadConsentUrl: boolean;
     syncedSuccessBannerRenderedAndDismissible: boolean;
     zeroPlaintextCookieValueInLogs: boolean;
   };
@@ -221,6 +230,7 @@ class LocalOfflineHttpsGoogleChallengeServer {
   private readonly sockets = new Set<{ destroy: () => unknown }>();
   public httpsPort = 0;
   public socksPort = 0;
+  public oauthAuthorizedWithSyncedCookie = false;
   private certDir = '';
 
   public async start(): Promise<number> {
@@ -254,6 +264,24 @@ class LocalOfflineHttpsGoogleChallengeServer {
       const srv = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
         const reqUrl = req.url || '/';
         const pathnameOnly = reqUrl.split('?')[0] || '/';
+        const cookieHeader = String(req.headers.cookie || '');
+
+        // Simulate real Google OAuth entry:
+        // - When unauthenticated (no `__Host-GAPS`), HTTP 302 redirects to session-bound `/v3/signin/challenge/pk?TL=...&part=...`
+        // - After Passkey Cookie sync (`__Host-GAPS` present), completes cleanly with 200 OK!
+        if (pathnameOnly === '/o/oauth2/auth') {
+          if (!cookieHeader.includes('__Host-GAPS=')) {
+            res.writeHead(302, {
+              Location:
+                'https://accounts.google.com/v3/signin/challenge/pk?TL=stale-token&part=stale-part',
+              'Cache-Control': 'no-store'
+            });
+            res.end();
+            return;
+          }
+          this.oauthAuthorizedWithSyncedCookie = true;
+        }
+
         const isChallengePk = /\/challenge\/(?:pk|sk)/i.test(pathnameOnly);
         const html = `<!doctype html>
 <html lang="en">
@@ -1158,11 +1186,16 @@ export async function runStep632Verification(params: {
       remoteDebuggingPortArgPresent: false,
       remoteDebuggingAddressLoopbackExact: false,
       zeroEnableAutomationFlag: false,
+      noServiceAutorunArgPresent: false,
+      zeroPasswordStoreOverrideFlag: false,
       userDataDirUnderTmpPrefix: false,
       userDataDirModeOctal: '',
       tzEnvExactMatch: false,
       langEnvExactMatch: false,
+      cleanEntryRecordedBeforeRedirect: false,
+      targetUrlStrippedStaleTlAndPart: false,
       targetUrlExactMatch: false,
+      noHistoryFallbackToCleanServiceLogin: false,
       singleInstancePerCageEnforced: false,
       childExitAutoCleanedTempDir: false,
       uiCloseBtnKilledAndCleanedTempDir: false,
@@ -1188,7 +1221,9 @@ export async function runStep632Verification(params: {
       otherCagesZeroCrossTalkCookies: false,
       tempChromeAutoExitedOnSync: false,
       tempDirAutoDeletedOnSync: false,
-      postSyncContinueRedirectedCleanly: false,
+      postSyncReturnedToCleanEntryUrl: false,
+      postSyncOAuthReceivedSyncedCookies: false,
+      postSyncNoHistoryEscapedDeadConsentUrl: false,
       syncedSuccessBannerRenderedAndDismissible: false,
       zeroPlaintextCookieValueInLogs: false
     },
@@ -1227,7 +1262,10 @@ export async function runStep632Verification(params: {
     const managedHttpsCage = manager.getManagedCage('cage-us-pk');
     if (managedHttpsCage.session) {
       managedHttpsCage.session.setCertificateVerifyProc((req, cb) => {
-        cb(req.hostname === 'accounts.google.com' ? 0 : -2);
+        const trustedOfflineHost =
+          req.hostname === 'accounts.google.com' ||
+          req.hostname === 'myaccount.google.com';
+        cb(trustedOfflineHost ? 0 : -2);
       });
     }
     manager.switchCage('cage-us-pk');
@@ -1764,8 +1802,18 @@ export async function runStep632Verification(params: {
       );
     }
 
-    await manager.navigateActiveTab(challengeHttpsUrl, 'cage-us-pk');
+    // 5c. Simulate real OAuth entry `https://accounts.google.com/o/oauth2/auth?...` -> HTTP 302 redirect
+    //     into dirty session-bound `https://accounts.google.com/v3/signin/challenge/pk?TL=stale-token&part=stale-part`
+    const cleanOAuthEntryUrl =
+      'https://accounts.google.com/o/oauth2/auth?client_id=demo&redirect_uri=https://antigravity.google/cb';
+    const expectedDirtyChallengeUrl =
+      'https://accounts.google.com/v3/signin/challenge/pk?TL=stale-token&part=stale-part';
+    await manager.navigateActiveTab(cleanOAuthEntryUrl, 'cage-us-pk');
     await waitForWebContentsLoaded(tabPk.view.webContents);
+    const landedOnDirtyChallenge = await waitForCondition(
+      () => tabPk.view.webContents.getURL() === expectedDirtyChallengeUrl,
+      5000
+    );
     await waitForCondition(
       () =>
         mainWindow.webContents.executeJavaScript(
@@ -1774,6 +1822,20 @@ export async function runStep632Verification(params: {
         ),
       5000
     );
+    const recordedCleanEntry =
+      manager
+        .getSnapshot()
+        .cages['cage-us-pk']?.tabs.find((t) => t.id === tabPk.id)
+        ?.lastCleanEntryUrl ?? null;
+    report.chromeAssistantGatesAndLifecycle.cleanEntryRecordedBeforeRedirect =
+      landedOnDirtyChallenge && recordedCleanEntry === cleanOAuthEntryUrl;
+    if (!report.chromeAssistantGatesAndLifecycle.cleanEntryRecordedBeforeRedirect) {
+      errors.push(
+        `Expected lastCleanEntryUrl='${cleanOAuthEntryUrl}' after 302 redirect to '${tabPk.view.webContents.getURL()}', got '${String(
+          recordedCleanEntry
+        )}'`
+      );
+    }
 
     // Capture 4 Prompt-State visual QA samples (Dark/Light x 1440x900 / 1080x680)
     const promptMatrix: Array<{ id: string; theme: ThemeMode; w: number; h: number }> = [
@@ -1870,6 +1932,10 @@ export async function runStep632Verification(params: {
       report.chromeAssistantGatesAndLifecycle.zeroEnableAutomationFlag = !rec1.argv.some(
         (arg) => arg.toLowerCase().includes('enable-automation')
       );
+      report.chromeAssistantGatesAndLifecycle.noServiceAutorunArgPresent =
+        rec1.argv.includes('--no-service-autorun');
+      report.chromeAssistantGatesAndLifecycle.zeroPasswordStoreOverrideFlag =
+        !rec1.argv.some((arg) => arg.toLowerCase().includes('password-store'));
       report.chromeAssistantGatesAndLifecycle.userDataDirUnderTmpPrefix =
         rec1.userDataDir.startsWith('/tmp/gulu-passkey-') &&
         rec1.argv.includes(`--user-data-dir=${rec1.userDataDir}`);
@@ -1878,8 +1944,13 @@ export async function runStep632Verification(params: {
         rec1.tz === 'America/Los_Angeles';
       report.chromeAssistantGatesAndLifecycle.langEnvExactMatch =
         rec1.lang === 'en_US.UTF-8' && rec1.argv.includes('--lang=en-US');
+      const launchedTargetArg = rec1.argv[rec1.argv.length - 1] ?? '';
+      report.chromeAssistantGatesAndLifecycle.targetUrlStrippedStaleTlAndPart =
+        !launchedTargetArg.includes('TL=') &&
+        !launchedTargetArg.includes('part=') &&
+        !launchedTargetArg.includes('/challenge/pk');
       report.chromeAssistantGatesAndLifecycle.targetUrlExactMatch =
-        rec1.argv[rec1.argv.length - 1] === challengeHttpsUrl;
+        launchedTargetArg === cleanOAuthEntryUrl;
 
       // Single-instance check: calling launch again on same cage must NOT spawn a 2nd child
       const secondCall = await manager.launchPasskeyChrome({
@@ -2112,14 +2183,19 @@ export async function runStep632Verification(params: {
     report.cdpCookieSyncAndIsolation.validCookieSyncSucceeded =
       syncedBannerReady && autoExited && syncedText.includes('已同步 4 条登录态');
 
-    // Verify active tab automatically followed `continue=https://accounts.google.com/AccountHome`
+    // Verify active tab automatically returned to `lastCleanEntryUrl` (`cleanOAuthEntryUrl`)
+    // instead of reloading dead `/v3/signin/challenge/pk?TL=...&part=...`, and sent the synced `__Host-GAPS` cookie!
     await waitForWebContentsLoaded(tabPk.view.webContents);
     const postSyncRedirectOk = await waitForCondition(
-      () => tabPk.view.webContents.getURL() === challengeContinueTarget,
+      () =>
+        tabPk.view.webContents.getURL() === cleanOAuthEntryUrl &&
+        httpsMockServer.oauthAuthorizedWithSyncedCookie,
       4000
     );
-    report.cdpCookieSyncAndIsolation.postSyncContinueRedirectedCleanly =
-      postSyncRedirectOk;
+    report.cdpCookieSyncAndIsolation.postSyncReturnedToCleanEntryUrl =
+      tabPk.view.webContents.getURL() === cleanOAuthEntryUrl;
+    report.cdpCookieSyncAndIsolation.postSyncOAuthReceivedSyncedCookies =
+      postSyncRedirectOk && httpsMockServer.oauthAuthorizedWithSyncedCookie;
 
     // Capture 4 Synced-Success-State visual QA samples (Dark/Light x 1440x900 / 1080x680)
     const syncedMatrix: Array<{ id: string; theme: ThemeMode; w: number; h: number }> = [
@@ -2171,6 +2247,106 @@ export async function runStep632Verification(params: {
     );
     report.cdpCookieSyncAndIsolation.syncedSuccessBannerRenderedAndDismissible =
       syncedBannerReady && syncedBannerDismissed;
+
+    // 6b. No-History Dirty Intermediate URL Fallback Audit:
+    //     Open a brand-new tab directly on `https://accounts.google.com/signin/oauth/v3/consent?part=stale-part&TL=stale-tl`
+    //     (zero prior `lastCleanEntryUrl`), verify launching Passkey Chrome degrades cleanly to
+    //     `DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL` (zero `TL=`/`part=`), and syncing escapes the dead consent URL
+    //     to `DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL` (`https://myaccount.google.com/`).
+    const dirtyConsentNoHistoryUrl =
+      'https://accounts.google.com/signin/oauth/v3/consent?part=stale-consent-part&TL=stale-tl';
+    const tabNoHistory = await manager.createTab(
+      'cage-us-pk',
+      dirtyConsentNoHistoryUrl,
+      true
+    );
+    await waitForWebContentsLoaded(tabNoHistory.view.webContents);
+    const noHistoryRecordedClean =
+      manager
+        .getSnapshot()
+        .cages['cage-us-pk']?.tabs.find((t) => t.id === tabNoHistory.id)
+        ?.lastCleanEntryUrl ?? null;
+    const prevLaunchCount = readRecords().length;
+    const noHistoryLaunch = await manager.launchPasskeyChrome({
+      cageId: 'cage-us-pk',
+      targetUrl: dirtyConsentNoHistoryUrl,
+      tabId: tabNoHistory.id
+    });
+    await waitForCondition(() => readRecords().length > prevLaunchCount, 4000);
+    const noHistoryRec = readRecords()[readRecords().length - 1];
+    const noHistoryCliUrl = noHistoryRec?.argv[noHistoryRec.argv.length - 1] ?? '';
+    report.chromeAssistantGatesAndLifecycle.noHistoryFallbackToCleanServiceLogin =
+      noHistoryRecordedClean === null &&
+      noHistoryLaunch.ok === true &&
+      noHistoryLaunch.session?.targetUrl ===
+        DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL &&
+      noHistoryCliUrl === DEFAULT_CLEAN_GOOGLE_SIGNIN_FALLBACK_URL &&
+      !noHistoryCliUrl.includes('TL=') &&
+      !noHistoryCliUrl.includes('part=');
+
+    writeCookiesFixture({
+      delayMs: 0,
+      cookies: [
+        {
+          name: '__Host-GAPS',
+          value: secretHostGaps,
+          domain: 'accounts.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: true,
+          secure: true,
+          session: false,
+          sameSite: 'Lax',
+          sourceScheme: 'Secure'
+        },
+        {
+          name: 'SID',
+          value: secretSid,
+          domain: '.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: false,
+          secure: false,
+          session: false,
+          sameSite: 'Lax',
+          sourceScheme: 'NonSecure'
+        },
+        {
+          name: '__Secure-1PSID',
+          value: secret1Psid,
+          domain: '.google.com',
+          path: '/',
+          expires: futureExpSec,
+          httpOnly: true,
+          secure: true,
+          session: false,
+          sameSite: 'None',
+          sourceScheme: 'Secure'
+        },
+        {
+          name: 'GULU_PASSKEY_SESS',
+          value: secretSession,
+          domain: 'myaccount.google.com',
+          path: '/security',
+          expires: -1,
+          httpOnly: true,
+          secure: true,
+          session: true,
+          sameSite: 'Strict',
+          sourceScheme: 'Secure'
+        }
+      ]
+    });
+    const noHistorySync = await manager.syncPasskeyChromeToCage('cage-us-pk');
+    await waitForWebContentsLoaded(tabNoHistory.view.webContents);
+    const escapedDeadConsent = await waitForCondition(
+      () =>
+        tabNoHistory.view.webContents.getURL() ===
+        DEFAULT_POST_PASSKEY_SYNC_FALLBACK_URL,
+      4000
+    );
+    report.cdpCookieSyncAndIsolation.postSyncNoHistoryEscapedDeadConsentUrl =
+      noHistorySync.ok === true && escapedDeadConsent;
 
     // Audit imported cookies inside target cage `persist:cage-cage-us-pk` vs other cages `cage-a` & `cage-b`
     const targetCookies = await managedHttpsCage.session!.cookies.get({});
@@ -2362,11 +2538,16 @@ export async function runStep632Verification(params: {
       !cag.remoteDebuggingPortArgPresent ||
       !cag.remoteDebuggingAddressLoopbackExact ||
       !cag.zeroEnableAutomationFlag ||
+      !cag.noServiceAutorunArgPresent ||
+      !cag.zeroPasswordStoreOverrideFlag ||
       !cag.userDataDirUnderTmpPrefix ||
       cag.userDataDirModeOctal !== '0700' ||
       !cag.tzEnvExactMatch ||
       !cag.langEnvExactMatch ||
+      !cag.cleanEntryRecordedBeforeRedirect ||
+      !cag.targetUrlStrippedStaleTlAndPart ||
       !cag.targetUrlExactMatch ||
+      !cag.noHistoryFallbackToCleanServiceLogin ||
       !cag.singleInstancePerCageEnforced ||
       !cag.childExitAutoCleanedTempDir ||
       !cag.uiCloseBtnKilledAndCleanedTempDir ||
@@ -2393,7 +2574,9 @@ export async function runStep632Verification(params: {
       !cdp.otherCagesZeroCrossTalkCookies ||
       !cdp.tempChromeAutoExitedOnSync ||
       !cdp.tempDirAutoDeletedOnSync ||
-      !cdp.postSyncContinueRedirectedCleanly ||
+      !cdp.postSyncReturnedToCleanEntryUrl ||
+      !cdp.postSyncOAuthReceivedSyncedCookies ||
+      !cdp.postSyncNoHistoryEscapedDeadConsentUrl ||
       !cdp.syncedSuccessBannerRenderedAndDismissible ||
       !cdp.zeroPlaintextCookieValueInLogs
     ) {

@@ -298,21 +298,26 @@ print(
     f"dismissRestored={ui['restoredViewY']}px | routePk={ui['appearedOnChallengePkRoute']} | autoCollapse={ui['autoCollapsedOnNonChallengeNavigation']}"
 )
 print(
-    f"  3. Zero-BotGuard CDP & Guard  : idleCdpReqsAfter500ms={cdp['cdpRequestsDuringLoginIdle']} | "
+    f"  3. Anti-400 Clean Entry URL   : cleanEntrySaved={cag['cleanEntryRecordedBeforeRedirect']} | "
+    f"strippedTlPart={cag['targetUrlStrippedStaleTlAndPart']} | noHistFallback={cag['noHistoryFallbackToCleanServiceLogin']} | "
+    f"postSyncBackToClean={cdp['postSyncReturnedToCleanEntryUrl']} | noHistEscapedConsent={cdp['postSyncNoHistoryEscapedDeadConsentUrl']}"
+)
+print(
+    f"  4. Zero-BotGuard CDP & Guard  : idleCdpReqsAfter500ms={cdp['cdpRequestsDuringLoginIdle']} | "
     f"noEnableAutomation={cag['zeroEnableAutomationFlag']} | loopbackOnly={cag['remoteDebuggingAddressLoopbackExact']} | "
     f"empty0CookieKeptOpen={cdp['emptyCookieSyncProtectedWithoutClosing']}"
 )
 print(
-    f"  4. Multi-Type Cookie Sync     : imported={cdp['importedCookieCount']} (__Host-GAPS hostOnly={cdp['hostPrefixGapsStrictlyHostOnly']}, "
+    f"  5. Multi-Type Cookie Sync     : imported={cdp['importedCookieCount']} (__Host-GAPS hostOnly={cdp['hostPrefixGapsStrictlyHostOnly']}, "
     f".google.com SID/1PSID={cdp['domainWildcardSidAnd1PsidExact']}, sessionStrict={cdp['sessionCookieHostOnlyAndStrictExact']}, "
     f"badFiltered={cdp['invalidNonHttpCookiesFilteredOut']}) | crossCageLeaks=0 | plaintextLogLeaks=0"
 )
 print(
-    f"  5. Auto-Incinerate & HoldBtn  : btnWidth={cdp['syncButtonHoldWidthIdlePx']}px->{cdp['syncButtonHoldWidthLoadingPx']}px (0px jitter) | "
+    f"  6. Auto-Incinerate & HoldBtn  : btnWidth={cdp['syncButtonHoldWidthIdlePx']}px->{cdp['syncButtonHoldWidthLoadingPx']}px (0px jitter) | "
     f"syncAutoClean={cdp['tempChromeAutoExitedOnSync'] and cdp['tempDirAutoDeletedOnSync']} | selfExit/close/hib/del/quit=100% clean"
 )
 print(
-    f"  6. Dual-Theme Visual Matrix   : 12/12 PNGs (Light/Dark x 1440x900 & 1080x680 x Prompt/Running/Synced) zero truncation & zero occlusion"
+    f"  7. Dual-Theme Visual Matrix   : 12/12 PNGs (Light/Dark x 1440x900 & 1080x680 x Prompt/Running/Synced) zero truncation & zero occlusion"
 )
 print("----------------------------------------------------------------------")
 PY

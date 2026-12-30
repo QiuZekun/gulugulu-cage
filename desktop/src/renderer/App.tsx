@@ -2041,7 +2041,7 @@ export function App(): React.JSX.Element {
   ]);
 
   const handleLaunchPasskeyChrome = useCallback(
-    async (cageId: CageId, targetUrl: string) => {
+    async (cageId: CageId, targetUrl: string, tabId?: string) => {
       if (!cageId || passkeyBusyByCage[cageId]) {
         return;
       }
@@ -2066,7 +2066,8 @@ export function App(): React.JSX.Element {
       try {
         const res = await window.gulugulu.passkeyLaunchChrome({
           cageId,
-          targetUrl
+          targetUrl,
+          ...(tabId ? { tabId } : {})
         });
         if (res.state) {
           setState(res.state);
@@ -4943,9 +4944,13 @@ export function App(): React.JSX.Element {
                             data-testid="passkey-open-current-btn"
                             disabled={isPasskeyBusy}
                             onClick={() =>
-                              void handleLaunchPasskeyChrome(activeCage.id, activeTab.url)
+                              void handleLaunchPasskeyChrome(
+                                activeCage.id,
+                                activeTab.url,
+                                activeTab.id
+                              )
                             }
-                            title="使用当前笼子锁区代理与时区在独立临时 Chrome 中打开当前 HTTPS 页面"
+                            title="使用当前笼子锁区代理与时区在独立临时 Chrome 中打开干净入口页（自动剥离中间态一次性令牌防 400）"
                           >
                             在锁区 Chrome 打开当前页
                           </button>
